@@ -1,4 +1,4 @@
-"""Firm Admin API (`/api/admin/...`, Admins only): health per project, process metrics and
+"""Firm Admin API (`/api/admin/...`; Admins, the overview also Principals): health per project, process metrics and
 the sync run history (`sync_runs`). Created by the instrumentation plan; the admin portal
 extends this module (it does not re-declare these routes).
 
@@ -6,21 +6,39 @@ Every route here is a bounded read: no writes, nothing a view reads, never on a 
 own path (so `PrewarmOnWrite` never sees them)."""
 from __future__ import annotations
 
+import base64
+import csv
+import io
+import logging
+import os
+import threading
+import time as _time
+from collections import OrderedDict
+from dataclasses import replace
 from datetime import datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
+import anyio
 import anyio.to_thread
 from fastapi import Depends, FastAPI, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
+from backend import admin_portal as ap
 from backend import obs
+from backend import views as views_mod
 from backend.acc import stats as acc_stats
-from backend.api_deps import iso, require_admin, syncable_health
+from backend.access import Access
+from backend.api_deps import (iso, json_response, public_error, require_admin, require_user,
+                              syncable_health)
 from backend.auth import User
-from backend.errors import NotFound
-from backend.store import SYNC_KINDS, SYNC_TZ_NAME, sync_run_limit
+from backend.catalog import load_catalog
+from backend.errors import Forbidden, NotFound
+from backend.settings import RETIRED_CATALOG_SOURCE
+from backend.store import (SYNC_KINDS, SYNC_TZ_NAME, AuditQuery, is_syncable,
+                           split_generation, sync_run_limit)
 from backend.version import APP_VERSION
 
+log = logging.getLogger(__name__)
 SYNC_TZ = ZoneInfo(SYNC_TZ_NAME)
 SUMMARY_MAX_DAYS = 30
 EARLIER_PLATFORM_PROJECT = "Earlier platform project"
@@ -61,6 +79,7 @@ def _projects(store) -> dict[str, dict]:
 
 
 def add_admin_routes(app: FastAPI) -> None:
+    add_portal_routes(app)  # the admin portal (overview, coverage, actions, audit, ...)
     @app.get("/api/admin/health")
     def admin_health(request: Request, user: User = Depends(require_admin)):
         store = request.app.state.store
@@ -136,3 +155,540 @@ def add_admin_routes(app: FastAPI) -> None:
         return {**_run_json(row, projects), "counts": row.get("counts") or {},
                 "warnings": row.get("warnings") or [],
                 "durationsMs": row.get("durations_ms") or {}, "acc": row.get("acc")}
+
+
+# ====================================================================== admin portal (Task 4)
+
+PRINCIPAL_ACCESS = Access("principal", False)
+AUDIT_PAGE_DEFAULT, AUDIT_PAGE_LIMIT = 100, 200
+AUDIT_COUNT_CAP = 20000
+AUDIT_EXPORT_BYTE_CAP = 50 * 1024 * 1024
+AUDIT_EXPORT_PAGE = 200
+FACETS_TTL_SECONDS = 300.0
+CATALOG_LRU_MAX = 16
+UNAVAILABLE = {"error": "unavailable"}
+
+
+def require_firm_viewer(user: User = Depends(require_user)) -> User:
+    """Firm Admins and Principals (the portal's Projects overview)."""
+    if not (user.is_admin or user.is_principal):
+        raise Forbidden()
+    return user
+
+
+def _part(name: str, fn):
+    """One part of a portal answer: its value, or `{"error": "unavailable"}` (logged)."""
+    try:
+        return fn()
+    except Exception:  # noqa: BLE001 - one part never fails the whole answer
+        log.exception("admin portal: %s unavailable", name)
+        return dict(UNAVAILABLE)
+
+
+def _ok(part) -> bool:
+    return isinstance(part, dict) and "error" not in part
+
+
+def _error(code: str, status: int, **extra) -> JSONResponse:
+    return JSONResponse({"error": code, **extra}, status_code=status)
+
+
+def _project_or_404(store, pid: str) -> dict:
+    project = store.get_project(pid)
+    if project is None:
+        raise NotFound()
+    return project
+
+
+def _sched_snapshot(app) -> dict | None:
+    sched = getattr(app.state, "scheduler", None)
+    return sched.snapshot() if sched is not None else None
+
+
+def _coord_snapshot(registry, pid: str) -> dict:
+    rt = registry.peek(pid)
+    if rt is None:  # no runtime built in this process: idle
+        return {"running": False, "mode": None, "since": None, "last": None, "idle": True}
+    return rt.sync.snapshot()
+
+
+def _coverage(store, project: dict, identity: dict | None) -> dict:
+    """Coverage counts of a syncable, non-archived project (shared `HEALTH_CACHE` entry, no
+    runtime build); else `notAvailable` with the reason; a failed read `{"error": ...}`."""
+    if project.get("status") == "archived":
+        return {"notAvailable": "archived"}
+    if not is_syncable(project, identity):
+        return {"notAvailable": "not_syncable"}
+    try:
+        h = views_mod.coverage_counts(store, store, project["id"],
+                                      generation_ttl=views_mod.GENERATION_TTL_SECONDS)
+    except Exception:  # noqa: BLE001 - loud per project, never the whole answer
+        log.exception("admin portal: coverage of a project unavailable")
+        return dict(UNAVAILABLE)
+    return {"historyUnread": int(h.get("history_unread") or 0),
+            "goneFromAcc": int(h.get("gone_from_acc") or 0),
+            "detailWaiting": int(h.get("detail_waiting") or 0),
+            "ungrouped": int(h.get("ungrouped") or 0),
+            "historyInaccessible": int(h.get("history_inaccessible") or 0)}
+
+
+def _state_json(row: dict | None) -> dict | None:
+    if row is None:
+        return None
+    return {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in row.items()}
+
+
+# ------------------------------------------------------------------ audit helpers
+
+def _parse_dt(text: str | None, field: str) -> datetime | None:
+    if text in (None, ""):
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        raise ValueError(f"bad_{field}") from None
+    return dt if dt.tzinfo else dt.replace(tzinfo=ap.UTC)
+
+
+def encode_cursor(at: datetime, rid: int) -> str:
+    raw = f"{at.isoformat()}|{int(rid)}".encode()
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def decode_cursor(text: str) -> tuple[datetime, int]:
+    """The opaque keyset cursor `(at, id)`; ValueError `bad_cursor` on anything else."""
+    try:
+        raw = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)).decode()
+        at, rid = raw.rsplit("|", 1)
+        dt = datetime.fromisoformat(at)
+        if dt.tzinfo is None:
+            raise ValueError
+        return dt, int(rid)
+    except Exception:  # noqa: BLE001 - any malformed cursor is the caller's error
+        raise ValueError("bad_cursor") from None
+
+
+def _audit_query(request: Request) -> tuple[AuditQuery, dict]:
+    """The audit routes' filters -> (AuditQuery, the filters as given). `project`: an id or
+    `firm` (rows with no project); `action` repeatable. ValueError `bad_since` / `bad_until`
+    / `bad_cursor` (-> 400)."""
+    qp = request.query_params
+    project = qp.get("project") or None
+    actions = tuple(a for a in qp.getlist("action") if a)
+    by = qp.get("by") or None
+    since, until = _parse_dt(qp.get("since"), "since"), _parse_dt(qp.get("until"), "until")
+    cursor = qp.get("cursor")
+    q = AuditQuery(project_id=None if project in (None, "firm") else project,
+                   firm_only=project == "firm", actions=actions, by=by, since=since,
+                   until=until, before=decode_cursor(cursor) if cursor else None)
+    filters = {"project": project, "actions": list(actions), "by": by,
+               "since": qp.get("since") or None, "until": qp.get("until") or None}
+    return q, filters
+
+
+class _CatalogLru:
+    """Field / option names per project, keyed by (store, project, context part of the view
+    generation): a catalog is rebuilt only when that project's view context changed."""
+
+    def __init__(self, max_items: int = CATALOG_LRU_MAX):
+        self.max_items = max_items
+        self._mu = threading.Lock()
+        self._items: OrderedDict = OrderedDict()
+
+    def get(self, store, pid: str):
+        gen = views_mod.GENERATIONS.get(store, store, pid, views_mod.GENERATION_TTL_SECONDS)
+        key = (id(store), pid, split_generation(gen)[1])
+        with self._mu:
+            hit = self._items.get(key)
+            if hit is not None and hit[1] is store:
+                self._items.move_to_end(key)
+                return hit[0]
+        cat = load_catalog(store, pid)
+        with self._mu:
+            self._items[key] = (cat, store)
+            self._items.move_to_end(key)
+            while len(self._items) > self.max_items:
+                self._items.popitem(last=False)
+        return cat
+
+    def clear(self) -> None:
+        with self._mu:
+            self._items.clear()
+
+
+CATALOGS = _CatalogLru()
+
+
+def _merge_ids(into: dict, more: dict) -> None:
+    for pid, sets in more.items():
+        slot = into.setdefault(pid, {"rfis": set(), "views": set(), "fields": set(),
+                                     "options": set()})
+        for k, v in sets.items():
+            slot[k] |= v
+
+
+def resolve_names(store, ids: dict, projects: dict[str, dict]) -> ap.AuditNames:
+    """Names for `admin_portal.audit_ids` output: per project one `rfi_numbers`, one
+    `view_names` and (only when fields / options are referenced) its catalog (`CATALOGS`)."""
+    rfis, views, fields, options = {}, {}, {}, {}
+    for pid, want in ids.items():
+        if pid is None:
+            continue
+        if want["rfis"]:
+            rfis.update({k: v for k, v in store.rfi_numbers(pid, want["rfis"]).items() if v})
+        if want["views"]:
+            views.update(store.view_names(pid, want["views"]))
+        if want["fields"] or want["options"]:
+            for f in CATALOGS.get(store, pid).fields:
+                if f.key in want["fields"]:
+                    fields[f.key] = f.label
+                for o in f.options:
+                    if o.id in want["options"]:
+                        options[o.id] = o.label
+    return ap.AuditNames(projects={p: v.get("name") for p, v in projects.items()},
+                         rfis=rfis, views=views, fields=fields, options=options)
+
+
+class _FacetsCache:
+    """The audit facets' two skip scans, cached `FACETS_TTL_SECONDS` per process."""
+
+    def __init__(self):
+        self._mu = threading.Lock()
+        self._entry: tuple | None = None  # (store, monotonic at, actions seen, by values)
+
+    def get(self, store) -> tuple[list[str], list[str]]:
+        now = _time.monotonic()
+        with self._mu:
+            e = self._entry
+            if e is not None and e[0] is store and now - e[1] < FACETS_TTL_SECONDS:
+                return e[2], e[3]
+        actions, by = store.audit_actions_seen(), store.audit_by_values()
+        with self._mu:
+            self._entry = (store, now, actions, by)
+        return actions, by
+
+    def clear(self) -> None:
+        with self._mu:
+            self._entry = None
+
+
+FACETS = _FacetsCache()
+_GROUP_OF = {a: g for g, acts in ap.AUDIT_GROUPS.items() for a in acts}
+
+
+def _by_facet(stored: list[str], settings) -> list[str]:
+    """Stored `by_user` values plus each firm Admin / Principal whose email matches none of
+    them case-insensitively (a match lists the stored spelling only); "system" first."""
+    folded = {s.casefold() for s in stored}
+    extra = [e for e in sorted(set(settings.firm_admins) | set(settings.firm_principals))
+             if e.casefold() not in folded]
+    out = list(dict.fromkeys([*stored, *extra]))
+    return sorted(out, key=lambda v: (v != "system", v.casefold(), v))
+
+
+def _entry_json(e: dict, names: ap.AuditNames) -> dict:
+    pid = e.get("projectId")
+    project = ({"id": pid, "name": names.projects.get(pid) or "A deleted project"}
+               if pid else None)
+    return {"at": ap.utc_iso(e["at"]), "by": e.get("by"), "project": project,
+            "action": e["action"], "label": ap.audit_label(e["action"]),
+            "summary": ap.audit_summary(e, names)}
+
+
+class _AuditedStream(StreamingResponse):
+    """A StreamingResponse that awaits `on_close` exactly once after the body ended, also
+    when the client disconnected or the request task was cancelled (shielded)."""
+
+    def __init__(self, content, on_close, **kw):
+        super().__init__(content, **kw)
+        self._on_close = on_close
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await self._on_close()
+
+
+def _csv_bytes(rows) -> bytes:
+    buf = io.StringIO()
+    csv.writer(buf, lineterminator="\r\n").writerows(rows)
+    return buf.getvalue().encode("utf-8")
+
+
+def _named(pid, names: dict[str, str]) -> str:
+    return names.get(pid) or "Other"
+
+
+def add_portal_routes(app: FastAPI) -> None:  # noqa: C901 - one route table
+    @app.get("/api/admin/overview")
+    def admin_overview(request: Request, user: User = Depends(require_firm_viewer)):
+        """Every project's sync health (Principals: non-archived, codes only; Admins add the
+        account, raw error, scheduler / coordinator / warm-up). DB + memory only: never
+        builds a runtime (`peek`), never calls ACC; each part fails alone."""
+        st = request.app.state
+        store, registry, admin = st.store, st.registry, user.is_admin
+        now = store.now()
+        sched = _part("scheduler", lambda: _sched_snapshot(request.app))
+        hours = (tuple(sched["incrementalHours"])
+                 if _ok(sched) and sched.get("incrementalHours") else None)
+        prewarm = (_part("prewarm", registry.prewarm.stats)
+                   if admin and registry.prewarm is not None else None)
+        rows = []
+        for p in store.list_projects():
+            if not admin and p.get("status") == "archived":
+                continue
+            pid = p["id"]
+            ident = store.get_acc_identity(pid)
+            health = store.sync_health(pid)
+            coord = _part("coordinator", lambda: _coord_snapshot(registry, pid))
+            entry = (sched.get("projects") or {}).get(pid) if _ok(sched) else None
+            badge = ap.classify_health(p, ident, health, entry, bool(coord.get("running")),
+                                       now=now, incremental_hours=hours)
+            row = {"id": pid, "name": p.get("name"), "status": p.get("status"),
+                   "health": badge, "connected": bool((ident or {}).get("connected")),
+                   "running": bool(coord.get("running") or health.get("running")),
+                   "lastIncrementalSuccessAt": health.get("lastIncrementalSuccessAt"),
+                   "lastFullSuccessAt": health.get("lastFullSuccessAt"),
+                   "stale": bool(health.get("stale")),
+                   "lastError": public_error(PRINCIPAL_ACCESS, health.get("lastError"))}
+            if admin:
+                passes = (prewarm.get("passes") or {}) if _ok(prewarm) else None
+                row.update({
+                    "lastError": health.get("lastError"),
+                    "account": ({"name": ident.get("name"), "email": ident.get("email"),
+                                 "connectedAt": ident.get("connected_at"),
+                                 "connectedBy": ident.get("connected_by")}
+                                if ident else None),
+                    "platformProject": (p.get("connector_settings") or {}).get("name"),
+                    "scheduler": entry if _ok(sched) else sched,
+                    "coordinator": coord,
+                    "prewarm": passes.get(pid) if passes is not None else prewarm})
+            rows.append(row)
+        rows.sort(key=lambda r: ap.health_sort_key(r["health"]["state"], r["name"]))
+        out = {"version": APP_VERSION, "now": ap.utc_iso(now),
+               "viewer": "admin" if admin else "principal",
+               "summary": ap.attention_summary(r["health"]["state"] for r in rows),
+               "projects": rows}
+        if admin:
+            out["scheduler"] = ({k: v for k, v in sched.items() if k != "projects"}
+                                if _ok(sched) else (sched or {"enabled": False}))
+        return json_response(out)
+
+    @app.get("/api/admin/coverage")
+    def admin_coverage(request: Request, user: User = Depends(require_admin)):
+        """On demand (never on the overview poll): coverage counts per project."""
+        store = request.app.state.store
+        return json_response({"projects": {
+            p["id"]: _coverage(store, p, store.get_acc_identity(p["id"]))
+            for p in store.list_projects()}})
+
+    @app.get("/api/admin/projects/{pid}/status")
+    def admin_project_status(request: Request, pid: str,
+                             user: User = Depends(require_admin)):
+        st = request.app.state
+        store = st.store
+        project = _project_or_404(store, pid)
+        ident = store.get_acc_identity(pid)
+        sched = _part("scheduler", lambda: _sched_snapshot(request.app))
+        prewarm = st.registry.prewarm
+        return json_response({
+            "project": {"id": pid, "name": project.get("name"),
+                        "status": project.get("status")},
+            "sync": {k: _state_json(store.get_sync_state(pid, k)) for k in SYNC_KINDS},
+            "health": store.sync_health(pid),
+            "coordinator": _part("coordinator", lambda: _coord_snapshot(st.registry, pid)),
+            "scheduler": ((sched.get("projects") or {}).get(pid) if _ok(sched) else sched),
+            "prewarm": _part("prewarm", lambda: (
+                (prewarm.stats().get("passes") or {}).get(pid) if prewarm is not None
+                else {"enabled": False})),
+            "coverage": _coverage(store, project, ident)})
+
+    @app.post("/api/admin/projects/{pid}/backoff/clear")
+    def admin_clear_backoff(request: Request, pid: str,
+                            user: User = Depends(require_admin)):
+        st = request.app.state
+        _project_or_404(st.store, pid)
+        if st.scheduler is None:
+            return _error("scheduler_off", 409)
+        failures = int(st.scheduler.request_clear_backoff(pid) or 0)
+        if failures > 0:
+            st.store.add_audit(pid, user.upn, "sync_backoff_cleared", {"failures": failures})
+        return {"cleared": failures > 0, "failures": failures}
+
+    @app.post("/api/admin/projects/{pid}/prewarm")
+    def admin_prewarm(request: Request, pid: str, user: User = Depends(require_admin)):
+        st = request.app.state
+        project = _project_or_404(st.store, pid)
+        registry = st.registry
+        if registry.prewarm is None:
+            return _error("prewarm_off", 409)
+        if not is_syncable(project, st.store.get_acc_identity(pid)):
+            return _error("not_syncable", 409)
+        if registry.kick_prewarm(pid):
+            return {"kicked": True}
+        registry.get(pid, project=project)  # registers the project's entry point
+        if registry.kick_prewarm(pid):
+            return {"kicked": True}
+        return {"kicked": False, "reason": "nothing_to_warm"}
+
+    @app.get("/api/admin/audit")
+    def admin_audit(request: Request, user: User = Depends(require_admin)):
+        try:
+            q, _ = _audit_query(request)
+        except ValueError as e:
+            return _error(str(e), 400)
+        try:
+            limit = int(request.query_params.get("limit") or AUDIT_PAGE_DEFAULT)
+        except ValueError:
+            return _error("bad_limit", 400)
+        limit = max(1, min(AUDIT_PAGE_LIMIT, limit))
+        store = request.app.state.store
+        rows = store.search_audit(q, limit)
+        names = resolve_names(store, ap.audit_ids(rows), _projects(store))
+        nxt = encode_cursor(rows[-1]["at"], rows[-1]["id"]) if len(rows) == limit else None
+        return json_response({"entries": [_entry_json(e, names) for e in rows],
+                              "next": nxt})
+
+    @app.get("/api/admin/audit/count")
+    def admin_audit_count(request: Request, user: User = Depends(require_admin)):
+        try:
+            q, _ = _audit_query(request)
+        except ValueError as e:
+            return _error(str(e), 400)
+        n, over, _top = request.app.state.store.count_audit(q, AUDIT_COUNT_CAP)
+        return {"count": n, "overCap": bool(over), "cap": AUDIT_COUNT_CAP}
+
+    @app.get("/api/admin/audit/facets")
+    def admin_audit_facets(request: Request, user: User = Depends(require_admin)):
+        st = request.app.state
+        seen, by = FACETS.get(st.store)
+        actions = list(dict.fromkeys([*ap.AUDIT_LABELS, *seen]))
+        projects = sorted(({"id": p["id"], "name": p.get("name")}
+                           for p in st.store.list_projects()),
+                          key=lambda p: ((p["name"] or "").casefold(), p["id"]))
+        return json_response({
+            "actions": [{"action": a, "label": ap.audit_label(a),
+                         "group": _GROUP_OF.get(a, "Other")} for a in actions],
+            "by": _by_facet(by, st.settings), "projects": projects})
+
+    @app.get("/api/admin/audit/export")
+    async def admin_audit_export(request: Request, user: User = Depends(require_admin)):
+        """CSV (BOM) of the matching rows, pinned at count time (`until <= now`, `max_id`);
+        over 20,000 rows or 50 MB of detail -> 409. Pages of 200, each its own short store
+        call off the event loop; audited `audit_exported` once, after the stream ended
+        (also on a disconnect: `complete: false`)."""
+        try:
+            q, filters = _audit_query(request)
+        except ValueError as e:
+            return _error(str(e), 400)
+        store = request.app.state.store
+        run = anyio.to_thread.run_sync
+        now = store.now()
+        n, over, top = await run(store.count_audit, q, AUDIT_COUNT_CAP)
+        if over:
+            return _error("audit_export_too_large", 409, count=n, cap=AUDIT_COUNT_CAP)
+        cut = now + timedelta(microseconds=1)  # `until` is exclusive: rows at `now` count
+        q = replace(q, until=min(q.until, cut) if q.until else cut,
+                    max_id=top if top is not None else 0)
+        size = await run(store.audit_detail_bytes, q)
+        if size > AUDIT_EXPORT_BYTE_CAP:
+            return _error("audit_export_too_large", 409, count=n, cap=AUDIT_COUNT_CAP,
+                          bytes=size, byteCap=AUDIT_EXPORT_BYTE_CAP)
+        ids: dict = {}
+        cursor = None
+        while True:  # narrow name pass: ref keys only, never the full detail
+            refs = await run(store.audit_export_refs, replace(q, before=cursor),
+                             AUDIT_EXPORT_PAGE, ap.AUDIT_REF_KEYS)
+            _merge_ids(ids, ap.audit_ids(refs))
+            if len(refs) < AUDIT_EXPORT_PAGE:
+                break
+            cursor = (refs[-1]["at"], refs[-1]["id"])
+        projects = await run(_projects, store)
+        names = await run(resolve_names, store, ids, projects)
+        state = {"rows": 0, "complete": False, "done": False}
+
+        async def body():
+            yield "﻿".encode("utf-8") + _csv_bytes([ap.CSV_HEADER])
+            before = None
+            while True:
+                page = await run(store.search_audit, replace(q, before=before),
+                                 AUDIT_EXPORT_PAGE)
+                if page:
+                    yield _csv_bytes(ap.audit_csv_rows(page, names))
+                    state["rows"] += len(page)
+                if len(page) < AUDIT_EXPORT_PAGE:
+                    break
+                before = (page[-1]["at"], page[-1]["id"])
+            state["complete"] = True
+
+        gen = body()
+
+        async def on_close():
+            if state["done"]:
+                return
+            state["done"] = True
+            try:
+                await gen.aclose()
+            except Exception:  # noqa: BLE001
+                log.exception("audit export: closing the stream failed")
+            try:
+                await run(store.add_audit, None, user.upn, "audit_exported",
+                          {"filters": filters, "rows": state["rows"],
+                           "complete": state["complete"]})
+            except Exception:  # noqa: BLE001 - the file went out; say so loudly
+                log.exception("audit export: audit row not written")
+
+        stamp = now.astimezone(ap.PT).strftime("%Y-%m-%d-%H%M")
+        return _AuditedStream(gen, on_close, media_type="text/csv; charset=utf-8",
+                              headers={"Content-Disposition":
+                                       f'attachment; filename="activity-log-{stamp}.csv"'})
+
+    @app.get("/api/admin/settings")
+    def admin_settings(request: Request, user: User = Depends(require_admin)):
+        from backend.app import PREWARM_POOL_SIZE  # app imports this module: lazy
+        st = request.app.state
+        return json_response(ap.settings_overview(
+            st.settings, app_version=APP_VERSION, scheduler=_sched_snapshot(request.app),
+            prewarm_enabled=st.registry.prewarm is not None,
+            prewarm_pool_size=PREWARM_POOL_SIZE,
+            group_build_wait=views_mod.GROUP_BUILD_WAIT_SECONDS,
+            catalog_source_env_set=RETIRED_CATALOG_SOURCE in os.environ))
+
+    @app.get("/api/admin/server")
+    async def admin_server(request: Request, user: User = Depends(require_admin)):
+        """This instance's memory since start: metrics, pools, threads, ACC calls and view
+        caches by project name (never ids), scheduler."""
+        st = request.app.state
+        limiter = anyio.to_thread.current_default_thread_limiter()
+        projects = await anyio.to_thread.run_sync(_projects, st.store)
+        names = {pid: p.get("name") for pid, p in projects.items()}
+        pools = {name: _part("pool", pool.get_stats)
+                 for name, pool in (getattr(st, "pools", None) or {}).items()}
+        acc = _part("acc", acc_stats.snapshot)
+        if _ok(acc):
+            for k in ("calls", "retries", "truncated"):
+                acc[k] = [{**{x: y for x, y in r.items() if x != "project"},
+                           "projectName": _named(r.get("project"), names)}
+                          for r in acc.get(k) or []]
+        caches = _part("caches", lambda: views_mod.cache_stats(st.registry.prewarm))
+        if _ok(caches):
+            groups = caches.get("groups") or {}
+            groups["byProject"] = [{"projectName": _named(p, names), "groups": n}
+                                   for p, n in (groups.get("byProject") or {}).items()]
+            pw = caches.get("prewarm") or {}
+            if "passes" in pw:
+                pw["passes"] = [{"projectName": _named(p, names), **v}
+                                for p, v in pw["passes"].items()]
+                pw["landing"] = [{"projectName": _named(p, names), "landing": v}
+                                 for p, v in (pw.get("landing") or {}).items()]
+        sched = _part("scheduler", lambda: _sched_snapshot(request.app))
+        if _ok(sched):
+            sched = {**sched, "projects": [{"projectName": _named(p, names), **v}
+                                           for p, v in (sched.get("projects") or {}).items()]}
+        return json_response({
+            "version": APP_VERSION, "process": _part("process", obs.metrics),
+            "pools": pools,
+            "threads": {"limit": limiter.total_tokens, "busy": limiter.borrowed_tokens},
+            "acc": acc, "caches": caches, "scheduler": sched or {"enabled": False}})

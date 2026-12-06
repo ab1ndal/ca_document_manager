@@ -1019,7 +1019,11 @@ def _add_routes(app: FastAPI) -> None:
         new runs (`{"started": false, "recent": true}`) and views/refresh serves that result."""
         mode = body.mode if body is not None else "incremental"
         if allowed(ctx.access, "connect"):
-            return {"started": ctx.runtime.sync.start(mode) is not None}
+            started = ctx.runtime.sync.start(mode) is not None
+            if mode == "full":  # holds the sync lock for minutes: audited (incremental not)
+                ctx.runtime.sync.store.add_audit(ctx.pid, ctx.user.upn, "sync_requested",
+                                                 {"mode": "full", "started": started})
+            return {"started": started}
         if mode == "full":
             raise Forbidden()
         job, recent = ctx.runtime.sync.start_unless_recent()

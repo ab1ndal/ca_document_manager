@@ -206,6 +206,17 @@ PROTECTED = [
     ("GET", "/api/admin/sync-runs", None, "admin"),
     ("GET", "/api/admin/sync-runs/summary", None, "admin"),
     ("GET", "/api/admin/sync-runs/1", None, "admin"),
+    ("GET", "/api/admin/overview", None, "firm_viewer"),
+    ("GET", "/api/admin/coverage", None, "admin"),
+    ("GET", f"/api/admin/projects/{P}/status", None, "admin"),
+    ("POST", f"/api/admin/projects/{P}/backoff/clear", None, "admin"),
+    ("POST", f"/api/admin/projects/{P}/prewarm", None, "admin"),
+    ("GET", "/api/admin/audit", None, "admin"),
+    ("GET", "/api/admin/audit/count", None, "admin"),
+    ("GET", "/api/admin/audit/facets", None, "admin"),
+    ("GET", "/api/admin/audit/export", None, "admin"),
+    ("GET", "/api/admin/settings", None, "admin"),
+    ("GET", "/api/admin/server", None, "admin"),
     ("POST", "/api/client-events", {"events": []}, "user"),
     ("GET", BASE, None, "view"),
     ("POST", f"{BASE}/connection/connect", None, "connect"),
@@ -290,7 +301,8 @@ PUBLIC = {"/api/acc/connect/start", "/callback", "/api/health"}
 
 def _template(path: str) -> str:
     path = path.split("?")[0]
-    return (path.replace(BASE, "/api/projects/{pid}").replace("INC%203", "{view}")
+    return (path.replace("/api/admin/projects/" + P, "/api/admin/projects/{pid}")
+            .replace(BASE, "/api/projects/{pid}").replace("INC%203", "{view}")
             .replace("hubs/b.hub-1/", "hubs/{hub_id}/")
             .replace("members/user%40nya.com", "members/{email}")
             .replace(f"rfis/{fx.RFI_05887['id']}", "rfis/{rfi_id}")
@@ -474,6 +486,8 @@ def _expect_forbidden(access, action: str) -> bool:
         return False
     if action == "admin":  # firm Admins only (require_admin); none of ROLES is one
         return True
+    if action == "firm_viewer":  # firm Admins and Principals (require_firm_viewer)
+        return access[0] != "principal"
     return not allowed(Access(*access), action)
 
 
@@ -553,6 +567,38 @@ def test_full_sync_requires_admin(clock):
     r = env.http.post(f"{BASE}/sync", headers=ADMIN_AUTH, json={"mode": "full"})
     assert r.json() == {"started": True}
     assert env.coord.last_job.done.wait(5) and env.coord.last_job.result["mode"] == "full"
+
+
+def test_full_sync_start_audited_incremental_not(clock):
+    env = make(clock, client_cls=BlockingClient)
+    env.acc.block = False
+    r = env.http.post(f"{BASE}/sync", headers=ADMIN_AUTH, json={"mode": "incremental"})
+    assert r.status_code == 200
+    assert env.coord.last_job.done.wait(5)
+    assert not [a for a in env.store.list_audit(P) if a["action"] == "sync_requested"]
+    r = env.http.post(f"{BASE}/sync", headers=ADMIN_AUTH, json={"mode": "full"})
+    assert r.json() == {"started": True}
+    assert env.coord.last_job.done.wait(5)
+    rows = [a for a in env.store.list_audit(P) if a["action"] == "sync_requested"]
+    assert [(a["by"], a["detail"]) for a in rows] == [
+        ("admin@nya.com", {"mode": "full", "started": True})]
+    for headers in (AUTH, PM_AUTH):  # refused full syncs write nothing
+        env.http.post(f"{BASE}/sync", headers=headers, json={"mode": "full"})
+    assert len([a for a in env.store.list_audit(P) if a["action"] == "sync_requested"]) == 1
+
+
+@pytest.mark.parametrize("method,path,body",
+                         [e[:3] for e in PROTECTED if e[3] in ("admin", "firm_viewer")],
+                         ids=[f"{m} {_template(p)}" for m, p, _, a in PROTECTED
+                              if a in ("admin", "firm_viewer")])
+def test_admin_routes_ok_for_admin(clock, method, path, body):
+    """Admin-only and firm-viewer routes work for an Admin (2xx, or a 404/409 that is the
+    route's own answer), never 403."""
+    env = make(clock)
+    if path.startswith("/api/admin/sync-runs/1"):
+        env.store.begin_sync_run(P, "incremental", "scheduled", "test")
+    r = env.http.request(method, path, json=body, headers=ADMIN_AUTH)
+    assert r.status_code < 300 or r.status_code == 409, (path, r.status_code, r.text)
 
 
 def test_health_aggregate_has_no_project_ids(env, clock):
