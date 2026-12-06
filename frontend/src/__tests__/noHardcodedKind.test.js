@@ -44,8 +44,6 @@ const RFI_WORDS_OK = new Set([
   "components/RFIDetailPanel.jsx",
   "lib/rfiDetail.js",
   "hooks/useDetailPrefetch.js",
-  "lib/attachments.js",
-  "components/RFITable.jsx",
   // exports (Task 13) and the INC 3 log (RFI sheet)
   "lib/inc3LogExport.js",
   "lib/exportSheets.js",

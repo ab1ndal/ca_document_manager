@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AllCommunityModule, ModuleRegistry, themeQuartz } from 'ag-grid-community';
 import { AgGridReact } from 'ag-grid-react';
 import { Button } from "@/components/ui/button";
-import { Badge, NewStateBadge } from "@/components/Badges";
+import { Badge, NewStateBadge, NyaBadge } from "@/components/Badges";
 import { formatDate, formatDateTime } from "@/lib/dates";
 import { statusLabel, userName } from "@/lib/labels";
 import { formatCell } from "@/lib/cellFormat";
@@ -10,12 +10,13 @@ import { makeFieldComparator, makeTextComparator } from "@/lib/sortCompare";
 import { NAME_MISSING, NAME_MISSING_HINT, columnHeader } from "@/lib/fieldCatalog";
 import { activeFlagDefs, flagChip, rowFlagDefs, topFlagDef } from "@/lib/flags";
 import { paletteEntry } from "@/lib/highlightPalette";
-import { downloadErrorText, fetchRfiZip, isBusyError, saveBlob } from "@/lib/attachments";
+import { downloadErrorText, fetchItemZip, isBusyError, saveBlob } from "@/lib/attachments";
+import { isDownloadUnavailable } from "@/lib/submittalDetail";
 import { sameInternalValue } from "@/lib/internalColumns";
 import { BACK_PILL, backTip, editHelp } from "@/lib/internalEditing";
 import { cutEditable, fromEditor, internalColumn, internalEditable } from "@/components/internal/internalColumnDef";
 import { useItemKind } from "@/hooks/useItemKind";
-import { rowTint } from "@/lib/itemKinds";
+import { DEFAULT_KIND, kindUi, rowTint } from "@/lib/itemKinds";
 
 ModuleRegistry.registerModules([AllCommunityModule]);
 const STATUS_KEYS = new Set(["status", "previousStatus"]);
@@ -45,14 +46,17 @@ const TextCell = ({ value, valueFormatted, clamp, tooltip }) => {
 };
 
 /**
- * The RFI number, plus a "Back with NYA" pill (in words, never colour alone) when the RFI is a
- * new round of one NYA answered before (`_backWithNya` = the date it came back).
+ * The item's number (the kind's `numberKey`; "No number", muted, for an unnumbered submittal),
+ * plus a "Back with NYA" pill (in words, never colour alone) when an RFI is a new round of one
+ * NYA answered before (`_backWithNya` = the date it came back; never set on submittals).
  */
 export const RfiNumberCell = (props) => {
+  const ui = useItemKind();
   const back = props.data?._backWithNya;
+  const unnumbered = ui.kind !== DEFAULT_KIND && isEmpty(props.value);
   return (
     <div>
-      <TextCell {...props} />
+      {unnumbered ? <div className="text-slate-500">{ui.noNumber}</div> : <TextCell {...props} />}
       {back ? (
         <span
           className="mt-1 inline-block whitespace-nowrap rounded-full border border-violet-300 bg-violet-50 px-1.5 py-px text-[11px] font-semibold leading-4 text-violet-900"
@@ -65,40 +69,73 @@ export const RfiNumberCell = (props) => {
   );
 };
 
-// Every file of the RFI as one zip (the server resolves the folder from the RFI id).
+/**
+ * Every file of the item as one zip (the server resolves the files from the item id). The
+ * column is the kind's `downloadKey` (RFIs: the folder; submittals: the file count), so the
+ * value only tells whether there is anything to download. A refused download (409) also shows
+ * its words in the cell, next to the toast.
+ */
 export const DownloadCell = (props) => {
-  const hasFolder = !!props.value; // virtualFolderUrn: only tells whether there is a folder
-  const rfiId = props.data?.id;
-  const number = props.data?.customIdentifier || "";
-  const customIdentifier = number || "RFI";
+  const ui = useItemKind();
+  const hasFiles = ui.kind === DEFAULT_KIND ? !!props.value : Number(props.value) > 0;
+  const itemId = props.data?.id;
+  const number = props.data?.[ui.numberKey] || "";
+  const shownNumber = number || ui.noun;
   const { api, onToast, canDownload } = props.context || {};
   const [loading, setLoading] = useState(false);
+  const [refused, setRefused] = useState("");
 
-  if (!hasFolder || !rfiId || !canDownload) return <span>-</span>;
+  if (!hasFiles || !itemId || !canDownload) return <span>-</span>;
 
   const handleDownload = async () => {
     try {
       setLoading(true);
-      saveBlob(await fetchRfiZip(api, { rfiId }), `${customIdentifier}.zip`);
+      setRefused("");
+      saveBlob(await fetchItemZip(api, { kind: ui.kind, id: itemId }), `${shownNumber}.zip`);
     } catch (e) {
+      const text = downloadErrorText(e, number, ui.kind);
+      if (isDownloadUnavailable(e)) setRefused(text);
       // busy is temporary: a warning that says when to retry, not an error
-      onToast?.(downloadErrorText(e, number), isBusyError(e) ? "warning" : "error");
+      onToast?.(text, isBusyError(e) ? "warning" : "error");
     } finally {
       setLoading(false);
     }
   };
 
   return (
-    <Button
-      type="button"
-      variant="outline"
-      size="sm"
-      onClick={handleDownload}
-      disabled={loading}
-      aria-label={`Download all attachments of RFI ${customIdentifier} as a zip`}
-    >
-      {loading ? "Preparing…" : "Download all"}
-    </Button>
+    <div className="space-y-1">
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        onClick={handleDownload}
+        disabled={loading}
+        aria-label={`Download all attachments of ${ui.noun} ${shownNumber} as a zip`}
+      >
+        {loading ? "Preparing…" : "Download all"}
+      </Button>
+      {refused ? <p role="status" className="text-xs leading-snug text-amber-800">{refused}</p> : null}
+    </div>
+  );
+};
+
+/**
+ * A submittal party list (`partylist`: `[{name, isNya, response?, open?}]`, names only): one
+ * line per party, NYA's marked, a reviewer's response word after its name.
+ */
+export const PartyListCell = ({ value }) => {
+  const parties = Array.isArray(value) ? value.filter((p) => p && typeof p === "object" && p.name) : [];
+  if (!parties.length) return <span>-</span>;
+  return (
+    <ul className="space-y-0.5">
+      {parties.map((p, i) => (
+        <li key={`${p.name}-${i}`} className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+          <span className={p.isNya ? "font-semibold text-slate-900" : undefined}>{p.name}</span>
+          {p.isNya ? <NyaBadge /> : null}
+          {p.response ? <span className="text-xs text-slate-500">{p.response}</span> : null}
+        </li>
+      ))}
+    </ul>
   );
 };
 
@@ -226,7 +263,8 @@ export function UnnamedHeader({ displayName }) {
 }
 
 /** Column sizing and rendering by field key/type: narrow fixed columns for short values. */
-function fieldColumn(field, lookups, canEditInternal) {
+function fieldColumn(field, lookups, canEditInternal, kind = DEFAULT_KIND) {
+  const ui = kindUi(kind);
   if (field.internal && !field.notLoaded) return internalColumn(field, canEditInternal);
   const key = field.key;
   const t = fieldType(field);
@@ -252,10 +290,14 @@ function fieldColumn(field, lookups, canEditInternal) {
   if (t === "array[object]") {
     return { ...col, valueFormatter: undefined, filterValueGetter: undefined, cellRenderer: ResponsesCell, flex: 3, minWidth: 380 };
   }
-  if (key === "virtualFolderUrn") {
+  if (t === "partylist") {
+    // the filter and sort read the shown names (formatCell / sortKey), never ids
+    return { ...col, valueFormatter: undefined, cellRenderer: PartyListCell, minWidth: 200 };
+  }
+  if (key === ui.downloadKey) {
     return { ...col, valueFormatter: undefined, filterValueGetter: undefined, cellRenderer: DownloadCell, filter: false, flex: 0, width: 150 };
   }
-  if (key === "customIdentifier") return { ...col, flex: 0, width: 130, pinned: "left", cellRenderer: RfiNumberCell };
+  if (key === ui.numberKey) return { ...col, flex: 0, width: 130, pinned: "left", cellRenderer: RfiNumberCell };
   if (key === "title") return { ...col, flex: 2, minWidth: 260, cellRendererParams: { clamp: 2 } };
   if (key === "question") return { ...col, flex: 3, minWidth: 380, cellRendererParams: { clamp: 4 } };
   if (isDateType(t)) {
@@ -346,9 +388,9 @@ const RFITable = ({
         pinned: "left",
       });
     }
-    cols.push(...enabledFields.map((f) => fieldColumn(f, lookups, canEditInternal)));
+    cols.push(...enabledFields.map((f) => fieldColumn(f, lookups, canEditInternal, ui.kind)));
     return cols;
-  }, [enabledFields, lookups, showFlags, flagDefs, canEditInternal]);
+  }, [enabledFields, lookups, showFlags, flagDefs, canEditInternal, ui.kind]);
 
   const gridContext = useMemo(
     () => ({ lookups, api, onToast, canDownload, flagDefs, canEditInternal, readOnlyInternal, lastChange, onRetryInternal }),

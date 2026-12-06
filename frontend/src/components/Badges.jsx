@@ -17,3 +17,8 @@ export function NewStateBadge({ state }) {
   if (state === "updated") return <Badge className="border-violet-200 bg-violet-50 text-violet-700">Updated</Badge>;
   return null;
 }
+
+/** "NYA" next to NYA's own party (a submittal's ball in court, reviewer): words, never colour alone. */
+export function NyaBadge() {
+  return <Badge className="border-sky-200 bg-sky-50 text-sky-800">NYA</Badge>;
+}

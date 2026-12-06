@@ -22,9 +22,10 @@ import { AuthError, TimeoutError, createApi, unavailableText } from "./lib/api";
 import { clearAllCaches, setCacheUser } from "./lib/viewCache";
 import { afterRecheck, startNotice, startProjectId, takeFreshSignIn } from "./lib/projectPicker";
 import { writeRfiParam } from "./lib/findRfi";
+import { writeItemParam } from "./lib/findItem";
 import { clearDashboardParams } from "./lib/dashboard";
 import { ItemKindProvider } from "./hooks/useItemKind";
-import { DEFAULT_KIND } from "./lib/itemKinds";
+import { DEFAULT_KIND, SUBMITTAL } from "./lib/itemKinds";
 import {
   enabledKinds,
   kindOffText,
@@ -313,6 +314,7 @@ function Workspace({ api, onLogout }) {
     (id) => {
       setNotice(null); // a pending notice belongs to the project it was raised for
       writeRfiParam(""); // an ?rfi= link belongs to the project it was opened in
+      writeItemParam("", SUBMITTAL); // and so does a ?submittal= link
       if (id !== projectIdRef.current) {
         setKindAsked(null); // the new project opens on its remembered kind
         writeKindToUrl(DEFAULT_KIND, { switching: true });

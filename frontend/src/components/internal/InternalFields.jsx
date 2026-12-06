@@ -4,6 +4,7 @@ import { internalValuesFor } from "@/lib/api";
 import { LIMITS, displayInternal } from "@/lib/internalColumns";
 import { CONFLICT_MARK, NOT_SAVED, backSentence, changeTime } from "@/lib/internalEditing";
 import { formatDate } from "@/lib/dates";
+import { useItemKind } from "@/hooks/useItemKind";
 
 const FETCH_TIMEOUT_MS = 8000;
 const inputClass =
@@ -152,6 +153,7 @@ function FieldRow({ column, fetched, edit, canEdit, onSave, onRetry, onDiscard }
  * fetched values, so table and panel never disagree.
  */
 export default function InternalFields({ api, viewId, rfiId, columns, edits, canEdit, notInView, onSave, onRetry, onDiscard, backSince = null }) {
+  const ui = useItemKind();
   const [state, setState] = useState({ loading: true, error: null, fields: {} });
   // read on open (the parent keys this by view and RFI) and on Retry (`attempt`)
   const [attempt, setAttempt] = useState(0);
@@ -173,7 +175,7 @@ export default function InternalFields({ api, viewId, rfiId, columns, edits, can
   if (!columns?.length) return null;
   // the server refuses an RFI the view no longer lists (409 not_in_view) or no longer has (404)
   const refused = state.error && (state.error.status === 404 || state.error.body?.error === "not_in_view");
-  if (notInView || refused) return <p className="text-sm text-slate-500">Open this RFI from a view to see its NYA fields.</p>;
+  if (notInView || refused) return <p className="text-sm text-slate-500">Open this {ui.countOne} from a view to see its NYA fields.</p>;
   if (state.loading) {
     return (
       <div className="space-y-2" aria-busy="true" aria-label="Loading NYA fields">

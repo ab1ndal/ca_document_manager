@@ -8,6 +8,7 @@ import ExportButton from "@/components/ExportButton";
 import ConfigTab from "@/components/ConfigTab";
 import ReviewPanel from "@/components/ReviewPanel";
 import RFIDetailPanel from "@/components/RFIDetailPanel";
+import SubmittalDetailPanel from "@/components/SubmittalDetailPanel";
 import SyncStatus from "@/components/SyncStatus";
 import ProjectSwitcher from "@/components/ProjectSwitcher";
 import FindItem from "@/components/FindItem";
@@ -39,7 +40,7 @@ import { projectKey } from "@/lib/viewCache";
 import { can, isProjectGoneError } from "@/lib/projects";
 import { useView } from "@/hooks/useView";
 import { findPlacement } from "@/lib/rfiDetail";
-import { readRfiParam, writeRfiParam } from "@/lib/findRfi";
+import { readItemParam, writeItemParam } from "@/lib/findItem";
 import { REVIEW_HEADING_ID } from "@/lib/focus";
 import { clientErrors, emptyCondition } from "@/lib/conditions";
 import { describeSetupError } from "@/lib/setup";
@@ -168,6 +169,8 @@ export default function MainPage({
   const projectId = project.id;
   const ui = kindUi(kind);
   const isRfi = ui.kind === DEFAULT_KIND;
+  // the detail panel of the page's kind (one shared shell, a body per kind)
+  const DetailPanel = isRfi ? RFIDetailPanel : SubmittalDetailPanel;
   const { reading: firstRead, sourceName } = firstReadState(project, ui.kind);
   const isSetup = project.status === "setup";
   const allowDecide = can(project, "decide");
@@ -336,36 +339,37 @@ export default function MainPage({
   // `seq` changes per open/step so the panel always fetches fresh detail.
   const [openRfi, setOpenRfi] = useState(null);
   const openSeqRef = useRef(0);
-  // (the submittal detail panel comes with the next release step: rows open nothing yet)
   const openDetail = useCallback((row, list) => {
-    if (!row?.id || !isRfi) return;
+    if (!row?.id) return;
     stopTableEditing();
     openSeqRef.current += 1;
     setOpenRfi({ id: row.id, row, list: Array.isArray(list) ? list : [row], seq: openSeqRef.current });
-  }, [stopTableEditing, isRfi]);
+  }, [stopTableEditing]);
   // Opened by its number (Find RFI or the ?rfi= link): any stored RFI, in this view or not;
   // the number stays in the URL while it is open, so the link can be shared.
   // The link is searched once: cleared when that search answers (no re-search when the box
   // remounts after Table columns); a link that opened nothing leaves the URL.
-  const [initialRfi, setInitialRfi] = useState(() => readRfiParam(window.location.search));
+  // (per kind: `?rfi=` on the RFI page, `?submittal=` on the submittal page)
+  const [initialRfi, setInitialRfi] = useState(() => readItemParam(window.location.search, ui.kind));
   const initialRfiDone = useCallback((opened) => {
     setInitialRfi("");
-    if (!opened) writeRfiParam("");
-  }, []);
+    if (!opened) writeItemParam("", ui.kind);
+  }, [ui.kind]);
   const findProjectGone = useCallback(() => onProjectGone?.(projectId), [onProjectGone, projectId]);
   const openFound = useCallback((found) => {
     if (!found?.id) return;
     openSeqRef.current += 1;
     const row = { id: found.id, [ui.numberKey]: found.number, title: found.title };
     setOpenRfi({ id: found.id, row, list: [row], seq: openSeqRef.current, byNumber: true });
-    writeRfiParam(found.number);
-  }, [ui.numberKey]);
+    // a link only for a numbered item (an unnumbered submittal has nothing to link by)
+    writeItemParam(found.number || "", ui.kind);
+  }, [ui.numberKey, ui.kind]);
   const closeDetail = useCallback(() => {
     setOpenRfi(null);
-    writeRfiParam("");
-  }, []);
-  // another project (App keys this page by project) does not inherit the link
-  useEffect(() => () => writeRfiParam(""), []);
+    writeItemParam("", ui.kind);
+  }, [ui.kind]);
+  // another project or kind (App keys this page by both) does not inherit the link
+  useEffect(() => () => writeItemParam("", ui.kind), [ui.kind]);
   const resultsHeadingRef = useRef(null);
   // Needs review starts collapsed (the log gets the height); each person's choice is remembered.
   const [reviewOpen, setReviewOpen] = useState(() => readUiFlag(me?.oid, "reviewOpen", false));
@@ -885,8 +889,7 @@ export default function MainPage({
       />
 
       <div className="flex flex-wrap items-center justify-end gap-3">
-        {/* (submittals: Find comes with their detail panel, the next release step) */}
-        {!isSetup && !showConfig && isRfi ? (
+        {!isSetup && !showConfig ? (
           <FindItem
             api={api}
             onOpen={openFound}
@@ -1389,9 +1392,10 @@ export default function MainPage({
           </main>
         </div>
       </div>
-      <RFIDetailPanel
+      <DetailPanel
         open={!!openRfi}
         rfiId={openRfi?.id}
+        itemId={openRfi?.id}
         openSeq={openRfi?.seq ?? 0}
         row={openPlacement?.row ?? openListedRow ?? openRfi?.row}
         list={openRfi?.list}

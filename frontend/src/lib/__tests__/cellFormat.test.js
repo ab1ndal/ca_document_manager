@@ -75,3 +75,23 @@ describe("NYA column cells", () => {
     expect(formatCell(false, { key: "nya:y", type: "nya-yesno", notLoaded: true }, lookups)).toBe("No");
   });
 });
+
+describe("partylist cells (submittal Ball in court / Reviewers)", () => {
+  const reviewers = [
+    { name: "Jane Doe", isNya: true, response: "Approved", open: false },
+    { name: "Unnamed company 1", isNya: false },
+  ];
+  it("table and filter text: names, NYA marked in words, response after a dash", () => {
+    expect(formatCell(reviewers, { key: "reviewers", type: "partylist" }, lookups)).toBe("Jane Doe (NYA) – Approved; Unnamed company 1");
+    expect(formatCell([], { key: "ballInCourt", type: "partylist" }, lookups)).toBe("-");
+  });
+  it("export writes the same text, never the RFI responses format", async () => {
+    const { formatPartyListForExport } = await import("../cellFormat.js");
+    expect(formatPartyListForExport(reviewers)).toBe("Jane Doe (NYA) – Approved; Unnamed company 1");
+    expect(makeExportFormatter(lookups)(reviewers, "partylist")).toBe("Jane Doe (NYA) – Approved; Unnamed company 1");
+    expect(makeExportFormatter(lookups)([], "partylist")).toBe("-");
+  });
+  it("RFI responses still export as today", () => {
+    expect(makeExportFormatter(lookups)([{ createdBy: "U1", text: "See detail 4", status: "answered" }], "array[object]")).toContain("Ann Lee: See detail 4");
+  });
+});
