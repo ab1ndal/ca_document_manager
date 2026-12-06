@@ -429,3 +429,30 @@ describe("server tab operations sections", () => {
     expect(await screen.findByText("No syncs recorded yet.")).toBeTruthy();
   });
 });
+
+describe("RFI numbers on the Projects tab", () => {
+  const responses = { asOf: "2026-12-05T18:00:00+00:00", weeks: 26, building: false,
+    projects: [{ project: { id: P1, name: "Zeta Hospital" }, pms: ["Jo Doe"], awaitingNya: 9, answeredWaitingOnOthers: 0,
+      overdue: 2, dueToday: 0, oldestAgeDays: 5, onTime: { onTime: 3, late: 1, noDueDate: 0, rate: 0.75 }, medianDays: 4,
+      responses: 4, received: 6, asOf: "2026-12-05T18:00:00+00:00", updating: false }] };
+
+  it("principal lands on RFI numbers first, loaded once", async () => {
+    window.history.replaceState({}, "", "/?page=admin");
+    const api = makeApi({ ...baseRoutes(), "GET /api/admin/responses": responses });
+    render(<AdminPage api={api} me={PRINCIPAL} onBack={() => {}} />);
+    const numbers = await screen.findByRole("region", { name: "RFI numbers" });
+    expect(await within(numbers).findByText("2 overdue")).toBeTruthy();
+    expect(api.calls.filter((c) => c.path === "/api/admin/responses")).toHaveLength(1);
+  });
+
+  it("admin toggle switches to RFI numbers and keeps view=numbers in the URL", async () => {
+    window.history.replaceState({}, "", "/?page=admin");
+    const api = makeApi({ ...baseRoutes(), "GET /api/admin/responses": responses });
+    render(<AdminPage api={api} me={ADMIN} onBack={() => {}} />);
+    expect(api.calls.some((c) => c.path === "/api/admin/responses")).toBe(false);
+    fireEvent.click(await screen.findByRole("button", { name: "RFI numbers" }));
+    expect(await screen.findByText("2 overdue")).toBeTruthy();
+    expect(window.location.search).toContain("view=numbers");
+    expect(api.calls.filter((c) => c.path === "/api/admin/responses")).toHaveLength(1);
+  });
+});

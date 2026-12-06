@@ -5,8 +5,9 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { AppTitle } from "@/components/BrandMark";
 import Toaster from "@/components/Toaster";
 import { toastMsByKind, useToast } from "@/hooks/useToast";
-import { readAdminLocation, writeAdminLocation } from "@/lib/admin";
+import { readAdminLocation, readNumbersView, writeAdminLocation, writeNumbersView } from "@/lib/admin";
 import ProjectsHealth from "@/components/admin/ProjectsHealth";
+import FirmResponses from "@/components/admin/FirmResponses";
 import ActivityLog from "@/components/admin/ActivityLog";
 import SettingsOverview from "@/components/admin/SettingsOverview";
 import ServerStats from "@/components/admin/ServerStats";
@@ -26,6 +27,24 @@ const adminTitle = (me) => (me?.isAdmin ? "Admin" : "Projects overview");
  * Principals only the read-only Projects overview (no tab bar). The tab and the activity
  * filters live in the URL so a link reproduces the view.
  */
+const toggleClass = (on) =>
+  `rounded-md px-3 py-1.5 text-sm font-medium focus-visible:outline-2 focus-visible:outline-sky-600 ${on ? "bg-nya-wash text-nya-ink" : "text-slate-600 hover:bg-slate-50"}`;
+
+/** Admins' Projects tab: "Sync health" (default) or "RFI numbers" (`?view=numbers`). */
+function AdminProjects({ api, toast, onOpenSetup }) {
+  const [numbers, setNumbers] = useState(readNumbersView);
+  useEffect(() => writeNumbersView(numbers), [numbers]);
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex w-fit gap-1 rounded-lg border border-slate-200 bg-white p-1" role="group" aria-label="Show">
+        <button type="button" aria-pressed={!numbers} className={toggleClass(!numbers)} onClick={() => setNumbers(false)}>Sync health</button>
+        <button type="button" aria-pressed={numbers} className={toggleClass(numbers)} onClick={() => setNumbers(true)}>RFI numbers</button>
+      </div>
+      {numbers ? <FirmResponses api={api} /> : <ProjectsHealth api={api} admin toast={toast} onOpenSetup={onOpenSetup} />}
+    </div>
+  );
+}
+
 export default function AdminPage({ api, me, onBack, backLabel = "Back", onLogout, initialTab, onOpenProjectSetup }) {
   const admin = !!me?.isAdmin;
   const [loc] = useState(() => readAdminLocation());
@@ -79,7 +98,7 @@ export default function AdminPage({ api, me, onBack, backLabel = "Back", onLogou
                 </TabsList>
               </div>
               <TabsContent value="projects" className="mt-0">
-                <ProjectsHealth api={api} admin toast={toast} onOpenSetup={onOpenProjectSetup} />
+                <AdminProjects api={api} toast={toast} onOpenSetup={onOpenProjectSetup} />
               </TabsContent>
               <TabsContent value="activity" className="mt-0">
                 <ActivityLog api={api} filters={filters} onFiltersChange={setFilters} toast={toast} />
@@ -92,7 +111,10 @@ export default function AdminPage({ api, me, onBack, backLabel = "Back", onLogou
               </TabsContent>
             </Tabs>
           ) : (
-            <ProjectsHealth api={api} admin={false} toast={toast} />
+            <div className="flex flex-col gap-4">
+              <FirmResponses api={api} />
+              <ProjectsHealth api={api} admin={false} toast={toast} />
+            </div>
           )}
         </main>
       </div>

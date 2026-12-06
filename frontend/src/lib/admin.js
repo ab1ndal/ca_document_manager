@@ -444,3 +444,54 @@ export function fullSyncDays(summary) {
   }
   return { projects, days };
 }
+
+// ---- RFI response numbers across projects (GET /api/admin/responses; the dashboard's headline)
+
+export const fetchResponses = (api, { signal } = {}) => api.get("/api/admin/responses", { signal });
+
+const NOT_AVAILABLE_WORDS = {
+  archived: "Not available: archived",
+  no_platform_project: "Not available: no ACC project chosen",
+  never_connected: "Not available: ACC never connected",
+};
+export const describeNotAvailable = (reason) => NOT_AVAILABLE_WORDS[reason] ?? "Not available";
+export const PREPARING_TEXT = "Preparing: open the project's dashboard or Retry in a minute";
+export const NO_PM_TEXT = "No PM listed";
+
+/** `?view=numbers` on the admin page (Admins' Projects tab toggle). */
+export function readNumbersView(search = window.location.search) {
+  return new URLSearchParams(search).get("view") === "numbers";
+}
+export function writeNumbersView(on) {
+  const url = new URL(window.location.href);
+  if (on) url.searchParams.set("view", "numbers");
+  else url.searchParams.delete("view");
+  window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
+}
+
+/** "RFI numbers as of 12/04/2026 12:03 PM PT (last 26 weeks)": the oldest row's time. */
+export function responsesAsOf(rows = [], weeks = 26) {
+  const times = rows.map((r) => r.asOf).filter(Boolean).sort();
+  return times.length ? `RFI numbers as of ${formatDateTime(times[0])} (last ${weeks} weeks)` : `RFI numbers (last ${weeks} weeks)`;
+}
+
+/** Words of one numbers row's cells (null numbers -> "—" with a reason, never 0 or 0%). */
+export function describeResponseRow(row) {
+  const days = (n) => (n == null ? "—" : `${n} business day${n === 1 ? "" : "s"}`);
+  const waiting = row.answeredWaitingOnOthers || 0;
+  const ot = row.onTime;
+  const rate = ot && typeof ot.rate === "number" ? `${Math.round(ot.rate * 100)}%` : null;
+  return {
+    awaiting: row.awaitingNya == null ? "—" : String(row.awaitingNya),
+    awaitingSub: waiting ? `+${waiting} answered, waiting on others` : "",
+    overdue: row.overdue ? `${row.overdue} overdue` : "—",
+    overdueTitle: `Due today: ${row.dueToday ?? 0}`,
+    oldest: days(row.oldestAgeDays),
+    onTime: rate ? `${rate} · ${ot.onTime} of ${ot.onTime + ot.late}` : "—",
+    onTimeReason: rate ? (ot.noDueDate ? `${ot.noDueDate} had no due date` : "") : ot === null ? "Responses can't be counted (ACC account)" : "No answers with a due date in this period",
+    median: row.medianDays == null ? "—" : `${days(row.medianDays)} · from ${row.responses} response${row.responses === 1 ? "" : "s"}`,
+    medianReason: row.medianDays == null ? "No responses in this period" : "",
+    received: row.received ? String(row.received) : "—",
+    pms: row.pms?.length ? row.pms.join(", ") : NO_PM_TEXT,
+  };
+}

@@ -43,7 +43,7 @@ const DASHBOARD_PAGE = "dashboard"; // every project member (view)
 const PAGES = [SETUP_PAGE, HIGHLIGHTS_PAGE, ADMIN_PAGE, DASHBOARD_PAGE];
 
 // The admin page's own URL params (tab, activity filters): dropped once the page is left.
-const ADMIN_PARAMS = ["tab", "logProject", "action", "by", "from", "to"];
+const ADMIN_PARAMS = ["tab", "logProject", "action", "by", "from", "to", "view"];
 function clearAdminLocation() {
   const url = new URL(window.location.href);
   if (!ADMIN_PARAMS.some((k) => url.searchParams.has(k))) return;
