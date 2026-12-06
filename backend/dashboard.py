@@ -265,13 +265,16 @@ class FirmBuilder:
         self._current: str | None = None  # the project being built (never queued twice)
         self._registry = None
         self._thread: threading.Thread | None = None
+        # True from the start of a worker until it leaves its loop (cleared under _mu, so a
+        # request never sees a worker that will not pick up its pid)
+        self._running = False
         self._daily: dict[str, Any] = {}  # pid -> the PT day `daily` last queued it
         self.builds = 0
 
     @property
     def busy(self) -> bool:
         with self._mu:
-            return bool(self._queue) or (self._thread is not None and self._thread.is_alive())
+            return bool(self._queue) or self._running
 
     def queued(self) -> list[str]:
         with self._mu:
@@ -284,11 +287,16 @@ class FirmBuilder:
             for pid in pids:
                 if pid not in self._queue and pid != self._current:
                     self._queue.append(pid)
-            if not self._queue or (self._thread is not None and self._thread.is_alive()):
+            if not self._queue or self._running:
                 return
+            self._running = True
             self._thread = threading.Thread(target=self._run, name="firm-headlines",
                                             daemon=True)
-            self._thread.start()
+            try:
+                self._thread.start()
+            except BaseException:
+                self._running = False
+                raise
 
     def daily(self, registry, pid: str, today) -> bool:
         """Queue `pid` at most once per Pacific day `today`. Never raises."""
@@ -325,10 +333,17 @@ class FirmBuilder:
             with self._mu:
                 if not self._queue:
                     self._current = None
+                    self._running = False
                     return
                 pid = self._current = self._queue.pop(0)
                 registry = self._registry
-            self._build_one(registry, pid)
+            try:
+                self._build_one(registry, pid)
+            except BaseException:
+                with self._mu:  # never leave `_running` set behind a dead worker
+                    self._current = None
+                    self._running = False
+                raise
 
     def _build_one(self, registry, pid: str) -> None:
         FOREGROUND_BUILDS.wait_idle(10)
