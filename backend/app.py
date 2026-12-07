@@ -847,6 +847,17 @@ def _kinds_json(store, ctx: ProjectCtx) -> dict:
     return out
 
 
+def _persons_only(page) -> bool:
+    """The read check's first page holds no company / role in a ball-in-court or manager slot:
+    matching the connected person is enough, so an unknown NYA company is no reason for the
+    setup note (the sync settles it over every item, `sync_submittals._Run.company_check`)."""
+    for rec in getattr(page, "items", None) or ():
+        for p in (*rec.ball_in_court, rec.manager):
+            if p is not None and p.kind in ("company", "role"):
+                return False
+    return True
+
+
 def _ensure_all_submittals(store, pid: str, by: str) -> bool:
     """The "All submittals" view, created when the project has no shared submittal view
     (a shared one already there counts as present). False (logged) when it could not be
@@ -883,7 +894,7 @@ def _set_item_kinds(st, ctx: ProjectCtx, kinds: list[str]):
     source = registry.source_factory(ctx.runtime.client)
     try:  # read check: the account and the first list page, nothing stored
         account = source.account()
-        source.list_items(updated_from=None, offset=0)
+        first = source.list_items(updated_from=None, offset=0)
     except SourceError as e:
         code = _SOURCE_REFUSALS.get(e.code)
         if code is None:
@@ -900,7 +911,8 @@ def _set_item_kinds(st, ctx: ProjectCtx, kinds: list[str]):
                           {"mode": "full", "started": job is not None,
                            "itemKind": "submittal"})
     return {"kinds": list(item_kinds.enabled_kinds(project)), "syncStarted": job is not None,
-            "syncQueued": job is None, "companyKnown": bool(account.company_role_known),
+            "syncQueued": job is None,
+            "companyKnown": bool(account.company_role_known) or _persons_only(first),
             "presetCreated": preset}
 
 
