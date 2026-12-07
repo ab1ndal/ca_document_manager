@@ -121,7 +121,17 @@ PD = `.../2026-12-05-people-directory.md`.
     popover, radio-group; run `npm ci` in worktrees). npm audit: 7 moderate (glob, uuid via existing deps)
     -> look at later. Flaky timing: `test_member_access_under_3ms_p95` (3.1-3.4 ms solo).
   - **Submittals per revision building** on `feat/submittals-rev` (worktree `.claude/worktrees/subrev`, test DB
-    `cadocmgr_test_subrev`, migration 26 if any), then Codex + Claude review + fix round.
+    `cadocmgr_test_subrev`): **built** (no new migration), reviewed (Codex + Claude, 16 fixed), perf regression
+    found and fixed (b82766b: flat revision read, cached context parts, patched snapshot, GC pause; 3,000-item
+    test full ~0.9-1.2 s / incremental ~0.12-0.13 s alone; headroom ~10-15%, flaky under load). **Merged into
+    `release/next2`** (5865db6): fast 4610, vitest 1660, build OK.
+  - **RESUME (new session):** `release/next2` = 5865db6, all features merged, nothing pushed past release 4/8.
+    Next with the user: ACC login -> C3 real-sync check + submittals Task 0 probe (20 checks) -> PRs 5/8..8/8
+    (split 8: ops/dashboard, answers, submittals, cell lock, people, per-revision) -> submittals Task 14 switch-on
+    after the deploy swap. Run the full PG suite (non-timing) + timing set alone on 5865db6 before PR 6.
+    Open: npm audit 7 moderate; flaky timing `test_member_access_under_3ms_p95`; `byInitials` now visible to
+    Staff (confirm). Remaining user questions: #40-#64 rest, plan Qs (people Q13/Q14/Q18-20, lock Q9,
+    submittals Q5-Q10, per-revision Q1-Q10).
     (`docs/superpowers/plans/2026-12-06-submittals-view.md`; user: plan + implement by Monday, mirror the RFI view).
 - **Answers (user, 2026-12-06):** People Q17 initials **firm-wide**; Q15 **PM may add** not-yet-reviewed people;
   Q16 Entra-disabled = **flag only** (all = defaults, as built). Submittals Q3 NYA took part = **any NYA role**
