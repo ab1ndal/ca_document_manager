@@ -187,3 +187,68 @@ export function createApi(getToken) {
 
 /** Project-relative: use with `api.forProject(id)`. */
 export const viewPath = (view) => `/views/${encodeURIComponent(view)}`;
+
+// ---------------------------------------------------------------- NYA columns
+// Project-relative calls (`api` = api.forProject(id)). Every 409 but acc_disconnected is a
+// ConflictError: callers tell the answers apart by `err.body?.error` ("conflict" |
+// "column_archived" | "not_in_view" | "stale_view" | "duplicate_name" ...), never by class.
+
+const isNotFound = (e) => e instanceof NotFoundError || e?.status === 404;
+
+/** GET /internal-columns[?all=1] -> columns. 404 (a server without NYA columns) -> []. */
+export async function listInternalColumns(api, { all = false } = {}, opts) {
+  try {
+    const out = await api.get(all ? "/internal-columns?all=1" : "/internal-columns", opts);
+    return Array.isArray(out?.columns) ? out.columns : [];
+  } catch (e) {
+    if (isNotFound(e)) return [];
+    throw e;
+  }
+}
+
+/** The detail panel's NYA fields of one RFI (whole Notes). */
+export const internalValuesFor = (api, viewId, rfiId, opts) =>
+  api.get(`${viewPath(viewId)}/internal-values?rfiId=${encodeURIComponent(rfiId)}`, opts);
+
+/** POST /internal-columns {name, type, scope, viewId?, options?, addTo?} -> {column, view?}. */
+export const createInternalColumn = (api, body, opts) => api.post("/internal-columns", body, opts);
+
+/** PATCH {version, name?, options?} -> column. */
+export const updateInternalColumn = (api, id, body, opts) =>
+  api.patch(`/internal-columns/${encodeURIComponent(id)}`, body, opts);
+
+export const archiveInternalColumn = (api, id, version, opts) =>
+  api.post(`/internal-columns/${encodeURIComponent(id)}/archive`, { version }, opts);
+
+export const restoreInternalColumn = (api, id, version, opts) =>
+  api.post(`/internal-columns/${encodeURIComponent(id)}/restore`, { version }, opts);
+
+/** Every value of one column (Project setup; audited on the server). */
+export const internalColumnValues = (api, id, opts) =>
+  api.get(`/internal-columns/${encodeURIComponent(id)}/values`, opts);
+
+/** -> {created, skipped, view}. */
+export const copyInternalColumns = (api, viewId, { sourceIds, version, columns }, opts) =>
+  api.post(`${viewPath(viewId)}/internal-columns/copy`, { sourceIds, version, columns }, opts);
+
+/** -> {created, skipped, view}. */
+export const addPresetColumns = (api, viewId, { layout, version, columns }, opts) =>
+  api.post(`${viewPath(viewId)}/internal-columns/preset`, { layout, version, columns }, opts);
+
+/** The view's log layouts; null when the server predates them (404). */
+export async function viewLogLayouts(api, viewId, opts) {
+  try {
+    const out = await api.get(`${viewPath(viewId)}/log-layouts`, opts);
+    return Array.isArray(out?.layouts) ? out.layouts : [];
+  } catch (e) {
+    if (isNotFound(e)) return null;
+    throw e;
+  }
+}
+
+export const projectLogLayouts = (api, opts) => api.get("/log-layouts", opts);
+export const setProjectLogLayouts = (api, ids, opts) => api.put("/log-layouts", { layouts: ids }, opts);
+
+/** One cell, compare-and-set: {rfiId, columnId, value, expectedVersion} -> {value, version, updatedAt, updatedBy}. */
+export const setInternalValue = (api, viewId, { rfiId, columnId, value, expectedVersion }, opts) =>
+  api.put(`${viewPath(viewId)}/internal-values`, { rfiId, columnId, value, expectedVersion }, opts);

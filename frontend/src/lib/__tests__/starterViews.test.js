@@ -12,6 +12,7 @@ import {
   firstSyncDone,
   incrementRulesNotice,
   legacyModeNote,
+  rebuiltToast,
   sharedViewRows,
   starterCards,
   starterRequest,
@@ -136,13 +137,35 @@ describe("listing helpers", () => {
     expect(sharedViewRows(listing).map((v) => [v.name, v.hasReview])).toEqual([["INC 1", true], ["INC 2", true], ["All RFIs", false]]);
   });
 
-  it("incrementRulesNotice shows the rebuild button only with edit_rules", () => {
+  it("incrementRulesNotice shows the rebuild button only with edit_settings", () => {
     const n = incrementRulesNotice(listing, true);
     expect(n.text).toBe("2 increment views don't use the Increment field yet.");
     expect(n.views).toEqual([{ id: "inc-1-a1b2c3", version: 3 }, { id: "inc-2-a1b2c3", version: 1 }]);
     expect(n.button).toBe(USE_FIELD_LABEL);
+    expect(n.recheck).toBe(null); // no decisions in these views
     expect(incrementRulesNotice(listing, false).button).toBe(null);
     expect(incrementRulesNotice({ views: [] }, true)).toBe(null);
+  });
+
+  it("incrementRulesNotice says how many decisions need a second look", () => {
+    const withDecisions = {
+      ...listing,
+      views: listing.views.map((v) => (v.rulesWithoutIncrementField ? { ...v, decisionsToRecheck: v.name === "INC 1" ? 2 : 1 } : v)),
+    };
+    expect(incrementRulesNotice(withDecisions, true).recheck).toBe(
+      "The rules change, so 3 Accept/Reject decisions in these views will need a second look."
+    );
+    const one = { ...listing, views: listing.views.map((v) => (v.name === "INC 1" ? { ...v, decisionsToRecheck: 1 } : v)) };
+    expect(incrementRulesNotice(one, true).recheck).toBe(
+      "The rules change, so 1 Accept/Reject decision in these views will need a second look."
+    );
+    expect(incrementRulesNotice(withDecisions, false).recheck).toBe(null);
+  });
+
+  it("rebuiltToast names the updated views and the decisions to look at again", () => {
+    expect(rebuiltToast(6, 0)).toBe("6 increment views use the Increment field now.");
+    expect(rebuiltToast(1, 1)).toBe("1 increment view uses the Increment field now. 1 decision needs a second look.");
+    expect(rebuiltToast(6, 4)).toBe("6 increment views use the Increment field now. 4 decisions need a second look.");
   });
 
   it("says when the project still uses the old setup", () => {

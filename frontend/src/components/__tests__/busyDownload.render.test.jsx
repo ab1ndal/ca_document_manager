@@ -27,7 +27,7 @@ describe("busy downloads", () => {
     fireEvent.click(screen.getByRole("button"));
     await flush();
     expect(onToast).toHaveBeenCalledWith(
-      "Downloads are busy right now. Try RFI 05221 again in about 20 seconds.", "warning");
+      "Downloads are busy right now. Try again in about 20 seconds.", "warning");
   });
 
   it("other failures stay errors", async () => {

@@ -657,6 +657,51 @@ CREATE TRIGGER audit_log_no_truncate BEFORE TRUNCATE ON audit_log
     FOR EACH STATEMENT EXECUTE FUNCTION audit_log_append_only();
 """
 
+# Migration 18: NYA internal columns (docs/superpowers/specs/2026-12-04-internal-columns-design.md).
+# New tables only (expand). No foreign keys (like view_decisions): values outlive a deleted view
+# and unregister keeps them. A value is keyed by its column only: the column row says the item
+# kind and, for a view-scope column, the owning view (id + created_at: view ids can come back).
+# Neither table is a view_generation input; the primary keys serve every read.
+_MIGRATION_INTERNAL_COLUMNS = """
+CREATE TABLE internal_columns (
+    project_id      text NOT NULL,
+    id              text NOT NULL CHECK (id ~ '^[a-z0-9][a-z0-9-]{0,39}$'),
+    item_kind       text NOT NULL DEFAULT 'rfi' CHECK (item_kind IN ('rfi')),
+    name            text NOT NULL CHECK (char_length(name) BETWEEN 1 AND 80),
+    type            text NOT NULL
+                    CHECK (type IN ('text','notes','date','choice','yesno','number','person')),
+    scope           text NOT NULL CHECK (scope IN ('view','project')),
+    view_id         text NULL,
+    view_created_at timestamptz NULL,
+    options         jsonb NOT NULL DEFAULT '[]',
+    archived_at     timestamptz NULL,
+    archived_by     text NULL,
+    archived_by_name text NULL,
+    version         int NOT NULL DEFAULT 1,
+    created_at      timestamptz NOT NULL,
+    created_by      text NOT NULL,
+    created_by_name text NULL,
+    updated_at      timestamptz NOT NULL,
+    updated_by      text NOT NULL,
+    updated_by_name text NULL,
+    PRIMARY KEY (project_id, id),
+    CHECK ((scope = 'view') = (view_id IS NOT NULL))
+);
+CREATE INDEX internal_columns_view ON internal_columns (project_id, view_id)
+    WHERE view_id IS NOT NULL;
+CREATE TABLE internal_values (
+    project_id      text NOT NULL,
+    column_id       text NOT NULL,
+    item_id         text NOT NULL,
+    value           jsonb NULL,
+    version         int NOT NULL CHECK (version >= 1),
+    updated_at      timestamptz NOT NULL,
+    updated_by      text NOT NULL,
+    updated_by_name text NULL,
+    PRIMARY KEY (project_id, column_id, item_id)
+);
+"""
+
 # (version, sql). Append only; never edit an applied migration.
 MIGRATIONS: list[tuple[int, str]] = [
     (1, _MIGRATION_1),
@@ -676,13 +721,15 @@ MIGRATIONS: list[tuple[int, str]] = [
     (15, _MIGRATION_HISTORY_RETRY),
     (16, _MIGRATION_HISTORY_ATTEMPTS),
     (17, _MIGRATION_AUDIT_APPEND_ONLY),
+    (18, _MIGRATION_INTERNAL_COLUMNS),
 ]
 
 DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",
                "review_decisions", "rfis", "sync_state", "user_visits", "people",
                "attachment_crawl", "rfi_derived", "attribute_labels", "highlight_rules", "projects",
                "project_members", "audit_log", "catalog_options", "catalog_fields",
-               "catalog_versions", "views", "view_decisions", "history_attempts")
+               "catalog_versions", "views", "view_decisions", "history_attempts",
+               "internal_columns", "internal_values")
 
 
 def migrate(pool: ConnectionPool) -> list[int]:

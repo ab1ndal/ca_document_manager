@@ -116,3 +116,9 @@ def test_discovered_field_merge():
     a.merge(c)
     assert a == DiscoveredField(kinds={"text", "options"}, options={UUID_A, UUID_B},
                                 name="Increment")
+
+
+def test_custom_key_allowed_refuses_nya_prefix():
+    assert not custom_key_allowed("nya:hot")
+    assert not custom_key_allowed("nya:")
+    assert custom_key_allowed("nyax")

@@ -14,6 +14,7 @@ import {
   firstSyncDone,
   incrementRulesNotice,
   legacyModeNote,
+  rebuiltToast,
   sharedViewRows,
   starterCards,
   starterRequest,
@@ -223,14 +224,14 @@ export default function ViewsSection({ api, project, listingState, canEditSettin
     }
   };
 
-  const notice = incrementRulesNotice(listing, canEditRules);
+  const notice = incrementRulesNotice(listing, canEditSettings);
   const rebuildRules = async () => {
     if (!notice || rebuild.busy) return;
     setRebuild({ busy: true, error: "" });
     try {
       const res = await api.post("/views/increment-rules", { views: notice.views }, { timeoutMs: TIMEOUT_MS });
       const n = Array.isArray(res?.views) ? res.views.length : notice.views.length;
-      onToast(`${n} increment ${n === 1 ? "view uses" : "views use"} the Increment field now.`, "success");
+      onToast(rebuiltToast(n, res?.decisionsToRecheck), "success");
       setRebuild({ busy: false, error: "" });
       await onChanged();
     } catch (err) {
@@ -272,6 +273,7 @@ export default function ViewsSection({ api, project, listingState, canEditSettin
           {notice ? (
             <Note tone="warning">
               <p>{notice.text}</p>
+              {notice.recheck ? <p className="mt-1">{notice.recheck}</p> : null}
               {rebuild.error ? <p className="mt-1 text-rose-800">{rebuild.error}</p> : null}
               {notice.button ? (
                 <Button type="button" variant="outline" size="sm" className="mt-2" onClick={rebuildRules} disabled={rebuild.busy} aria-busy={rebuild.busy || undefined}>

@@ -580,10 +580,22 @@ def test_startup_prewarm_off_by_env(clock, monkeypatch):
 
 @pytest.mark.parametrize("path", [
     "views/inc-1/seen", "views/inc-1/seen/undo", "views/refresh", "sync", "conditions/try",
-    "conditions/tags/parse", "audit/export"])
+    "conditions/tags/parse", "audit/export",
+    # NYA columns and values, the log layout setting (no view input)
+    "views/inc-1/internal-values", "internal-columns/hot", "internal-columns/hot/archive",
+    "internal-columns/hot/restore", "log-layouts"])
 def test_no_prewarm_routes(path):
     from backend.runtime import _NO_PREWARM
     assert _NO_PREWARM.match(path)
+
+
+@pytest.mark.parametrize("path", [
+    "internal-columns", "views/inc-1/internal-columns/copy",
+    "views/inc-1/internal-columns/preset", "views/inc-1", "views/inc-1/decisions"])
+def test_view_writing_routes_prewarm(path):
+    """These write a view (or decide): the pre-warm kick and `forget_generation` run."""
+    from backend.runtime import _NO_PREWARM
+    assert not _NO_PREWARM.match(path)
 
 
 def test_seen_undo_does_not_kick_prewarm(monkeypatch):

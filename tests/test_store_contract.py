@@ -1121,6 +1121,47 @@ def test_undo_last_seen_other_user_untouched(store, clock):
 
 
 @pytest.mark.db
+def test_first_mark_survives_a_concurrent_mark_and_undo(pg_store, clock, monkeypatch):
+    """Our INSERT loses to a concurrent first mark, which is undone (deleted) before we read
+    it back: the mark is inserted again (previous None), never a crash."""
+    from contextlib import contextmanager
+
+    real_tx = pg_store._tx
+    t = clock()
+    key = (P, "oid", "INC 3")
+
+    def other(sql):
+        with pg_store._pool.connection() as c:  # its own transaction, committed on exit
+            c.execute(sql, (*key, t - timedelta(minutes=5)) if "%s, %s, %s, %s" in sql
+                      else key)
+
+    class Conn:
+        def __init__(self, conn):
+            self._conn, self._step = conn, 0
+
+        def execute(self, sql, *args):
+            if sql.startswith("INSERT INTO user_visits") and self._step == 0:
+                self._step = 1
+                other("INSERT INTO user_visits (project_id, user_oid, view, last_seen_at)"
+                      " VALUES (%s, %s, %s, %s)")  # the concurrent first mark commits
+                out = self._conn.execute(sql, *args)  # loses: DO NOTHING
+                other("DELETE FROM user_visits"  # ... and its Undo deletes it
+                      " WHERE project_id = %s AND user_oid = %s AND view = %s")
+                return out
+            return self._conn.execute(sql, *args)
+
+    @contextmanager
+    def tx():
+        with real_tx() as conn:
+            yield Conn(conn)
+
+    monkeypatch.setattr(pg_store, "_tx", tx)
+    assert pg_store.set_last_seen(P, "oid", "INC 3", t) == (None, t)
+    monkeypatch.setattr(pg_store, "_tx", real_tx)
+    assert pg_store.get_last_seen(P, "oid", "INC 3") == t
+
+
+@pytest.mark.db
 def test_concurrent_first_marks_never_both_report_none(pg_store, clock):
     """Two first marks at once: only one may report previous=None; the other's previous is
     the winner's mark, so its Undo restores that mark instead of deleting the row."""
@@ -2112,7 +2153,8 @@ def test_set_platform_project_change_clears_lookups_when_unlocked(store, clock):
         "app_config": 1, "review_decisions": 0, "rfis": 0, "sync_state": 0, "user_visits": 0,
         "people": 0, "attachment_crawl": 0, "rfi_derived": 0, "attribute_labels": 0,
         "catalog_fields": 0, "catalog_options": 0, "catalog_versions": 0, "views": 0,
-        "view_decisions": 0, "highlight_rules": 0}
+        "view_decisions": 0, "highlight_rules": 0, "internal_columns": 0,
+        "internal_values": 0}
 
 
 def test_set_platform_project_locked_while_sync_lock_held(store):
@@ -2226,7 +2268,8 @@ def test_register_existing_changes_no_data_rows(store, clock, rfi_factory):
     assert set(counts) == {"app_config", "review_decisions", "rfis", "sync_state",
                            "user_visits", "people", "attachment_crawl", "rfi_derived",
                            "attribute_labels", "catalog_fields", "catalog_options",
-                           "catalog_versions", "views", "view_decisions", "highlight_rules"}
+                           "catalog_versions", "views", "view_decisions", "highlight_rules",
+                           "internal_columns", "internal_values"}
     assert counts["rfis"] == 2 and counts["view_decisions"] == 1
     assert counts["people"] == 3 and counts["sync_state"] == 1
     # candidates are still stamped with the (relabeled) connected user
@@ -3903,7 +3946,7 @@ def test_migration_11_attachment_files_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[10] == (11, db._MIGRATION_ATTACHMENT_FILES)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 18))
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 19))
     sql = db._MIGRATION_ATTACHMENT_FILES
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "NOT NULL"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -3931,7 +3974,7 @@ def test_migration_14_history_inaccessible_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[13] == (14, db._MIGRATION_HISTORY_INACCESSIBLE)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 18))
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 19))
     sql = db._MIGRATION_HISTORY_INACCESSIBLE
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -3944,7 +3987,7 @@ def test_migration_16_history_attempts_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[15] == (16, db._MIGRATION_HISTORY_ATTEMPTS)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 18))
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 19))
     sql = db._MIGRATION_HISTORY_ATTEMPTS
     # older code still running during a deploy keeps writing rfi_derived.history_attempted_at
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER"):
@@ -3963,7 +4006,7 @@ def test_migration_17_audit_append_only_shape():
 
     sql = db._MIGRATION_AUDIT_APPEND_ONLY
     assert db.MIGRATIONS[16] == (17, sql)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 18))
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 19))
     assert problems(sql) == []
     for part in ("BEFORE UPDATE OR DELETE ON audit_log", "FOR EACH ROW",
                  "BEFORE TRUNCATE ON audit_log", "FOR EACH STATEMENT",
@@ -3987,7 +4030,7 @@ def test_migration_12_closed_rfis_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[11] == (12, db._MIGRATION_CLOSED_RFIS)
-    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 18))
+    assert [v for v, _ in db.MIGRATIONS] == list(range(1, 19))
     sql = db._MIGRATION_CLOSED_RFIS
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -5395,3 +5438,674 @@ def test_incremental_stale_respects_sync_hours():
                              datetime(2026, 12, 4, 2, 0, tzinfo=utc))  # last 18:00 PT
     assert incremental_stale(now, None)
     assert incremental_stale(now, now - timedelta(minutes=31), hours=None)
+
+
+# ====================================================================== NYA internal columns
+
+IC_BY = "oid-pm|pm@nya.com"
+IC_NAME = "Pat PM"
+
+
+def _ic_setup(store):
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    for n in (2, 3):
+        store.create_view(P, "rfi", _shared(f"INC {n}", id=f"inc-{n}", owner_key="a@nya.com"),
+                          IC_BY)
+    return {v["id"]: v for v in store.list_views(P, "rfi", None)}
+
+
+def _ic_col(store, name, type_="text", scope="view", view="inc-3", options=None,
+            add_to=None):
+    from backend import internal_columns as ic
+
+    body = {"name": name, "type": type_, "scope": scope,
+            "viewId": view if scope == "view" else None}
+    if options is not None:
+        body["options"] = options
+    store.now.advance(seconds=1)  # creation order = list order
+    col, updated = store.create_internal_column(P, ic.check_new_column(body), by=IC_BY,
+                                                by_name=IC_NAME, add_to_view=add_to)
+    return (col, updated) if add_to is not None else col
+
+
+def _ic_set(store, col, rfi, value, expected=None, by=IC_BY, by_name=IC_NAME):
+    return store.set_internal_value(P, column_id=col["id"], rfi_id=rfi, value=value,
+                                    expected_version=expected, by=by, by_name=by_name,
+                                    audit={"column": col["id"], "columnName": col["name"],
+                                           "view": "inc-3", "viewName": "INC 3",
+                                           "rfi": rfi, "rfiNumber": "001"})
+
+
+def _ic_audits(store, action):
+    return [a for a in store.list_audit(P, 500) if a["action"] == action]
+
+
+def _ic_archive(store, col_id, archived, version):
+    return store.set_internal_column_archived(P, col_id, archived, expected_version=version,
+                                              by=IC_BY, by_name=IC_NAME)
+
+
+def test_internal_column_create_list_archive_restore(store, clock):
+    _ic_setup(store)
+    col = _ic_col(store, "Hot")
+    assert col["key"] == "nya:hot" and col["version"] == 1 and col["viewId"] == "inc-3"
+    assert col["createdByName"] == IC_NAME and col["orphaned"] is False
+    proj = _ic_col(store, "Engr", scope="project")
+    assert proj["viewId"] is None and proj["viewCreatedAt"] is None
+    assert [c["id"] for c in store.list_internal_columns(P)] == ["hot", "engr"]
+    arch = _ic_archive(store, "hot", True, 1)
+    assert arch["archivedAt"] is not None and arch["version"] == 2
+    assert arch["archivedByName"] == IC_NAME
+    assert [c["id"] for c in store.list_internal_columns(P)] == ["engr"]
+    assert [c["id"] for c in store.list_internal_columns(P, include_archived=True)] == [
+        "hot", "engr"]
+    back = _ic_archive(store, "hot", False, 2)
+    assert back["archivedAt"] is None and back["version"] == 3
+    assert [a["detail"]["column"] for a in _ic_audits(store, "internal_column_created")] == [
+        "engr", "hot"]
+    assert len(_ic_audits(store, "internal_column_archived")) == 1
+    assert len(_ic_audits(store, "internal_column_restored")) == 1
+
+
+def test_internal_column_create_adds_to_view_in_one_tx(store, clock):
+    from backend.errors import StaleView
+
+    views = _ic_setup(store)
+    v3 = views["inc-3"]
+    with pytest.raises(StaleView):
+        _ic_col(store, "Hot", add_to=("inc-3", v3["version"] + 5, None))
+    assert store.list_internal_columns(P, include_archived=True) == []
+    col, view = _ic_col(store, "Hot", add_to=("inc-3", v3["version"],
+                                              [{"key": "title", "enabled": True}]))
+    assert view["version"] == v3["version"] + 1
+    assert [c["key"] for c in view["columns"]] == ["title", "nya:hot"]
+    entry = view["columns"][1]
+    assert entry["label"] == "Hot" and entry["type"] == "nya-text" and entry["enabled"] is True
+    assert store.get_view_def(P, "inc-3")["columns"] == view["columns"]
+    # a project-scope column listed on another view in the same write
+    _, v2 = _ic_col(store, "Engr", scope="project",
+                    add_to=("inc-2", views["inc-2"]["version"], None))
+    assert v2["columns"][-1]["key"] == "nya:engr"
+
+
+def test_internal_column_view_scope_needs_shared_existing_view(store, clock):
+    _ic_setup(store)
+    store.create_view(P, "rfi", _private("Mine", "a@nya.com", id="mine"), "a@nya.com")
+    with pytest.raises(ValueError, match="view_not_shared"):
+        _ic_col(store, "Hot", view="mine")
+    with pytest.raises(ValueError, match="view_missing"):
+        _ic_col(store, "Hot", view="nope")
+    assert store.list_internal_columns(P, include_archived=True) == []
+
+
+def test_internal_column_name_conflict(store, clock):
+    from backend.errors import DuplicateName
+
+    _ic_setup(store)
+    _ic_col(store, "Notes", view="inc-2")
+    _ic_col(store, "notes", view="inc-3")  # another view: fine
+    with pytest.raises(DuplicateName):
+        _ic_col(store, "NOTES", scope="project")
+    with pytest.raises(DuplicateName):
+        _ic_col(store, " notes ", view="inc-3")
+    _ic_archive(store, "notes", True, 1)
+    _ic_col(store, "Notes", view="inc-2")  # the archived one no longer clashes
+    with pytest.raises(DuplicateName):
+        _ic_archive(store, "notes", False, 2)
+
+
+def test_internal_column_ids_never_reused_after_archive(store, clock):
+    _ic_setup(store)
+    _ic_col(store, "Hot")
+    _ic_archive(store, "hot", True, 1)
+    assert _ic_col(store, "Hot")["id"] == "hot-2"
+
+
+def test_internal_column_update_stale_version(store, clock):
+    from backend.errors import StaleInternalColumn
+
+    _ic_setup(store)
+    col = _ic_col(store, "Status", type_="choice", options=[{"label": "Open"}])
+    upd = store.update_internal_column(P, "status", expected_version=1, by=IC_BY,
+                                       by_name=IC_NAME, name="NYA status",
+                                       options=[*col["options"], {"label": "Closed"}])
+    assert upd["name"] == "NYA status" and upd["version"] == 2
+    assert [o["id"] for o in upd["options"]] == ["o1", "o2"]
+    with pytest.raises(StaleInternalColumn) as e:
+        store.update_internal_column(P, "status", expected_version=1, by=IC_BY, by_name=None,
+                                     name="X")
+    assert e.value.current["version"] == 2
+    with pytest.raises(KeyError):
+        store.update_internal_column(P, "nope", expected_version=1, by=IC_BY, by_name=None,
+                                     name="X")
+    audit = _ic_audits(store, "internal_column_updated")[0]["detail"]
+    assert audit["before"]["name"] == "Status" and audit["after"]["name"] == "NYA status"
+
+
+def test_internal_column_limit_200(store, clock, monkeypatch):
+    from backend import internal_columns as ic
+
+    assert ic.MAX_COLUMNS == 200
+    _ic_setup(store)
+    monkeypatch.setattr(ic, "MAX_COLUMNS", 2)
+    _ic_col(store, "A")
+    _ic_col(store, "B")
+    with pytest.raises(ValueError, match="too_many_columns"):
+        _ic_col(store, "C")
+    _ic_archive(store, "a", True, 1)
+    _ic_col(store, "C")
+    with pytest.raises(ValueError, match="too_many_columns"):
+        _ic_archive(store, "a", False, 2)
+
+
+def test_internal_value_cas_conflict_returns_current(store, clock):
+    from backend.errors import InternalValueConflict
+
+    _ic_setup(store)
+    col = _ic_col(store, "Hot")
+    first = _ic_set(store, col, "r1", "A")
+    assert first["value"] == "A" and first["version"] == 1
+    assert first["updatedByName"] == IC_NAME
+    with pytest.raises(InternalValueConflict) as e:
+        _ic_set(store, col, "r1", "B", expected=None, by="oid-2|b@nya.com", by_name="Bo")
+    assert e.value.current["value"] == "A" and e.value.current["version"] == 1
+    assert e.value.current["updatedByName"] == IC_NAME
+    assert _ic_set(store, col, "r1", "B", expected=1)["version"] == 2
+    with pytest.raises(InternalValueConflict):
+        _ic_set(store, col, "r1", "C", expected=1)
+
+
+def test_internal_value_retry_same_value_is_ok(store, clock):
+    _ic_setup(store)
+    col = _ic_col(store, "Hot")
+    _ic_set(store, col, "r1", "A")
+    _ic_set(store, col, "r1", "B", expected=1)
+    n = len(_ic_audits(store, "internal_value_set"))
+    again = _ic_set(store, col, "r1", "B", expected=1)  # stale expected, equal value
+    assert again["version"] == 2 and again["value"] == "B"
+    assert len(_ic_audits(store, "internal_value_set")) == n
+    # the first-write case: two writers, both expected None, the same value
+    a = _ic_set(store, col, "r2", "X")
+    b = _ic_set(store, col, "r2", "X", by="oid-2|b@nya.com", by_name="Bo")
+    assert a["version"] == b["version"] == 1
+    assert len(_ic_audits(store, "internal_value_set")) == n + 1
+
+
+def test_internal_value_revalidated_under_lock(store, clock):
+    from backend.internal_columns import InvalidValue
+
+    _ic_setup(store)
+    col = _ic_col(store, "Status", type_="choice", options=[{"label": "A"}, {"label": "B"}])
+    _ic_set(store, col, "r1", "o2")
+    store.update_internal_column(P, "status", expected_version=1, by=IC_BY, by_name=None,
+                                 options=[col["options"][0], {**col["options"][1],
+                                                              "retired": True}])
+    with pytest.raises(InvalidValue) as e:  # the caller validated against `col` (stale)
+        _ic_set(store, col, "r2", "o2")
+    assert e.value.code == "retired_option"
+    assert store.get_internal_cell(P, ["status"], "r2") == {}
+    kept = _ic_set(store, col, "r1", "o2", expected=1)  # already stored: no-op success
+    assert kept["version"] == 1
+
+
+def test_restore_refused_when_view_id_recreated(store, clock):
+    _ic_setup(store)
+    _ic_col(store, "Hot")
+    _ic_archive(store, "hot", True, 1)
+    v = store.get_view_def(P, "inc-3")
+    store.delete_view(P, "inc-3", v["version"], IC_BY)
+    clock.advance(seconds=5)
+    store.create_view(P, "rfi", _shared("INC 3", id="inc-3", owner_key="a@nya.com"), IC_BY)
+    with pytest.raises(ValueError, match="view_missing"):
+        _ic_archive(store, "hot", False, 2)
+    # the new inc-3 does not own the old column: made private and deleted freely
+    new = store.get_view_def(P, "inc-3")
+    assert store.views_owning_internal_columns(P, ["inc-3"]) == {}
+    new = store.update_view(P, "inc-3", {"visibility": "private"}, new["version"], IC_BY)
+    store.delete_view(P, "inc-3", new["version"], IC_BY)
+
+
+def test_views_owning_internal_columns(store, clock):
+    _ic_setup(store)
+    _ic_col(store, "Hot")
+    _ic_col(store, "Notes")
+    _ic_col(store, "Gone", view="inc-2")
+    _ic_col(store, "Engr", scope="project")
+    _ic_archive(store, "gone", True, 1)
+    assert store.views_owning_internal_columns(P, ["inc-2", "inc-3", "x"]) == {
+        "inc-3": ["Hot", "Notes"]}
+
+
+def test_get_view_decision_single_row(store, clock):
+    _ic_setup(store)
+    assert store.get_view_decision(P, "inc-3", "r1") is None
+    store.decide_view_atomic(P, "inc-3", "r1", "accepted", None, "s", ok("s"), "o|u")
+    store.decide_view_atomic(P, "inc-3", "r2", "rejected", None, "s", ok("s"), "o|u")
+    d = store.get_view_decision(P, "inc-3", "r1")
+    assert d.decision == "accepted" and d.rfi_id == "r1" and d.version == 1
+    assert store.get_view_decision(P, "inc-2", "r1") is None
+
+
+def test_internal_stamp_moves_on_value_and_column_writes(store, clock):
+    from backend.internal_columns import InvalidValue
+
+    _ic_setup(store)
+    seen = {store.internal_stamp(P)}
+
+    def moved(label):
+        s = store.internal_stamp(P)
+        assert s not in seen, label
+        seen.add(s)
+
+    col = _ic_col(store, "Hot")
+    moved("create")
+    store.update_internal_column(P, "hot", expected_version=1, by=IC_BY, by_name=None,
+                                 name="Hot RFIs")
+    moved("rename")
+    _ic_set(store, col, "r1", "A")
+    moved("set")
+    same = store.internal_stamp(P)
+    _ic_set(store, col, "r1", "A")  # same-value retry
+    with pytest.raises(InvalidValue):
+        _ic_set(store, col, "r1", "x" * 600, expected=1)
+    store.get_internal_values(P, ["hot"], "inc-3", store.get_view_def(P, "inc-3")["created_at"])
+    assert store.internal_stamp(P) == same
+    _ic_set(store, col, "r1", None, expected=1)
+    moved("clear")
+    _ic_archive(store, "hot", True, 2)
+    moved("archive")
+
+
+def _max_updated(store):
+    with store._pool.connection() as conn:
+        return conn.execute("SELECT max(updated_at) FROM internal_values WHERE project_id = %s",
+                            (P,)).fetchone()[0]
+
+
+@pytest.mark.db
+def test_internal_stamp_independent_of_commit_order(pg_store, clock):
+    """A write stamped earlier that commits later still changes the stamp. With the old
+    `max(updated_at)` stamp both reads below are equal (A's older time never raises the max),
+    so open tabs would miss A's write for good."""
+    store = pg_store
+    _ic_setup(store)
+    col = _ic_col(store, "Hot")
+    _ic_set(store, col, "r1", "A")
+    early = clock() - timedelta(hours=1)
+    with store._pool.connection() as conn_a:
+        conn_a.execute("UPDATE internal_values SET value = '\"held\"', version = version + 1,"
+                       " updated_at = %s WHERE project_id = %s AND column_id = 'hot'"
+                       " AND item_id = 'r1'", (early, P))
+        clock.advance(minutes=1)
+        _ic_set(store, col, "r2", "B")  # B commits first
+        s1 = store.internal_stamp(P)
+        max1 = _max_updated(store)
+        conn_a.commit()  # A commits after B
+    assert store.internal_stamp(P) != s1
+    assert _max_updated(store) == max1  # the old stamp would not have moved
+
+
+def test_get_internal_cell_includes_tombstones(store, clock):
+    _ic_setup(store)
+    hot = _ic_col(store, "Hot")
+    notes = _ic_col(store, "Notes", type_="notes")
+    _ic_set(store, hot, "r1", "A")
+    _ic_set(store, hot, "r1", None, expected=1)
+    _ic_set(store, notes, "r1", "long\ntext")
+    cell = store.get_internal_cell(P, ["hot", "notes", "other"], "r1")
+    assert cell["hot"]["value"] is None and cell["hot"]["version"] == 2
+    assert cell["notes"]["value"] == "long\ntext" and cell["notes"]["version"] == 1
+    assert cell["notes"]["updatedByName"] == IC_NAME and cell["notes"]["updatedAt"] is not None
+    assert set(cell) == {"hot", "notes"}
+
+
+def test_get_internal_value_times(store, clock):
+    _ic_setup(store)
+    hot = _ic_col(store, "Hot")
+    t1 = clock()
+    _ic_set(store, hot, "r1", "A")
+    clock.advance(minutes=5)
+    _ic_set(store, hot, "r2", "B")
+    _ic_set(store, hot, "r3", "C")
+    _ic_set(store, hot, "r3", None, expected=1)
+    assert store.get_internal_value_times(P, ["hot"], ["r1", "r3"]) == {("hot", "r1"): t1}
+
+
+@pytest.mark.db
+def test_migration_18_objects_exist(pg_store):
+    with pg_store._pool.connection() as conn:
+        row = conn.execute("SELECT to_regclass('internal_columns'), to_regclass('internal_values'),"
+                           " to_regclass('internal_columns_view'),"
+                           " to_regclass('internal_values_changed')").fetchone()
+    assert row[0] is not None and row[1] is not None and row[2] is not None
+    assert row[3] is None
+
+
+@pytest.mark.db
+def test_migration_18_item_kind_default(pg_store, clock):
+    import psycopg
+
+    _ic_setup(pg_store)
+    _ic_col(pg_store, "Hot")
+    with pg_store._pool.connection() as conn:
+        assert conn.execute("SELECT item_kind FROM internal_columns WHERE id = 'hot'"
+                            ).fetchone()[0] == "rfi"
+    with pytest.raises(psycopg.errors.CheckViolation):
+        with pg_store._pool.connection() as conn:
+            conn.execute("UPDATE internal_columns SET item_kind = 'submittal' WHERE id = 'hot'")
+
+
+def test_internal_value_clear_keeps_tombstone_version(store, clock):
+    from backend import internal_columns as ic
+
+    from backend.errors import InternalValueConflict
+
+    _ic_setup(store)
+    hot = _ic_col(store, "Hot")
+    _ic_set(store, hot, "r1", "A")
+    cleared = _ic_set(store, hot, "r1", "", expected=1)
+    assert cleared["value"] is None and cleared["version"] == 2
+    vc = store.get_view_def(P, "inc-3")["created_at"]
+    assert store.get_internal_values(P, ["hot"], "inc-3", vc) == {
+        "hot": ic.ColumnValues("text", {"r1": ("null", 2)}, frozenset())}
+    with pytest.raises(InternalValueConflict) as e:
+        _ic_set(store, hot, "r1", "B", expected=None)
+    assert e.value.current["version"] == 2
+    assert _ic_set(store, hot, "r1", "B", expected=2)["version"] == 3
+
+
+def test_internal_value_refused_on_archived_column(store, clock):
+    _ic_setup(store)
+    hot = _ic_col(store, "Hot")
+    _ic_archive(store, "hot", True, 1)
+    with pytest.raises(ValueError, match="archived"):
+        _ic_set(store, hot, "r1", "A")
+    with pytest.raises(KeyError):
+        _ic_set(store, {**hot, "id": "nope"}, "r1", "A")
+    assert store.count_internal_values(P) == {}
+
+
+def test_internal_value_audited_same_transaction(store, clock):
+    from backend.internal_columns import InvalidValue
+
+    _ic_setup(store)
+    hot = _ic_col(store, "Hot")
+    _ic_set(store, hot, "r1", "A")
+    _ic_set(store, hot, "r1", "B", expected=1)
+    with pytest.raises(InvalidValue):
+        _ic_set(store, hot, "r1", "x" * 501, expected=2)
+    rows = _ic_audits(store, "internal_value_set")
+    assert len(rows) == 2
+    d = rows[0]["detail"]  # newest first
+    assert (d["before"], d["after"], d["version"]) == ("A", "B", 2)
+    assert d["columnName"] == "Hot" and d["viewName"] == "INC 3" and d["rfiNumber"] == "001"
+    assert rows[0]["by"] == IC_BY
+
+
+def test_internal_values_project_scope_shared_view_scope_separate(store, clock):
+    from backend import internal_columns as ic
+
+    views = _ic_setup(store)
+    engr = _ic_col(store, "Engr", scope="project")
+    n2 = _ic_col(store, "Notes", view="inc-2")
+    n3 = _ic_col(store, "Notes", view="inc-3")
+    _ic_set(store, engr, "r1", "CB")
+    _ic_set(store, n2, "r1", "two")
+    _ic_set(store, n3, "r1", "three")
+    keys = ["engr", n2["id"], n3["id"]]
+    got2 = store.get_internal_values(P, keys, "inc-2", views["inc-2"]["created_at"])
+    got3 = store.get_internal_values(P, keys, "inc-3", views["inc-3"]["created_at"])
+    def cv(text):
+        return ic.ColumnValues("text", {"r1": (text, 1)}, frozenset())
+    assert got2 == {"engr": cv('"CB"'), n2["id"]: cv('"two"')}
+    assert got3 == {"engr": cv('"CB"'), n3["id"]: cv('"three"')}
+    assert store.get_internal_values(P, keys, "inc-3", views["inc-3"]["created_at"],
+                                     ["r9"]) == {}
+    assert store.get_internal_values(P, keys, "inc-3", views["inc-3"]["created_at"],
+                                     ["r1", "r9"]) == got3
+
+
+def test_internal_values_notes_preview(store, clock):
+    from backend import internal_columns as ic
+
+    views = _ic_setup(store)
+    vc = views["inc-3"]["created_at"]
+    notes = _ic_col(store, "Notes", type_="notes")
+    hot = _ic_col(store, "Hot")
+    long_text = 'a "q" \\ é\n' * 30 + "z"  # JSON escapes, a non-ASCII letter
+    _ic_set(store, notes, "r1", long_text)
+    _ic_set(store, notes, "r2", "short")
+    _ic_set(store, notes, "r3", "x")
+    _ic_set(store, notes, "r3", None, expected=1)
+    _ic_set(store, hot, "r1", "t" * 300)
+    keys = [notes["id"], "hot"]
+    for ids in (None, ["r1", "r2", "r3"]):
+        got = store.get_internal_values(P, keys, "inc-3", vc, ids, preview=12)
+        assert got[notes["id"]] == ic.ColumnValues("notes", {
+            "r1": (json.dumps(long_text[:12], ensure_ascii=False), 1), "r2": ('"short"', 1),
+            "r3": ("null", 2)}, frozenset({"r1"}))
+        assert json.loads(got[notes["id"]].cells["r1"][0]) == long_text[:12]
+        assert got["hot"] == ic.ColumnValues("text", {"r1": (json.dumps("t" * 300), 1)},
+                                             frozenset())
+        whole = store.get_internal_values(P, keys, "inc-3", vc, ids)
+        assert json.loads(whole[notes["id"]].cells["r1"][0]) == long_text
+        assert whole[notes["id"]].truncated == frozenset()
+
+
+def test_internal_writes_do_not_move_view_generation(store, clock):
+    from backend.store import split_generation
+
+    _ic_setup(store)
+    g = store.view_generation(P)
+    hot = _ic_col(store, "Hot")
+    store.update_internal_column(P, "hot", expected_version=1, by=IC_BY, by_name=None,
+                                 name="Hot 2")
+    _ic_set(store, hot, "r1", "A")
+    _ic_archive(store, "hot", True, 2)
+    _ic_archive(store, "hot", False, 3)
+    store.list_internal_columns(P), store.internal_stamp(P), store.count_internal_values(P)
+    assert store.view_generation(P) == g
+    v = store.get_view_def(P, "inc-2")
+    _ic_col(store, "Engr", scope="project", add_to=("inc-2", v["version"], None))
+    g2 = store.view_generation(P)
+    assert g2 != g
+    if not isinstance(store, InMemoryStore):  # the fake moves both parts on any view write
+        assert split_generation(g2)[0] == split_generation(g)[0]
+
+
+def test_count_internal_values(store, clock):
+    _ic_setup(store)
+    hot = _ic_col(store, "Hot")
+    notes = _ic_col(store, "Notes")
+    _ic_set(store, hot, "r1", "A")
+    _ic_set(store, hot, "r2", "B")
+    _ic_set(store, notes, "r1", "N")
+    _ic_set(store, notes, "r1", None, expected=1)
+    assert store.count_internal_values(P) == {"hot": 2}
+
+
+def test_internal_column_values(store, clock):
+    _ic_setup(store)
+    hot = _ic_col(store, "Hot")
+    _ic_set(store, hot, "r1", "A")
+    _ic_set(store, hot, "r2", "B")
+    _ic_set(store, hot, "r2", None, expected=1)
+    vals = store.internal_column_values(P, "hot")
+    assert [(v["rfiId"], v["value"], v["updatedByName"]) for v in vals] == [("r1", "A", IC_NAME)]
+
+
+def test_delete_view_refused_while_owning_columns(store, clock):
+    from backend.errors import ViewHasInternalColumns
+
+    _ic_setup(store)
+    _ic_col(store, "Hot")
+    _ic_col(store, "Engr", scope="project")
+    v = store.get_view_def(P, "inc-3")
+    with pytest.raises(ViewHasInternalColumns) as e:
+        store.delete_view(P, "inc-3", v["version"], IC_BY)
+    assert e.value.names == ["Hot"]
+    assert store.get_view_def(P, "inc-3") is not None
+    _ic_archive(store, "hot", True, 1)
+    store.delete_view(P, "inc-3", v["version"], IC_BY)  # archived only -> allowed
+    assert store.get_view_def(P, "inc-3") is None
+
+
+def test_view_made_private_refused_while_owning_columns(store, clock):
+    from backend.errors import ViewHasInternalColumns
+
+    _ic_setup(store)
+    _ic_col(store, "Hot")
+    v = store.get_view_def(P, "inc-3")
+    with pytest.raises(ViewHasInternalColumns):
+        store.update_view(P, "inc-3", {"visibility": "private"}, v["version"], IC_BY)
+    with pytest.raises(ViewHasInternalColumns):
+        store.update_views(P, [("inc-3", {"visibility": "private"}, v["version"])], IC_BY)
+    assert store.get_view_def(P, "inc-3")["visibility"] == "shared"
+
+
+def test_view_columns_refuse_unknown_and_foreign_internal_keys(store, clock):
+    _ic_setup(store)
+    _ic_col(store, "Notes", view="inc-2")
+    _ic_col(store, "Engr", scope="project")
+    v3 = store.get_view_def(P, "inc-3")
+    for key, err in (("nya:nope", "unknown_internal_column"),
+                     ("nya:notes", "foreign_internal_column")):
+        cols = [{"key": "title", "enabled": True}, {"key": key, "enabled": True}]
+        with pytest.raises(ValueError, match=err):
+            store.update_view(P, "inc-3", {"columns": cols}, v3["version"], IC_BY)
+        with pytest.raises(ValueError, match=err):
+            store.update_views(P, [("inc-3", {"columns": cols}, v3["version"])], IC_BY)
+        with pytest.raises(ValueError, match=err):
+            store.create_view(P, "rfi", _shared("New", columns=cols), IC_BY)
+    ok_cols = [{"key": "nya:engr", "enabled": True}]
+    assert store.update_view(P, "inc-3", {"columns": ok_cols}, v3["version"], IC_BY)[
+        "columns"][0]["key"] == "nya:engr"
+
+
+def test_create_view_strip_foreign_reports_dropped(store, clock):
+    _ic_setup(store)
+    _ic_col(store, "Notes", view="inc-2")
+    _ic_col(store, "Engr", scope="project")
+    cols = [{"key": "title", "enabled": True}, {"key": "nya:notes", "enabled": True},
+            {"key": "nya:engr", "enabled": True}]
+    row = store.create_view(P, "rfi", _shared("Copy", columns=cols), IC_BY, strip_foreign=True)
+    assert row.pop("_dropped_internal") == ["Notes"]
+    assert [c["key"] for c in row["columns"]] == ["title", "nya:engr"]
+    assert [c["key"] for c in store.get_view_def(P, row["id"])["columns"]] == [
+        "title", "nya:engr"]
+
+
+def test_create_view_copy_internal_replaces_foreign_keys(store, clock):
+    _ic_setup(store)
+    _ic_col(store, "Status", type_="choice", view="inc-2",
+            options=[{"label": "A"}, {"label": "B"}])
+    _ic_col(store, "Engr", scope="project")
+    cols = [{"key": "nya:status", "enabled": True}, {"key": "title", "enabled": True},
+            {"key": "nya:engr", "enabled": True}]
+    row = store.create_view(P, "rfi", _shared("Copy", columns=cols), IC_BY,
+                            strip_foreign=True, copy_internal=True)
+    assert row.pop("_dropped_internal") == []
+    assert row.pop("_copied_internal") == ["Status"]
+    assert [c["key"] for c in row["columns"]] == ["nya:status-2", "title", "nya:engr"]
+    cols_by_id = {c["id"]: c for c in store.list_internal_columns(P)}
+    copy_col, src = cols_by_id["status-2"], cols_by_id["status"]
+    assert copy_col["viewId"] == row["id"] and copy_col["options"] == src["options"]
+    assert copy_col["viewCreatedAt"] == row["created_at"]
+    assert store.get_view_def(P, "inc-2")["columns"] == []
+    origin = _ic_audits(store, "internal_column_created")[0]["detail"]["origin"]
+    assert origin == {"copiedFrom": {"column": "status", "view": "inc-2"}}
+
+
+def test_data_tables_list_internal_tables():
+    from backend import db
+    from backend.store import PROJECT_DATA_TABLES
+
+    for t in ("internal_columns", "internal_values"):
+        assert t in db.DATA_TABLES and t in PROJECT_DATA_TABLES
+
+
+def _ic_legacy_column(store, scope_view: bool):
+    from backend import internal_columns as ic
+
+    store.create_view(LEGACY, "rfi", _shared("INC 3", id="inc-3"), "admin@nya.com")
+    body = ({"name": "Hot", "type": "text", "scope": "view", "viewId": "inc-3"} if scope_view
+            else {"name": "Hot", "type": "text", "scope": "project"})
+    store.create_internal_column(LEGACY, ic.check_new_column(body), by=IC_BY, by_name=None)
+
+
+def test_unregister_existing_keeps_internal_rows(store, clock, rfi_factory):
+    _legacy(store, clock, rfi_factory)
+    store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
+    _ic_legacy_column(store, scope_view=False)
+    store.set_internal_value(LEGACY, column_id="hot", rfi_id="r1", value="A",
+                             expected_version=None, by=IC_BY, by_name=None, audit={})
+    store.set_internal_column_archived(LEGACY, "hot", True, expected_version=1, by=IC_BY,
+                                       by_name=None)
+    store.unregister_existing(LEGACY, "admin@nya.com")
+    assert store.get_project(LEGACY) is None
+    assert store.count_internal_values(LEGACY) == {"hot": 1}
+    assert [c["id"] for c in store.list_internal_columns(LEGACY, include_archived=True)] == [
+        "hot"]
+
+
+def test_unregister_existing_refused_with_live_internal_columns(store, clock, rfi_factory):
+    _legacy(store, clock, rfi_factory)
+    store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
+    _ic_legacy_column(store, scope_view=True)
+    with pytest.raises(ValueError, match="NYA columns"):
+        store.unregister_existing(LEGACY, "admin@nya.com")
+    assert store.get_project(LEGACY) is not None
+    assert store.get_view_def(LEGACY, "inc-3") is not None
+
+
+def test_list_internal_columns_marks_orphaned_view_columns(store, clock):
+    _ic_setup(store)
+    _ic_col(store, "Hot")
+    _ic_col(store, "Engr", scope="project")
+    if isinstance(store, InMemoryStore):
+        with store._lock:
+            del store._views[P]["inc-3"]
+    else:
+        with store._pool.connection() as conn:
+            conn.execute("DELETE FROM views WHERE project_id = %s AND id = 'inc-3'", (P,))
+    cols = {c["id"]: c for c in store.list_internal_columns(P, include_archived=True)}
+    assert cols["hot"]["orphaned"] is True and cols["engr"]["orphaned"] is False
+
+
+def test_add_internal_columns_one_tx(store, clock, monkeypatch):
+    from backend import internal_columns as ic
+    from backend.errors import StaleView
+
+    views = _ic_setup(store)
+    src = _ic_col(store, "Status", type_="choice", view="inc-2", options=[{"label": "A"}])
+    _ic_col(store, "Hot", view="inc-3")
+    v3 = views["inc-3"]
+    defs = [{"name": "Status", "type": "choice", "options": src["options"],
+             "origin": {"copiedFrom": {"column": "status", "view": "inc-2"}}},
+            {"name": "hot", "type": "text", "options": [], "origin": {"preset": "inc3-log"}},
+            {"name": "Addl Notes", "type": "notes", "options": [],
+             "origin": {"preset": "inc3-log"}}]
+
+    def add(definitions, version=v3["version"], draft=None):
+        return store.add_internal_columns(P, definitions, view_id="inc-3",
+                                          expected_version=version, draft_columns=draft,
+                                          by=IC_BY, by_name=IC_NAME)
+
+    with pytest.raises(StaleView):
+        add(defs, version=v3["version"] + 1)
+    with pytest.raises(ValueError):
+        add([*defs, {"name": "", "type": "text", "options": [], "origin": {}}])
+    monkeypatch.setattr(ic, "MAX_COLUMNS", 3)
+    with pytest.raises(ValueError, match="too_many_columns"):
+        add(defs)
+    assert len(store.list_internal_columns(P)) == 2
+    monkeypatch.setattr(ic, "MAX_COLUMNS", 200)
+    created, skipped, view = add(defs, draft=[{"key": "title", "enabled": True}])
+    assert skipped == ["hot"]
+    assert [c["name"] for c in created] == ["Status", "Addl Notes"]
+    assert created[0]["id"] == "status-2" and created[0]["options"] == src["options"]
+    assert [c["key"] for c in view["columns"]] == ["title", "nya:status-2", "nya:addl-notes"]
+    assert view["version"] == v3["version"] + 1
+    origins = [a["detail"]["origin"] for a in _ic_audits(store, "internal_column_created")[:2]]
+    assert {"preset": "inc3-log"} in origins
+    assert store.count_internal_values(P) == {}

@@ -2,7 +2,8 @@
 // locked, which Project setup hides, what can be added and who a save reaches. A save goes
 // through the view PUT only. Every word the panel shows comes from here.
 
-import { UNNAMED_FIELD, fieldLabel, isOpaqueId, sourceColumns, sourcePickerFields } from "./fieldCatalog.js";
+import { NYA_COLUMN, UNNAMED_FIELD, fieldLabel, isOpaqueId, sourceColumns, sourcePickerFields } from "./fieldCatalog.js";
+import { isNyaKey } from "./internalColumns.js";
 
 /** Columns every table keeps: shown with a lock ("Always shown") instead of a Show switch. */
 export const REQUIRED_COLUMN_KEYS = new Set(["customIdentifier", "title", "question", "receivedByNyaAt", "respondedByNyaAt", "dueDate"]);
@@ -23,6 +24,7 @@ export const CATEGORY_LABELS = {
   attachments: "Attachments",
   responses: "Responses",
   customAttributes: "Custom fields",
+  nya: "NYA columns",
   other: "Other fields",
 };
 
@@ -62,39 +64,58 @@ const savedLabel = (label) =>
 
 /**
  * The panel's rows: `listed` = the columns as the table would list them (in order, catalog
- * names, `unnamed` marked, `locked` from `locked`), `hidden` = saved columns whose field
- * Project setup hides ({key, label}), `gone` = saved columns whose field the catalog no longer
- * lists ({key, label}: the saved label, else the neutral "Unnamed field", never an id). Neither
- * is ever dropped silently: both stay in `columns` and are kept on save.
+ * names, `unnamed` marked, `locked` from `locked`, NYA columns marked `nya` with their
+ * definition), `hidden` = saved columns whose field Project setup hides ({key, label}), `gone` =
+ * saved columns whose field the catalog no longer lists ({key, label}: the saved label, else the
+ * neutral "Unnamed field", never an id). Saved NYA (`nya:`) columns are never in `gone`: one
+ * whose column is archived, another view's or unknown is in `archived` ({key, label, reason:
+ * "archived"}); while the NYA columns aren't loaded, every one is in `notLoaded` ({key, label,
+ * reason: "not_loaded"}). Nothing is ever dropped silently: all stay in `columns` and are kept
+ * on save. opts.viewId: the view the columns belong to.
  */
-export function columnRows(columns, source, locked) {
+export function columnRows(columns, source, locked, { viewId = null } = {}) {
   const cols = Array.isArray(columns) ? columns : [];
-  const listed = sourceColumns(cols, source).map((c) => ({
+  const shownCols = sourceColumns(cols, source, { viewId }).filter((c) => !c.notLoaded);
+  const listed = shownCols.map((c) => ({
     key: c.key,
     label: c.label,
     enabled: !!c.enabled,
     unnamed: c.unnamed === true,
     locked: locked.has(c.key),
+    ...(c.internal ? { nya: true, internal: c.internal } : {}),
   }));
+  const listedKeys = new Set(listed.map((r) => r.key));
   const hidden = [];
   const gone = [];
-  if (source?.catalog) {
-    const byKey = new Map(source.catalog.fields.map((f) => [f.key, f]));
-    for (const c of cols) {
-      if (!c || typeof c !== "object") continue;
-      const field = byKey.get(c.key);
-      if (field?.hidden) hidden.push({ key: c.key, label: fieldLabel(field) });
-      else if (!field) gone.push({ key: c.key, label: savedLabel(c.label) });
+  const archived = [];
+  const notLoaded = [];
+  const internalLoaded = Array.isArray(source?.internal);
+  const byKey = source?.catalog ? new Map(source.catalog.fields.map((f) => [f.key, f])) : null;
+  for (const c of cols) {
+    if (!c || typeof c !== "object") continue;
+    if (isNyaKey(c.key)) {
+      if (listedKeys.has(c.key)) continue;
+      const label = nyaLabel(c.label);
+      if (internalLoaded) archived.push({ key: c.key, label, reason: "archived" });
+      else notLoaded.push({ key: c.key, label, reason: "not_loaded" });
+      continue;
     }
+    if (!byKey) continue;
+    const field = byKey.get(c.key);
+    if (field?.hidden) hidden.push({ key: c.key, label: fieldLabel(field) });
+    else if (!field) gone.push({ key: c.key, label: savedLabel(c.label) });
   }
-  return { listed, hidden, gone };
+  return { listed, hidden, gone, archived, notLoaded };
 }
 
+const nyaLabel = (label) =>
+  typeof label === "string" && label.trim() && !isOpaqueId(label.trim()) ? label.trim() : NYA_COLUMN;
+
 /** Fields that can still be added, grouped: [{category, label, fields}] in CATEGORY_LABELS order. */
-export function availableByCategory(columns, source) {
+export function availableByCategory(columns, source, { viewId = null } = {}) {
   const have = new Set((Array.isArray(columns) ? columns : []).map((c) => c?.key));
   const groups = new Map();
-  for (const f of sourcePickerFields(source)) {
+  for (const f of sourcePickerFields(source, { viewId })) {
     if (have.has(f.key)) continue;
     const category = CATEGORY_LABELS[f.category] ? f.category : "other";
     if (!groups.has(category)) groups.set(category, []);

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AllCommunityModule, ModuleRegistry, themeQuartz } from 'ag-grid-community';
 import { AgGridReact } from 'ag-grid-react';
 import { Button } from "@/components/ui/button";
@@ -11,6 +11,9 @@ import { NAME_MISSING, NAME_MISSING_HINT, columnHeader } from "@/lib/fieldCatalo
 import { activeFlagDefs, flagChip, rowFlagDefs, topFlagDef } from "@/lib/flags";
 import { paletteEntry } from "@/lib/highlightPalette";
 import { downloadErrorText, fetchRfiZip, isBusyError, saveBlob } from "@/lib/attachments";
+import { sameInternalValue } from "@/lib/internalColumns";
+import { BACK_PILL, EDIT_HELP, backTip } from "@/lib/internalEditing";
+import { cutEditable, fromEditor, internalColumn, internalEditable } from "@/components/internal/internalColumnDef";
 
 ModuleRegistry.registerModules([AllCommunityModule]);
 const STATUS_KEYS = new Set(["status", "previousStatus"]);
@@ -39,6 +42,27 @@ const TextCell = ({ value, valueFormatted, clamp, tooltip }) => {
   return (
     <div className={clamp ? CLAMP[clamp] : undefined} title={title}>
       {text}
+    </div>
+  );
+};
+
+/**
+ * The RFI number, plus a "Back with NYA" pill (in words, never colour alone) when the RFI is a
+ * new round of one NYA answered before (`_backWithNya` = the date it came back).
+ */
+export const RfiNumberCell = (props) => {
+  const back = props.data?._backWithNya;
+  return (
+    <div>
+      <TextCell {...props} />
+      {back ? (
+        <span
+          className="mt-1 inline-block whitespace-nowrap rounded-full border border-violet-300 bg-violet-50 px-1.5 py-px text-[11px] font-semibold leading-4 text-violet-900"
+          title={backTip(formatDate(back))}
+        >
+          {BACK_PILL}
+        </span>
+      ) : null}
     </div>
   );
 };
@@ -174,6 +198,8 @@ function displayedRows(gridApi) {
   return rows;
 }
 
+const passesBackFilter = (node) => !!node.data?._backWithNya;
+
 const getRowStyle = (params) => ROW_TINT[String(params.data?.status || "").toLowerCase()];
 
 const escapeHtml = (s) =>
@@ -203,7 +229,8 @@ export function UnnamedHeader({ displayName }) {
 }
 
 /** Column sizing and rendering by field key/type: narrow fixed columns for short values. */
-function fieldColumn(field, lookups) {
+function fieldColumn(field, lookups, canEditInternal) {
+  if (field.internal && !field.notLoaded) return internalColumn(field, canEditInternal);
   const key = field.key;
   const t = fieldType(field);
   const display = (v) => formatCell(v, field, lookups);
@@ -231,7 +258,7 @@ function fieldColumn(field, lookups) {
   if (key === "virtualFolderUrn") {
     return { ...col, valueFormatter: undefined, filterValueGetter: undefined, cellRenderer: DownloadCell, filter: false, flex: 0, width: 150 };
   }
-  if (key === "customIdentifier") return { ...col, flex: 0, width: 110, pinned: "left" };
+  if (key === "customIdentifier") return { ...col, flex: 0, width: 130, pinned: "left", cellRenderer: RfiNumberCell };
   if (key === "title") return { ...col, flex: 2, minWidth: 260, cellRendererParams: { clamp: 2 } };
   if (key === "question") return { ...col, flex: 3, minWidth: 380, cellRendererParams: { clamp: 4 } };
   if (isDateType(t)) {
@@ -261,8 +288,21 @@ const RFITable = ({
   emptyMessage = "No RFIs in this list",
   flagDefs,
   onOpenRfi,
+  canEditInternal = false,
+  readOnlyInternal = false,
+  lastChange,
+  onEditInternal,
+  onRetryInternal,
+  onEditCut,
+  backOnly = false,
 }) => {
   const [gridApi, setGridApi] = useState(null);
+  // "Back with NYA" toolbar filter: an external filter, so header filters keep working with it.
+  const backOnlyRef = useRef(backOnly);
+  useEffect(() => {
+    backOnlyRef.current = backOnly;
+    if (gridApi && !gridApi.isDestroyed()) gridApi.onFilterChanged();
+  }, [gridApi, backOnly]);
 
   const handleGridReady = (params) => {
     setGridApi(params.api);
@@ -311,14 +351,32 @@ const RFITable = ({
         pinned: "left",
       });
     }
-    cols.push(...enabledFields.map((f) => fieldColumn(f, lookups)));
+    cols.push(...enabledFields.map((f) => fieldColumn(f, lookups, canEditInternal)));
     return cols;
-  }, [enabledFields, lookups, showFlags, flagDefs]);
+  }, [enabledFields, lookups, showFlags, flagDefs, canEditInternal]);
 
   const gridContext = useMemo(
-    () => ({ lookups, api, onToast, canDownload, flagDefs }),
-    [lookups, api, onToast, canDownload, flagDefs]
+    () => ({ lookups, api, onToast, canDownload, flagDefs, canEditInternal, readOnlyInternal, lastChange, onRetryInternal }),
+    [lookups, api, onToast, canDownload, flagDefs, canEditInternal, readOnlyInternal, lastChange, onRetryInternal]
   );
+  const editableShown = canEditInternal && enabledFields.some((f) => f.internal && !f.notLoaded);
+
+  // Editability and the "Changed by" tooltips read the context: redraw NYA cells when it changes.
+  useEffect(() => {
+    if (!gridApi || gridApi.isDestroyed()) return;
+    const columns = enabledFields.filter((f) => f.internal).map((f) => f.key);
+    if (columns.length) gridApi.refreshCells({ columns, force: true });
+  }, [gridApi, enabledFields, readOnlyInternal, lastChange]);
+
+  // readOnlyEdit: the grid never writes into the row (the rows are also the cached copy); the
+  // value goes to the hook, which keeps it as a pending edit until the server settles it.
+  const handleEditRequest = (e) => {
+    const column = e.colDef?.context?.internal;
+    if (!column || !e.data) return;
+    const value = fromEditor(column, e.newValue);
+    if (sameInternalValue(e.oldValue ?? null, value)) return;
+    onEditInternal?.(e.data, column, value);
+  };
 
   // Names arrive in the background: redraw cells (incl. response authors) when they change, and
   // re-sort, since columns sort by the shown names.
@@ -330,17 +388,43 @@ const RFITable = ({
 
   // Row click or Enter on a focused cell opens the RFI; Previous / Next follow the shown order.
   const openRow = (params) => onOpenRfi?.(params.data, displayedRows(params.api));
+  // A click on an editable NYA cell is for editing (double-click), not for opening the RFI.
+  const onEditableNyaCell = (params, target) => {
+    const cell = target?.closest?.('[col-id^="nya:"]');
+    if (!cell) return false;
+    const colDef = params.api.getColumnDef?.(cell.getAttribute("col-id"));
+    return !!colDef && (internalEditable({ ...params, colDef }) || cutEditable({ ...params, colDef }));
+  };
+  // A cut note: read its whole text first (the page opens the editor once it lands).
+  const editCut = (params) => {
+    if (!params.colDef?.context?.internal || !cutEditable(params)) return false;
+    onEditCut?.(params.data, params.colDef.context.internal);
+    return true;
+  };
   const handleRowClicked = (params) => {
     if (!params.data || isControlClick(params.event) || isSelectingText()) return;
+    if (onEditableNyaCell(params, params.event?.target)) return;
     openRow(params);
   };
   const handleCellKeyDown = (params) => {
     const e = params.event;
+    if (params.data && e?.key === "F2" && !e.defaultPrevented && editCut(params)) {
+      e.preventDefault();
+      return;
+    }
     if (!params.data || e?.key !== "Enter" || e.defaultPrevented || isControlClick(e)) return;
+    // Enter starts or commits editing on an editable NYA cell, and while any editor is open
+    if (params.api.getEditingCells?.().length > 0) return;
+    if (params.colDef?.context?.internal && internalEditable(params)) return;
+    if (editCut(params)) {
+      e.preventDefault();
+      return;
+    }
     e.preventDefault();
     openRow(params);
   };
 
+  const isBackFilterPresent = useMemo(() => () => backOnlyRef.current, []);
   const overlay = useMemo(
     () => `<span style="color:#64748b;font-size:14px">${escapeHtml(emptyMessage)}</span>`,
     [emptyMessage]
@@ -349,7 +433,9 @@ const RFITable = ({
   return (
     <div className="flex h-full flex-col">
       <div className="flex shrink-0 flex-wrap items-center gap-x-5 gap-y-1 border-b border-slate-100 px-4 pb-1.5 text-xs text-slate-600">
-        {onOpenRfi ? <span className="text-slate-500">Click a row (or press Enter) to read the full RFI.</span> : null}
+        {onOpenRfi ? (
+          <span className="text-slate-500">{editableShown ? EDIT_HELP : "Click a row (or press Enter) to read the full RFI."}</span>
+        ) : null}
         <span className="font-semibold text-slate-700">Row colour</span>
         {LEGEND.map((l) => (
           <span key={l.label} className="flex items-center gap-1.5">
@@ -378,6 +464,12 @@ const RFITable = ({
           rowClass={onOpenRfi ? "cursor-pointer" : undefined}
           context={gridContext}
           overlayNoRowsTemplate={overlay}
+          readOnlyEdit={true}
+          onCellEditRequest={handleEditRequest}
+          onCellDoubleClicked={editCut}
+          isExternalFilterPresent={isBackFilterPresent}
+          doesExternalFilterPass={passesBackFilter}
+          stopEditingWhenCellsLoseFocus={true}
         />
       </div>
     </div>

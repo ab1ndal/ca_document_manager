@@ -6,16 +6,18 @@ from dataclasses import dataclass
 ACTIONS = (
     "view", "export", "decide", "edit_rules", "manage_members",
     "edit_settings", "connect", "manage_project", "create_project",
+    # appended last so _FULL (the first six) never shifts: NYA internal column values
+    "edit_internal",
 )
 
 _FULL = frozenset(ACTIONS[:6])
 _POLICY = {
     ("admin", True): frozenset(ACTIONS),
     ("admin", False): frozenset(ACTIONS),
-    ("principal", True): _FULL,
-    ("pm", True): _FULL,
+    ("principal", True): _FULL | {"edit_internal"},
+    ("pm", True): _FULL | {"edit_internal"},
     ("principal", False): frozenset({"view", "export"}),
-    ("staff", True): frozenset({"view", "export", "decide", "edit_rules"}),
+    ("staff", True): frozenset({"view", "export", "decide", "edit_rules", "edit_internal"}),
 }
 _MEMBER_ROLES = ("pm", "staff")
 

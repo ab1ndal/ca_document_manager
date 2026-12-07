@@ -2,86 +2,20 @@
 import React, { useEffect, useId, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { ChevronDown, Download } from "lucide-react";
-import { buildSheets, exportFileName } from "@/lib/exportSheets";
+import { exportFileName } from "@/lib/exportSheets";
+import { buildViewWorkbook, fullNotesData } from "@/lib/exportWorkbook";
 import { formatFileStamp } from "@/lib/dates";
-import { makeExportFormatter } from "@/lib/cellFormat";
 import { exportInc3Log as runInc3LogExport } from "@/lib/inc3LogExport";
 import { exportGroupLabel } from "@/lib/viewGroups";
-import { auditExport } from "@/lib/api";
+import { auditExport, viewLogLayouts } from "@/lib/api";
+import { downloadXlsx } from "@/lib/download";
 
-function download(buffer, filename) {
-  const blob = new Blob([buffer], {
-    type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-  });
-  const url = window.URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  window.URL.revokeObjectURL(url);
-}
+const FULL_NOTES_TIMEOUT_MS = 30000;
+const LAYOUTS_TIMEOUT_MS = 8000;
+// the item an older server (no log layouts) still gets: the INC 3 log, team columns blank
+const FALLBACK_LAYOUTS = [null];
 
-function viewWorkbook(ExcelJS, data, fields, lookups, meta, exportedAt) {
-  const formatCellForExport = makeExportFormatter(lookups);
-  const sheets = buildSheets(data, fields, { ...meta, exportedAt });
-  const wb = new ExcelJS.Workbook();
-  wb.creator = "CA Document Manager";
-  wb.created = exportedAt;
-
-  for (const sheet of sheets) {
-    const ws = wb.addWorksheet(sheet.name, { views: [{ state: "frozen", ySplit: 1 }] });
-    const cells = sheet.rows.map((row) => {
-      const values = {};
-      for (const c of sheet.columns) values[c.key] = formatCellForExport(row?.[c.key], c.type);
-      return values;
-    });
-
-    ws.columns = sheet.columns.map((c) => {
-      let maxLen = String(c.header || "").length;
-      for (const v of cells.slice(0, 50)) {
-        maxLen = Math.max(maxLen, String(v[c.key]).split("\n")[0].length);
-      }
-      return {
-        header: c.header,
-        key: c.key,
-        width: Math.min(Math.max(maxLen + 2, 12), 60),
-        style: { alignment: { wrapText: true, vertical: "top" } },
-      };
-    });
-
-    const headerRow = ws.getRow(1);
-    headerRow.font = { bold: true };
-    headerRow.alignment = { vertical: "middle" };
-    headerRow.height = 20;
-
-    // A column with `fillKey` colours its own cell only, from the row's fill (ARGB) when set.
-    const fillCols = sheet.columns.filter((c) => c.fillKey);
-    cells.forEach((values, i) => {
-      const added = ws.addRow(values);
-      for (const c of fillCols) {
-        const argb = sheet.rows[i]?.[c.fillKey];
-        if (argb && values[c.key]) {
-          added.getCell(c.key).fill = { type: "pattern", pattern: "solid", fgColor: { argb } };
-        }
-      }
-    });
-
-    ws.eachRow((row, rowNumber) => {
-      row.eachCell((cell) => {
-        cell.alignment = { wrapText: true, vertical: "top" };
-      });
-      if (rowNumber > 1) row.height = 18;
-    });
-
-    headerRow.eachCell((cell) => {
-      cell.border = { bottom: { style: "thin", color: { argb: "FFE2E8F0" } } };
-      cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFF8FAFC" } };
-    });
-  }
-  return wb;
-}
+const download = downloadXlsx;
 
 /**
  * Export menu for the current view: the full Excel workbook ("Included", "Needs review",
@@ -91,11 +25,29 @@ function viewWorkbook(ExcelJS, data, fields, lookups, meta, exportedAt) {
  * name it (file name, and "Show" in About / the INC 3 log's subject).
  * A disclosure (button + list of buttons, Tab moves through them), not an ARIA menu: Escape and
  * choosing an export return focus to the Export button. While an export runs the button stays
- * focusable (aria-disabled), so focus is never dropped to the page.
+ * focusable (aria-disabled), so focus is never dropped to the page. `fieldsWarning`: said (a
+ * warning toast) after the Excel export when columns had to be left out (no field catalog).
  */
-const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast }) => {
-  const [busy, setBusy] = useState(null); // null | "view" | "inc3"
+const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast, fieldsWarning = "", onBeforeExport, nyaColumns = null }) => {
+  const [busy, setBusy] = useState(null); // null | "view" | the log layout's name
   const [open, setOpen] = useState(false);
+  // The view's log layouts (one export item each), read when the list opens; null = older
+  // server (today's INC 3 item), "error" = couldn't be read (said in the list, read again next open).
+  const [layouts, setLayouts] = useState({ viewId: null, list: undefined });
+  const viewId = meta?.viewId;
+  useEffect(() => {
+    if (!open || !api || !viewId) return undefined;
+    if (layouts.viewId === viewId && layouts.list !== undefined && layouts.list !== "error") return undefined;
+    let alive = true;
+    viewLogLayouts(api, viewId, { timeoutMs: LAYOUTS_TIMEOUT_MS }).then(
+      (list) => alive && setLayouts({ viewId, list }),
+      () => alive && setLayouts({ viewId, list: "error" })
+    );
+    return () => {
+      alive = false;
+    };
+  }, [open, api, viewId, layouts]);
+  const shownLayouts = layouts.viewId === viewId ? layouts.list : undefined;
   const menuRef = useRef(null);
   const triggerRef = useRef(null);
   const listId = useId();
@@ -131,14 +83,18 @@ const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast 
   const exportView = async () => {
     closeToTrigger();
     if (!enabled) return;
+    onBeforeExport?.();
     setBusy("view");
     try {
       // Loaded on demand: keeps ExcelJS out of the initial bundle.
       const { default: ExcelJS } = await import("exceljs");
+      // NYA Notes come cut to a preview in the table: the file gets the whole text.
+      const rows = api ? await fullNotesData(api, data, fields, meta, group, { timeoutMs: FULL_NOTES_TIMEOUT_MS }) : data;
       const exportedAt = new Date();
-      const wb = viewWorkbook(ExcelJS, data, fields, lookups, { ...meta, group }, exportedAt);
+      const wb = buildViewWorkbook(ExcelJS, rows, fields, lookups, { ...meta, group }, exportedAt);
       download(await wb.xlsx.writeBuffer(), exportFileName("RFI_Export", meta?.view, group, formatFileStamp(exportedAt)));
       auditExport(api, { kind: "excel", view: meta?.view, group, rows: items.length + review.length });
+      if (fieldsWarning) onToast?.(fieldsWarning, "warning"); // loud: columns are missing
     } catch (err) {
       console.error("Excel export failed:", err);
       onToast?.("Couldn't create the Excel file — please try again.", "error");
@@ -148,24 +104,28 @@ const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast 
   };
 
   // Rows come from a fresh view request with the server-derived `inc3Log` field (bounded wait).
-  const exportInc3Log = async () => {
+  const exportInc3Log = async (layout) => {
     closeToTrigger();
     if (!items.length || !api) return;
-    setBusy("inc3");
+    onBeforeExport?.();
+    const name = layout?.name || "INC 3 log";
+    setBusy(name);
     try {
       const n = await runInc3LogExport({
-        api, data, meta, group, loadExcel: () => import("exceljs"), save: download,
+        api, data, meta, group, layout, columns: nyaColumns, loadExcel: () => import("exceljs"), save: download,
         // a field the log reads is missing in this project: say which columns are blank
         warn: (message) => onToast?.(message, "warning"),
+        // RFIs answered in several rounds (one row each) are named in the workbook and here
+        notice: (message) => onToast?.(message, "info"),
       });
       if (n) auditExport(api, { kind: "inc3_log", view: meta?.view, group, rows: n });
       if (!n) {
         const where = group ? exportGroupLabel(group) : "this view";
-        onToast?.(`Nothing to export for the INC 3 log in ${where}.`, "info");
+        onToast?.(`Nothing to export for the ${name} in ${where}.`, "info");
       }
     } catch (err) {
-      console.error("INC 3 log export failed:", err);
-      onToast?.("Couldn't create the INC 3 log file — please try again.", "error");
+      console.error(`${name} export failed:`, err);
+      onToast?.(`Couldn't create the ${name} file — please try again.`, "error");
     } finally {
       setBusy(null);
     }
@@ -182,6 +142,7 @@ const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast 
         size="sm"
         className="shadow-sm gap-2 aria-disabled:cursor-wait aria-disabled:opacity-50"
         onClick={() => {
+          onBeforeExport?.(); // an open NYA editor commits before anything is exported
           if (!busy) setOpen((o) => !o);
         }}
         disabled={!enabled}
@@ -191,7 +152,7 @@ const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast 
         title={enabled ? "Download this view as Excel" : "Nothing to export in this view"}
       >
         <Download className="h-4 w-4" aria-hidden="true" />
-        {busy === "view" ? "Exporting…" : busy === "inc3" ? "Preparing INC 3 log…" : "Export"}
+        {busy === "view" ? "Exporting…" : busy ? `Preparing ${busy}…` : "Export"}
         <ChevronDown className="h-4 w-4" aria-hidden="true" />
       </Button>
       {open ? (
@@ -200,15 +161,28 @@ const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast 
             Export Excel
             <span className="block text-xs text-slate-500">This view, with Needs review and About</span>
           </button>
-          <button
-            type="button"
-            className={itemClass}
-            onClick={exportInc3Log}
-            disabled={!items.length || !api}
-          >
-            Export for INC 3 log
-            <span className="block text-xs text-slate-500">Master-sheet columns, ready to paste</span>
-          </button>
+          {shownLayouts === undefined && api && viewId ? (
+            <p className="px-3 py-2 text-sm text-slate-500" role="status">
+              Loading log exports…
+            </p>
+          ) : shownLayouts === "error" ? (
+            <p className="px-3 py-2 text-sm text-amber-800" role="status">
+              Log exports couldn&apos;t be loaded. Close and open this list to try again.
+            </p>
+          ) : (
+            (shownLayouts === null || !api || !viewId ? FALLBACK_LAYOUTS : shownLayouts).map((layout) => (
+              <button
+                key={layout?.id ?? "inc3"}
+                type="button"
+                className={itemClass}
+                onClick={() => exportInc3Log(layout)}
+                disabled={!items.length || !api}
+              >
+                Export for {layout?.name ?? "INC 3 log"}
+                <span className="block text-xs text-slate-500">Master-sheet columns, ready to paste</span>
+              </button>
+            ))
+          )}
         </div>
       ) : null}
     </div>

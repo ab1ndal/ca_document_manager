@@ -115,14 +115,16 @@ class FakeClient(FakeAcc):
         uid, name = self.next_user
         return {"user_id": uid, "name": name, "email": ""}
 
-    def folder_files(self, folder_urn: str) -> list[dict]:
+    def folder_files(self, folder_urn: str, *, deadline=None) -> list[dict]:
+        self.deadlines = getattr(self, "deadlines", []) + [("list", deadline)]
         self.download_urns.append(folder_urn)
         if self.download_error is not None:
             raise self.download_error
         return [{"name": n, "versionId": f"v{i}", "size": len(b), "modifiedAt": None}
                 for i, (n, b) in enumerate(self.files)]
 
-    def iter_version(self, version_id: str):
+    def iter_version(self, version_id: str, *, deadline=None):
+        self.deadlines = getattr(self, "deadlines", []) + [("file", deadline)]
         self.fetched.append(version_id)
         yield self.files[int(version_id[1:])][1]
 
@@ -241,7 +243,7 @@ PROTECTED = [
     ("POST", f"{BASE}/views", {"name": "Mine", "visibility": "private"}, "view"),
     ("PUT", f"{BASE}/views/order", {"ids": []}, "edit_settings"),
     ("POST", f"{BASE}/views/starter", {"preset": "all"}, "edit_settings"),
-    ("POST", f"{BASE}/views/increment-rules", {"views": []}, "edit_rules"),
+    ("POST", f"{BASE}/views/increment-rules", {"views": []}, "edit_settings"),
     ("PUT", f"{BASE}/views/INC%203", {"version": 1, "name": "X"}, "view"),
     ("DELETE", f"{BASE}/views/INC%203?version=1", None, "view"),
     ("GET", f"{BASE}/views/INC%203/rows", None, "view"),
@@ -259,6 +261,25 @@ PROTECTED = [
     ("PUT", f"{BASE}/highlight-rules/order", {"kind": "rfi", "ids": []}, "edit_rules"),
     ("PUT", f"{BASE}/highlight-rules/hr_000001", {"version": 1, "name": "X"}, "edit_rules"),
     ("DELETE", f"{BASE}/highlight-rules/hr_000001?version=1", None, "edit_rules"),
+    ("GET", f"{BASE}/internal-columns", None, "view"),
+    # route needs `view`; a project-scope column needs `edit_settings` (view scope: the view's
+    # edit right, tests/test_app_internal.py)
+    ("POST", f"{BASE}/internal-columns", {"name": "Hot", "type": "text", "scope": "project"},
+     "edit_settings"),
+    ("PATCH", f"{BASE}/internal-columns/hot", {"version": 1, "name": "X"}, "view"),
+    ("POST", f"{BASE}/internal-columns/hot/archive", {"version": 1}, "view"),
+    ("POST", f"{BASE}/internal-columns/hot/restore", {"version": 1}, "view"),
+    ("GET", f"{BASE}/internal-columns/hot/values", None, "edit_settings"),
+    ("GET", f"{BASE}/views/INC%203/internal-values?rfiId=x", None, "view"),
+    ("PUT", f"{BASE}/views/INC%203/internal-values",
+     {"rfiId": "x", "columnId": "hot", "value": "A", "expectedVersion": None}, "edit_internal"),
+    ("POST", f"{BASE}/views/INC%203/internal-columns/copy",
+     {"sourceIds": ["hot"], "version": 1}, "view"),
+    ("POST", f"{BASE}/views/INC%203/internal-columns/preset",
+     {"layout": "inc3-log", "version": 1}, "view"),
+    ("GET", f"{BASE}/log-layouts", None, "view"),
+    ("PUT", f"{BASE}/log-layouts", {"layouts": []}, "edit_settings"),
+    ("GET", f"{BASE}/views/INC%203/log-layouts", None, "view"),
 ]
 PUBLIC = {"/api/acc/connect/start", "/callback", "/api/health"}
 
@@ -271,7 +292,8 @@ def _template(path: str) -> str:
             .replace(f"rfis/{fx.RFI_05887['id']}", "rfis/{rfi_id}")
             .replace("fields/status/options/open", "fields/{key}/options/{option_id}")
             .replace("fields/status", "fields/{key}")
-            .replace("highlight-rules/hr_000001", "highlight-rules/{rule_id}"))
+            .replace("highlight-rules/hr_000001", "highlight-rules/{rule_id}")
+            .replace("internal-columns/hot", "internal-columns/{col_id}"))
 
 
 def test_requires_bearer_except_oauth_routes(env):
@@ -360,7 +382,7 @@ def test_projects_list_member_sees_only_own(env):
     assert r.json() == {"projects": [{"id": P, "name": "Test project", "status": "active",
                                       "role": "staff",
                                       "permissions": ["view", "export", "decide",
-                                                      "edit_rules"]}]}
+                                                      "edit_rules", "edit_internal"]}]}
     assert env.http.get("/api/projects", headers=OUTSIDER_AUTH).json() == {"projects": []}
     principal = env.http.get("/api/projects", headers=PRINCIPAL_AUTH).json()["projects"]
     assert sorted(p["id"] for p in principal) == sorted([P, "other-1"])
@@ -377,7 +399,8 @@ def test_project_detail_shape_and_connection_fields(env):
     body = staff.json()
     assert body["id"] == P and body["name"] == "Test project" and body["status"] == "active"
     assert body["role"] == "staff"
-    assert body["permissions"] == ["view", "export", "decide", "edit_rules"]
+    assert body["permissions"] == ["view", "export", "decide", "edit_rules",
+                                   "edit_internal"]
     assert body["connection"] == {"connected": True}  # no account details without manage_members
     for key in body:
         assert "_" not in key  # camelCase JSON
@@ -406,7 +429,7 @@ def test_principal_unassigned_view_export_only(env):
     env.store.upsert_member(P, PRINCIPAL.upn, "staff", "admin@nya.com")
     assigned = env.http.get(BASE, headers=h).json()
     assert assigned["permissions"] == ["view", "export", "decide", "edit_rules",
-                                       "manage_members", "edit_settings"]
+                                       "manage_members", "edit_settings", "edit_internal"]
 
 
 def test_unknown_project_404(env):
@@ -1603,6 +1626,30 @@ def test_attachment_file_has_a_deadline(env, monkeypatch):
     for _ in range(attachments.DOWNLOAD_SLOTS + 1):  # every slot was given back
         assert env.http.post(f"{BASE}/rfis/{rfi['id']}/attachments/file", headers=AUTH,
                              json={"ref": ref}).status_code == 200
+
+
+def test_attachment_file_deadline_reaches_every_acc_call(env, monkeypatch):
+    """The one-file deadline goes to the folder listing and to the file's fetch (the same
+    time, set before the listing), and a listing that runs out of time is the same 502 with
+    the slot given back."""
+    from backend import attachments
+    from backend.errors import AccError
+    rfi = _files_env(env)
+    ref = env.http.get(f"{BASE}/rfis/{rfi['id']}/attachments",
+                       headers=AUTH).json()["files"][0]["ref"]
+    env.acc.deadlines = []
+    before = time.monotonic()
+    assert env.http.post(f"{BASE}/rfis/{rfi['id']}/attachments/file", headers=AUTH,
+                         json={"ref": ref}).status_code == 200
+    (k1, d1), (k2, d2) = env.acc.deadlines
+    assert (k1, k2) == ("list", "file") and d1 == d2
+    assert before < d1 <= time.monotonic() + attachments.FILE_DEADLINE_SECONDS
+    env.acc.download_error = AccError(0, "GET https://x: out of time")
+    for _ in range(attachments.DOWNLOAD_SLOTS + 1):
+        r = env.http.post(f"{BASE}/rfis/{rfi['id']}/attachments/file", headers=AUTH,
+                          json={"ref": ref})
+        assert r.status_code == 502 and r.json() == {"error": "acc_error", "status": 0}
+    assert attachments._SLOTS._value == attachments.DOWNLOAD_SLOTS
 
 
 def test_attachment_file_name_header_is_safe(env):
@@ -3697,10 +3744,10 @@ def test_zip_audit_lists_only_the_files_included(env, monkeypatch):
     rfi = _files_env(env)
     real = env.acc.iter_version
 
-    def flaky(version_id):
+    def flaky(version_id, **kw):
         if version_id == "v1":
             raise AccError(503, "down")
-        return real(version_id)
+        return real(version_id, **kw)
     monkeypatch.setattr(env.acc, "iter_version", flaky)
     r = env.http.post(f"{BASE}/rfis/{rfi['id']}/attachments/zip", headers=AUTH)
     assert r.status_code == 200
@@ -3719,10 +3766,10 @@ def test_zip_deadline_counts_the_folder_listing(env, monkeypatch):
     listed_at = []
     real_list, real_zip = env.acc.folder_files, attachments.build_zip
 
-    def slow_listing(urn):
+    def slow_listing(urn, **kw):
         listed_at.append(time.monotonic())
         time.sleep(0.05)
-        return real_list(urn)
+        return real_list(urn, **kw)
     seen = {}
 
     def spy(*args, **kwargs):

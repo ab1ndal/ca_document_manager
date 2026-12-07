@@ -138,3 +138,32 @@ class ViewsExist(Exception):
 class ViewIdUsed(Exception):
     """409 {"error": "view_id_used"}: a new view id already has decisions or visits (a deleted
     view's rows outlive it); a retry generates new ids. Nothing was written."""
+
+
+class InternalValueConflict(Exception):
+    """409 {"error": "conflict", ...}: the NYA cell changed since the editor read it;
+    `current` = {value, version, updatedAt, updatedBy, updatedByName} (version None: no value
+    yet). Nothing was written."""
+
+    def __init__(self, current: dict):
+        super().__init__(f"internal value conflict (current version {current.get('version')})")
+        self.current = current
+
+
+class StaleInternalColumn(Exception):
+    """409 {"error": "stale_internal_column", "column"}: the NYA column changed since the
+    editor read it; `current` is the stored column. Nothing was written."""
+
+    def __init__(self, current: dict):
+        super().__init__(f"stale internal column (current version {current.get('version')})")
+        self.current = current
+
+
+class ViewHasInternalColumns(Exception):
+    """409 {"error": "view_has_internal_columns", "columns"}: the view owns NYA columns that
+    are not archived (deleting it or making it private would strand their values)."""
+
+    def __init__(self, view_id: str, names: list[str]):
+        super().__init__(f"view {view_id!r} owns NYA columns: {', '.join(names)}")
+        self.view_id = view_id
+        self.names = list(names)

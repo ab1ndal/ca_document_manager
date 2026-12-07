@@ -16,7 +16,20 @@ import { AppTitle } from "@/components/BrandMark";
 import Toaster from "@/components/Toaster";
 import { toastMsByKind, useToast } from "@/hooks/useToast";
 import { Badge } from "@/components/Badges";
-import { loadFieldSource, readCachedFieldSource, sourceColumns, unnamedFieldsWarning } from "@/lib/fieldCatalog";
+import {
+  catalogMissingExportText,
+  catalogMissingText,
+  columnsWithoutCatalog,
+  loadFieldSource,
+  readCachedFieldSource,
+  sourceColumns,
+  unnamedFieldsWarning,
+} from "@/lib/fieldCatalog";
+import { savedAsToast, upsertInternal } from "@/lib/internalColumnsPanel";
+import { FULL_FAILED, backFilterText, openProblems, rowsWithEdits } from "@/lib/internalEditing";
+import LeaveEditsDialog from "@/components/internal/LeaveEditsDialog";
+import UnsavedChip from "@/components/internal/UnsavedChip";
+import InternalFields from "@/components/internal/InternalFields";
 import { EMPTY_LOOKUPS, normalizeLookups, readCachedLookups, saveCachedLookups } from "@/lib/lookups";
 import { formatDateTime } from "@/lib/dates";
 import { activeFlagDefs, filterByFlags, flagChip, flagCounts, toggleFlag } from "@/lib/flags";
@@ -157,6 +170,48 @@ export default function MainPage({
   const [listingFresh, setListingFresh] = useState(false);
 
   const v = useView(api, { projectId, onToast: toast });
+  const tableApiRef = useRef(null);
+  const editsRef = useRef(v.edits);
+  useEffect(() => {
+    editsRef.current = v.edits;
+  }, [v.edits]);
+  // Commit an open NYA editor (its value lands in the pending edits) before anything that
+  // moves away from the table: a switch, an export, Table columns, the detail panel.
+  const stopTableEditing = useCallback(() => {
+    const grid = tableApiRef.current;
+    if (grid && !grid.isDestroyed?.()) grid.stopEditing();
+  }, []);
+  // A view or group switch with failed / conflicting NYA changes asks first (in the app, never a
+  // browser confirm): Retry, Discard and switch, or Stay. `proceed` runs the switch.
+  const [leavePrompt, setLeavePrompt] = useState(null);
+  const leaveCheckedRef = useRef(false);
+  const guardLeave = useCallback(
+    (proceed, target) => {
+      stopTableEditing();
+      const problems = openProblems(editsRef.current);
+      if (!problems.length) return proceed();
+      setLeavePrompt({
+        count: problems.length,
+        failed: problems.some((e) => e.status === "failed"),
+        target,
+        proceed,
+        problems,
+      });
+    },
+    [stopTableEditing]
+  );
+  useEffect(() => {
+    const onUnload = (e) => {
+      const grid = tableApiRef.current;
+      const editing = grid && !grid.isDestroyed?.() ? grid.getEditingCells().length : 0;
+      if (editing || Object.keys(editsRef.current || {}).length) {
+        e.preventDefault();
+        e.returnValue = "";
+      }
+    };
+    window.addEventListener("beforeunload", onUnload);
+    return () => window.removeEventListener("beforeunload", onUnload);
+  }, []);
   const { load } = v;
 
   const viewsReqRef = useRef(0);
@@ -174,6 +229,7 @@ export default function MainPage({
         if (next) {
           setListing(next);
           setListingFresh(true);
+          setEditorListingReady(true);
           setListingErr(null);
         } else {
           setListingErr(new Error("unexpected views listing"));
@@ -186,12 +242,32 @@ export default function MainPage({
       }
     );
   }, [api, projectId]);
+  // The views editor mounts only on a listing read after it was opened: it snapshots the
+  // listing it starts with, so a stale cached copy would edit old versions.
+  const [editorListingReady, setEditorListingReady] = useState(false);
+  const [showConfig, setShowConfigState] = useState(
+    () =>
+      initialEditSheet({
+        search: window.location.search,
+        initialEdit,
+        canEditRules: can(project, "edit_rules"),
+      }) === "views"
+  );
+  const setShowConfig = useCallback((open) => {
+    if (open) {
+      setEditorListingReady(false);
+      setListingErr(null); // an older failure must not stand for the read starting now
+    }
+    setShowConfigState(open);
+  }, []);
+  // Read on open and whenever the editor opens or closes (a view may have changed meanwhile);
+  // a project still in setup reads it only for the editor ("Edit views" from setup).
   useEffect(() => {
-    if (!isSetup) reloadViews();
+    if (!isSetup || showConfig) reloadViews();
     return () => {
       viewsReqRef.current += 1; // drop a reply that lands after unmount
     };
-  }, [reloadViews, isSetup]);
+  }, [reloadViews, isSetup, showConfig]);
   useEffect(() => {
     if (listing) saveCachedViews(projectId, listing);
   }, [listing, projectId]);
@@ -205,15 +281,8 @@ export default function MainPage({
   }, [v.error, onProjectGone, projectId, reloadViews]);
 
   const [showSidebar, setShowSidebar] = useState(true);
-  // `?edit=views` (or the setup page's "Edit views") opens the views editor once, with edit_rules.
-  const [showConfig, setShowConfig] = useState(
-    () =>
-      initialEditSheet({
-        search: window.location.search,
-        initialEdit,
-        canEditRules: can(project, "edit_rules"),
-      }) === "views"
-  );
+  // `?edit=views` (or the setup page's "Edit views") opens the views editor once, with
+  // edit_rules (`showConfig` above); the link leaves the URL.
   useEffect(() => {
     const { pathname, search, hash } = window.location;
     const url = `${pathname}${search}${hash}`;
@@ -228,9 +297,10 @@ export default function MainPage({
   const openSeqRef = useRef(0);
   const openDetail = useCallback((row, list) => {
     if (!row?.id) return;
+    stopTableEditing();
     openSeqRef.current += 1;
     setOpenRfi({ id: row.id, row, list: Array.isArray(list) ? list : [row], seq: openSeqRef.current });
-  }, []);
+  }, [stopTableEditing]);
   // Opened by its number (Find RFI or the ?rfi= link): any stored RFI, in this view or not;
   // the number stays in the URL while it is open, so the link can be shared.
   // The link is searched once: cleared when that search answers (no re-search when the box
@@ -276,6 +346,8 @@ export default function MainPage({
   );
   // The search box starts empty and narrows the view's saved search.
   const [filters, setFilters] = useState({ searchText: "" });
+  // The text the shown rows were searched with (typed but not yet searched text is not a filter).
+  const [searchedText, setSearchedText] = useState("");
 
   const filtersRef = useRef(filters);
   const loadedKeyRef = useRef(""); // viewLoadKey of the saved-view rows last asked for
@@ -361,28 +433,45 @@ export default function MainPage({
   );
   const viewGroups = useMemo(() => pickerGroups(listing), [listing]);
   // Table and export columns: the view's saved columns.
-  const tableFields = useMemo(() => sourceColumns(selectedView?.columns || [], fieldSource), [selectedView, fieldSource]);
+  const tableFields = useMemo(() => sourceColumns(selectedView?.columns || [], fieldSource, { viewId: selectedView?.id ?? null }), [selectedView, fieldSource]);
 
   // Open the rows of `view` with its saved columns; a switch empties the search box.
   const openView = useCallback(
     (view, switching) => {
+      if (switching && !leaveCheckedRef.current) {
+        guardLeave(() => {
+          leaveCheckedRef.current = true;
+          try {
+            openViewRef.current(view, true);
+          } finally {
+            leaveCheckedRef.current = false;
+          }
+        }, view.name);
+        return;
+      }
       const keys = columnKeys(view.columns);
       loadedKeyRef.current = viewLoadKey(view, keys);
       setViewId(view.id);
       rememberView(projectId, view.id);
       writeViewToUrl(view.id);
       if (switching) setFilters((f) => ({ ...f, searchText: "" }));
-      load(view.id, switching ? "" : filtersRef.current.searchText, keys, groupRef.current);
+      const q = switching ? "" : filtersRef.current.searchText;
+      setSearchedText(q);
+      load(view.id, q, keys, groupRef.current);
     },
-    [load, projectId]
+    [load, projectId, guardLeave]
   );
+  const openViewRef = useRef(openView);
+  openViewRef.current = openView;
 
   const handleGroupChange = (key) => {
     if (key === groupRef.current) return;
-    groupRef.current = key;
-    setGroup(key);
-    writeGroupToUrl(key);
-    if (selectedView) openView(selectedView, false);
+    guardLeave(() => {
+      groupRef.current = key;
+      setGroup(key);
+      writeGroupToUrl(key);
+      if (selectedView) openView(selectedView, false);
+    });
   };
 
   // Pick the view (URL, remembered, first shared, first of mine) whenever the listing changes,
@@ -429,9 +518,9 @@ export default function MainPage({
 
   const summary = useMemo(() => viewSummary(selectedView, { draft, schema }), [selectedView, draft, schema]);
   const canSave = !!selectedView?.canEdit && summary.dirty;
-  // The collapsed filter bar: only the search text is an active filter; unsaved view edits
-  // are shown apart (a dot), never counted.
-  const activeCount = useMemo(() => (filters.searchText.trim() ? 1 : 0), [filters.searchText]);
+  // The collapsed filter bar: only the last searched text is an active filter (not what is
+  // typed but not searched yet); unsaved view edits are shown apart (a dot), never counted.
+  const activeCount = useMemo(() => (searchedText.trim() ? 1 : 0), [searchedText]);
   const unsaved = summary.dirty;
   const showFiltersLabel = useMemo(() => {
     const notes = [activeCount ? `${activeCount} active` : "", unsaved ? "unsaved view changes" : ""].filter(Boolean);
@@ -506,12 +595,12 @@ export default function MainPage({
     setSaveAsOpen(true);
   };
   // Returns error lines for the dialog, or null when saved (the dialog then closes).
-  const saveAs = async ({ name, visibility }) => {
+  const saveAs = async ({ name, visibility, copyInternalColumns = false }) => {
     const source = selectedView;
     try {
       const created = await api.post(
         "/views",
-        saveAsBody(source, summary.dirty ? draft : null, { name, visibility }),
+        saveAsBody(source, summary.dirty ? draft : null, { name, visibility, copyInternalColumns }),
         { timeoutMs: CONFIG_TIMEOUT_MS }
       );
       if (source) dropDraft(source.id);
@@ -522,7 +611,10 @@ export default function MainPage({
       } else {
         reloadViews();
       }
-      toast(`${created?.name || name.trim()} saved.`, "info");
+      for (const t of savedAsToast({ ...created, name: created?.name || name.trim() }, source?.name ?? "the view")) {
+        toast(t.text, t.kind);
+      }
+      if (created?.copiedInternalColumns?.length) reloadFields();
       return null;
     } catch (e) {
       return saveViewErrorText(e);
@@ -536,12 +628,18 @@ export default function MainPage({
   // "Table columns": the side panel for the view open in the table. A fresh `key`
   // per open restarts its draft; it stays mounted after closing (close animation, focus return).
   const [columnsPanel, setColumnsPanel] = useState({ open: false, key: 0 });
-  const openColumns = () => setColumnsPanel((p) => ({ open: true, key: p.key + 1 }));
+  const openColumns = () => {
+    stopTableEditing();
+    setColumnsPanel((p) => ({ open: true, key: p.key + 1 }));
+  };
   const closeColumns = useCallback(() => setColumnsPanel((p) => ({ ...p, open: false })), []);
   const columnsButtonRef = useRef(null);
   const columnsFocusFallbacks = useCallback(() => [columnsButtonRef.current], []);
   // The returned view replaces the listed one; its new version reloads the rows.
   const handleColumnsSavedView = (view) => setListing((l) => withView(l, view));
+  // NYA columns a write returned (created, renamed, archived): into the field source at once,
+  // so the table and the panel show them before the next field-source load.
+  const mergeInternalColumns = useCallback((columns) => setFieldSource((s) => upsertInternal(s, columns)), []);
   const openFullSettings = () => {
     closeColumns();
     setShowConfig(true);
@@ -595,7 +693,7 @@ export default function MainPage({
   const newCount = (counts.new ?? 0) + (counts.updated ?? 0);
   const itemCount = counts.items ?? (data?.items || []).length;
   const reviewCount = (data?.review || []).length;
-  const emptyMessage = viewEmptyMessage({ hasReview: isInc, reviewCount, q: filters.searchText });
+  const emptyMessage = viewEmptyMessage({ hasReview: isInc, reviewCount, q: searchedText });
   const errorText = viewLoadError(v.error, shownView);
   const loadingName = shownView || "this view";
   // Orange flags: chips per active rule (with counts) filter the table to flagged rows.
@@ -606,9 +704,58 @@ export default function MainPage({
     () => selectedFlags.filter((k) => activeFlags.some((d) => d.key === k)),
     [selectedFlags, activeFlags]
   );
-  const tableRows = useMemo(() => filterByFlags(data?.items || [], shownFlags), [data, shownFlags]);
+  // Pending NYA edits shown in their rows; only edited row objects change (one row re-renders).
+  const tableRows = useMemo(
+    () => rowsWithEdits(filterByFlags(data?.items || [], shownFlags), v.edits),
+    [data, shownFlags, v.edits]
+  );
+  const allowEditInternal = can(project, "edit_internal");
+  // Every NYA column the view lists (shown in the table or not), for the detail panel.
+  const viewNyaColumns = useMemo(() => {
+    const byKey = new Map((fieldSource?.internal || []).map((c) => [c.key, c]));
+    return (selectedView?.columns || []).map((c) => byKey.get(c?.key)).filter((c) => c && !c.archivedAt);
+  }, [fieldSource, selectedView]);
+  // A cut note: its whole text is read into the row, then the editor opens on it (never on the
+  // preview). The effect below opens it once the row with the whole text is in the table.
+  const pendingCutRef = useRef(null);
+  const handleEditCut = useCallback(
+    async (row, column) => {
+      const ok = await v.loadFullInternal(row.id, column.key);
+      if (!ok) {
+        toast(FULL_FAILED, "error");
+        return;
+      }
+      pendingCutRef.current = { rfiId: row.id, key: column.key };
+    },
+    [v, toast]
+  );
+  const [backOnly, setBackOnly] = useState(false);
+  const backCount = useMemo(() => tableRows.filter((r) => r?._backWithNya).length, [tableRows]);
+  useEffect(() => {
+    if (!backCount) setBackOnly(false);
+  }, [backCount]);
+  useEffect(() => {
+    const want = pendingCutRef.current;
+    const grid = tableApiRef.current;
+    if (!want || !grid || grid.isDestroyed?.()) return;
+    const row = tableRows.find((r) => r?.id === want.rfiId);
+    if (!row || (Array.isArray(row._internalTrunc) && row._internalTrunc.includes(want.key))) return;
+    pendingCutRef.current = null;
+    const id = setTimeout(() => {
+      const node = grid.getRowNode?.(String(want.rfiId));
+      if (node && node.rowIndex != null) grid.startEditingCell({ rowIndex: node.rowIndex, colKey: want.key });
+    }, 0);
+    return () => clearTimeout(id);
+  }, [tableRows]);
+  const handleEditInternal = useCallback(
+    (row, column, value) => v.setInternal(row, column, value, { onArchived: reloadFields }),
+    [v.setInternal, reloadFields] // eslint-disable-line react-hooks/exhaustive-deps
+  );
   // Loud, not silent: people who can name fields hear about ACC fields that have none.
   const unnamedWarning = allowSettings ? unnamedFieldsWarning(fieldSource?.catalog) : "";
+  // GET /fields failed and nothing is cached: the view's custom columns can't be shown. Said on
+  // the page (with Retry) and by the export, never dropped silently.
+  const catalogMissing = fieldsFailed ? columnsWithoutCatalog(selectedView?.columns, fieldSource) : 0;
   // ACC disconnected: one red banner with what to do (the server's warning says the same).
   const showAccBanner = project.connection?.connected === false || warnings.some(isDisconnectedWarning);
   // Every other notice on one quiet line, duplicates dropped.
@@ -657,6 +804,57 @@ export default function MainPage({
     </header>
   );
 
+  if (showConfig) {
+    return (
+      <div className="min-h-screen bg-gradient-to-br from-white via-slate-50 to-sky-50 text-slate-900">
+        <div className="flex w-full flex-col gap-4 px-4 py-4 lg:px-6">
+          {header}
+          <div className="h-[calc(100vh-8rem)] relative">
+            {editorListingReady ? (
+              <ConfigTab
+                api={api}
+                fieldSource={fieldSource}
+                onReloadFields={reloadFields}
+                onCancel={() => setShowConfig(false)} // closing re-reads the listing
+                viewsListing={listing}
+                initialViewId={selectedView?.id ?? null}
+                onOpenSetupFields={canOpenSetup ? openSetupFields : null}
+                onViewsSaved={(view) => setListing((l) => withView(l, view))}
+              />
+            ) : listingErr ? (
+              <Banner
+                tone="rose"
+                action={
+                  <div className="flex gap-2">
+                    <Button size="sm" variant="outline" onClick={reloadViews}>
+                      Retry
+                    </Button>
+                    <Button size="sm" variant="ghost" onClick={() => setShowConfig(false)}>
+                      Back
+                    </Button>
+                  </div>
+                }
+              >
+                Couldn&apos;t load the views to edit.
+              </Banner>
+            ) : (
+              <div
+                className="flex h-full flex-col gap-3 rounded-2xl border border-slate-200 bg-white p-6"
+                aria-busy="true"
+                aria-label="Loading the views"
+              >
+                {[0, 1, 2].map((i) => (
+                  <div key={i} className="h-5 w-1/2 animate-pulse rounded bg-slate-100 motion-reduce:animate-none" />
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+        <Toaster toasts={toasts} onDismiss={dismissToast} />
+      </div>
+    );
+  }
+
   if (isSetup) {
     return (
       <div className="min-h-screen bg-gradient-to-br from-white via-slate-50 to-sky-50 text-slate-900">
@@ -677,32 +875,6 @@ export default function MainPage({
               ) : null}
             </div>
           </main>
-        </div>
-        <Toaster toasts={toasts} onDismiss={dismissToast} />
-      </div>
-    );
-  }
-
-  if (showConfig) {
-    return (
-      <div className="min-h-screen bg-gradient-to-br from-white via-slate-50 to-sky-50 text-slate-900">
-        <div className="flex w-full flex-col gap-4 px-4 py-4 lg:px-6">
-          {header}
-          <div className="h-[calc(100vh-8rem)] relative">
-            <ConfigTab
-              api={api}
-              fieldSource={fieldSource}
-              onReloadFields={reloadFields}
-              onCancel={() => {
-                reloadViews(); // a view may have been deleted meanwhile
-                setShowConfig(false);
-              }}
-              viewsListing={listing}
-              initialViewId={selectedView?.id ?? null}
-              onOpenSetupFields={canOpenSetup ? openSetupFields : null}
-              onViewsSaved={(view) => setListing((l) => withView(l, view))}
-            />
-          </div>
         </div>
         <Toaster toasts={toasts} onDismiss={dismissToast} />
       </div>
@@ -794,10 +966,9 @@ export default function MainPage({
               </div>
             ) : (
               // a mouse target only: the chevron above is the announced, focusable control
-              <button
-                type="button"
-                tabIndex={-1}
-                aria-hidden="true"
+              // (a presentational box, never a hidden interactive one)
+              <div
+                role="presentation"
                 data-testid="filters-strip"
                 onClick={() => setShowSidebar(true)}
                 className="flex h-full w-full cursor-pointer flex-col items-center gap-2 rounded-2xl border border-slate-200 bg-white pt-14 shadow-sm transition-colors hover:bg-slate-50"
@@ -812,7 +983,7 @@ export default function MainPage({
                   </span>
                 ) : null}
                 {unsaved ? <span data-testid="filters-unsaved" className="h-2 w-2 rounded-full bg-amber-500" /> : null}
-              </button>
+              </div>
             )}
           </aside>
 
@@ -849,6 +1020,11 @@ export default function MainPage({
                 }
               >
                 {unnamedWarning}
+              </Banner>
+            ) : null}
+            {catalogMissing ? (
+              <Banner action={<Button size="sm" variant="outline" onClick={reloadFields}>Retry</Button>}>
+                {catalogMissingText(catalogMissing)}
               </Banner>
             ) : null}
             <NoticeLine notices={notices} />
@@ -901,10 +1077,13 @@ export default function MainPage({
                         data={data}
                         fields={tableFields}
                         lookups={lookups}
-                        meta={{ view: shownView, q: filters.searchText, viewId: data?.viewId ?? selectedView?.id }}
+                        meta={{ view: shownView, q: searchedText, viewId: data?.viewId ?? selectedView?.id }}
                         group={exportGroup}
                         api={api}
                         onToast={toast}
+                        fieldsWarning={catalogMissing ? catalogMissingExportText(catalogMissing) : ""}
+                        onBeforeExport={stopTableEditing}
+                        nyaColumns={viewNyaColumns}
                       />
                     ) : null}
                   </div>
@@ -1001,8 +1180,45 @@ export default function MainPage({
                   </div>
                 ) : null}
                 {data ? (
+                  <>
+                  <UnsavedChip
+                    edits={v.edits}
+                    fields={tableFields}
+                    onRetryAll={(list) => list.forEach((e) => v.retryInternal(e.rfiId, e.column))}
+                    onDiscardAll={(list) => list.forEach((e) => v.discardInternal(e.rfiId, e.key))}
+                    onShow={(edit) => {
+                      const grid = tableApiRef.current;
+                      const node = grid?.getRowNode?.(String(edit.rfiId));
+                      if (!grid || !node) return;
+                      grid.ensureNodeVisible(node, "middle");
+                      grid.setFocusedCell(node.rowIndex, edit.key);
+                    }}
+                  />
+                  {backCount ? (
+                    <div className="mx-4 mb-2 flex items-center">
+                      <Button
+                        size="sm"
+                        variant={backOnly ? "default" : "outline"}
+                        aria-pressed={backOnly}
+                        onClick={() => setBackOnly((b) => !b)}
+                        title="Show only RFIs back with NYA for a new round"
+                      >
+                        {backFilterText(backCount)}
+                      </Button>
+                    </div>
+                  ) : null}
                   <RFITable
                     data={tableRows}
+                    backOnly={backOnly}
+                    onEditCut={handleEditCut}
+                    onGridReadyApi={(gridApi) => {
+                      tableApiRef.current = gridApi;
+                    }}
+                    canEditInternal={allowEditInternal}
+                    readOnlyInternal={!!v.fromCache || v.loading}
+                    lastChange={v.lastChange}
+                    onEditInternal={handleEditInternal}
+                    onRetryInternal={v.retryInternal}
                     flagDefs={flagDefs}
                     fields={tableFields}
                     lookups={lookups}
@@ -1012,6 +1228,7 @@ export default function MainPage({
                     emptyMessage={shownFlags.length ? "No highlighted RFIs in this view." : emptyMessage}
                     onOpenRfi={openDetail}
                   />
+                  </>
                 ) : v.loading ? (
                   <SkeletonTable />
                 ) : (
@@ -1051,6 +1268,29 @@ export default function MainPage({
         onDismissToast={dismissToast}
         focusFallbacks={detailFocusFallbacks}
         notInView={openRfi?.byNumber && data && !openListedRow ? shownView || "" : null}
+        nyaFields={
+          openRfi && viewNyaColumns.length ? (
+            <InternalFields
+              key={`${selectedView?.id}|${openRfi.id}`}
+              api={api}
+              viewId={selectedView?.id}
+              rfiId={openRfi.id}
+              columns={viewNyaColumns}
+              edits={v.edits}
+              canEdit={allowEditInternal && !v.fromCache}
+              notInView={!!(openRfi.byNumber && data && !openListedRow)}
+              backSince={(openPlacement?.row ?? openListedRow)?._backWithNya ?? null}
+              onSave={(column, value, baseVersion) =>
+                v.setInternal(openPlacement?.row ?? openListedRow ?? { id: openRfi.id }, column, value, {
+                  baseVersion,
+                  onArchived: reloadFields,
+                })
+              }
+              onRetry={(column) => v.retryInternal(openRfi.id, column, { onArchived: reloadFields })}
+              onDiscard={(column) => v.discardInternal(openRfi.id, column.key)}
+            />
+          ) : null
+        }
       />
       {editorUsed ? (
         <Suspense fallback={null}>
@@ -1082,6 +1322,8 @@ export default function MainPage({
             canShared={canShared}
             sharedReason={sharedReason}
             onSave={saveAs}
+            internal={fieldSource?.internal}
+            canInternal={can(project, "edit_internal")}
           />
         </Suspense>
       ) : null}
@@ -1102,10 +1344,32 @@ export default function MainPage({
             onMore={openFullSettings}
             onOpenSetupFields={canOpenSetup ? openSetupFields : null}
             focusFallbacks={columnsFocusFallbacks}
+            canSettings={allowSettings}
+            views={listing?.views}
+            onInternalColumns={mergeInternalColumns}
           />
         </Suspense>
       ) : null}
       {/* While the sheet is open its own copy shows the messages (the modal hides this one). */}
+      <LeaveEditsDialog
+        pending={leavePrompt}
+        onStay={() => setLeavePrompt(null)}
+        onRetry={() => {
+          leavePrompt?.problems
+            .filter((e) => e.status === "failed")
+            .forEach((e) => {
+              const column = tableFields.find((f) => f.key === e.key)?.internal;
+              if (column) v.retryInternal(e.rfiId, column, { onArchived: reloadFields });
+            });
+          setLeavePrompt(null);
+        }}
+        onDiscard={() => {
+          const p = leavePrompt;
+          setLeavePrompt(null);
+          p?.problems.forEach((e) => v.discardInternal(e.rfiId, e.key));
+          p?.proceed();
+        }}
+      />
       {openRfi ? null : <Toaster toasts={toasts} onDismiss={dismissToast} />}
     </div>
   );

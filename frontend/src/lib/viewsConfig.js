@@ -4,12 +4,19 @@
 import { clientErrors, emptyCondition } from "./conditions.js";
 import { SHARED_REASON, TRY_IT_FAILED, tryItErrorText } from "./views.js";
 import { saveScopeText } from "./columnsPanel.js";
+import { viewHasColumnsText } from "./internalColumnsPanel.js";
 
 export const STALE_VIEW_TEXT = "Someone else changed this view — your edit was not saved.";
 export const NO_EDITABLE_VIEWS = "You can't edit any views in this project yet. Save a view of your own from the RFI list.";
 export const NAME_REQUIRED = "Give the view a name.";
 export const SAVE_FAILED = "Couldn't save this view. Your changes are still here; try again.";
 export const DUPLICATE_NAME = "You already have a view with this name. Pick another name.";
+
+/** A view save whose columns list NYA columns it may not (400), in words. */
+export const NYA_KEY_ERRORS = {
+  foreign_internal_column: "The columns include another view's NYA column. Take it off this view, then save.",
+  unknown_internal_column: "The columns include an NYA column that no longer exists. Take it off this view, then save.",
+};
 export const TOO_MANY_PRIVATE = "You have reached the limit of personal views. Delete one first.";
 
 export const VISIBILITY_CHOICES = [
@@ -160,6 +167,10 @@ export function saveOutcome(err) {
     return { kind: "stale", view: isObject(err.body.view) ? err.body.view : null, text: STALE_VIEW_TEXT };
   }
   if (err?.status === 409 && code === "duplicate_name") return { kind: "error", lines: [DUPLICATE_NAME] };
+  if (err?.status === 409 && code === "view_has_internal_columns") {
+    return { kind: "error", lines: [viewHasColumnsText(Array.isArray(err.body.columns) ? err.body.columns : [])] };
+  }
+  if (NYA_KEY_ERRORS[code]) return { kind: "error", lines: [NYA_KEY_ERRORS[code]] };
   if (err?.status === 422 && code === "too_many_private_views") return { kind: "error", lines: [TOO_MANY_PRIVATE] };
   return { kind: "error", lines: tryItErrorText(err).map((l) => (l === TRY_IT_FAILED ? SAVE_FAILED : l)) };
 }

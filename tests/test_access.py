@@ -11,10 +11,10 @@ FULL = ["view", "export", "decide", "edit_rules", "manage_members", "edit_settin
 MATRIX = {
     ("admin", True): list(ACTIONS),
     ("admin", False): list(ACTIONS),
-    ("principal", True): FULL,
-    ("pm", True): FULL,
+    ("principal", True): [*FULL, "edit_internal"],
+    ("pm", True): [*FULL, "edit_internal"],
     ("principal", False): ["view", "export"],
-    ("staff", True): ["view", "export", "decide", "edit_rules"],
+    ("staff", True): ["view", "export", "decide", "edit_rules", "edit_internal"],
     (None, False): [],
 }
 
@@ -60,3 +60,19 @@ def test_member_roles_and_unknown_role():
     assert resolve_access(PLAIN, "staff", "active") == Access("staff", True)
     with pytest.raises(ValueError):
         resolve_access(PLAIN, "boss", "active")
+
+
+def test_edit_internal_roles():
+    assert ACTIONS[-1] == "edit_internal"
+    for key in (("admin", True), ("admin", False), ("pm", True), ("principal", True),
+                ("staff", True)):
+        assert allowed(Access(*key), "edit_internal"), key
+    assert not allowed(Access("principal", False), "edit_internal")
+    assert not allowed(Access(None, False), "edit_internal")
+
+
+def test_full_slice_unchanged():
+    from backend import access
+
+    assert access._FULL == {"view", "export", "decide", "edit_rules", "manage_members",
+                            "edit_settings"}

@@ -172,3 +172,14 @@ describe("reconcileListing", () => {
     expect(reconcileListing(null, next, null, false).listing).toBe(next);
   });
 });
+
+describe("saveOutcome: NYA column refusals", () => {
+  it("a view made private while it owns NYA columns names them", () => {
+    const o = saveOutcome(new ApiError(409, { error: "view_has_internal_columns", columns: ["Hot", "Notes"] }));
+    expect(o).toEqual({ kind: "error", lines: ["Archive this view's NYA columns first: Hot, Notes."] });
+  });
+  it("another view's or an unknown NYA column in the list is said in words", () => {
+    expect(saveOutcome(new ApiError(400, { error: "foreign_internal_column" })).lines[0]).toMatch(/another view's NYA column/);
+    expect(saveOutcome(new ApiError(400, { error: "unknown_internal_column" })).lines[0]).toMatch(/NYA column that no longer exists/);
+  });
+});

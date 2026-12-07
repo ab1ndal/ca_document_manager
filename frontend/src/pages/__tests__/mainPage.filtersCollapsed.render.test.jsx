@@ -90,9 +90,11 @@ describe("MainPage collapsed filter bar", () => {
     const toggle = await collapse();
     expect(strip().textContent).toContain("Filters");
     expect(toggle.getAttribute("aria-label")).toBe("Show filters");
-    // the strip is a mouse target only: hidden from screen readers, not focusable
-    expect(strip().getAttribute("aria-hidden")).toBe("true");
-    expect(strip().tabIndex).toBe(-1);
+    // the strip is a mouse target only: a presentational box, not a hidden interactive control
+    expect(strip().tagName).toBe("DIV");
+    expect(strip().getAttribute("role")).toBe("presentation");
+    expect(strip().hasAttribute("aria-hidden")).toBe(false);
+    expect(strip().hasAttribute("tabindex")).toBe(false);
   });
 
   it("clicking the strip opens the filters", async () => {
@@ -103,9 +105,18 @@ describe("MainPage collapsed filter bar", () => {
     expect(strip()).toBeNull();
   });
 
-  it("search text shows 1 active on the strip and in the toggle's label", async () => {
+  it("typed but not searched text is not an active filter", async () => {
     renderPage(stubApi({ listing: ONE_VIEW }));
     fireEvent.change(await screen.findByLabelText("Search"), { target: { value: "pile" } });
+    const toggle = await collapse();
+    expect(screen.queryByTestId("filters-active")).toBeNull();
+    expect(toggle.getAttribute("aria-label")).toBe("Show filters");
+  });
+
+  it("searched text shows 1 active on the strip and in the toggle's label", async () => {
+    renderPage(stubApi({ listing: ONE_VIEW }));
+    fireEvent.change(await screen.findByLabelText("Search"), { target: { value: "pile" } });
+    fireEvent.click(screen.getByRole("button", { name: "Search RFIs" }));
     const toggle = await collapse();
     expect(screen.getByTestId("filters-active").textContent).toBe("1");
     expect(toggle.getAttribute("aria-label")).toBe("Show filters (1 active)");
@@ -134,6 +145,7 @@ describe("MainPage collapsed filter bar", () => {
     expect(toggle.getAttribute("aria-label")).toBe("Show filters (unsaved view changes)");
     fireEvent.click(toggle);
     fireEvent.change(await screen.findByLabelText("Search"), { target: { value: "pile" } });
+    fireEvent.click(screen.getByRole("button", { name: "Search RFIs" }));
     expect((await collapse()).getAttribute("aria-label")).toBe("Show filters (1 active, unsaved view changes)");
   });
 });

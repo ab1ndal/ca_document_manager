@@ -1,0 +1,654 @@
+"""NYA internal columns: types, validation and name rules (pure, no I/O).
+
+Spec: docs/superpowers/specs/2026-12-04-internal-columns-design.md. A column is keyed
+`nya:<id>` in views, rows and exports; its values are validated here (the server is the
+authority; the frontend mirrors the limits for instant feedback)."""
+from __future__ import annotations
+
+import copy
+import math
+import re
+import unicodedata
+from datetime import date
+from typing import Any, NamedTuple
+
+from backend.store import check_item_kind, fold_name
+
+TYPES = ("text", "notes", "date", "choice", "yesno", "number", "person")
+AVAILABLE_TYPES = TYPES[:-1]
+SCOPES = ("view", "project")
+KEY_PREFIX = "nya:"
+ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+MAX_NAME, MAX_TEXT, MAX_NOTES = 80, 500, 10_000
+MAX_OPTIONS, MAX_OPTION_LABEL, MAX_COLUMNS = 100, 80, 200
+MAX_NUMBER = 1e15
+MAX_ID_SLUG = 36
+AUDIT_ACTIONS = ("internal_column_created", "internal_column_updated",
+                 "internal_column_archived", "internal_column_restored", "internal_value_set")
+# view rows carry Notes values cut to this many characters (`_internalTrunc` names the cut
+# cells); the full text comes from the one-RFI read (`Store.get_internal_cell`)
+NOTES_PREVIEW = 200
+
+
+class ColumnValues(NamedTuple):
+    """The stored cells of one column, as `Store.get_internal_values` reads them."""
+    type: str
+    cells: dict[str, tuple[str, int]]  # rfi id -> (value as JSON text, "null" = cleared; version)
+    truncated: frozenset[str]  # rfi ids whose JSON text is a preview (`NOTES_PREVIEW`)
+
+
+def preview_text(type_: str, value, preview: int | None) -> tuple[Any, bool]:
+    """(the value a view row carries, whether it was cut): Notes longer than `preview`
+    characters are cut to it; anything else, or `preview` None, is kept."""
+    if (preview is not None and type_ == "notes" and isinstance(value, str)
+            and len(value) > preview):
+        return value[:preview], True
+    return value, False
+
+
+_OPTION_ID_RE = re.compile(r"^o([1-9][0-9]{0,8})$")
+_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+_TEXT_FOLD_RE = re.compile(r"\r\n|[\r\n\t]")
+
+__all__ = ["TYPES", "AVAILABLE_TYPES", "SCOPES", "KEY_PREFIX", "ID_RE", "InvalidValue",
+           "InvalidColumn", "column_key", "parse_key", "split_fields", "fold_name",
+           "check_name", "new_column_id", "name_conflict", "check_new_column",
+           "validate_options", "validate_value", "display_value", "may_list", "copy_plan",
+           "sort_key"]
+
+
+class InvalidValue(ValueError):
+    """A cell value refused; `code` is bad_text | too_long | bad_date | bad_number |
+    bad_yesno | unknown_option | retired_option | bad_person."""
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+class InvalidColumn(ValueError):
+    """A column definition refused; `code` is invalid_name | invalid_type |
+    type_not_available | invalid_scope | invalid_options | too_many_options."""
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+# ------------------------------------------------------------------ keys
+
+def column_key(col_id: str) -> str:
+    if not isinstance(col_id, str) or not ID_RE.match(col_id):
+        raise ValueError(f"invalid internal column id {col_id!r}")
+    return KEY_PREFIX + col_id
+
+
+def parse_key(key: object) -> str | None:
+    """`"nya:hot"` -> `"hot"`; anything else (other keys, a malformed id) -> None."""
+    if not isinstance(key, str) or not key.startswith(KEY_PREFIX):
+        return None
+    col_id = key[len(KEY_PREFIX):]
+    return col_id if ID_RE.match(col_id) else None
+
+
+def split_fields(fields) -> tuple[Any, list[str]]:
+    """(fields without `nya:` keys, the `nya:` keys in order). `None` / `"*"` (and any
+    non-list) pass through with no keys."""
+    if not isinstance(fields, (list, tuple)):
+        return fields, []
+    rest, keys = [], []
+    for f in fields:
+        (keys if isinstance(f, str) and f.startswith(KEY_PREFIX) else rest).append(f)
+    return rest, keys
+
+
+# ------------------------------------------------------------------ names and definitions
+
+def _bad_chars(s: str) -> bool:
+    return any(unicodedata.category(c)[0] == "C" for c in s)
+
+
+def check_name(name: object) -> str:
+    if not isinstance(name, str):
+        raise InvalidColumn("invalid_name")
+    name = name.strip()
+    if not 1 <= len(name) <= MAX_NAME or _bad_chars(name):
+        raise InvalidColumn("invalid_name")
+    return name
+
+
+def new_column_id(name: str, taken: set[str]) -> str:
+    """ASCII slug of `name` (at most 36 characters, "col" when nothing is left); "-2",
+    "-3"... on a clash with `taken` (every id ever issued, archived ones included)."""
+    ascii_name = unicodedata.normalize("NFKD", str(name or "")).encode("ascii", "ignore")
+    slug = re.sub(r"[^a-z0-9]+", "-", ascii_name.decode().lower()).strip("-")
+    slug = slug[:MAX_ID_SLUG].strip("-") or "col"
+    if slug not in taken:
+        return slug
+    n = 2
+    while f"{slug}-{n}" in taken:
+        n += 1
+    return f"{slug}-{n}"
+
+
+def _live(c: dict) -> bool:
+    return c.get("archivedAt") is None
+
+
+def name_conflict(name: str, scope: str, view_id: str | None, columns: list[dict],
+                  exclude_id: str | None = None) -> dict | None:
+    """The non-archived column (other than `exclude_id`) whose name clashes (folded) with
+    `name` in `scope`: a project-scope name with any column; a view-scope name with the same
+    view's columns and with every project-scope column. None when free."""
+    folded = fold_name(name)
+    for c in columns:
+        if not _live(c) or (exclude_id is not None and c.get("id") == exclude_id):
+            continue
+        if fold_name(c.get("name")) != folded:
+            continue
+        if (scope == "project" or c.get("scope") == "project"
+                or c.get("viewId") == view_id):
+            return c
+    return None
+
+
+def validate_options(options: object, previous: list[dict] | None) -> list[dict]:
+    """Normalized `[{id, label, retired}]` in input order. An entry without an id gets
+    `o<N>`, N = 1 + the highest number ever issued (previous ids, retired ones included), so
+    ids are never reused; every previous id must still be present (retire, never remove);
+    labels 1-80 characters, unique (folded) among all options."""
+    if not isinstance(options, list):
+        raise InvalidColumn("invalid_options")
+    if len(options) > MAX_OPTIONS:
+        raise InvalidColumn("too_many_options")
+    previous = previous or []
+    prev_ids = [o["id"] for o in previous]
+
+    def num(oid: str) -> int:
+        m = _OPTION_ID_RE.match(oid)
+        return int(m.group(1)) if m else 0
+
+    highest = max((num(i) for i in prev_ids), default=0)
+    out, ids, labels = [], set(), set()
+    for o in options:
+        if not isinstance(o, dict):
+            raise InvalidColumn("invalid_options")
+        oid = o.get("id")
+        label = o.get("label")
+        retired = o.get("retired", False)
+        if not isinstance(label, str) or not isinstance(retired, bool):
+            raise InvalidColumn("invalid_options")
+        label = label.strip()
+        if not 1 <= len(label) <= MAX_OPTION_LABEL or _bad_chars(label):
+            raise InvalidColumn("invalid_options")
+        if oid is not None:
+            if not isinstance(oid, str) or not _OPTION_ID_RE.match(oid) or oid in ids:
+                raise InvalidColumn("invalid_options")
+            highest = max(highest, num(oid))
+        if fold_name(label) in labels:
+            raise InvalidColumn("invalid_options")
+        labels.add(fold_name(label))
+        if oid is not None:
+            ids.add(oid)
+        out.append({"id": oid, "label": label, "retired": retired})
+    if not set(prev_ids) <= ids:
+        raise InvalidColumn("invalid_options")
+    for o in out:
+        if o["id"] is None:
+            highest += 1
+            o["id"] = f"o{highest}"
+    return out
+
+
+def check_new_column(body: dict) -> dict:
+    """`{name, type, scope, viewId?, options?, itemKind?}` -> normalized definition;
+    InvalidColumn (or ValueError for an unknown item kind)."""
+    if not isinstance(body, dict):
+        raise InvalidColumn("invalid_type")
+    kind = body.get("itemKind") or "rfi"
+    check_item_kind(kind)
+    name = check_name(body.get("name"))
+    type_ = body.get("type")
+    if type_ not in TYPES:
+        raise InvalidColumn("invalid_type")
+    if type_ not in AVAILABLE_TYPES:
+        raise InvalidColumn("type_not_available")
+    scope = body.get("scope")
+    view_id = body.get("viewId")
+    if scope not in SCOPES:
+        raise InvalidColumn("invalid_scope")
+    if scope == "view" and not (isinstance(view_id, str) and view_id):
+        raise InvalidColumn("invalid_scope")
+    if scope == "project" and view_id is not None:
+        raise InvalidColumn("invalid_scope")
+    raw = body.get("options")
+    if type_ == "choice":
+        options = validate_options(raw if raw is not None else [], None)
+    elif raw:
+        raise InvalidColumn("invalid_options")
+    else:
+        options = []
+    return {"name": name, "type": type_, "scope": scope,
+            "viewId": view_id if scope == "view" else None, "options": options,
+            "itemKind": kind}
+
+
+def may_list(column: dict, view: dict) -> bool:
+    """A project-scope column, or a view-scope column owned by this very view (same id and
+    created_at: a view recreated under the same id is another view)."""
+    if column.get("scope") == "project":
+        return True
+    return (column.get("viewId") == view.get("id")
+            and column.get("viewCreatedAt") == view.get("created_at"))
+
+
+def copy_plan(sources: list[dict], view_id: str, columns: list[dict]) -> tuple[list[dict], list[str]]:
+    """New view-scope definitions for `view_id` copying each source's name, type and options
+    (ids, labels, retired flags as they are); no values. A name clashing with `columns` or a
+    copy planned before it is skipped and returned; archived sources are skipped."""
+    planned: list[dict] = []
+    skipped: list[str] = []
+    for src in sources:
+        if not _live(src):
+            continue
+        name = src["name"]
+        probe = columns + [{**p, "id": None, "archivedAt": None} for p in planned]
+        if name_conflict(name, "view", view_id, probe) is not None:
+            skipped.append(name)
+            continue
+        planned.append({"name": name, "type": src["type"], "scope": "view",
+                        "viewId": view_id, "options": copy.deepcopy(src.get("options") or [])})
+    return planned, skipped
+
+
+# ------------------------------------------------------------------ values
+
+def _option(column: dict, oid) -> dict | None:
+    for o in column.get("options") or []:
+        if o.get("id") == oid:
+            return o
+    return None
+
+
+def validate_value(column: dict, value: object) -> object:
+    """The normalized value to store, or None (clears); InvalidValue."""
+    if value is None:
+        return None
+    t = column.get("type")
+    if t in ("text", "notes"):
+        if not isinstance(value, str):
+            raise InvalidValue("bad_text")
+        if t == "text":
+            value = _TEXT_FOLD_RE.sub(" ", value).strip()
+            limit = MAX_TEXT
+        else:
+            value = value.rstrip()
+            if not value.strip():
+                value = ""
+            limit = MAX_NOTES
+        if not value:
+            return None
+        if len(value) > limit:
+            raise InvalidValue("too_long")
+        return value
+    if t == "date":
+        m = _DATE_RE.match(value) if isinstance(value, str) else None
+        if not m:
+            raise InvalidValue("bad_date")
+        y, mo, d = (int(x) for x in m.groups())
+        if not 1900 <= y <= 2199:
+            raise InvalidValue("bad_date")
+        try:
+            date(y, mo, d)
+        except ValueError:
+            raise InvalidValue("bad_date") from None
+        return value
+    if t == "number":
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value) or abs(value) > MAX_NUMBER):
+            raise InvalidValue("bad_number")
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+        return value
+    if t == "yesno":
+        if not isinstance(value, bool):
+            raise InvalidValue("bad_yesno")
+        return value
+    if t == "choice":
+        opt = _option(column, value) if isinstance(value, str) else None
+        if opt is None:
+            raise InvalidValue("unknown_option")
+        if opt.get("retired"):
+            raise InvalidValue("retired_option")
+        return value
+    raise InvalidValue("bad_person")
+
+
+def _number_text(value) -> str:
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return repr(value)
+
+
+def display_value(column: dict, value: object) -> str | None:
+    """What the table and export show (never an id); parity with the frontend."""
+    if value is None:
+        return None
+    t = column.get("type")
+    if t == "choice":
+        opt = _option(column, value)
+        if opt is None:
+            return "Unknown option"
+        return opt["label"] + (" (retired)" if opt.get("retired") else "")
+    if t == "yesno":
+        return "Yes" if value else "No"
+    if t == "number":
+        return _number_text(value)
+    if t == "date":
+        m = _DATE_RE.match(value) if isinstance(value, str) else None
+        return f"{m.group(2)}/{m.group(3)}/{m.group(1)}" if m else str(value)
+    return str(value)
+
+
+def sort_key(column: dict, value: object) -> tuple:
+    """Sort order of what the cell shows (parity with the frontend comparator): choice by
+    option position (active before retired, unknown after), numbers numeric, dates ISO, Yes
+    before No, text casefolded; None always last."""
+    if value is None:
+        return (9,)
+    t = column.get("type")
+    if t == "choice":
+        options = column.get("options") or []
+        for pos, o in enumerate(options):
+            if o.get("id") == value:
+                return (1, pos) if o.get("retired") else (0, pos)
+        return (2, 0)
+    if t == "number":
+        return (0, value)
+    if t == "yesno":
+        return (0, 0 if value else 1)
+    return (0, str(value).casefold())
+
+
+# ------------------------------------------------------------------ store planning (pure)
+# Shared by every Store implementation: each one locks the project row, reads the project's
+# columns (and views), plans with the functions below and writes the planned rows with their
+# audit rows in one transaction.
+
+# (database column, API key) of an internal_columns row
+COLUMN_FIELDS = (("id", "id"), ("item_kind", "itemKind"), ("name", "name"), ("type", "type"),
+                 ("scope", "scope"), ("view_id", "viewId"), ("view_created_at", "viewCreatedAt"),
+                 ("options", "options"), ("archived_at", "archivedAt"),
+                 ("archived_by", "archivedBy"), ("archived_by_name", "archivedByName"),
+                 ("version", "version"), ("created_at", "createdAt"),
+                 ("created_by", "createdBy"), ("created_by_name", "createdByName"),
+                 ("updated_at", "updatedAt"), ("updated_by", "updatedBy"),
+                 ("updated_by_name", "updatedByName"))
+COLUMN_API_KEYS = tuple(api for _, api in COLUMN_FIELDS)
+
+
+def owns(view: dict, column: dict) -> bool:
+    """`view` owns the view-scope `column` (same id and created_at)."""
+    return (column.get("scope") == "view" and column.get("viewId") == view.get("id")
+            and column.get("viewCreatedAt") == view.get("created_at"))
+
+
+def owned_live_names(columns: list[dict], view: dict) -> list[str]:
+    return [c["name"] for c in columns if _live(c) and owns(view, c)]
+
+
+def column_out(column: dict, views: list[dict]) -> dict:
+    """The column as the store returns it: its fields plus `key` and `orphaned` (a
+    non-archived view-scope column whose view is gone or was recreated)."""
+    out = {k: copy.deepcopy(column.get(k)) for k in COLUMN_API_KEYS}
+    out["key"] = KEY_PREFIX + column["id"]
+    out["orphaned"] = bool(column.get("scope") == "view" and _live(column)
+                           and not any(owns(v, column) for v in views))
+    return out
+
+
+def nya_entry(column: dict) -> dict:
+    """The view `columns` entry listing `column` (shown)."""
+    return {"key": KEY_PREFIX + column["id"], "label": column["name"],
+            "type": f"nya-{column['type']}", "category": "nya", "enabled": True}
+
+
+def plan_column(columns: list[dict], definition: dict, *, by: str, by_name: str | None,
+                now, view_created_at=None) -> dict:
+    """The new column row for `definition` (as `check_new_column` returns it) given every
+    column of the project (archived ones included: ids are never reused). Live columns at
+    MAX_COLUMNS -> ValueError("too_many_columns"); a folded-name clash -> DuplicateName."""
+    from backend.errors import DuplicateName
+
+    if sum(1 for c in columns if _live(c)) >= MAX_COLUMNS:
+        raise ValueError("too_many_columns")
+    clash = name_conflict(definition["name"], definition["scope"], definition.get("viewId"),
+                          columns)
+    if clash is not None:
+        raise DuplicateName(definition["name"], "internal_column")
+    col_id = new_column_id(definition["name"], {c["id"] for c in columns})
+    return {"id": col_id, "itemKind": definition.get("itemKind") or "rfi",
+            "name": definition["name"], "type": definition["type"],
+            "scope": definition["scope"], "viewId": definition.get("viewId"),
+            "viewCreatedAt": view_created_at if definition["scope"] == "view" else None,
+            "options": copy.deepcopy(definition.get("options") or []),
+            "archivedAt": None, "archivedBy": None, "archivedByName": None, "version": 1,
+            "createdAt": now, "createdBy": by, "createdByName": by_name,
+            "updatedAt": now, "updatedBy": by, "updatedByName": by_name}
+
+
+def plan_view_columns(row: dict, columns: list[dict], *,
+                      strip_foreign: bool = False) -> tuple[dict, list[str]]:
+    """Check a view row about to be written against the project's NYA columns: a private
+    view owning live columns -> ViewHasInternalColumns; every `nya:` key must name a column
+    (archived allowed; else ValueError("unknown_internal_column")); a view-scope column not
+    owned by this view -> ValueError("foreign_internal_column"), or with `strip_foreign`
+    dropped and its name returned. -> (row, dropped names)."""
+    from backend.errors import ViewHasInternalColumns
+
+    if row.get("visibility") == "private":
+        names = owned_live_names(columns, row)
+        if names:
+            raise ViewHasInternalColumns(row["id"], names)
+    by_id = {c["id"]: c for c in columns}
+    kept, dropped = [], []
+    for entry in row.get("columns") or []:
+        key = entry.get("key") if isinstance(entry, dict) else entry
+        if isinstance(key, str) and key.startswith(KEY_PREFIX):
+            col = by_id.get(parse_key(key) or "")
+            if col is None:
+                raise ValueError("unknown_internal_column")
+            if col["scope"] == "view" and not owns(row, col):
+                if not strip_foreign:
+                    raise ValueError("foreign_internal_column")
+                dropped.append(col["name"])
+                continue
+        kept.append(entry)
+    if dropped:
+        row = {**row, "columns": kept}
+    return row, dropped
+
+
+def scope_view_created_at(views: list[dict], definition: dict):
+    """The owning view's created_at of a view-scope definition (None for project scope): the
+    view must exist (ValueError("view_missing")) and be shared ("view_not_shared")."""
+    if definition["scope"] != "view":
+        return None
+    view = next((v for v in views if v["id"] == definition.get("viewId")), None)
+    if view is None:
+        raise ValueError("view_missing")
+    if view.get("visibility") != "shared":
+        raise ValueError("view_not_shared")
+    return view["created_at"]
+
+
+def created_audit(column: dict, origin: dict | None = None) -> dict:
+    """The `internal_column_created` audit detail."""
+    detail = {"column": column["id"], "name": column["name"], "type": column["type"],
+              "scope": column["scope"], "view": column.get("viewId")}
+    if origin is not None:
+        detail["origin"] = origin
+    return detail
+
+
+def plan_created_view(row: dict, columns: list[dict], *, strip_foreign: bool,
+                      copy_internal: bool, by: str, now) -> tuple[dict, list[str], list[str],
+                                                                  list[tuple[dict, dict]]]:
+    """A new view row (`plan_new_view`) against the project's NYA columns -> (row, dropped
+    names, copied names, [(new column, origin)]). Without `copy_internal`: as
+    `plan_view_columns`. With it (Save as "Copy this view's NYA columns (empty)"; a shared
+    view only, else ValueError("view_not_shared")): each live view-scope column of another
+    view becomes a new view-scope column of the new view, its key at the same position; an
+    archived one, a name clash or the limit drops the key (named)."""
+    from backend.errors import DuplicateName
+
+    if not copy_internal:
+        row, dropped = plan_view_columns(row, columns, strip_foreign=strip_foreign)
+        return row, dropped, [], []
+    if row.get("visibility") != "shared":
+        raise ValueError("view_not_shared")
+    by_id = {c["id"]: c for c in columns}
+    work = list(columns)
+    entries, dropped, copied, created = [], [], [], []
+    for entry in row.get("columns") or []:
+        key = entry.get("key") if isinstance(entry, dict) else entry
+        if isinstance(key, str) and key.startswith(KEY_PREFIX):
+            col = by_id.get(parse_key(key) or "")
+            if col is None:
+                raise ValueError("unknown_internal_column")
+            if col["scope"] == "view" and not owns(row, col):
+                if not _live(col):
+                    dropped.append(col["name"])
+                    continue
+                try:
+                    new = plan_column(work, {"name": col["name"], "type": col["type"],
+                                             "scope": "view", "viewId": row["id"],
+                                             "options": col.get("options") or [],
+                                             "itemKind": col.get("itemKind") or "rfi"},
+                                      by=by, by_name=None, now=now,
+                                      view_created_at=row["created_at"])
+                except (ValueError, DuplicateName):
+                    dropped.append(col["name"])
+                    continue
+                work.append(new)
+                created.append((new, {"copiedFrom": {"column": col["id"],
+                                                     "view": col["viewId"]}}))
+                copied.append(col["name"])
+                entries.append({**entry, "key": KEY_PREFIX + new["id"]})
+                continue
+        entries.append(entry)
+    row, _ = plan_view_columns({**row, "columns": entries}, work)
+    return row, dropped, copied, created
+
+
+def plan_added_columns(definitions: list[dict], view: dict, columns: list[dict], *, by: str,
+                       by_name: str | None, now) -> tuple[list[tuple[dict, dict]], list[str]]:
+    """`add_internal_columns`' new columns for the shared `view`: every definition
+    ({name, type, options, origin}) is checked first (InvalidColumn, nothing planned); a
+    folded-name clash (with live columns or an earlier definition) is skipped and named; the
+    batch over MAX_COLUMNS -> ValueError("too_many_columns"). -> ([(column, origin)],
+    skipped names)."""
+    normalized = []
+    for d in definitions:
+        if not isinstance(d, dict):
+            raise InvalidColumn("invalid_type")
+        n = check_new_column({"name": d.get("name"), "type": d.get("type"), "scope": "view",
+                              "viewId": view["id"], "options": d.get("options") or None})
+        normalized.append((n, d.get("origin")))
+    work = list(columns)
+    planned, skipped = [], []
+    for n, origin in normalized:
+        if name_conflict(n["name"], "view", view["id"], work) is not None:
+            skipped.append(n["name"])
+            continue
+        col = plan_column(work, n, by=by, by_name=by_name, now=now,
+                          view_created_at=view["created_at"])
+        work.append(col)
+        planned.append((col, origin))
+    return planned, skipped
+
+
+def has_internal_keys(columns) -> bool:
+    return any(isinstance(k, str) and k.startswith(KEY_PREFIX)
+               for k in ((c.get("key") if isinstance(c, dict) else c) for c in columns or []))
+
+
+def plan_column_update(columns: list[dict], cur: dict, *, name=None, options=None) -> dict:
+    """The changed fields of `cur` (name and/or options; validated). The name clash check is
+    skipped while the column is archived (re-checked on restore)."""
+    from backend.errors import DuplicateName
+
+    changes: dict = {}
+    if name is not None:
+        name = check_name(name)
+        if _live(cur) and name_conflict(name, cur["scope"], cur.get("viewId"), columns,
+                                        exclude_id=cur["id"]) is not None:
+            raise DuplicateName(name, "internal_column")
+        changes["name"] = name
+    if options is not None:
+        if cur["type"] != "choice":
+            raise InvalidColumn("invalid_options")
+        changes["options"] = validate_options(options, cur.get("options") or [])
+    return changes
+
+
+def check_restore(columns: list[dict], cur: dict, views: list[dict]) -> None:
+    """Restore rules: a view-scope column needs its very view (else view_missing), shared
+    (view_not_shared); no live name clash (DuplicateName); room (too_many_columns)."""
+    from backend.errors import DuplicateName
+
+    if cur["scope"] == "view":
+        view = next((v for v in views if owns(v, cur)), None)
+        if view is None:
+            raise ValueError("view_missing")
+        if view.get("visibility") != "shared":
+            raise ValueError("view_not_shared")
+    if name_conflict(cur["name"], cur["scope"], cur.get("viewId"), columns,
+                     exclude_id=cur["id"]) is not None:
+        raise DuplicateName(cur["name"], "internal_column")
+    if sum(1 for c in columns if _live(c)) >= MAX_COLUMNS:
+        raise ValueError("too_many_columns")
+
+
+def same_value(a, b) -> bool:
+    """Stored-value equality (a bool is never equal to a number)."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return a == b
+    return type(a) is type(b) and a == b
+
+
+def cell_out(stored: dict | None) -> dict:
+    """{value, version, updatedAt, updatedBy, updatedByName} of a stored cell (None: none)."""
+    if stored is None:
+        return {"value": None, "version": None, "updatedAt": None, "updatedBy": None,
+                "updatedByName": None}
+    return {k: stored.get(k) for k in ("value", "version", "updatedAt", "updatedBy",
+                                       "updatedByName")}
+
+
+def plan_value(column: dict, stored: dict | None, value, expected_version: int | None):
+    """The write of one cell, given the locked column and the stored cell (None: no row,
+    else {value, version, ...}): ("noop", None) when the stored value already equals the new
+    one (a retried write whose response was lost; also a retired choice kept), else
+    ("write", normalized value). Refusals: InvalidValue; InternalValueConflict when
+    `expected_version` is not the stored version (None = no row)."""
+    from backend.errors import InternalValueConflict
+
+    stored_value = stored["value"] if stored is not None else None
+    try:
+        normalized = validate_value(column, value)
+    except InvalidValue:
+        if stored_value is not None and same_value(value, stored_value):
+            return "noop", None
+        raise
+    if normalized is None and stored_value is None:
+        return "noop", None  # clearing an empty (or never written) cell
+    if (normalized is not None and stored_value is not None
+            and same_value(normalized, stored_value)):
+        return "noop", None
+    current_version = stored["version"] if stored is not None else None
+    if expected_version != current_version:
+        raise InternalValueConflict(cell_out(stored))
+    return "write", normalized

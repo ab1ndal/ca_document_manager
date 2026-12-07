@@ -59,6 +59,7 @@ BUILTIN_RFI_FIELDS: tuple[dict, ...] = (
     _f("openedAt", "Opened At", "datetime", "dates"),
     _f("receivedByNyaAt", "Received by NYA", "datetime", "dates"),
     _f("respondedByNyaAt", "Responded by NYA", "datetime", "dates"),
+    _f("backWithNyaSince", "Back with NYA since", "datetime", "dates"),
     _f("createdBy", "Created By", "userId", "people"),
     _f("updatedBy", "Updated By", "userId", "people"),
     _f("closedBy", "Closed By", "userId", "people"),
@@ -117,12 +118,14 @@ RESERVED_FIELD_KEYS = frozenset({"daysOpen", "anyText"})
 BUILTIN_KEYS: frozenset[str] = frozenset(f["key"] for f in BUILTIN_RFI_FIELDS)
 # Built-ins the views compute for the table only (`views.RESPONDED_FIELD`): never offered to
 # conditions (no value there) nor as a received-by fallback date.
-VIEW_ONLY_KEYS: frozenset[str] = frozenset({"respondedByNyaAt"})
+VIEW_ONLY_KEYS: frozenset[str] = frozenset({"respondedByNyaAt", "backWithNyaSince"})
 
 
 def custom_key_allowed(key: str) -> bool:
-    """A custom attribute key may be stored unless empty, a built-in key or reserved."""
-    return bool(key) and key not in BUILTIN_KEYS and key not in RESERVED_FIELD_KEYS
+    """A custom attribute key may be stored unless empty, a built-in key, reserved or in the
+    NYA internal columns' `nya:` namespace."""
+    return (bool(key) and key not in BUILTIN_KEYS and key not in RESERVED_FIELD_KEYS
+            and not key.startswith("nya:"))
 
 
 _ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}([T ].*)?$")

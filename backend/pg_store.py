@@ -12,13 +12,16 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, NamedTuple
 
+import orjson
 import psycopg
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool, PoolTimeout
 
 from backend import db
-from backend.errors import (AccAuthExpired, Conflict, DuplicateName, RulesChanged,
-                            StaleCatalog, StaleRule, StaleSettings, StaleView)
+from backend import internal_columns as ic
+from backend.errors import (AccAuthExpired, Conflict, DuplicateName, InternalValueConflict,
+                            RulesChanged, StaleCatalog, StaleInternalColumn, StaleRule,
+                            StaleSettings, StaleView, ViewHasInternalColumns)
 from backend.initials import INITIALS_TAKEN, check_initials, unique_initials
 from backend.rfi_columns import extract_columns
 from backend.secrets_box import SecretBox, TokenCryptoError
@@ -297,6 +300,82 @@ _VIEW_GENERATION_SQL = (
     + ", ".join(_GEN_PART.format(t=t, w=w) for t, w in _GEN_CONTEXT)
     + ", " + _GEN_IDENTITY
     + ", (SELECT count(*) FROM acc_credentials WHERE id = %(p)s))")
+# NYA internal columns: never view inputs. Their own fingerprint (`internal_stamp`) uses the
+# same count + sum(xmin) technique, so a write committing late with an older updated_at still
+# changes it.
+_INTERNAL_STAMP_SQL = ("SELECT concat_ws('|', "
+                       + _GEN_PART.format(t="internal_values", w="project_id = %(p)s") + ", "
+                       + _GEN_PART.format(t="internal_columns", w="project_id = %(p)s") + ")")
+_ICOL_SQL_COLS = ", ".join(c for c, _ in ic.COLUMN_FIELDS)
+# full-row upsert of a planned column row (columns are constants, never input)
+_UPSERT_ICOL = (f"INSERT INTO internal_columns (project_id, {_ICOL_SQL_COLS})"
+                f" VALUES (%(pid)s, {', '.join(f'%({c})s' for c, _ in ic.COLUMN_FIELDS)})"
+                " ON CONFLICT (project_id, id) DO UPDATE SET "
+                + ", ".join(f"{c} = excluded.{c}" for c, _ in ic.COLUMN_FIELDS if c != "id"))
+# The values of the listed columns a view may show: one statement (listable + not archived
+# folded in), ONE row per column (ids, versions and JSON texts each joined into one string;
+# the aggregates of a group see its rows in the same order). Thousands of cells cost a few
+# strings to fetch and split instead of a Python tuple per cell (measured 6.5k RFIs x 6
+# columns: ~60 ms of row fetching alone). JSON text never holds a raw U+001E (jsonb output
+# escapes control characters); an id holding one is caught by the length check.
+# `%(n)s` (NULL = whole): Notes come as their first n + 1 characters, one extraction each
+# (jsonb -> text of whole 2 kB notes was most of the read: ~130 ms for 6.5k); `_icol_values`
+# cuts the ones longer than n.
+_ICOLS_LISTABLE = (
+    "WITH c AS MATERIALIZED (SELECT id, type FROM internal_columns"
+    " WHERE project_id = %(p)s AND item_kind = 'rfi' AND id = ANY(%(cols)s)"
+    " AND archived_at IS NULL"
+    " AND (scope = 'project' OR (view_id = %(view)s AND view_created_at = %(created)s)))")
+_ICOLS_AGG = (
+    "SELECT c.id, c.type, string_agg(v.item_id, chr(30)), string_agg(v.version::text, ','),"
+    " string_agg(COALESCE(CASE WHEN c.type = 'notes' AND %(n)s::int IS NOT NULL"
+    " THEN to_jsonb(left(v.value #>> '{}', %(n)s::int + 1))::text ELSE v.value::text END,"
+    " 'null'), chr(30))")
+_INTERNAL_VALUES_SQL = (
+    _ICOLS_LISTABLE + " " + _ICOLS_AGG
+    + " FROM c JOIN internal_values v ON v.project_id = %(p)s AND v.column_id = c.id"
+    " GROUP BY c.id, c.type")
+
+# the same for given RFIs (a group of at most `internal_overlay.RFI_IDS_MAX` rows): one PK
+# lookup per (listable column, RFI); OFFSET 0 keeps the planner from flattening the lookups
+# into whole-column scans (measured: ~13 ms vs ~75 ms with `item_id = ANY(...)` for 150 RFIs x
+# 6 columns on 6.5k)
+_INTERNAL_VALUES_BY_ID_SQL = (
+    _ICOLS_LISTABLE + " " + _ICOLS_AGG
+    + " FROM c CROSS JOIN unnest(%(items)s::text[]) AS i(id)"
+    " JOIN LATERAL (SELECT x.item_id, x.value, x.version FROM internal_values x"
+    " WHERE x.project_id = %(p)s AND x.column_id = c.id AND x.item_id = i.id OFFSET 0) v"
+    " ON true GROUP BY c.id, c.type")
+
+
+def _icol_values(row, preview: int | None) -> tuple[str, ic.ColumnValues]:
+    """One `_INTERNAL_VALUES_SQL` row -> (column id, its cells), Notes over `preview`
+    characters cut (the statement sent at most one character more)."""
+    cid, type_, ids, versions, texts = row
+    ids, texts = ids.split("\x1e"), texts.split("\x1e")
+    versions = list(map(int, versions.split(",")))
+    if not len(ids) == len(texts) == len(versions):
+        raise RuntimeError(f"internal values of column {cid} did not split evenly")
+    cut = set()
+    if type_ == "notes" and preview is not None:
+        for i, text in enumerate(texts):
+            if len(text) > preview + 2:  # a JSON string text is its characters + 2 at least
+                value = orjson.loads(text)
+                if len(value) > preview:
+                    texts[i] = orjson.dumps(value[:preview]).decode()
+                    cut.add(ids[i])
+    return cid, ic.ColumnValues(type_, dict(zip(ids, zip(texts, versions))), frozenset(cut))
+
+
+def _icol_row(r) -> dict:
+    return {api: v for (_, api), v in zip(ic.COLUMN_FIELDS, r)}
+
+
+def _icol_params(project_id: str, row: dict) -> dict:
+    return {"pid": project_id, **{c: (Jsonb(row[api]) if c == "options" else row[api])
+                                  for c, api in ic.COLUMN_FIELDS}}
+
+
 # `rfi_versions`: the row versions of the rfis row and its derived row
 _ROW_VERSION_SQL = "r.xmin::text || '.' || COALESCE(d.xmin::text, '-')"
 
@@ -646,6 +725,9 @@ class PostgresStore:
             if conn.execute("SELECT 1 FROM projects WHERE id <> %s LIMIT 1",
                             (project_id,)).fetchone() is not None:
                 raise ValueError("another project exists")
+            if conn.execute("SELECT 1 FROM internal_columns WHERE project_id = %s"
+                            " AND archived_at IS NULL LIMIT 1", (project_id,)).fetchone():
+                raise ValueError(f"project {project_id!r} has NYA columns; archive them first")
             if conn.execute(
                     "SELECT EXISTS (SELECT 1 FROM acc_credentials WHERE id = %(g)s)"
                     "    OR EXISTS (SELECT 1 FROM acc_identity WHERE id = %(g)s)",
@@ -655,8 +737,8 @@ class PostgresStore:
             conn.execute("UPDATE acc_identity SET id = %s WHERE id = %s", (legacy, project_id))
             conn.execute("DELETE FROM oauth_states WHERE project_id = %s", (project_id,))
             # the rows referencing the project row (constants, not input: the catalog, views
-            # and highlight rules); view decisions have no foreign key and stay, as
-            # review_decisions do
+            # and highlight rules); view decisions, internal_columns and internal_values have
+            # no foreign key and stay, as review_decisions do
             for table in (*_CAT_TABLES, "views", "highlight_rules"):
                 conn.execute(f"DELETE FROM {table} WHERE project_id = %s", (project_id,))
             conn.execute("DELETE FROM projects WHERE id = %s", (project_id,))
@@ -1077,13 +1159,29 @@ class PostgresStore:
         if view_audited(before, after):
             self._audit(conn, project_id, by, action, view_audit_detail(view_id, before, after))
 
-    def create_view(self, project_id, kind, view, by) -> dict:
+    def create_view(self, project_id, kind, view, by, *, strip_foreign=False,
+                    copy_internal=False) -> dict:
+        dropped, copied, created = [], [], []
         with self._tx() as conn:
             views, _ = self._locked_views(conn, project_id)
-            row = plan_new_view(views, kind, view, by, self.now())
+            now = self.now()
+            row = plan_new_view(views, kind, view, by, now)
+            if copy_internal or ic.has_internal_keys(row["columns"]):
+                row, dropped, copied, created = ic.plan_created_view(
+                    row, self._icols(conn, project_id), strip_foreign=strip_foreign,
+                    copy_internal=copy_internal, by=by, now=now)
             conn.execute(_UPSERT_VIEW, _view_params(project_id, row))
             self._audit_view(conn, project_id, by, "view_created", row["id"], None, row)
-        return row
+            for col, origin in created:
+                conn.execute(_UPSERT_ICOL, _icol_params(project_id, col))
+                self._audit(conn, project_id, by, "internal_column_created",
+                            ic.created_audit(col, origin))
+        out = dict(row)
+        if strip_foreign or copy_internal:
+            out["_dropped_internal"] = dropped
+        if copy_internal:
+            out["_copied_internal"] = copied
+        return out
 
     def create_views_atomic(self, project_id, kind, views, by, *, require_no_shared=True,
                             starter=None) -> list[dict]:
@@ -1097,6 +1195,10 @@ class PostgresStore:
                 " AND view = ANY(%(ids)s)", {"p": project_id, "ids": ids}).fetchall()}
             rows = plan_new_views(current, kind, views, by, self.now(),
                                   require_no_shared=require_no_shared, used_ids=used)
+            if any(ic.has_internal_keys(r["columns"]) for r in rows):
+                cols = self._icols(conn, project_id)
+                for row in rows:
+                    ic.plan_view_columns(row, cols)
             for row in rows:
                 conn.execute(_UPSERT_VIEW, _view_params(project_id, row))
                 self._audit_view(conn, project_id, by, "view_created", row["id"], None, row)
@@ -1108,6 +1210,7 @@ class PostgresStore:
         with self._tx() as conn:
             views, cur = self._locked_views(conn, project_id, view_id, expected_version)
             row = plan_view_update(views, cur, changes, by, self.now())
+            row = self._check_view_internal(conn, project_id, row)
             conn.execute(_UPSERT_VIEW, _view_params(project_id, row))
             self._audit_view(conn, project_id, by, "view_updated", view_id, cur, row)
         return row
@@ -1130,15 +1233,29 @@ class PostgresStore:
             for view_id, changes, _ in updates:
                 cur = by_id[view_id]
                 row = plan_view_update(list(by_id.values()), cur, changes, by, now)
+                row = self._check_view_internal(conn, project_id, row)
                 by_id[view_id] = row
                 conn.execute(_UPSERT_VIEW, _view_params(project_id, row))
                 self._audit_view(conn, project_id, by, "view_updated", view_id, cur, row)
                 out.append(row)
         return out
 
+    def _check_view_internal(self, conn, project_id, row) -> dict:
+        """`internal_columns.plan_view_columns` for a view row about to be written (reads
+        the columns only when the row is private or lists `nya:` keys)."""
+        if row["visibility"] != "private" and not ic.has_internal_keys(row["columns"]):
+            return row
+        return ic.plan_view_columns(row, self._icols(conn, project_id))[0]
+
     def delete_view(self, project_id, view_id, expected_version, by) -> None:
         with self._tx() as conn:
             _, cur = self._locked_views(conn, project_id, view_id, expected_version)
+            names = ic.owned_live_names([_icol_row(r) for r in conn.execute(
+                f"SELECT {_ICOL_SQL_COLS} FROM internal_columns WHERE project_id = %s"
+                " AND view_id = %s ORDER BY created_at, id", (project_id, view_id)).fetchall()],
+                cur)
+            if names:
+                raise ViewHasInternalColumns(view_id, names)
             conn.execute("DELETE FROM views WHERE project_id = %s AND id = %s",
                          (project_id, view_id))
             self._audit_view(conn, project_id, by, "view_deleted", view_id, cur, None)
@@ -1153,6 +1270,264 @@ class PostgresStore:
                     [(i, project_id, vid) for i, vid in enumerate(ids)])
             self._audit(conn, project_id, by, "views_reordered",
                         {"before": before, "after": list(ids)})
+
+    # ------------------------------------------------------------ NYA internal columns
+
+    @staticmethod
+    def _icols(conn, project_id, *, lock: bool = False) -> list[dict]:
+        rows = conn.execute(f"SELECT {_ICOL_SQL_COLS} FROM internal_columns"
+                            " WHERE project_id = %s ORDER BY created_at, id"
+                            + (" FOR UPDATE" if lock else ""), (project_id,)).fetchall()
+        return [_icol_row(r) for r in rows]
+
+    def list_internal_columns(self, project_id, *, include_archived=False) -> list[dict]:
+        with self._tx() as conn:
+            cols = self._icols(conn, project_id)
+            views = (self._views(conn, project_id)
+                     if any(c["scope"] == "view" for c in cols) else [])
+        return [ic.column_out(c, views) for c in cols
+                if include_archived or c["archivedAt"] is None]
+
+    def internal_stamp(self, project_id) -> str:
+        with self._tx() as conn:
+            return conn.execute(_INTERNAL_STAMP_SQL, {"p": project_id}).fetchone()[0]
+
+    def get_view_decision(self, project_id, view_id, rfi_id) -> ViewDecision | None:
+        with self._tx() as conn:
+            r = conn.execute(
+                "SELECT rfi_id, view_id, decision, signature, version, decided_at, decided_by"
+                " FROM view_decisions WHERE project_id = %s AND view_id = %s AND rfi_id = %s",
+                (project_id, view_id, rfi_id)).fetchone()
+        return ViewDecision(*r) if r else None
+
+    def get_internal_cell(self, project_id, column_ids, rfi_id) -> dict[str, dict]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT column_id, value, version, updated_at, updated_by_name"
+                " FROM internal_values WHERE project_id = %s AND column_id = ANY(%s)"
+                " AND item_id = %s", (project_id, list(column_ids), rfi_id)).fetchall()
+        return {r[0]: {"value": r[1], "version": r[2], "updatedAt": r[3],
+                       "updatedByName": r[4]} for r in rows}
+
+    def _ic_list_on_view(self, views, view_id, expected_version, draft, new_cols, all_cols,
+                         by, now):
+        cur = next((v for v in views if v["id"] == view_id), None)
+        if cur is None:
+            raise KeyError(view_id)
+        if cur["version"] != expected_version:
+            raise StaleView(cur)
+        base = draft if draft is not None else cur["columns"]
+        cols = [*base, *(ic.nya_entry(c) for c in new_cols)]
+        row = plan_view_update(views, cur, {"columns": cols}, by, now)
+        row, _ = ic.plan_view_columns(row, all_cols)
+        return cur, row
+
+    def _ic_write_view(self, conn, project_id, by, cur, row) -> dict:
+        conn.execute(_UPSERT_VIEW, _view_params(project_id, row))
+        self._audit_view(conn, project_id, by, "view_updated", row["id"], cur, row)
+        return row
+
+    def create_internal_column(self, project_id, column, *, by, by_name=None,
+                               add_to_view=None):
+        definition = ic.check_new_column(column)
+        with self._tx() as conn:
+            views, _ = self._locked_views(conn, project_id)
+            created_at = ic.scope_view_created_at(views, definition)
+            existing = self._icols(conn, project_id)
+            now = self.now()
+            row = ic.plan_column(existing, definition, by=by, by_name=by_name, now=now,
+                                 view_created_at=created_at)
+            plan = None
+            if add_to_view is not None:
+                view_id, version, draft = add_to_view
+                plan = self._ic_list_on_view(views, view_id, version, draft, [row],
+                                             [*existing, row], by, now)
+            conn.execute(_UPSERT_ICOL, _icol_params(project_id, row))
+            self._audit(conn, project_id, by, "internal_column_created", ic.created_audit(row))
+            updated = self._ic_write_view(conn, project_id, by, *plan) if plan else None
+        if updated is not None:
+            views = [updated if v["id"] == updated["id"] else v for v in views]
+        return ic.column_out(row, views), updated
+
+    def _icol_for_write(self, conn, project_id, col_id, expected_version):
+        """(project views, all columns, the column) with the project row locked."""
+        views, _ = self._locked_views(conn, project_id)
+        cols = self._icols(conn, project_id)
+        cur = next((c for c in cols if c["id"] == col_id), None)
+        if cur is None:
+            raise KeyError(col_id)
+        if cur["version"] != expected_version:
+            raise StaleInternalColumn(ic.column_out(cur, views))
+        return views, cols, cur
+
+    def update_internal_column(self, project_id, col_id, *, expected_version, by,
+                               by_name=None, name=None, options=None) -> dict:
+        with self._tx() as conn:
+            views, cols, cur = self._icol_for_write(conn, project_id, col_id,
+                                                    expected_version)
+            changes = ic.plan_column_update(cols, cur, name=name, options=options)
+            new = {**cur, **changes, "version": cur["version"] + 1, "updatedAt": self.now(),
+                   "updatedBy": by, "updatedByName": by_name}
+            conn.execute(_UPSERT_ICOL, _icol_params(project_id, new))
+            self._audit(conn, project_id, by, "internal_column_updated", {
+                "column": col_id,
+                "before": {"name": cur["name"], "options": cur["options"]},
+                "after": {"name": new["name"], "options": new["options"]}})
+        return ic.column_out(new, views)
+
+    def set_internal_column_archived(self, project_id, col_id, archived, *, expected_version,
+                                     by, by_name=None) -> dict:
+        with self._tx() as conn:
+            views, cols, cur = self._icol_for_write(conn, project_id, col_id,
+                                                    expected_version)
+            if (cur["archivedAt"] is not None) == bool(archived):
+                return ic.column_out(cur, views)
+            if not archived:
+                ic.check_restore(cols, cur, views)
+            now = self.now()
+            new = {**cur, "archivedAt": now if archived else None,
+                   "archivedBy": by if archived else None,
+                   "archivedByName": by_name if archived else None,
+                   "version": cur["version"] + 1, "updatedAt": now, "updatedBy": by,
+                   "updatedByName": by_name}
+            conn.execute(_UPSERT_ICOL, _icol_params(project_id, new))
+            self._audit(conn, project_id, by, "internal_column_archived" if archived
+                        else "internal_column_restored", {"column": col_id, "name": cur["name"]})
+        return ic.column_out(new, views)
+
+    def views_owning_internal_columns(self, project_id, view_ids) -> dict[str, list[str]]:
+        with self._tx() as conn:
+            cols = self._icols(conn, project_id)
+            views = {v["id"]: v for v in self._views(conn, project_id)} if cols else {}
+        out = {}
+        for vid in view_ids:
+            names = ic.owned_live_names(cols, views[vid]) if vid in views else []
+            if names:
+                out[vid] = names
+        return out
+
+    def get_internal_values(self, project_id, column_ids, view_id, view_created_at,
+                            rfi_ids=None, *, preview=None):
+        sql = _INTERNAL_VALUES_SQL if rfi_ids is None else _INTERNAL_VALUES_BY_ID_SQL
+        with self._tx() as conn:
+            rows = conn.execute(sql, {"p": project_id, "cols": list(column_ids),
+                                      "view": view_id, "created": view_created_at,
+                                      "items": list(rfi_ids or []), "n": preview}).fetchall()
+        return dict(_icol_values(r, preview) for r in rows)
+
+    @staticmethod
+    def _icell(conn, project_id, column_id, rfi_id) -> dict | None:
+        r = conn.execute("SELECT value, version, updated_at, updated_by, updated_by_name"
+                         " FROM internal_values WHERE project_id = %s AND column_id = %s"
+                         " AND item_id = %s FOR UPDATE",
+                         (project_id, column_id, rfi_id)).fetchone()
+        if r is None:
+            return None
+        return {"value": r[0], "version": r[1], "updatedAt": r[2], "updatedBy": r[3],
+                "updatedByName": r[4]}
+
+    def set_internal_value(self, project_id, *, column_id, rfi_id, value, expected_version,
+                           by, by_name, audit) -> dict:
+        with self._tx() as conn:
+            r = conn.execute(f"SELECT {_ICOL_SQL_COLS} FROM internal_columns"
+                             " WHERE project_id = %s AND id = %s FOR SHARE",
+                             (project_id, column_id)).fetchone()
+            if r is None:
+                raise KeyError(column_id)
+            col = _icol_row(r)
+            if col["archivedAt"] is not None:
+                raise ValueError("archived")
+            stored = self._icell(conn, project_id, column_id, rfi_id)
+            action, normalized = ic.plan_value(col, stored, value, expected_version)
+            if action == "noop":
+                return ic.cell_out(stored)
+            now = self.now()
+            params = {"p": project_id, "c": column_id, "i": rfi_id, "now": now, "by": by,
+                      "name": by_name, "v": None if normalized is None else Jsonb(normalized),
+                      "exp": expected_version}
+            written = 0
+            if stored is None:
+                written = conn.execute(
+                    "INSERT INTO internal_values (project_id, column_id, item_id, value,"
+                    " version, updated_at, updated_by, updated_by_name)"
+                    " VALUES (%(p)s, %(c)s, %(i)s, %(v)s, 1, %(now)s, %(by)s, %(name)s)"
+                    " ON CONFLICT DO NOTHING", params).rowcount
+                if not written:  # a first writer won meanwhile: judge against its row
+                    stored = self._icell(conn, project_id, column_id, rfi_id)
+                    action, normalized = ic.plan_value(col, stored, value, expected_version)
+                    if action == "noop":
+                        return ic.cell_out(stored)
+                    params["v"] = None if normalized is None else Jsonb(normalized)
+                    params["exp"] = stored["version"]
+            if stored is not None:
+                written = conn.execute(
+                    "UPDATE internal_values SET value = %(v)s, version = version + 1,"
+                    " updated_at = %(now)s, updated_by = %(by)s, updated_by_name = %(name)s"
+                    " WHERE project_id = %(p)s AND column_id = %(c)s AND item_id = %(i)s"
+                    " AND version = %(exp)s", params).rowcount
+                if not written:
+                    raise InternalValueConflict(ic.cell_out(
+                        self._icell(conn, project_id, column_id, rfi_id)))
+            new = {"value": normalized, "version": (stored["version"] if stored else 0) + 1,
+                   "updatedAt": now, "updatedBy": by, "updatedByName": by_name}
+            self._audit(conn, project_id, by, "internal_value_set", {
+                **audit, "before": stored["value"] if stored else None, "after": normalized,
+                "version": new["version"]})
+        return ic.cell_out(new)
+
+    def get_internal_value_times(self, project_id, column_ids, rfi_ids):
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT column_id, item_id, updated_at FROM internal_values"
+                " WHERE project_id = %s AND column_id = ANY(%s) AND item_id = ANY(%s)"
+                " AND value IS NOT NULL",
+                (project_id, list(column_ids), list(rfi_ids))).fetchall()
+        return {(r[0], r[1]): r[2] for r in rows}
+
+    def count_internal_values(self, project_id) -> dict[str, int]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT column_id, count(*) FROM internal_values WHERE project_id = %s"
+                " AND value IS NOT NULL GROUP BY column_id", (project_id,)).fetchall()
+        return {r[0]: int(r[1]) for r in rows}
+
+    def internal_column_values(self, project_id, col_id) -> list[dict]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT item_id, value, updated_at, updated_by, updated_by_name"
+                " FROM internal_values WHERE project_id = %s AND column_id = %s"
+                " AND value IS NOT NULL ORDER BY item_id COLLATE \"C\"",
+                (project_id, col_id)).fetchall()
+        return [{"rfiId": r[0], "value": r[1], "updatedAt": r[2], "updatedBy": r[3],
+                 "updatedByName": r[4]} for r in rows]
+
+    def add_internal_columns(self, project_id, definitions, *, view_id, expected_version,
+                             draft_columns, by, by_name):
+        with self._tx() as conn:
+            views, _ = self._locked_views(conn, project_id)
+            view = next((v for v in views if v["id"] == view_id), None)
+            if view is None:
+                raise ValueError("view_missing")
+            if view["visibility"] != "shared":
+                raise ValueError("view_not_shared")
+            if view["version"] != expected_version:
+                raise StaleView(view)
+            existing = self._icols(conn, project_id)
+            now = self.now()
+            planned, skipped = ic.plan_added_columns(definitions, view, existing, by=by,
+                                                     by_name=by_name, now=now)
+            if not planned:
+                return [], skipped, view
+            new_cols = [c for c, _ in planned]
+            cur, row = self._ic_list_on_view(views, view_id, expected_version, draft_columns,
+                                             new_cols, [*existing, *new_cols], by, now)
+            for col, origin in planned:
+                conn.execute(_UPSERT_ICOL, _icol_params(project_id, col))
+                self._audit(conn, project_id, by, "internal_column_created",
+                            ic.created_audit(col, origin))
+            updated = self._ic_write_view(conn, project_id, by, cur, row)
+        views = [updated if v["id"] == view_id else v for v in views]
+        return [ic.column_out(c, views) for c in new_cols], skipped, updated
 
     # ------------------------------------------------------------ highlight rules
 
@@ -2506,7 +2881,12 @@ class PostgresStore:
                   " WHERE project_id = %(p)s AND user_oid = %(u)s AND view = %(v)s FOR UPDATE")
         with self._tx() as conn:
             row = conn.execute(locked, key).fetchone()
-            if row is None:
+            # A concurrent first mark can win our INSERT and then be undone (deleted) before
+            # we read it back: insert again. Each round needs another mark + Undo pair in
+            # between, so a few rounds always settle.
+            for _ in range(5):
+                if row is not None:
+                    break
                 made = conn.execute(
                     "INSERT INTO user_visits (project_id, user_oid, view, last_seen_at)"
                     " VALUES (%(p)s, %(u)s, %(v)s, %(c)s)"
@@ -2516,6 +2896,8 @@ class PostgresStore:
                     return None, made[0]
                 # a concurrent first mark won (ON CONFLICT waited for its commit): its value
                 row = conn.execute(locked, key).fetchone()
+            if row is None:
+                raise RuntimeError("visit mark kept vanishing under concurrent marks")
             stored = conn.execute(
                 "UPDATE user_visits SET last_seen_at = GREATEST(last_seen_at, %(c)s)"
                 " WHERE project_id = %(p)s AND user_oid = %(u)s AND view = %(v)s"

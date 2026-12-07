@@ -361,17 +361,21 @@ describe("useView", () => {
       await flush();
     });
 
-    it("undo after switching views asks to go back", async () => {
-      const { api, onToast, hook } = await marked(async (url) => (url.endsWith("/seen") ? SEEN : { done: true, changed: 0 }));
+    it("undo after switching views undoes the marked view without reloading the open one", async () => {
+      const { api, onToast, hook } = await marked(async (url) => (url.endsWith("/seen") ? SEEN : url.endsWith("/undo") ? { ok: true } : { done: true, changed: 0 }));
       await act(async () => {
         await hook.result.current.load("INC 4");
       });
       await flush();
+      const gets = api.get.mock.calls.length;
       await act(async () => {
         await undoAction(onToast).onClick();
       });
-      expect(onToast).toHaveBeenCalledWith("Go back to that view to undo.", "info", undefined);
-      expect(seenPosts(api).filter(([url]) => url.endsWith("/undo")).length).toBe(0);
+      await flush();
+      const undos = seenPosts(api).filter(([url]) => url.endsWith("/undo")).map((c) => c.slice(0, 2));
+      expect(undos).toEqual([["/views/INC%203/seen/undo", { cutoff: SEEN.cutoff, previous: SEEN.previous }]]);
+      expect(api.get.mock.calls.length).toBe(gets); // INC 4 is open: nothing to reload
+      expect(onToast).toHaveBeenCalledWith("Undone: the New and updated flags are back in that view.", "info", undefined);
     });
 
     it("undo 409 says nothing was undone", async () => {

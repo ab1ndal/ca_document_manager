@@ -12,7 +12,53 @@ export const initialViewState = {
   error: null,
   // rfiId -> true while a decision request is in flight
   pending: {},
+  // NYA cell edits not settled yet, kept beside the rows so reloads never lose them:
+  // "<rfiId>|<key>" -> {rfiId, key, value, status: "saving"|"failed"|"conflict", base, theirs?, reason?}
+  edits: {},
+  // "<rfiId>|<key>" -> {updatedAt, updatedBy} of this tab's last saved write (tooltips)
+  lastChange: {},
 };
+
+export const editKey = (rfiId, key) => `${rfiId}|${key}`;
+
+function withoutKey(obj, k) {
+  if (!(k in obj)) return obj;
+  const next = { ...obj };
+  delete next[k];
+  return next;
+}
+
+/** Set an NYA value (and its version) on one row of every bucket; other rows keep their identity. */
+function patchInternal(data, rfiId, key, value, version, { clearEarlier = false } = {}) {
+  const next = { ...data };
+  for (const b of BUCKETS) {
+    const rows = data[b] || [];
+    if (!rows.some((r) => r.id === rfiId)) continue;
+    next[b] = rows.map((r) => {
+      if (r.id !== rfiId) return r;
+      const row = { ...r, _internal: { ...(r._internal || {}), [key]: version } };
+      if (value === null || value === undefined) delete row[key];
+      else row[key] = value;
+      if (Array.isArray(r._internalTrunc) && r._internalTrunc.includes(key)) {
+        row._internalTrunc = r._internalTrunc.filter((k) => k !== key);
+      }
+      if (clearEarlier && Array.isArray(r._earlierRound)) row._earlierRound = r._earlierRound.filter((k) => k !== key);
+      return row;
+    });
+  }
+  return next;
+}
+
+/** A failed edit whose value the server now holds was saved after all: drop it. */
+function dropSavedFailures(edits, data, same) {
+  let next = edits;
+  for (const [k, e] of Object.entries(edits)) {
+    if (e.status !== "failed") continue;
+    const row = BUCKETS.flatMap((b) => data?.[b] || []).find((r) => r.id === e.rfiId);
+    if (row && same(row[e.key] ?? null, e.value ?? null)) next = withoutKey(next, k);
+  }
+  return next;
+}
 
 function withCounts(data) {
   const all = BUCKETS.flatMap((b) => data[b] || []);
@@ -88,6 +134,8 @@ export function viewReducer(state, action) {
         loading: action.silent && !changed ? state.loading : true,
         data: changed ? null : state.data,
         pending: changed ? {} : state.pending,
+        edits: changed ? {} : state.edits,
+        lastChange: changed ? {} : state.lastChange,
       };
     }
     case "load/cached":
@@ -102,6 +150,7 @@ export function viewReducer(state, action) {
         data: action.data,
         fromCache: !!action.fromCache,
         error: action.error ?? null,
+        edits: action.same ? dropSavedFailures(state.edits, action.data, action.same) : state.edits,
       };
     case "load/failure":
       if (action.reqId !== state.reqId) return state;
@@ -136,6 +185,53 @@ export function viewReducer(state, action) {
       const data = mapRows(state.data, (r) => (r.newState ? { ...r, newState: null } : r));
       return { ...state, data: withCounts(data) };
     }
+    case "internal/optimistic": {
+      if (action.viewGen !== state.viewGen) return state;
+      const k = editKey(action.rfiId, action.key);
+      const edit = { rfiId: action.rfiId, key: action.key, value: action.value, status: "saving", base: action.base };
+      return { ...state, edits: { ...state.edits, [k]: edit } };
+    }
+    case "internal/settled": {
+      if (action.viewGen !== state.viewGen) return state;
+      const k = editKey(action.rfiId, action.key);
+      const { value, version, updatedAt, updatedBy } = action.result || {};
+      const data = state.data ? patchInternal(state.data, action.rfiId, action.key, value ?? null, version ?? null, { clearEarlier: true }) : state.data;
+      return {
+        ...state,
+        data,
+        edits: withoutKey(state.edits, k),
+        lastChange: { ...state.lastChange, [k]: { updatedAt: updatedAt ?? null, updatedBy: updatedBy ?? null } },
+      };
+    }
+    case "internal/conflict": {
+      // Their value lands in the row; mine is kept (a 10,000-character note is never thrown away).
+      if (action.viewGen !== state.viewGen) return state;
+      const k = editKey(action.rfiId, action.key);
+      const mine = state.edits[k];
+      const cur = action.current;
+      const data = cur && state.data ? patchInternal(state.data, action.rfiId, action.key, cur.value ?? null, cur.version ?? null) : state.data;
+      const edit = {
+        ...(mine || { rfiId: action.rfiId, key: action.key, value: action.value, base: null }),
+        status: "conflict",
+        theirs: cur || null,
+        reason: action.reason ?? null,
+      };
+      return { ...state, data, edits: { ...state.edits, [k]: edit } };
+    }
+    case "internal/failed": {
+      if (action.viewGen !== state.viewGen) return state;
+      const k = editKey(action.rfiId, action.key);
+      const mine = state.edits[k];
+      if (!mine) return state;
+      return { ...state, edits: { ...state.edits, [k]: { ...mine, status: "failed", reason: action.reason ?? null } } };
+    }
+    case "internal/full": {
+      // The whole text of a cut Notes cell, read before editing it (the preview is never saved).
+      if (action.viewGen !== state.viewGen || !state.data) return state;
+      return { ...state, data: patchInternal(state.data, action.rfiId, action.key, action.value ?? null, action.version ?? null) };
+    }
+    case "internal/discard":
+      return { ...state, edits: withoutKey(state.edits, editKey(action.rfiId, action.key)) };
     default:
       return state;
   }

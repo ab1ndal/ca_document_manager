@@ -219,3 +219,20 @@ def test_projects_cli_sets_conditions_mode_pg(pg_store, monkeypatch, capsys):
     """Postgres: the legacy row is made by direct SQL (the CHECK allows it until the schema
     contract)."""
     _set_mode_check(pg_store, monkeypatch, capsys)
+
+
+def test_unregister_existing_cli_refuses_with_nya_columns(legacy, capsys):
+    from backend import internal_columns as ic
+
+    assert projects_cli.main(["register-existing", "--name", "Hospital"]) == 0
+    capsys.readouterr()
+    col, _ = legacy.create_internal_column(
+        LEGACY, ic.check_new_column({"name": "Hot", "type": "text", "scope": "project"}),
+        by="oid|pm@nya.com", by_name="Pam")
+    assert projects_cli.main(["unregister-existing"]) == 2
+    assert "NYA columns" in capsys.readouterr().err
+    assert legacy.get_project(LEGACY) is not None
+    legacy.set_internal_column_archived(LEGACY, col["id"], True, expected_version=1,
+                                        by="oid|pm@nya.com", by_name="Pam")
+    assert projects_cli.main(["unregister-existing"]) == 0
+    assert legacy.get_project(LEGACY) is None

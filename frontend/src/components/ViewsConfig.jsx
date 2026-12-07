@@ -346,6 +346,7 @@ export default function ViewsConfig({ api, initialListing, initialViewId = null,
                     columns={draft.columns}
                     onChange={(columns) => set({ columns })}
                     fieldSource={fieldSource}
+                    viewId={view.id}
                     locked={locked}
                     onOpenSetupFields={openSetupFields}
                     idPrefix="view-col"

@@ -107,20 +107,20 @@ const DISCONNECTED = "ACC is disconnected — downloads need an admin to reconne
 /** 503 `{error: "busy"}`: the download slots are full or ACC asked us to pause (temporary). */
 export const isBusyError = (e) => e instanceof ApiError && e.status === 503 && e.body?.error === "busy";
 
-function busyText(e, what) {
+function busyText(e) {
   const secs = e.body?.retryAfter;
   let when = "in a minute";
   if (typeof secs === "number" && Number.isFinite(secs)) {
     const n = Math.max(1, Math.round(secs));
     when = n > 90 ? "in a few minutes" : `in about ${n} second${n === 1 ? "" : "s"}`;
   }
-  return `Downloads are busy right now. Try ${what} again ${when}.`;
+  return `Downloads are busy right now. Try again ${when}.`;
 }
 
 export function downloadErrorText(e, customIdentifier) {
   if (e instanceof TimeoutError) return `Download of ${customIdentifier || "the attachments"} timed out — please try again.`;
   if (e instanceof AccDisconnectedError) return DISCONNECTED;
-  if (isBusyError(e)) return busyText(e, customIdentifier ? `RFI ${customIdentifier}` : "this RFI's attachments");
+  if (isBusyError(e)) return busyText(e);
   if (tooLarge(e)) {
     const who = customIdentifier || "This RFI";
     return `${who} has too many or too large files for one zip (limit ${e.body.maxFiles} files, ${e.body.maxMb} MB). Download the files one at a time from the RFI's details.`;
@@ -131,7 +131,7 @@ export function downloadErrorText(e, customIdentifier) {
 export function fileErrorText(e, name) {
   if (e instanceof TimeoutError) return `Download of ${name} timed out — please try again.`;
   if (e instanceof AccDisconnectedError) return DISCONNECTED;
-  if (isBusyError(e)) return busyText(e, name);
+  if (isBusyError(e)) return busyText(e);
   if (e instanceof NotFoundError) return `${name} is no longer in ACC. Reopen the RFI to see its current files.`;
   if (tooLarge(e)) return `${name} is larger than ${e.body.maxMb} MB and can't be downloaded here. Open it in ACC.`;
   return `Couldn't download ${name}. Please try again.`;

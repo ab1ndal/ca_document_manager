@@ -1,0 +1,769 @@
+"""NYA internal columns API (backend/app_internal.py) and the view guards in app_conditions
+(InMemoryStore + the FakeAcc-based client; plan Task 5)."""
+from __future__ import annotations
+
+import copy
+import json
+import re
+
+import pytest
+
+from backend import internal_columns as ic
+from backend import runtime
+from tests import fixtures as fx
+from tests.test_app import (ADMIN_AUTH, AUTH, BASE, PM_AUTH, PRINCIPAL, PRINCIPAL_AUTH, P,
+                            make)
+from tests.test_app_conditions import EMPTY, UUID_RE, conditions, new_view
+
+R1 = fx.RFI_05887["id"]
+R3 = "00000000-0000-0000-0000-00005eed0003"  # RFI 05819, in INC 3's review pile
+
+
+def _extra(n: int, number: str, **changes) -> dict:
+    return {**copy.deepcopy(fx.RFI_05887), "id": f"00000000-0000-0000-0000-0000e00e000{n}",
+            "customIdentifier": number, **changes}
+
+
+VOID = _extra(1, "07001", status="void")
+DRAFT = _extra(2, "07002", status="draft")
+PRIVATE = _extra(3, "07003")
+UNMARKED = _extra(4, "07004", assignedTo=[{"id": "OTHERUSER001", "type": "user"}])
+DELETED = _extra(5, "07005")
+OUTSIDE = [VOID, DRAFT, PRIVATE, UNMARKED, DELETED]
+
+
+@pytest.fixture
+def env(clock):
+    e = conditions(make(clock, views=False, rfis=[*fx.real_rfis(), *OUTSIDE]))
+    e.store.set_history_inaccessible(P, [PRIVATE["id"]])
+    e.store.mark_deleted(P, {DELETED["id"]})
+    return e
+
+
+# ====================================================================== helpers
+
+def create(env, headers=PM_AUTH, **body):
+    body = {"name": "Hot", "type": "text", "scope": "project", **body}
+    return env.http.post(f"{BASE}/internal-columns", headers=headers, json=body)
+
+
+def col(env, headers=PM_AUTH, **body) -> dict:
+    r = create(env, headers, **body)
+    assert r.status_code == 201, r.text
+    return r.json()["column"]
+
+
+def list_on(env, view_id, *keys, enabled=True):
+    v = env.store.get_view_def(P, view_id)
+    cols = [*v["columns"], *({"key": k, "enabled": enabled} for k in keys)]
+    return env.store.update_view(P, view_id, {"columns": cols}, v["version"], "admin@nya.com")
+
+
+def put(env, value, *, view="inc-3", rfi=R1, column="hot", expected=None, headers=AUTH):
+    return env.http.put(f"{BASE}/views/{view}/internal-values", headers=headers, json={
+        "rfiId": rfi, "columnId": column, "value": value, "expectedVersion": expected})
+
+
+def rows(env, view="inc-3", fields="title,nya:hot", headers=AUTH, **params):
+    q = "&".join(f"{k}={v}" for k, v in {"group": "all", **params}.items())
+    r = env.http.get(f"{BASE}/views/{view}/rows?fields={fields}&{q}", headers=headers)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def row_of(body, rfi=R1) -> dict:
+    return next(x for b in ("items", "review", "rejected") for x in body[b] if x["id"] == rfi)
+
+
+def shared_view(env, headers=AUTH, name="Team view", **body) -> dict:
+    r = new_view(env, headers, name=name, visibility="shared", **body)
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def audits(env, action):
+    return [a for a in env.store.list_audit(P, limit=1000) if a["action"] == action]
+
+
+def walk_by(obj, out=None):
+    """Every value of a key ending in "By" (people) in a JSON body."""
+    out = [] if out is None else out
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k.endswith("By") and v is not None:
+                out.append(v)
+            walk_by(v, out)
+    elif isinstance(obj, list):
+        for v in obj:
+            walk_by(v, out)
+    return out
+
+
+# ====================================================================== columns
+
+def test_list_columns_view_role_and_all_needs_edit_settings(env):
+    c = col(env)
+    for headers in (AUTH, PRINCIPAL_AUTH, PM_AUTH):
+        r = env.http.get(f"{BASE}/internal-columns", headers=headers)
+        assert r.status_code == 200 and [x["key"] for x in r.json()["columns"]] == ["nya:hot"]
+    for headers in (AUTH, PRINCIPAL_AUTH):
+        assert env.http.get(f"{BASE}/internal-columns?all=1",
+                            headers=headers).status_code == 403
+    got = env.http.get(f"{BASE}/internal-columns?all=1", headers=PM_AUTH).json()["columns"]
+    assert got[0]["id"] == c["id"] and got[0]["valueCount"] == 0 and got[0]["viewName"] is None
+    assert c["createdBy"] == "Pam" and c["archivedBy"] is None
+
+
+def test_create_view_scope_requires_shared_view_edit(env):
+    mine = shared_view(env)
+    theirs = shared_view(env, PM_AUTH, name="PM view")
+    private = new_view(env, AUTH, name="Mine only").json()
+    assert create(env, AUTH, scope="view", viewId=mine["id"]).status_code == 201
+    assert create(env, AUTH, scope="view", viewId=theirs["id"], name="X").status_code == 403
+    r = create(env, AUTH, scope="view", viewId=private["id"], name="Y")
+    assert r.status_code == 400 and r.json()["error"] == "view_not_shared"
+    assert create(env, AUTH, scope="view", viewId="nope", name="Z").status_code == 404
+    assert create(env, PM_AUTH, scope="view", viewId="inc-3", name="Q").status_code == 201
+    assert create(env, PRINCIPAL_AUTH, scope="view", viewId="inc-3",
+                  name="R").status_code == 403
+
+
+def test_create_project_scope_requires_edit_settings(env):
+    assert create(env, AUTH).status_code == 403
+    assert create(env, PRINCIPAL_AUTH).status_code == 403
+    assert create(env, PM_AUTH).status_code == 201
+    assert create(env, ADMIN_AUTH, name="Other").status_code == 201
+
+
+def test_create_person_type_refused(env):
+    r = create(env, type="person")
+    assert r.status_code == 400 and r.json()["error"] == "type_not_available"
+    for body, code in (({"type": "bogus"}, "invalid_type"), ({"name": " "}, "invalid_name"),
+                       ({"scope": "x"}, "invalid_scope"),
+                       ({"type": "text", "options": [{"label": "A"}]}, "invalid_options")):
+        r = create(env, **body)
+        assert r.status_code == 400 and r.json()["error"] == code, body
+    assert env.store.list_internal_columns(P) == []
+
+
+def test_create_add_to_view_appends_column_and_returns_view(env):
+    v = env.store.get_view_def(P, "inc-3")
+    draft = [*v["columns"], {"key": "status", "enabled": True}]
+    r = create(env, scope="view", viewId="inc-3",
+               addTo={"viewId": "inc-3", "version": v["version"], "columns": draft})
+    assert r.status_code == 201, r.text
+    out = r.json()
+    keys = [c["key"] for c in out["view"]["columns"]]
+    assert keys[-2:] == ["status", "nya:hot"] and out["view"]["version"] == v["version"] + 1
+    assert env.store.get_view_def(P, "inc-3")["version"] == v["version"] + 1
+
+
+def test_create_add_to_stale_view_409_nothing_created(env):
+    r = create(env, scope="view", viewId="inc-3", addTo={"viewId": "inc-3", "version": 99})
+    assert r.status_code == 409 and r.json()["error"] == "stale_view"
+    assert r.json()["view"]["id"] == "inc-3"
+    assert env.store.list_internal_columns(P, include_archived=True) == []
+
+
+def test_create_duplicate_name_409_names_clash(env):
+    col(env)
+    r = create(env, name="  HOT ")
+    assert r.status_code == 409 and r.json() == {"error": "duplicate_name", "name": "HOT"}
+    r = create(env, scope="view", viewId="inc-3", name="hot")
+    assert r.status_code == 409 and r.json()["error"] == "duplicate_name"
+
+
+def test_patch_options_retire_and_rename_keep_values(env):
+    c = col(env, name="Type", type="choice", options=[{"label": "NMA"}, {"label": "ACD"}])
+    list_on(env, "inc-3", c["key"])
+    assert put(env, "o1", column=c["id"]).status_code == 200
+    opts = [{**c["options"][0], "label": "NMA (new)", "retired": True}, c["options"][1]]
+    r = env.http.patch(f"{BASE}/internal-columns/{c['id']}", headers=PM_AUTH,
+                       json={"version": 1, "name": "Kind", "options": opts})
+    assert r.status_code == 200, r.text
+    assert r.json()["name"] == "Kind" and r.json()["version"] == 2
+    assert row_of(rows(env, fields=f"title,{c['key']}"))[c["key"]] == "o1"
+    # a retired choice is kept when unchanged (a retry), refused as a new value
+    assert put(env, "o1", column=c["id"], expected=1).status_code == 200
+    r = put(env, "o1", rfi=R3, column=c["id"])
+    assert r.status_code == 400 and r.json()["error"] == "retired_option"
+    r = env.http.patch(f"{BASE}/internal-columns/{c['id']}", headers=PM_AUTH,
+                       json={"version": 1, "name": "Late"})
+    assert r.status_code == 409 and r.json()["error"] == "stale_internal_column"
+    assert r.json()["column"]["name"] == "Kind"
+    r = env.http.patch(f"{BASE}/internal-columns/{c['id']}", headers=PM_AUTH,
+                       json={"version": 2, "options": [{"label": "X"}]})  # dropped ids
+    assert r.status_code == 400 and r.json()["error"] == "invalid_options"
+    assert env.http.patch(f"{BASE}/internal-columns/nope", headers=PM_AUTH,
+                          json={"version": 1}).status_code == 404
+    assert env.http.patch(f"{BASE}/internal-columns/{c['id']}", headers=AUTH,
+                          json={"version": 2, "name": "Mine"}).status_code == 403
+
+
+# ====================================================================== values
+
+def test_staff_can_set_value_unassigned_principal_cannot(env):
+    col(env)
+    list_on(env, "inc-3", "nya:hot")
+    r = put(env, "Glen")
+    assert r.status_code == 200, r.text
+    assert r.json() == {"value": "Glen", "version": 1, "updatedAt": r.json()["updatedAt"],
+                        "updatedBy": "Ursula"}
+    assert put(env, "Nope", expected=1, headers=PRINCIPAL_AUTH).status_code == 403
+    env.store.upsert_member(P, PRINCIPAL.upn, "staff", "admin@nya.com")
+    assert put(env, "Pria", expected=1, headers=PRINCIPAL_AUTH).status_code == 200
+    a = audits(env, "internal_value_set")[0]["detail"]
+    assert (a["column"], a["columnName"], a["view"], a["viewName"]) == (
+        "hot", "Hot", "inc-3", "INC 3")
+    assert a["rfi"] == R1 and a["rfiNumber"] == "05887"
+
+
+def test_value_refused_when_view_does_not_list_column(env):
+    col(env)
+    other = col(env, name="Other", scope="view", viewId="inc-2")
+    # the store refuses another view's key on a view: written around it for the test
+    env.store._views[P]["inc-3"]["columns"].append({"key": other["key"], "enabled": True})
+    r = put(env, "x")
+    assert r.status_code == 403 and r.json()["error"] == "column_not_in_view"
+    r = put(env, "x", column=other["id"])  # inc-3 lists it, but it belongs to inc-2
+    assert r.status_code == 403 and r.json()["error"] == "column_not_in_view"
+    assert put(env, "x", column="nope").status_code == 404
+    assert put(env, "x", view="nope").status_code == 404
+    env.store._views[P]["inc-3"]["columns"].append({"key": "nya:hot", "enabled": False})
+    assert put(env, "x").status_code == 200  # listed but hidden: writable
+
+
+def test_value_refused_for_rfi_outside_all_group_and_ignored(env):
+    col(env)
+    list_on(env, "inc-3", "nya:hot")
+    for rfi in OUTSIDE:
+        r = put(env, "x", rfi=rfi["id"])
+        assert r.status_code == 409 and r.json() == {"error": "not_in_view"}, rfi["status"]
+    assert put(env, "x", rfi="no-such-rfi").status_code == 404
+    assert env.store.count_internal_values(P) == {}
+    body = rows(env, fields="title")
+    row = row_of(body)
+    r = env.http.post(f"{BASE}/views/inc-3/decisions", headers=AUTH, json={
+        "rfiId": R1, "decision": "rejected", "expectedVersion": row["decisionVersion"],
+        "signature": row["signature"]})
+    assert r.status_code == 200, r.text
+    assert put(env, "rejected still counts").status_code == 200
+
+
+def test_value_refused_on_archived_column(env):
+    c = col(env)
+    list_on(env, "inc-3", "nya:hot")
+    assert env.http.post(f"{BASE}/internal-columns/hot/archive", headers=PM_AUTH,
+                         json={"version": c["version"]}).status_code == 200
+    r = put(env, "x")
+    assert r.status_code == 409 and r.json() == {"error": "column_archived"}
+
+
+def test_value_invalid_400_codes(env):
+    for name, type_ in (("T", "text"), ("D", "date"), ("N", "number"), ("Y", "yesno"),
+                        ("C", "choice")):
+        c = col(env, name=name, type=type_,
+                **({"options": [{"label": "A"}]} if type_ == "choice" else {}))
+        list_on(env, "inc-3", c["key"])
+    for column, value, code in (("t", "x" * 501, "too_long"), ("d", "2026-02-30", "bad_date"),
+                                ("n", True, "bad_number"), ("y", "yes", "bad_yesno"),
+                                ("c", "o9", "unknown_option"), ("t", 5, "bad_text")):
+        r = put(env, value, column=column)
+        assert r.status_code == 400 and r.json() == {"error": code}, (column, value)
+    assert env.store.count_internal_values(P) == {}
+
+
+def test_value_conflict_409_returns_current(env):
+    col(env)
+    list_on(env, "inc-3", "nya:hot")
+    assert put(env, "Glen").status_code == 200
+    r = put(env, "Mine", headers=PM_AUTH)  # read before Ursula's save: expected None
+    assert r.status_code == 409
+    body = r.json()
+    assert (body["error"], body["value"], body["version"], body["updatedBy"]) == (
+        "conflict", "Glen", 1, "Ursula")
+    assert row_of(rows(env))["nya:hot"] == "Glen"
+
+
+def test_value_retry_same_value_200(env):
+    col(env)
+    list_on(env, "inc-3", "nya:hot")
+    first = put(env, "Glen")
+    again = put(env, "Glen")  # the first response was lost: still expected None
+    assert again.status_code == 200 and again.json() == first.json()
+    assert len(audits(env, "internal_value_set")) == 1
+
+
+def test_value_body_rejects_bool_version_and_oversize_ids(env):
+    col(env)
+    list_on(env, "inc-3", "nya:hot")
+    assert put(env, "x", expected=True).status_code == 422
+    assert put(env, "x", expected=0).status_code == 422
+    assert put(env, "x", rfi="r" * 65).status_code == 422
+    assert put(env, "x", column="Bad Id").status_code == 422
+    r = put(env, "x" * 70_000)
+    assert r.status_code == 413 and r.json() == {"error": "too_large"}
+    assert env.store.count_internal_values(P) == {}
+
+
+def test_value_via_private_view_audit_has_no_view_name(env):
+    col(env)
+    mine = new_view(env, AUTH, name="Ursula only", columns=["title", "nya:hot"]).json()
+    r = put(env, "x", view=mine["id"])
+    assert r.status_code == 200, r.text
+    a = audits(env, "internal_value_set")[0]["detail"]
+    assert a["view"] is None and a["viewName"] is None and a["columnName"] == "Hot"
+    assert "Ursula only" not in json.dumps(env.store.list_audit(P, limit=1000), default=str)
+
+
+def test_rows_with_internal_keys_roundtrip(env):
+    col(env)
+    n = col(env, name="Notes", type="notes")
+    list_on(env, "inc-3", "nya:hot", n["key"])
+    assert put(env, "Glen").status_code == 200
+    long = "word " * 100
+    assert put(env, long, column=n["id"]).status_code == 200
+    row = row_of(rows(env, fields=f"title,nya:hot,{n['key']}"))
+    assert row["nya:hot"] == "Glen" and row["_internal"] == {"nya:hot": 1, n["key"]: 1}
+    assert len(row[n["key"]]) == ic.NOTES_PREVIEW and row["_internalTrunc"] == [n["key"]]
+    full = row_of(rows(env, fields=f"title,nya:hot,{n['key']}", nyaFull="true"))
+    assert full[n["key"]] == long.rstrip() and "_internalTrunc" not in full
+    assert put(env, None, expected=1).status_code == 200  # cleared: no key, version kept
+    row = row_of(rows(env))
+    assert "nya:hot" not in row and row["_internal"] == {"nya:hot": 2}
+
+
+def test_detail_internal_values_lists_disabled_columns(env):
+    col(env)
+    hidden = col(env, name="Hidden", type="yesno")
+    other = col(env, name="Elsewhere", scope="view", viewId="inc-2")
+    list_on(env, "inc-3", "nya:hot")
+    list_on(env, "inc-3", hidden["key"], enabled=False)
+    assert put(env, True, column=hidden["id"]).status_code == 200
+    r = env.http.get(f"{BASE}/views/inc-3/internal-values?rfiId={R1}", headers=PRINCIPAL_AUTH)
+    assert r.status_code == 200, r.text
+    fields = r.json()["fields"]
+    assert [f["key"] for f in fields] == ["nya:hot", hidden["key"]]
+    assert other["key"] not in [f["key"] for f in fields]
+    assert fields[0] == {"key": "nya:hot", "name": "Hot", "type": "text", "options": [],
+                         "value": None, "version": None, "updatedAt": None, "updatedBy": None}
+    assert (fields[1]["value"], fields[1]["version"], fields[1]["updatedBy"]) == (
+        True, 1, "Ursula")
+    assert env.http.get(f"{BASE}/views/nope/internal-values?rfiId={R1}",
+                        headers=AUTH).status_code == 404
+
+
+def test_decide_on_view_with_nya_value_returns_value(env):
+    col(env)
+    c = col(env, name="Type", type="choice", options=[{"label": "NMA"}])
+    list_on(env, "inc-3", "nya:hot", c["key"])
+    assert put(env, "Glen").status_code == 200
+    assert put(env, "o1", column=c["id"]).status_code == 200
+    row = row_of(rows(env, fields="title"))
+    body = {"rfiId": R1, "decision": "accepted", "expectedVersion": row["decisionVersion"],
+            "signature": row["signature"]}
+    r = env.http.post(f"{BASE}/views/inc-3/decisions", headers=AUTH, json=body)
+    assert r.status_code == 200, r.text
+    assert r.json()["row"]["nya:hot"] == "Glen" and r.json()["row"][c["key"]] == "o1"
+    r = env.http.post(f"{BASE}/views/inc-3/decisions", headers=AUTH, json=body)  # stale
+    assert r.status_code == 409 and r.json()["error"] == "conflict"
+    assert r.json()["row"]["nya:hot"] == "Glen" and r.json()["row"][c["key"]] == "o1"
+
+
+def test_value_write_does_not_kick_prewarm_or_forget_generation(env, monkeypatch):
+    col(env)
+    list_on(env, "inc-3", "nya:hot")
+    kicks, forgot = [], []
+    monkeypatch.setattr(runtime, "forget_generation", forgot.append)
+    monkeypatch.setattr(env.app.state.registry, "kick_prewarm",
+                        lambda pid, **kw: kicks.append(pid))
+    assert put(env, "Glen").status_code == 200
+    assert env.http.patch(f"{BASE}/internal-columns/hot", headers=PM_AUTH,
+                          json={"version": 1, "name": "Hotter"}).status_code == 200
+    assert env.http.post(f"{BASE}/internal-columns/hot/archive", headers=PM_AUTH,
+                         json={"version": 2}).status_code == 200
+    assert env.http.put(f"{BASE}/log-layouts", headers=PM_AUTH,
+                        json={"layouts": []}).status_code == 200
+    assert kicks == [] and forgot == []
+
+
+def test_create_with_add_to_kicks_prewarm(env, monkeypatch):
+    forgot = []
+    monkeypatch.setattr(runtime, "forget_generation", forgot.append)
+    v = env.store.get_view_def(P, "inc-3")
+    assert create(env, scope="view", viewId="inc-3",
+                  addTo={"viewId": "inc-3", "version": v["version"]}).status_code == 201
+    assert forgot == [P]
+
+
+# ====================================================================== view guards
+
+def test_view_delete_and_make_private_blocked_while_owning_columns(env):
+    mine = shared_view(env)
+    c = col(env, AUTH, scope="view", viewId=mine["id"])
+    r = env.http.delete(f"{BASE}/views/{mine['id']}?version={mine['version']}", headers=AUTH)
+    assert r.status_code == 409 and r.json() == {"error": "view_has_internal_columns",
+                                                 "columns": ["Hot"]}
+    r = env.http.put(f"{BASE}/views/{mine['id']}", headers=AUTH,
+                     json={"version": mine["version"], "visibility": "private"})
+    assert r.status_code == 409 and r.json()["error"] == "view_has_internal_columns"
+    assert env.http.post(f"{BASE}/internal-columns/{c['id']}/archive", headers=AUTH,
+                         json={"version": 1}).status_code == 200
+    assert env.http.delete(f"{BASE}/views/{mine['id']}?version={mine['version']}",
+                           headers=AUTH).status_code == 204
+
+
+def test_view_save_refuses_foreign_and_unknown_internal_keys(env):
+    other = col(env, scope="view", viewId="inc-2")
+    mine = shared_view(env)
+    for key, code in ((other["key"], "foreign_internal_column"),
+                      ("nya:nope", "unknown_internal_column")):
+        cols = [{"key": "title", "enabled": True}, {"key": key, "enabled": True}]
+        r = env.http.put(f"{BASE}/views/{mine['id']}", headers=AUTH,
+                         json={"version": mine["version"], "columns": cols})
+        assert r.status_code == 400 and r.json() == {"error": code}
+        r = new_view(env, AUTH, name=f"New {code}", columns=["title", key])
+        assert r.status_code == 400 and r.json() == {"error": code}
+    project = col(env, name="Proj")
+    r = new_view(env, AUTH, name="Fine", columns=["title", project["key"]])
+    assert r.status_code == 201
+
+
+def test_save_as_drops_foreign_internal_columns_and_reports_names(env):
+    owned = col(env, scope="view", viewId="inc-3")
+    proj = col(env, name="Proj")
+    list_on(env, "inc-3", owned["key"], proj["key"])
+    r = new_view(env, AUTH, name="My copy", fromViewId="inc-3", filter=None, columns=None)
+    assert r.status_code == 201, r.text
+    out = r.json()
+    keys = [c["key"] for c in out["columns"]]
+    assert owned["key"] not in keys and proj["key"] in keys
+    assert out["droppedInternalColumns"] == ["Hot"] and "copiedInternalColumns" not in out
+    r = new_view(env, AUTH, name="Unknown", fromViewId="inc-3", columns=["nya:nope"])
+    assert r.status_code == 400 and r.json() == {"error": "unknown_internal_column"}
+
+
+def test_save_as_copy_internal_columns(env):
+    owned = col(env, scope="view", viewId="inc-3", name="Type", type="choice",
+                options=[{"label": "NMA"}])
+    list_on(env, "inc-3", owned["key"])
+    put(env, "o1", column=owned["id"])
+    r = new_view(env, AUTH, name="Shared copy", visibility="shared", fromViewId="inc-3",
+                 filter=None, columns=None, copyInternalColumns=True)
+    assert r.status_code == 201, r.text
+    out = r.json()
+    assert out["copiedInternalColumns"] == ["Type"] and out["droppedInternalColumns"] == []
+    new_keys = [c["key"] for c in out["columns"] if c["key"].startswith("nya:")]
+    assert len(new_keys) == 1 and new_keys[0] != owned["key"]
+    copied = next(c for c in env.store.list_internal_columns(P) if c["key"] == new_keys[0])
+    assert copied["viewId"] == out["id"] and copied["options"] == owned["options"]
+    assert env.store.count_internal_values(P) == {owned["id"]: 1}  # no values copied
+    r = new_view(env, AUTH, name="Private copy", fromViewId="inc-3", columns=None,
+                 filter=None, copyInternalColumns=True)
+    assert r.status_code == 400 and r.json() == {"error": "view_not_shared"}
+    r = new_view(env, PRINCIPAL_AUTH, name="P copy", fromViewId="inc-3", columns=None,
+                 filter=None, copyInternalColumns=True)
+    assert r.status_code == 403
+
+
+# ====================================================================== archive / restore
+
+def test_archived_list_value_counts_and_missing_view(env):
+    mine = shared_view(env)
+    c = col(env, AUTH, scope="view", viewId=mine["id"])
+    list_on(env, mine["id"], c["key"])
+    assert put(env, "Glen", view=mine["id"]).status_code == 200
+    assert env.http.post(f"{BASE}/internal-columns/{c['id']}/archive", headers=AUTH,
+                         json={"version": 1}).status_code == 200
+    got = env.http.get(f"{BASE}/internal-columns?all=1", headers=PM_AUTH).json()["columns"]
+    one = next(x for x in got if x["id"] == c["id"])
+    assert (one["valueCount"], one["viewName"], one["archivedBy"]) == (1, "Team view", "Ursula")
+    assert c["id"] not in [x["id"] for x in env.http.get(
+        f"{BASE}/internal-columns", headers=PM_AUTH).json()["columns"]]
+    v = env.store.get_view_def(P, mine["id"])
+    assert env.http.delete(f"{BASE}/views/{mine['id']}?version={v['version']}",
+                           headers=AUTH).status_code == 204
+    got = env.http.get(f"{BASE}/internal-columns?all=1", headers=PM_AUTH).json()["columns"]
+    assert next(x for x in got if x["id"] == c["id"])["viewName"] is None
+
+
+def test_restore_view_scope_column_of_deleted_view_409(env):
+    mine = shared_view(env)
+    c = col(env, AUTH, scope="view", viewId=mine["id"])
+    assert env.http.post(f"{BASE}/internal-columns/{c['id']}/archive", headers=AUTH,
+                         json={"version": 1}).status_code == 200
+    assert env.http.delete(f"{BASE}/views/{mine['id']}?version={mine['version']}",
+                           headers=AUTH).status_code == 204
+    r = env.http.post(f"{BASE}/internal-columns/{c['id']}/restore", headers=PM_AUTH,
+                      json={"version": 2})
+    assert r.status_code == 409 and r.json() == {"error": "view_missing"}
+    r = env.http.post(f"{BASE}/internal-columns/{c['id']}/restore", headers=PM_AUTH,
+                      json={"version": 1})
+    assert r.status_code == 409 and r.json()["error"] == "stale_internal_column"
+
+
+def _orphan(env, view_id):
+    """A live view-scope column left without its view (a path around the store guard)."""
+    env.store._views[P].pop(view_id)
+    env.store._moved()
+
+
+def test_patch_archive_column_of_deleted_view_needs_edit_settings(env, clock):
+    mine = shared_view(env)
+    c = col(env, AUTH, scope="view", viewId=mine["id"])
+    _orphan(env, mine["id"])
+    assert env.http.patch(f"{BASE}/internal-columns/{c['id']}", headers=AUTH,
+                          json={"version": 1, "name": "Mine"}).status_code == 403
+    r = env.http.patch(f"{BASE}/internal-columns/{c['id']}", headers=PM_AUTH,
+                       json={"version": 1, "name": "Renamed"})
+    assert r.status_code == 200, r.text
+    assert env.http.post(f"{BASE}/internal-columns/{c['id']}/archive", headers=AUTH,
+                         json={"version": 2}).status_code == 403
+    assert env.http.post(f"{BASE}/internal-columns/{c['id']}/archive", headers=PM_AUTH,
+                         json={"version": 2}).status_code == 200
+    r = env.http.post(f"{BASE}/internal-columns/{c['id']}/restore", headers=PM_AUTH,
+                      json={"version": 3})
+    assert r.status_code == 409 and r.json() == {"error": "view_missing"}
+    # recreated under the same id: another view, still not the owner
+    clock.advance(seconds=5)
+    env.store.create_view(P, "rfi", {"id": mine["id"], "name": "Team view again",
+                                     "visibility": "shared", "filter": EMPTY, "query": "",
+                                     "columns": [], "owner_key": None}, "admin@nya.com")
+    r = env.http.post(f"{BASE}/internal-columns/{c['id']}/restore", headers=PM_AUTH,
+                      json={"version": 3})
+    assert r.status_code == 409 and r.json() == {"error": "view_missing"}
+    assert env.http.patch(f"{BASE}/internal-columns/{c['id']}", headers=AUTH,
+                          json={"version": 3, "name": "X"}).status_code == 403
+
+
+def test_all_lists_orphaned_view_columns_as_view_deleted(env):
+    mine = shared_view(env)
+    c = col(env, AUTH, scope="view", viewId=mine["id"])
+    _orphan(env, mine["id"])
+    plain = env.http.get(f"{BASE}/internal-columns", headers=PM_AUTH).json()["columns"]
+    assert c["id"] not in [x["id"] for x in plain]
+    got = env.http.get(f"{BASE}/internal-columns?all=1", headers=PM_AUTH).json()["columns"]
+    one = next(x for x in got if x["id"] == c["id"])
+    assert one["orphaned"] is True and one["viewName"] is None and one["archivedAt"] is None
+    assert env.http.post(f"{BASE}/internal-columns/{c['id']}/archive", headers=PM_AUTH,
+                         json={"version": 1}).status_code == 200
+
+
+# ====================================================================== whole-column read
+
+def test_column_values_export_has_numbers_not_ids(env):
+    c = col(env, name="Type", type="choice", options=[{"label": "NMA"}])
+    list_on(env, "inc-3", c["key"])
+    assert put(env, "o1", column=c["id"]).status_code == 200
+    r = env.http.get(f"{BASE}/internal-columns/{c['id']}/values", headers=PM_AUTH)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["values"] == [{"rfiNumber": "05887", "title": fx.RFI_05887["title"],
+                               "viewName": None, "value": "o1", "display": "NMA",
+                               "updatedAt": body["values"][0]["updatedAt"],
+                               "updatedBy": "Ursula"}]
+    assert not UUID_RE.search(r.text)
+    assert env.http.get(f"{BASE}/internal-columns/{c['id']}/values",
+                        headers=AUTH).status_code == 403
+    assert env.http.get(f"{BASE}/internal-columns/nope/values",
+                        headers=PM_AUTH).status_code == 404
+
+
+def test_column_values_read_is_audited(env):
+    c = col(env)
+    list_on(env, "inc-3", c["key"])
+    put(env, "Glen")
+    env.http.get(f"{BASE}/internal-columns/{c['id']}/values", headers=PM_AUTH)
+    a = audits(env, "internal_values_read")
+    assert len(a) == 1 and a[0]["detail"] == {"column": "hot", "columnName": "Hot",
+                                              "count": 1}
+
+
+# ====================================================================== who
+
+def test_internal_responses_carry_no_email_or_id(env):
+    c = col(env)
+    list_on(env, "inc-3", "nya:hot")
+    bodies = [put(env, "Glen").json(), put(env, "Late", headers=PM_AUTH).json(),
+              env.http.get(f"{BASE}/views/inc-3/internal-values?rfiId={R1}",
+                           headers=PRINCIPAL_AUTH).json(),
+              rows(env, headers=PRINCIPAL_AUTH)]
+    for headers in (AUTH, PRINCIPAL_AUTH):
+        bodies.append(env.http.get(f"{BASE}/internal-columns", headers=headers).json())
+    people = walk_by(bodies)
+    assert people and all(isinstance(p, str) for p in people)
+    for p in people:
+        assert "@" not in p and "|" not in p and not UUID_RE.search(p), p
+    # a writer without a display name
+    env.store.set_internal_value(P, column_id=c["id"], rfi_id=R1, value="Anon",
+                                 expected_version=1, by="oid-x|x@nya.com", by_name=None,
+                                 audit={})
+    got = env.http.get(f"{BASE}/views/inc-3/internal-values?rfiId={R1}", headers=AUTH).json()
+    assert got["fields"][0]["updatedBy"] == "A teammate"
+
+
+# ====================================================================== stamps
+
+def test_refresh_reports_internal_stamp(env):
+    col(env)
+    list_on(env, "inc-3", "nya:hot")
+
+    def stamp():
+        r = env.http.post(f"{BASE}/views/refresh", headers=AUTH)
+        assert r.status_code == 200, r.text
+        return r.json()["internalStamp"]
+
+    s0 = stamp()
+    assert isinstance(s0, str) and s0
+    rows(env)
+    assert stamp() == s0
+    assert put(env, "Glen").status_code == 200
+    s1 = stamp()
+    assert s1 != s0
+    assert put(env, "Glen").status_code == 200  # same-value retry: no write
+    assert stamp() == s1
+    assert env.http.patch(f"{BASE}/internal-columns/hot", headers=PM_AUTH,
+                          json={"version": 1, "name": "Hotter"}).status_code == 200
+    assert stamp() != s1
+
+
+def test_rows_response_carries_internal_stamp(env):
+    col(env)
+    list_on(env, "inc-3", "nya:hot")
+    put(env, "Glen")
+    body = rows(env)
+    refresh = env.http.post(f"{BASE}/views/refresh", headers=AUTH).json()
+    assert body["internalStamp"] == refresh["internalStamp"]
+    assert "internalStamp" not in rows(env, fields="title")
+
+
+# ====================================================================== copy / preset
+
+def test_copy_columns_route(env):
+    src = col(env, scope="view", viewId="inc-2", name="Type", type="choice",
+              options=[{"label": "NMA"}])
+    proj = col(env, name="Proj")
+    mine = shared_view(env)
+    clash = col(env, AUTH, scope="view", viewId=mine["id"], name="type")
+    v = env.store.get_view_def(P, mine["id"])
+    url = f"{BASE}/views/{mine['id']}/internal-columns/copy"
+    r = env.http.post(url, headers=AUTH, json={"sourceIds": [src["id"]],
+                                               "version": v["version"]})
+    assert r.status_code == 201 and r.json()["created"] == [] \
+        and r.json()["skipped"] == ["Type"]
+    assert env.http.post(f"{BASE}/internal-columns/{clash['id']}/archive", headers=AUTH,
+                         json={"version": 1}).status_code == 200
+    r = env.http.post(url, headers=AUTH, json={"sourceIds": [src["id"], proj["id"]],
+                                               "version": v["version"]})
+    assert r.status_code == 201, r.text
+    out = r.json()
+    # a project-scope name is taken on every view: skipped, named
+    assert [c["name"] for c in out["created"]] == ["Type"] and out["skipped"] == ["Proj"]
+    assert out["created"][0]["options"] == src["options"]
+    assert out["view"]["version"] == v["version"] + 1
+    # stale, someone else's shared view, an unreadable source
+    r = env.http.post(url, headers=AUTH, json={"sourceIds": [src["id"]],
+                                               "version": v["version"]})
+    assert r.status_code == 409 and r.json()["error"] == "stale_view"
+    assert env.http.post(f"{BASE}/views/inc-3/internal-columns/copy", headers=AUTH, json={
+        "sourceIds": [src["id"]], "version": 1}).status_code == 403
+    assert env.http.post(url, headers=AUTH, json={"sourceIds": ["nope"],
+                                                  "version": v["version"] + 1}
+                         ).status_code == 404
+
+
+def test_copy_columns_too_many_409(env, monkeypatch):
+    src = col(env, scope="view", viewId="inc-2")
+    monkeypatch.setattr(ic, "MAX_COLUMNS", 1)
+    v = env.store.get_view_def(P, "inc-3")
+    r = env.http.post(f"{BASE}/views/inc-3/internal-columns/copy", headers=PM_AUTH,
+                      json={"sourceIds": [src["id"]], "version": v["version"]})
+    assert r.status_code == 409 and r.json() == {"error": "too_many_columns"}
+
+
+def test_preset_route_creates_log_columns_in_one_write(env):
+    from backend import log_layouts as LL
+
+    mine = shared_view(env)
+    col(env, AUTH, scope="view", viewId=mine["id"], name="hot rfis")
+    v = env.store.get_view_def(P, mine["id"])
+    url = f"{BASE}/views/{mine['id']}/internal-columns/preset"
+    before = len(audits(env, "view_updated"))
+    r = env.http.post(url, headers=AUTH, json={"layout": "inc3-log", "version": v["version"]})
+    assert r.status_code == 201, r.text
+    out = r.json()
+    names = [c["name"] for c in LL.preset_columns(LL.INC3_LOG)]
+    assert out["skipped"] == ["Hot RFIs"]
+    assert [c["name"] for c in out["created"]] == names[1:]
+    assert len(audits(env, "view_updated")) == before + 1
+    assert out["view"]["version"] == v["version"] + 1
+    r = env.http.post(url, headers=AUTH, json={"layout": "inc3-log", "version": v["version"]})
+    assert r.status_code == 409 and r.json()["error"] == "stale_view"
+    assert env.http.post(f"{BASE}/views/inc-3/internal-columns/preset", headers=AUTH,
+                         json={"layout": "inc3-log", "version": 1}).status_code == 403
+
+
+def test_preset_refused_when_layout_not_enabled(env):
+    env.store.set_config(P, "log_layouts", [])
+    v = env.store.get_view_def(P, "inc-3")
+    for layout in ("inc3-log", "nope"):
+        r = env.http.post(f"{BASE}/views/inc-3/internal-columns/preset", headers=PM_AUTH,
+                          json={"layout": layout, "version": v["version"]})
+        assert r.status_code == 400 and r.json() == {"error": "layout_not_enabled"}
+    assert env.store.list_internal_columns(P) == []
+
+
+# ====================================================================== log layouts
+
+def test_log_layouts_route_only_enabled(env):
+    c = col(env, name="Hot RFIs")
+    t = col(env, name="Type", type="choice", options=[{"label": "NMA"}])
+    s = col(env, name="NYA status")
+    list_on(env, "inc-3", c["key"], s["key"])
+    list_on(env, "inc-3", t["key"], enabled=False)
+    r = env.http.get(f"{BASE}/views/inc-3/log-layouts", headers=AUTH)
+    assert r.status_code == 200, r.text
+    (lay,) = r.json()["layouts"]
+    assert lay["id"] == "inc3-log" and lay["headers"][0] == "Hot RFIs"
+    assert lay["mapping"] == {"Hot RFIs": {"key": c["key"]}}
+    assert lay["notInLayout"] == ["NYA status", "Type"]
+    assert "Engr" in lay["overridable"] and "Hot RFIs" in lay["team"]
+    on = {p["name"]: p["onView"] for p in lay["presetColumns"]}
+    assert on["Hot RFIs"] is True and on["Addl Notes"] is False
+    assert "o1" not in json.dumps(lay)  # option ids never in the layout answer
+    env.store.set_config(P, "log_layouts", [])
+    assert env.http.get(f"{BASE}/views/inc-3/log-layouts",
+                        headers=AUTH).json() == {"layouts": []}
+    assert env.http.get(f"{BASE}/views/nope/log-layouts", headers=AUTH).status_code == 404
+
+
+def test_put_log_layouts_needs_edit_settings_and_audits(env):
+    got = env.http.get(f"{BASE}/log-layouts", headers=AUTH).json()
+    assert got == {"layouts": [{"id": "inc3-log", "name": "INC 3 log",
+                                "description": "UCSF's INC 3 RFI log format",
+                                "enabled": True}]}
+    gen = env.store.view_generation(P)
+    assert env.http.put(f"{BASE}/log-layouts", headers=AUTH,
+                        json={"layouts": []}).status_code == 403
+    r = env.http.put(f"{BASE}/log-layouts", headers=PM_AUTH, json={"layouts": ["nope"]})
+    assert r.status_code == 400 and r.json() == {"error": "unknown_layout"}
+    r = env.http.put(f"{BASE}/log-layouts", headers=PM_AUTH, json={"layouts": []})
+    assert r.status_code == 200 and r.json()["layouts"][0]["enabled"] is False
+    assert env.store.get_config(P, "log_layouts") == []
+    (a,) = audits(env, "log_layouts_set")
+    assert a["detail"] == {"before": ["inc3-log"], "after": []}
+    assert env.store.view_generation(P) == gen
+
+
+def test_new_project_starts_without_layouts(env):
+    r = env.http.post("/api/projects", headers=ADMIN_AUTH, json={"id": "new-1", "name": "New"})
+    assert r.status_code == 201, r.text
+    assert env.store.get_config("new-1", "log_layouts") == []
+    assert env.store.get_config(P, "log_layouts") is None  # existing: the INC 3 log
+
+
+def test_route_errors_name_no_ids(env):
+    """Error bodies carry codes and names only (the request's own ids aside)."""
+    col(env)
+    r = create(env)
+    assert r.status_code == 409 and not re.search(r"nya:|oid-", r.text)

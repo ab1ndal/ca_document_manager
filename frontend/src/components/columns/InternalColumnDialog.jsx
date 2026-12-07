@@ -1,0 +1,296 @@
+import React, { useId, useState } from "react";
+import { AlertTriangle, Archive, Globe2, LayoutList } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import OptionsEditor from "@/components/columns/OptionsEditor";
+import ProblemNote from "@/components/columns/ProblemNote";
+import { useReturnFocus } from "@/hooks/useReturnFocus";
+import { LIMITS, TYPE_WORDS } from "@/lib/internalColumns";
+import {
+  PERSON_COMING, PROJECT_HELP, SCOPE_FIXED, accNameWarning, nameError, optionsDraft, optionsError, optionsPayload, scopeHelp,
+} from "@/lib/internalColumnsPanel";
+import { cn } from "@/lib/utils";
+
+const TYPE_HINTS = {
+  text: "One line, up to 500 characters",
+  notes: "Several lines, up to 10,000 characters",
+  date: "A calendar day",
+  choice: "One of a list you set",
+  yesno: "Yes, No or blank",
+  number: "Any number",
+};
+
+/*
+ * "New NYA column" (mode "create") and "Edit <name>" (mode "edit": name and, for Choice, the
+ * options; type and scope are shown, fixed). Submitting calls `onSubmit(payload)`:
+ *   create -> {name, type, scope, options?}; edit -> {name?, options?} (only what changed)
+ * which resolves to null (done: the dialog closes) or {text, stale} (kept open with the typed
+ * values; `stale` offers "Reload view", which calls `onReload`).
+ *
+ *   view        {name, visibility} the column goes on
+ *   rights      nyaRights(...) (create only: which scopes are allowed, with the reasons)
+ *   fieldSource for the "also an ACC field" warning
+ *   onArchive   edit only: "Archive column" (closes this dialog; the caller confirms)
+ */
+export default function InternalColumnDialog({ open, onOpenChange, ...props }) {
+  const returnFocus = useReturnFocus(props.focusFallbacks);
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      {open ? <ColumnForm {...props} returnFocus={returnFocus} onCancel={() => onOpenChange(false)} /> : null}
+    </Dialog>
+  );
+}
+
+function ColumnForm({ mode = "create", column = null, view, rights, fieldSource, onSubmit, onReload, onArchive, onCancel, returnFocus }) {
+  const ids = {
+    name: useId(), nameMsg: useId(), type: useId(), scope: useId(), options: useId(), optMsg: useId(), fixed: useId(),
+  };
+  const editing = mode === "edit";
+  const [name, setName] = useState(editing ? column?.name ?? "" : "");
+  const [type, setType] = useState(editing ? column?.type : "text");
+  const defaultScope = rights?.view?.allowed ? "view" : "project";
+  const [scope, setScope] = useState(editing ? column?.scope : defaultScope);
+  const [options, setOptions] = useState(() => (editing ? optionsDraft(column) : []));
+  const [touched, setTouched] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState(null); // {text, stale}
+
+  const nameProblem = nameError(name);
+  const optProblem = type === "choice" ? optionsError(options) : null;
+  const warning = nameProblem ? null : accNameWarning(name, fieldSource);
+  const blocked = !!nameProblem || !!optProblem || (!editing && !(scope === "view" ? rights?.view?.allowed : rights?.project?.allowed));
+
+  const submit = async (e) => {
+    e.preventDefault();
+    setTouched(true);
+    if (blocked || busy) return;
+    let payload;
+    if (editing) {
+      payload = {};
+      if (name.trim() !== column.name) payload.name = name.trim();
+      if (type === "choice") {
+        const next = optionsPayload(options);
+        if (JSON.stringify(next) !== JSON.stringify(column.options || [])) payload.options = next;
+      }
+      if (!Object.keys(payload).length) {
+        onCancel();
+        return;
+      }
+    } else {
+      payload = { name: name.trim(), type, scope, ...(type === "choice" ? { options: optionsPayload(options) } : {}) };
+    }
+    setBusy(true);
+    setProblem(null);
+    const out = await onSubmit(payload);
+    if (out) {
+      setProblem(out);
+      setBusy(false);
+    }
+  };
+
+  const reload = async () => {
+    setBusy(true);
+    await onReload?.();
+    setProblem(null);
+    setBusy(false);
+  };
+
+  const title = editing ? `Edit ${column?.name}` : "New NYA column";
+  const showNameMsg = touched && nameProblem;
+
+  return (
+    <DialogContent className="max-h-[90dvh] max-w-lg gap-0 overflow-y-auto rounded-2xl border-slate-200 bg-white p-0" {...returnFocus}>
+      <form onSubmit={submit} noValidate>
+        <DialogHeader className="border-b border-slate-100 px-6 pb-4 pt-5 text-left">
+          <DialogTitle className="text-base">{title}</DialogTitle>
+          <DialogDescription className="text-pretty text-slate-600">
+            {editing
+              ? "Rename the column or change its options. Values already entered are kept."
+              : `A column your team fills in. It lives in this app only, never in ACC, and goes on ${view?.name ?? "this view"}.`}
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="flex flex-col gap-5 px-6 py-5">
+          <div className="space-y-1.5">
+            <Label htmlFor={ids.name} className="text-xs font-semibold text-slate-600">Name</Label>
+            <Input
+              id={ids.name}
+              value={name}
+              maxLength={LIMITS.name + 20}
+              autoFocus
+              onChange={(e) => {
+                setName(e.target.value);
+                setProblem(null);
+              }}
+              onBlur={() => setTouched(true)}
+              aria-invalid={showNameMsg ? true : undefined}
+              aria-describedby={showNameMsg || warning ? ids.nameMsg : undefined}
+              className="bg-white"
+            />
+            {showNameMsg ? (
+              <p id={ids.nameMsg} className="text-xs text-rose-700">{nameProblem}</p>
+            ) : warning ? (
+              <p id={ids.nameMsg} className="flex items-start gap-1.5 text-xs text-amber-800">
+                <AlertTriangle className="mt-px h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span className="text-pretty">{warning}</span>
+              </p>
+            ) : null}
+          </div>
+
+          {editing ? (
+            <dl id={ids.fixed} className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 rounded-lg bg-slate-50 px-3.5 py-2.5 text-sm">
+              <dt className="text-slate-500">Type</dt>
+              <dd className="text-slate-800">{TYPE_WORDS[column?.type] ?? "Unknown"}</dd>
+              <dt className="text-slate-500">Values</dt>
+              <dd className="text-slate-800">{column?.scope === "project" ? "Shared by every view that shows it" : `Belong to ${view?.name ?? "this view"} only`}</dd>
+              <dd className="col-span-2 pt-1 text-xs text-slate-500">{SCOPE_FIXED}</dd>
+            </dl>
+          ) : (
+            <>
+              <fieldset className="space-y-2">
+                <legend className="mb-2 text-xs font-semibold text-slate-600">Type</legend>
+                <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
+                  {Object.entries(TYPE_WORDS).map(([value, label]) => {
+                    const checked = type === value;
+                    return (
+                      <label
+                        key={value}
+                        className={cn(
+                          "flex cursor-pointer items-start gap-2 rounded-lg border px-2.5 py-2 text-sm transition-colors",
+                          checked ? "border-sky-600 bg-sky-50/70 text-slate-900" : "border-slate-200 bg-white text-slate-800 hover:border-slate-300"
+                        )}
+                      >
+                        <input
+                          type="radio"
+                          name={ids.type}
+                          value={value}
+                          checked={checked}
+                          onChange={() => {
+                            setType(value);
+                            setProblem(null);
+                          }}
+                          className="mt-0.5 h-4 w-4 accent-sky-700"
+                        />
+                        <span className="flex min-w-0 flex-col">
+                          <span className="font-medium">{label}</span>
+                          <span className="text-xs text-slate-500">{TYPE_HINTS[value]}</span>
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+                {type === "text" ? <p className="text-xs text-pretty text-slate-600">{PERSON_COMING}</p> : null}
+              </fieldset>
+
+              <fieldset className="space-y-2">
+                <legend className="mb-2 text-xs font-semibold text-slate-600">Where the values belong</legend>
+                <div className="flex flex-col gap-2">
+                  <ScopeChoice
+                    value="view"
+                    label="This view"
+                    hint={scopeHelp(view?.name ?? "this view")}
+                    icon={LayoutList}
+                    checked={scope === "view"}
+                    state={rights?.view}
+                    onPick={() => setScope("view")}
+                    group={ids.scope}
+                  />
+                  <ScopeChoice
+                    value="project"
+                    label="Whole project"
+                    hint={PROJECT_HELP}
+                    icon={Globe2}
+                    checked={scope === "project"}
+                    state={rights?.project}
+                    onPick={() => setScope("project")}
+                    group={ids.scope}
+                  />
+                </div>
+                <p className="text-xs text-slate-600">{SCOPE_FIXED}</p>
+              </fieldset>
+            </>
+          )}
+
+          {type === "choice" ? (
+            <fieldset className="space-y-2">
+              <legend className="mb-2 text-xs font-semibold text-slate-600">Options</legend>
+              <OptionsEditor
+                rows={options}
+                onChange={(rows) => {
+                  setOptions(rows);
+                  setProblem(null);
+                }}
+                idPrefix={ids.options}
+                describedBy={touched && optProblem ? ids.optMsg : undefined}
+              />
+              {touched && optProblem ? <p id={ids.optMsg} className="text-xs text-rose-700">{optProblem}</p> : null}
+              {editing ? <p className="text-xs text-pretty text-slate-500">Retired options stay on the cells that have them, marked “(retired)”, and can't be picked for new values.</p> : null}
+            </fieldset>
+          ) : null}
+
+          <ProblemNote problem={problem} onReload={onReload ? reload : null} busy={busy} />
+        </div>
+
+        <DialogFooter className="gap-2 border-t border-slate-100 px-6 py-4 sm:justify-between">
+          {editing && onArchive ? (
+            <Button type="button" variant="ghost" className="text-rose-700 hover:bg-rose-50 hover:text-rose-800" onClick={onArchive} disabled={busy}>
+              <Archive aria-hidden="true" />
+              Archive column
+            </Button>
+          ) : (
+            <span />
+          )}
+          <div className="flex gap-2">
+            <Button type="button" variant="outline" onClick={onCancel} disabled={busy}>
+              Cancel
+            </Button>
+            <Button type="submit" disabled={busy || (touched && blocked)} aria-busy={busy || undefined}>
+              {busy ? "Saving…" : editing ? "Save changes" : "Add column"}
+            </Button>
+          </div>
+        </DialogFooter>
+      </form>
+    </DialogContent>
+  );
+}
+
+function ScopeChoice({ value, label, hint, icon, checked, state, onPick, group }) {
+  const Icon = icon;
+  const reasonId = useId();
+  const disabled = !state?.allowed;
+  return (
+    <label
+      className={cn(
+        "flex items-start gap-3 rounded-xl border px-3.5 py-3 text-sm transition-colors",
+        disabled
+          ? "cursor-not-allowed border-slate-200 bg-slate-50 text-slate-500"
+          : checked
+            ? "cursor-pointer border-sky-600 bg-sky-50/70 text-slate-900"
+            : "cursor-pointer border-slate-200 bg-white text-slate-800 hover:border-slate-300"
+      )}
+    >
+      <input
+        type="radio"
+        name={group}
+        value={value}
+        checked={checked && !disabled}
+        disabled={disabled}
+        aria-describedby={disabled && state?.reason ? reasonId : undefined}
+        onChange={onPick}
+        className="mt-0.5 h-4 w-4 accent-sky-700"
+      />
+      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+        <span className="flex items-center gap-1.5 font-medium">
+          <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          {label}
+        </span>
+        <span className={cn("text-xs text-pretty", disabled ? "text-slate-500" : "text-slate-600")}>{hint}</span>
+        {disabled && state?.reason ? (
+          <span id={reasonId} className="text-xs text-pretty text-slate-600">{state.reason}</span>
+        ) : null}
+      </span>
+    </label>
+  );
+}
