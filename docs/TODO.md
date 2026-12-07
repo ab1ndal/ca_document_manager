@@ -113,6 +113,15 @@ PD = `.../2026-12-05-people-directory.md`.
     were left uncommitted by a builder that stopped early** -> finisher running (+ #49 visibility change),
     then a separate review of that part. Timing `test_people_list_300_people_under_50ms` 72-75 ms under load
     (re-measure quiet).
+    **Done:** finisher committed 9b/9c + #49 visibility (Staff see per-engineer numbers and `byInitials`;
+    payloads carry no emails/ids) + directory query fix (EXPLAIN 66 -> 3.9 ms); 9b/9c reviewed (Codex 4 + Claude
+    8 minors) and fixed (tally uses response-local keys, filter covers review lists, typed status keys, scope-
+    bound strip). View JSON gained `createdAt` (RFI golden regenerated: additive only). **Merged into
+    `release/next2`** (1837659): fast 4451, vitest 1625, lint/build OK (new deps: radix dropdown-menu,
+    popover, radio-group; run `npm ci` in worktrees). npm audit: 7 moderate (glob, uuid via existing deps)
+    -> look at later. Flaky timing: `test_member_access_under_3ms_p95` (3.1-3.4 ms solo).
+  - **Submittals per revision building** on `feat/submittals-rev` (worktree `.claude/worktrees/subrev`, test DB
+    `cadocmgr_test_subrev`, migration 26 if any), then Codex + Claude review + fix round.
     (`docs/superpowers/plans/2026-12-06-submittals-view.md`; user: plan + implement by Monday, mirror the RFI view).
 - **Answers (user, 2026-12-06):** People Q17 initials **firm-wide**; Q15 **PM may add** not-yet-reviewed people;
   Q16 Entra-disabled = **flag only** (all = defaults, as built). Submittals Q3 NYA took part = **any NYA role**
