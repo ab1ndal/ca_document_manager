@@ -33,14 +33,12 @@ def seed(store, rfis=None, *, types=True, connect=True):
     set, the v1 scope and received rule), applied as a sync end does."""
     if store.get_project(P) is None:
         store.create_project(P, "Proj", "acc", BY)
-        # today's flags (`flags.json`) until Phase D retires them; a project without a row
-        # used to read them by default
-        store.set_highlight_source(P, "legacy", by=BY)
     if connect:
         store.replace_connection(P, "at", "rt", 3600, fx.NYA_USER_ID, "NYA")
     if types:
         store.set_config(P, "rfi_types", fx.RFI_TYPES)
     store.upsert_detail_rows(P, fx.real_rfis() if rfis is None else rfis)
+    fx.seed_increment_catalog(store, P)  # the project's catalog names the Increment field
     fx.seed_inc_views(store, P, BY)
     cp.apply_rules(store, P, rederive_limit=None)
     return store
@@ -366,8 +364,8 @@ def test_sync_health_warnings(clock, memory_store):
     store.upsert_detail_rows(P, [store.get_rfi(P, pending).data])
     res = svc.get_view("INC 3", ALICE)
     assert res["sync"]["stale"] is False
-    assert res["warnings"] == []  # the flag-label note is for admins only
-    assert svc.get_view("INC 3", ADMIN)["warnings"] == [FLAG_WARNING]
+    assert res["warnings"] == []
+    assert svc.get_view("INC 3", ADMIN)["warnings"] == []  # no legacy flag-label note
     assert res["generatedAt"] == clock().isoformat()
     assert isinstance(res["durationMs"], float)
 
@@ -452,7 +450,7 @@ def test_unknown_view_404(svc):
 
 IMPACT = "743dfa2d-01d5-405c-ac06-56636ca2ec4f"
 REBAR = "00000000-0000-4000-8000-00000000a001"
-FLAG_WARNING = "Orange flags need option labels — import an ACC RFI export"
+FLAG_WARNING = "Orange flags need option labels — import an ACC RFI export"  # retired
 
 
 def impact_rfi(**kw):
@@ -461,44 +459,55 @@ def impact_rfi(**kw):
                        **kw)
 
 
-def test_flags_inactive_until_labels_learned(memory_store):
+def impact_rule(store, *, labels=True) -> dict:
+    """The Impact options field as a sync records it (named when `labels`) and a highlight
+    rule on its Rebar option."""
+    from backend.store import DiscoveredField
+    store.record_discovered(P, "rfi", {IMPACT: DiscoveredField({"options"}, {REBAR})},
+                            fx.BASE_TIME)
+    if labels:
+        store.set_catalog_names(P, "rfi", "import", {IMPACT: "14 - Impact To Ongoing Work"},
+                                {IMPACT: {REBAR: "Rebar"}}, BY)
+    return store.create_highlight_rule(
+        P, "rfi", name="Rebar", color="orange", by=BY,
+        condition={"v": 1, "kind": "rfi",
+                   "root": {"all": [{"field": IMPACT, "op": "in", "values": [REBAR]}]}})
+
+
+def test_rule_flags_without_option_labels_and_on_search(memory_store):
+    """Rows carry the project's rule keys (the retired legacy flags and their admin label
+    warning are gone): a rule on an option id matches before the option has a name."""
     r = impact_rfi()
     store = seed(memory_store, [r])
+    rule = impact_rule(store, labels=False)
     svc = ViewService(store, P)
     res = svc.get_view("INC 3", ADMIN)
-    assert res["warnings"].count(FLAG_WARNING) == 1
-    assert FLAG_WARNING not in svc.get_view("INC 3", ALICE)["warnings"]
-    assert {d["key"]: d["active"] for d in res["flagDefs"]} == {
-        "impacting_field": False, "inc3_field_ccd": False}
-    assert set(res["flagDefs"][0]) == {"key", "label", "color", "active"}
-    assert res["items"][0]["flags"] == []
-
-    store.merge_attribute_labels(P, {IMPACT: "14 - Impact To Ongoing Work"},
-                                 {IMPACT: {REBAR: "Rebar"}})
-    res = svc.get_view("INC 3", ALICE)
-    assert {d["key"]: d["active"] for d in res["flagDefs"]}["impacting_field"] is True
+    assert FLAG_WARNING not in res["warnings"]
+    assert res["flagDefs"] == [{"key": rule["id"], "label": "Rebar", "color": "orange",
+                                "active": True}]
     (row,) = res["items"]
-    assert row["flags"] == ["impacting_field"]
+    assert row["flags"] == [rule["id"]]
     searched = svc.get_view("INC 3", ALICE, q="flagged")
-    assert searched["items"][0]["flags"] == ["impacting_field"]
+    assert searched["items"][0]["flags"] == [rule["id"]]
+    store.set_catalog_names(P, "rfi", "import", {IMPACT: "14 - Impact To Ongoing Work"},
+                            {IMPACT: {REBAR: "Rebar"}}, BY)
     # learned option labels are used when flattening
     row = svc.get_view("INC 3", ALICE, fields=[IMPACT])["items"][0]
-    assert row[IMPACT] == "Rebar"
+    assert row[IMPACT] == "Rebar" and row["flags"] == [rule["id"]]
 
 
 def test_flags_on_review_and_rejected_rows(memory_store):
     r = fx.make_rfi(title="Review me", question="See INC 3.",  # question only: a doubt
                     customAttributes=[{"id": IMPACT, "values": [REBAR]}])
     store = seed(memory_store, [r])
-    store.merge_attribute_labels(P, {IMPACT: "14 - Impact To Ongoing Work"},
-                                 {IMPACT: {REBAR: "Rebar"}})
+    rule = impact_rule(store)
     svc = ViewService(store, P)
     res = svc.get_view("INC 3", ALICE)
     (row,) = res["review"]
-    assert row["flags"] == ["impacting_field"]
+    assert row["flags"] == [rule["id"]]
     out = svc.decide("INC 3", r["id"], "rejected", None, row["signature"], ALICE)
-    assert out["row"]["flags"] == ["impacting_field"]
-    assert svc.get_view("INC 3", ALICE)["rejected"][0]["flags"] == ["impacting_field"]
+    assert out["row"]["flags"] == [rule["id"]]
+    assert svc.get_view("INC 3", ALICE)["rejected"][0]["flags"] == [rule["id"]]
 
 
 def test_received_by_nya_field(memory_store):
@@ -591,8 +600,9 @@ def test_rfi_detail_full_record(memory_store):
                     "status": "answered", "createdAt": "2026-11-02T00:00:00.000Z"}])
     store = seed(memory_store, [rfi])
     store.set_locations(P, {"l1": "Level 1 › Area A"})
-    store.merge_attribute_labels(P, {LEARNED_ATTR: "14 - Impact To Ongoing Work"},
-                                 {LEARNED_ATTR: {"opt-yes": "Yes"}})
+    store.set_catalog_names(P, "rfi", "import", {LEARNED_ATTR: "14 - Impact To Ongoing Work",
+                                                 VENDOR_ATTR: "Vendor's RFI Number"},
+                            {LEARNED_ATTR: {"opt-yes": "Yes"}}, BY)
     store.set_attachment_names(P, {rfi["id"]: ["A-101.pdf", "S-201.pdf"]})
     store.set_activity_results(P, {rfi["id"]: (rfi["updatedAt"], fx.BASE_TIME)})
 
@@ -609,9 +619,10 @@ def test_rfi_detail_full_record(memory_store):
     labels = [f["label"] for f in d["customFields"]]
     assert {"label": "Vendor's RFI Number", "value": "V-12"} in d["customFields"]
     assert {"label": "Increment", "value": "INC 3"} in d["customFields"]
-    # learned names (not in the field list) come after the field-list ones
-    assert d["customFields"][-1] == {"label": "14 - Impact To Ongoing Work",
-                                     "value": "Yes, Unnamed option"}
+    # the catalog's order: by name, ACC's "NN - " prefix ignored
+    assert d["customFields"][0] == {"label": "14 - Impact To Ongoing Work",
+                                    "value": "Yes, Unnamed option"}
+    assert labels == ["14 - Impact To Ongoing Work", "Increment", "Vendor's RFI Number"]
     assert len(labels) == 3  # unnamed and empty attributes are hidden
     assert d["receivedByNyaAt"] == fx.BASE_TIME.isoformat()
     assert d["attachmentNames"] == ["A-101.pdf", "S-201.pdf"]
@@ -674,13 +685,20 @@ def test_inc3_log_ssk_from_real_names(memory_store):
     assert row["inc3Log"]["SSK#"] == "RFI-5369-NYA SSK"
 
 
-def test_rfi_detail_custom_fields_follow_field_list_order(memory_store):
+def test_detail_order_is_catalog_order(memory_store):
+    """The detail panel lists custom fields in the catalog's order (named fields by name,
+    ACC's "NN - " prefix ignored), whatever order the RFI carries them in."""
+    zeta, alpha = "aaaaaaaa-0000-4000-8000-000000000001", "aaaaaaaa-0000-4000-8000-000000000002"
     rfi = fx.make_rfi(customAttributes=[{"id": VENDOR_ATTR, "values": ["V-1"]},
+                                        {"id": zeta, "values": ["z"]},
+                                        {"id": alpha, "values": ["a"]},
                                         fx.increment_attr(3)])
     store = seed(memory_store, [rfi])
+    store.set_catalog_names(P, "rfi", "import", {VENDOR_ATTR: "Vendor's RFI Number",
+                                                 zeta: "01 - Zeta", alpha: "02 - Alpha"}, {}, BY)
     d = ViewService(store, P).rfi_detail(rfi["id"])
-    # fieldList.json lists Increment before Vendor's RFI Number
-    assert [f["label"] for f in d["customFields"]] == ["Increment", "Vendor's RFI Number"]
+    assert [f["label"] for f in d["customFields"]] == [
+        "01 - Zeta", "02 - Alpha", "Increment", "Vendor's RFI Number"]
 
 
 def test_rfi_detail_unknown_type_and_no_derived(memory_store):
@@ -857,7 +875,7 @@ def test_rfi_detail_mentions_named_in_text(memory_store):
 
 # ====================================================================== field catalog (Task 8)
 
-NEW_INC_OPT = "99999999-0000-4000-8000-0000000000c2"  # an Increment option the field list lacks
+NEW_INC_OPT = "99999999-0000-4000-8000-0000000000c2"  # an Increment option added in ACC
 
 
 def name_catalog(store, fields=None, options=None):
@@ -867,28 +885,25 @@ def name_catalog(store, fields=None, options=None):
     return store.get_catalog(P, "rfi")["version"]
 
 
-def test_view_catalog_source_catalog_uses_db_names(memory_store):
-    # placed by its type: the Increment field is not named in this catalog
+def test_view_uses_catalog_names(memory_store):
+    # placed by its type
     rfi = fx.make_rfi(rfiTypeId=fx.TYPE_INC3, customAttributes=[fx.increment_attr(3),
                                         {"id": VENDOR_ATTR, "values": ["V-7"]},
                                         {"id": LEARNED_ATTR, "values": ["opt-yes"]}])
     store = seed(memory_store, [rfi])
     v = name_catalog(store, {VENDOR_ATTR: "Vendor ref", LEARNED_ATTR: "Impact"},
                      {LEARNED_ATTR: {"opt-yes": "Rebar"}})
-    svc = ViewService(store, P, catalog_source="catalog")
+    svc = ViewService(store, P)
     d = svc.rfi_detail(rfi["id"])
-    # Increment is not in this project's catalog yet: not shown (no field-list names here)
     assert d["customFields"] == [{"label": "Impact", "value": "Rebar"},
+                                 {"label": "Increment", "value": "INC 3"},
                                  {"label": "Vendor ref", "value": "V-7"}]
     store.update_catalog_field(P, "rfi", VENDOR_ATTR, name="Vendor RFI no.",
                                expected_version=v, by="test")
     labels = [f["label"] for f in svc.rfi_detail(rfi["id"])["customFields"]]
-    assert labels == ["Impact", "Vendor RFI no."]
+    assert labels == ["Impact", "Increment", "Vendor RFI no."]
     row = row_of(svc.get_view("INC 3", ALICE, fields=[LEARNED_ATTR]), rfi["id"])[1]
     assert row[LEARNED_ATTR] == "Rebar"
-    # the legacy source (default) still reads the field list + learned labels only
-    legacy = [f["label"] for f in ViewService(store, P).rfi_detail(rfi["id"])["customFields"]]
-    assert legacy == ["Increment", "Vendor's RFI Number"]
 
 
 def test_rfi_detail_hides_hidden_custom_field(memory_store):
@@ -898,35 +913,9 @@ def test_rfi_detail_hides_hidden_custom_field(memory_store):
     v = name_catalog(store, {VENDOR_ATTR: "Vendor ref", LEARNED_ATTR: "Impact"})
     store.update_catalog_field(P, "rfi", VENDOR_ATTR, hidden=True, expected_version=v,
                                by="test")
-    d = ViewService(store, P, catalog_source="catalog").rfi_detail(rfi["id"])
+    d = ViewService(store, P).rfi_detail(rfi["id"])
     assert d["customFields"] == [{"label": "Impact", "value": "free text"}]
     assert "V-7" not in str(d)
-
-
-def test_view_source_follows_env(memory_store, monkeypatch):
-    rfi = fx.make_rfi(customAttributes=[{"id": VENDOR_ATTR, "values": ["V-7"]}])
-    store = seed(memory_store, [rfi])
-    name_catalog(store, {VENDOR_ATTR: "Vendor ref"})
-    svc = ViewService(store, P)
-    assert svc.rfi_detail(rfi["id"])["customFields"][0]["label"] == "Vendor's RFI Number"
-    monkeypatch.setenv("FIELD_CATALOG_SOURCE", "catalog")
-    assert svc.rfi_detail(rfi["id"])["customFields"][0]["label"] == "Vendor ref"
-
-
-def test_legacy_detail_order_is_field_list_then_learned_by_name(memory_store):
-    """The legacy source keeps today's detail-panel order exactly: field-list custom fields in
-    file order, then learned names alphabetically with ACC's "NN - " prefix ignored."""
-    zeta, alpha = "aaaaaaaa-0000-4000-8000-000000000001", "aaaaaaaa-0000-4000-8000-000000000002"
-    rfi = fx.make_rfi(customAttributes=[
-        {"id": zeta, "values": ["z"]}, {"id": alpha, "values": ["a"]},
-        {"id": VENDOR_ATTR, "values": ["V-1"]},
-        {"id": "eb5a579a-543a-4241-ac84-c12be28a7d67", "values": ["CCD-1"]},
-        {"id": "7f2e3e37-8f64-47ef-b757-e53abab77e09", "values": ["free"]}])
-    store = seed(memory_store, [rfi])
-    store.merge_attribute_labels(P, {zeta: "01 - Zeta", alpha: "02 - Alpha"}, {})
-    labels = [f["label"] for f in ViewService(store, P).rfi_detail(rfi["id"])["customFields"]]
-    assert labels == ["CCD #, NMA/ACD #", "AHJ", "Vendor's RFI Number", "02 - Alpha",
-                      "01 - Zeta"]
 
 
 def test_catalog_built_once_per_request(memory_store, monkeypatch):
@@ -954,36 +943,10 @@ def test_catalog_built_once_per_request(memory_store, monkeypatch):
     assert len(calls) == 1
 
 
-def test_highlight_source_override_not_persisted(memory_store):
-    """`highlight_source=` is in-process only: the project's stored source is unchanged and a
-    service without the override reads it per request (switching needs no rebuild)."""
-    r = impact_rfi()
-    store = seed(memory_store, [r])
-    store.set_highlight_source(P, "legacy", by="test@nya.com")
-    store.merge_attribute_labels(P, {IMPACT: "14 - Impact To Ongoing Work"},
-                                 {IMPACT: {REBAR: "Rebar"}})
-    rule = store.create_highlight_rule(
-        P, "rfi", name="Rebar", color="red", by="test@nya.com",
-        condition={"v": 1, "kind": "rfi",
-                   "root": {"all": [{"field": IMPACT, "op": "in", "values": [REBAR]}]}})
-    plain = ViewService(store, P)
-    assert plain.get_view("INC 3", ALICE)["items"][0]["flags"] == ["impacting_field"]
-    override = ViewService(store, P, highlight_source="rules")
-    res = override.get_view("INC 3", ALICE)
-    assert res["items"][0]["flags"] == [rule["id"]]
-    assert [d["key"] for d in res["flagDefs"]] == [rule["id"]]
-    assert store.get_project(P)["highlight_source"] == "legacy"
-    assert plain.get_view("INC 3", ALICE)["items"][0]["flags"] == ["impacting_field"]
-    # the stored source is read per request: a switch needs no rebuild
-    store.set_highlight_source(P, "rules", by="test@nya.com")
-    assert plain.get_view("INC 3", ALICE)["items"][0]["flags"] == [rule["id"]]
-
-
 def test_get_view_reads_the_project_row_once(store, monkeypatch):
     """A warm by-name view request reads `projects` once (mode + highlight source share it):
     every extra read is a database round trip on each table load. (A cold group build also
-    reads it for the scope hash; legacy flags with the rules shadow are never cached.)"""
-    store.set_highlight_source(P, "rules", by=BY)
+    reads it for the scope hash.)"""
     svc = ViewService(store, P)
     svc.get_view("INC 3", ALICE)  # warm
     calls = []

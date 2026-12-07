@@ -34,9 +34,12 @@ N2 = "00000000-0000-4000-8000-00000000b002"
 CCD_ACD_REQ = "d3e01455-7f02-49de-922f-68129ce1dcec"
 CCD_NMA_REQ = "41343baa-4845-4f00-8b45-daa185774f5f"
 CCD_NONE = "bae46532-8231-48c4-adab-a681504a0956"
-CCD_EXPECTED = "00000000-0000-4000-8000-00000000c001"  # not in fieldList.json
+CCD_EXPECTED = "00000000-0000-4000-8000-00000000c001"  # not named in the catalog
 SCHUFF = "8af270ff-380b-44d9-ad25-f54c57a9f9c8"
 HBW = "dec83d83-0013-4963-af00-1026edc7d2a3"
+
+
+KNOWN_NAMES = {VENDOR: "Vendor's RFI Number"}
 
 
 def attrs(**by_id):
@@ -75,6 +78,8 @@ def store(clock):
     s = InMemoryStore(now=clock)
     s.create_project(P, "Import", "acc", "x@nyase.com")
     s.upsert_detail_rows(P, stored_rfis())
+    # the project's catalog already names the vendor field (the export calls it otherwise)
+    s.set_catalog_names(P, "rfi", "sync", KNOWN_NAMES, {}, "test")
     return s
 
 
@@ -113,7 +118,7 @@ def test_cell_text_never_raises():
 # ====================================================================== learning
 
 def test_learn_from_sample_csv(store):
-    learned = imp.learn(imp.read_rows(SAMPLE), store.list_rfis(P))
+    learned = imp.learn(imp.read_rows(SAMPLE), store.list_rfis(P), known_names=KNOWN_NAMES)
     assert (learned.rows, learned.joined, learned.unmatched) == (8, 7, 1)
     assert learned.attributes[IMPACT] == "14 - Impact To Ongoing Work"
     assert learned.attributes[CCD] == "02 - CCD Status"
@@ -160,22 +165,24 @@ def test_import_export_merges_and_is_idempotent(store):
     store.merge_people(P, {"U1": "Ann (seed)"}, "seed")
     summary = imp.import_export(SAMPLE, store, P)
     assert summary["joined"] == 7 and summary["unmatched"] == 1
-    assert summary["attributesLearned"] >= 5
-    assert summary["optionsLearned"] >= 7
+    assert summary["catalogFieldsNamed"] >= 5
+    assert summary["catalogOptionsNamed"] >= 7
     assert summary["peopleLearned"] == 4
-    labels = store.get_attribute_labels(P)
-    assert labels["attributes"][IMPACT] == "14 - Impact To Ongoing Work"
-    assert labels["options"][IMPACT][DECK] == "Metal Deck"
+    assert "attributesLearned" not in summary and "optionsLearned" not in summary
+    assert _cat_fields(store)[IMPACT]["name_import"] == "14 - Impact To Ongoing Work"
+    assert _cat_options(store)[(IMPACT, DECK)]["name_import"] == "Metal Deck"
     assert store.get_people(P)["U1"] == "Ann Lee"  # export outranks seed
     again = imp.import_export(SAMPLE, store, P)
-    assert (again["attributesLearned"], again["optionsLearned"], again["peopleLearned"]) == (0, 0, 0)
+    assert (again["catalogFieldsNamed"], again["catalogOptionsNamed"],
+            again["peopleLearned"]) == (0, 0, 0)
     json.dumps(summary)  # printable
 
 
 def test_dry_run_stores_nothing(store):
     summary = imp.import_export(SAMPLE, store, P, dry_run=True)
-    assert summary["optionsFound"] >= 7 and summary["attributesLearned"] == 0
+    assert summary["optionsFound"] >= 7
     assert store.get_attribute_labels(P) == {"attributes": {}, "options": {}}
+    assert set(_cat_fields(store)) == set(KNOWN_NAMES)  # only the fixture's row
 
 
 def test_xlsx_picks_sheet_with_header(store, tmp_path):
@@ -193,13 +200,13 @@ def test_xlsx_picks_sheet_with_header(store, tmp_path):
     wb.save(path)
     summary = imp.import_export(path, store, P)
     assert summary["joined"] == 7
-    assert store.get_attribute_labels(P)["options"][IMPACT][STAIRS] == "Stairs"
+    assert _cat_options(store)[(IMPACT, STAIRS)]["name_import"] == "Stairs"
 
 
 def test_cli(store, monkeypatch, capsys, tmp_path):
     monkeypatch.setattr(imp, "_store_from_env", lambda: (store, None))
     assert imp.main(["--project", P, str(SAMPLE)]) == 0
-    assert store.get_attribute_labels(P)["attributes"]
+    assert _cat_fields(store)[IMPACT]["name_import"]
     out = json.loads(capsys.readouterr().out)
     assert out["joined"] == 7
     assert imp.main(["--project", P, str(tmp_path / "missing.xlsx")]) == 2
@@ -262,7 +269,7 @@ def test_import_catalog_manual_name_is_known(store):
 
 
 def test_import_creates_unseen_field(store):
-    assert _cat_fields(store) == {}
+    assert set(_cat_fields(store)) == set(KNOWN_NAMES)
     imp.import_export(SAMPLE, store, P)
     row = _cat_fields(store)[TRADE]
     assert row["origin"] == "custom" and row["name_import"] == "Trade Partner"
@@ -270,8 +277,9 @@ def test_import_creates_unseen_field(store):
 
 
 def test_import_dry_run_writes_nothing_to_catalog(store):
+    before = store.get_catalog(P, "rfi")
     summary = imp.import_export(SAMPLE, store, P, dry_run=True)
-    assert store.get_catalog(P, "rfi") == {"version": 0, "fields": [], "options": []}
+    assert store.get_catalog(P, "rfi") == before
     ui = summary["ui"]
     assert ui["dryRun"] is True
     assert ui["fieldsNamed"] >= 5 and ui["optionsNamed"] >= 7
@@ -306,11 +314,41 @@ def test_import_skips_reserved_and_builtin_keys(store, monkeypatch):
     assert not set(_cat_fields(store)) & {"daysOpen", "title", "anyText"}
 
 
-def test_import_still_writes_legacy_labels(store):
+def test_import_does_not_write_attribute_labels(store):
+    """The legacy learned-labels table is no longer written (the catalog holds the names)."""
     imp.import_export(SAMPLE, store, P)
-    labels = store.get_attribute_labels(P)
-    assert labels["attributes"][IMPACT] == IMPACT_HEADER
-    assert labels["options"][IMPACT][DECK] == "Metal Deck"
+    assert store.get_attribute_labels(P) == {"attributes": {}, "options": {}}
+    assert _cat_fields(store)[IMPACT]["name_import"] == IMPACT_HEADER
+
+
+def test_import_known_names_from_catalog_only(store, monkeypatch):
+    """Known names / options handed to `learn` are the project's catalog only: never the
+    retired field list (UCSF's names in code) nor the learned-labels table."""
+    store.merge_attribute_labels(P, {CCD: "Old learned name"}, {CCD: {CCD_NONE: "Old"}})
+    seen = {}
+    real = imp.learn
+
+    def spy(*a, **kw):
+        seen.update(names=kw["known_names"], options=kw["known_options"])
+        return real(*a, **kw)
+
+    monkeypatch.setattr(imp, "learn", spy)
+    imp.import_export(SAMPLE, store, P, dry_run=True)
+    assert seen["names"] == KNOWN_NAMES
+    assert seen["options"] == {}
+
+
+def test_import_other_project_does_not_see_ucsf_names(clock):
+    """A new project's import starts from its own (empty) catalog: UCSF's field names
+    (once in code via fieldList.json) are not known to it."""
+    s = InMemoryStore(now=clock)
+    s.create_project("p2", "Other", "acc", "x@nyase.com")
+    s.upsert_detail_rows("p2", stored_rfis())
+    learned = imp.learn(imp.read_rows(SAMPLE), s.list_rfis("p2"), known_names={},
+                        known_options={})
+    summary = imp.import_export(SAMPLE, s, "p2", dry_run=True)
+    assert not any("Vendor's RFI Number" in c for c in summary["conflicts"])
+    assert learned.attributes.get(INC) == "04 - Increment"
 
 
 def test_conflict_text_names_the_catalog(store):

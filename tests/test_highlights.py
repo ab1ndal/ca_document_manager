@@ -1,11 +1,10 @@
 """backend.highlights: per-project highlight rules compiled through piece 3's condition engine,
-the legacy (`flags.json`) source and its shadow comparison, wired into ViewService."""
+wired into ViewService (the legacy `flags.json` source and its shadow are retired)."""
 from __future__ import annotations
 
 import logging
 import re
 
-import pytest
 
 from backend import highlights
 from backend import views as views_mod
@@ -13,6 +12,7 @@ from backend.auth import User
 from backend.conditions import project as cproject
 from backend.views import ViewService
 from tests import fixtures as fx
+from tests.fakes import force_highlight_source
 
 P = fx.PROJECT_ID
 BY = "test@nya.com"
@@ -44,16 +44,17 @@ def impact_rfi(*values, title="INC 3 - beam", status="open", **kw):
 
 def seed(store, rfis, *, source="rules", labels=True):
     store.create_project(P, "Proj", "acc", BY)
-    if source != "rules":
-        store.set_highlight_source(P, source, by=BY)
+    if source != "rules":  # a row still on the retired source
+        force_highlight_source(store, P, source)
     store.replace_connection(P, "at", "rt", 3600, fx.NYA_USER_ID, "NYA")
     store.set_config(P, "rfi_types", fx.RFI_TYPES)
     store.upsert_detail_rows(P, rfis)
     fx.seed_inc_views(store, P, BY)
     cproject.apply_rules(store, P, rederive_limit=None)
+    fx.seed_increment_catalog(store, P)
     if labels:
-        store.merge_attribute_labels(P, {IMPACT: "14 - Impact To Ongoing Work"},
-                                     {IMPACT: {REBAR: "Rebar", DECK: "Metal Deck"}})
+        fx.name_options_field(store, P, IMPACT, "14 - Impact To Ongoing Work",
+                              {REBAR: "Rebar", DECK: "Metal Deck"})
     return store
 
 
@@ -68,13 +69,6 @@ def all_rows(res):
 
 def flags_by_id(res):
     return {r["id"]: r["flags"] for r in all_rows(res)}
-
-
-@pytest.fixture(autouse=True)
-def _fresh_shadow():
-    highlights.SHADOW.clear()
-    yield
-    highlights.SHADOW.clear()
 
 
 # ====================================================================== rules source
@@ -242,105 +236,6 @@ def test_rules_context_skips_value_lists_without_value_list_fields(memory_store,
     assert compiled.definition()["active"] is True
 
 
-# ====================================================================== legacy source + shadow
-
-def test_legacy_source_unchanged(memory_store):
-    r = impact_rfi(REBAR)
-    store = seed(memory_store, [r], source="legacy")
-    res = ViewService(store, P).get_view("INC 3", ALICE)
-    assert [d["key"] for d in res["flagDefs"]] == ["impacting_field", "inc3_field_ccd"]
-    assert res["flagDefs"][0] == {"key": "impacting_field", "label": "Impacting work in field",
-                                  "color": "orange", "active": True}
-    assert flags_by_id(res)[r["id"]] == ["impacting_field"]
-    # the inactive-flag warning stays (admins only) on the legacy path
-    store2_res = ViewService(store, P).get_view("INC 3", ADMIN)
-    assert (FLAG_WARNING in store2_res["warnings"]) == any(
-        not d["active"] for d in store2_res["flagDefs"])
-
-
-def test_shadow_counts_mismatch_and_order(memory_store, caplog):
-    match = impact_rfi(REBAR, title="INC 3 - match", customIdentifier="00101")
-    other = impact_rfi(DECK, title="INC 3 - other", customIdentifier="00102")
-    store = seed(memory_store, [match, other], source="legacy")
-    # same membership as the legacy flag for `match` (only impacting_field), but a second
-    # rule matches `other` too -> one mismatch
-    add_rule(store, "Impacting", cond(status_in("open"), impact_in(REBAR)),
-             rule_id="impacting_field", color="orange")
-    add_rule(store, "Deck", cond(impact_in(DECK)))
-    with caplog.at_level(logging.WARNING, logger="backend.highlights"):
-        res = ViewService(store, P).get_view("INC 3", ALICE)
-    # legacy results only
-    assert [d["key"] for d in res["flagDefs"]] == ["impacting_field", "inc3_field_ccd"]
-    assert flags_by_id(res)[other["id"]] == ["impacting_field"]
-    assert highlights.SHADOW.counts()[P] == {"checked": 2, "mismatches": 1}
-    assert any(m.startswith(f"highlight shadow mismatch {P} RFI 00102:") for m in caplog.messages)
-
-    # order matters: same keys in another order is a mismatch
-    highlights.SHADOW.record(P, "00103", ["a", "b"], ["b", "a"])
-    highlights.SHADOW.record(P, "00104", ["a"], ["a"])
-    assert highlights.SHADOW.counts()[P] == {"checked": 4, "mismatches": 2}
-
-
-def test_shadow_skipped_without_rules(memory_store, monkeypatch):
-    store = seed(memory_store, [impact_rfi(REBAR)], source="legacy")
-    add_rule(store, "Off", cond(impact_in(REBAR)), enabled=False)  # disabled: not counted
-
-    def never(*a, **k):
-        raise AssertionError("rules evaluated or context built without enabled rules")
-    monkeypatch.setattr(highlights, "compile_rules", never)
-    monkeypatch.setattr(highlights, "row_highlights", never)
-    res = ViewService(store, P).get_view("INC 3", ALICE)
-    assert res["items"]
-    assert highlights.SHADOW.counts().get(P, {"checked": 0})["checked"] == 0
-
-
-def test_shadow_failure_never_affects_legacy(memory_store, monkeypatch):
-    r = impact_rfi(REBAR)
-    store = seed(memory_store, [r], source="legacy")
-    add_rule(store, "Rebar", cond(impact_in(REBAR)))
-
-    def boom(*a, **k):
-        raise RuntimeError("rule check failed")
-    monkeypatch.setattr(highlights, "row_highlights", boom)
-    res = ViewService(store, P).get_view("INC 3", ALICE)
-    assert flags_by_id(res)[r["id"]] == ["impacting_field"]
-
-
-def test_for_view_without_project_row_is_legacy(memory_store):
-    """Stores without a project row (older tests, the pre-projects project) stay legacy."""
-    store = memory_store
-    store.set_config(P, "rfi_types", fx.RFI_TYPES)
-    svc = ViewService(store, P)
-    assert svc._highlight_source() == "legacy"
-    assert views_mod.ViewService(store, P, highlight_source="rules")._highlight_source() == "rules"
-
-
-def test_shadow_logs_a_mismatch_once_per_project_and_rfi(memory_store, caplog):
-    """Every request re-checks every row; the log names each mismatching RFI only once per
-    process (the counters keep counting)."""
-    other = impact_rfi(DECK, title="INC 3 - other", customIdentifier="00102")
-    store = seed(memory_store, [other], source="legacy")
-    add_rule(store, "Deck", cond(impact_in(DECK)))
-    svc = ViewService(store, P)
-    with caplog.at_level(logging.WARNING, logger="backend.highlights"):
-        for _ in range(3):
-            svc.get_view("INC 3", ALICE)
-    assert sum("highlight shadow mismatch" in m for m in caplog.messages) == 1
-    assert highlights.SHADOW.counts()[P] == {"checked": 3, "mismatches": 3}
-
-
-def test_shadow_log_set_is_bounded(monkeypatch, caplog):
-    monkeypatch.setattr(highlights, "SHADOW_LOG_MAX", 2)
-    counter = highlights.ShadowCounter()
-    with caplog.at_level(logging.WARNING, logger="backend.highlights"):
-        for n in range(5):
-            counter.record("p", f"{n:05d}", ["a"], [])
-    mismatches = [m for m in caplog.messages if "highlight shadow mismatch" in m]
-    assert len(mismatches) == 2
-    assert sum("not logged" in m for m in caplog.messages) == 1  # said once, then quiet
-    assert counter.counts()["p"] == {"checked": 5, "mismatches": 5}
-
-
 def test_rules_context_failure_all_rules_inactive_view_warns(memory_store, monkeypatch):
     """The condition context can't be built: every rule inactive and the evaluation says so
     (the view warns, loud, for everyone), never an exception."""
@@ -351,7 +246,7 @@ def test_rules_context_failure_all_rules_inactive_view_warns(memory_store, monke
 
     def boom(*a, **k):
         raise RuntimeError("catalog read failed")
-    ev = highlights.for_view(store, P, None, boom, "rules")
+    ev = highlights.for_view(store, P, boom)
     assert ev.defs == [
         {"key": a["id"], "label": "Rebar", "color": "red", "active": False},
         {"key": b["id"], "label": "Open", "color": "red", "active": False}]
@@ -364,24 +259,6 @@ def test_rules_ok_no_unreadable_warning(memory_store):
     add_rule(store, "Rebar", cond(impact_in(REBAR)))
     res = ViewService(store, P).get_view("INC 3", ALICE)
     assert highlights.WARN_RULES_UNREADABLE not in res["warnings"]
-
-
-def test_highlight_shadow_counts_each_row_once_per_request(memory_store):
-    """The highlight shadow counts each row of a request once."""
-    r = impact_rfi(REBAR)
-    store = seed(memory_store, [r], source="legacy")
-    add_rule(store, "Rebar", cond(impact_in(REBAR)), rule_id="impacting_field")
-    res = ViewService(store, P).get_view("INC 3", ALICE)
-    assert len(all_rows(res)) == 1
-    assert highlights.SHADOW.counts()[P]["checked"] == 1
-
-
-def test_highlight_shadow_off_never_counts(memory_store):
-    store = seed(memory_store, [impact_rfi(REBAR)], source="legacy")
-    add_rule(store, "Deck", cond(impact_in(DECK)))
-    res = ViewService(store, P, highlight_shadow=False).get_view("INC 3", ALICE)
-    assert all_rows(res)
-    assert P not in highlights.SHADOW.counts()
 
 
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
@@ -419,12 +296,64 @@ def test_rule_naming_an_unknown_field_is_inactive_with_a_plain_reason(memory_sto
     assert not UUID_RE.search(compiled.error)
 
 
-def test_shadow_log_rfis_without_a_number_dedupe_by_id(caplog):
-    counter = highlights.ShadowCounter()
-    with caplog.at_level(logging.WARNING, logger="backend.highlights"):
-        for _ in range(2):
-            counter.record("p", None, ["a"], [], rfi_id="id-one")
-            counter.record("p", "", ["a"], [], rfi_id="id-two")
-    lines = [m for m in caplog.messages if "highlight shadow mismatch" in m]
-    assert len(lines) == 2
-    assert all("(no number)" in m and "id-" not in m for m in lines)
+# ====================================================================== legacy retired
+
+def test_highlights_rules_only(memory_store):
+    """The legacy flags path is gone: the module has no source switch or shadow, and a view
+    serves the project's rules (none -> no flags, never the old `flags.json` keys)."""
+    for gone in ("SOURCES", "DEFAULT_SOURCE", "SHADOW", "ShadowCounter", "flag_rules"):
+        assert not hasattr(highlights, gone), gone
+    r = impact_rfi(REBAR)
+    store = seed(memory_store, [r])
+    res = ViewService(store, P).get_view("INC 3", ADMIN)
+    assert res["flagDefs"] == [] and flags_by_id(res)[r["id"]] == []
+    rule = add_rule(store, "Rebar", cond(impact_in(REBAR)), rule_id="impacting_field")
+    res = ViewService(store, P).get_view("INC 3", ADMIN)
+    assert [d["key"] for d in res["flagDefs"]] == [rule["id"]]
+    assert flags_by_id(res)[r["id"]] == ["impacting_field"]
+    assert FLAG_WARNING not in res["warnings"]
+
+
+def test_legacy_highlight_row_served_as_rules_and_logs_error(memory_store, caplog):
+    """A project row still on `highlight_source = legacy` is served its rules, logged at ERROR
+    once per process and project."""
+    r = impact_rfi(REBAR)
+    store = seed(memory_store, [r], source="legacy")
+    assert store.get_project(P)["highlight_source"] == "legacy"
+    rule = add_rule(store, "Rebar", cond(impact_in(REBAR)))
+    highlights._RETIRED_SOURCE_LOGGED.discard(P)
+    svc = ViewService(store, P)
+    with caplog.at_level(logging.ERROR, logger="backend.highlights"):
+        res = svc.get_view("INC 3", ADMIN)
+        svc.get_view("INC 2", ADMIN)
+        ViewService(store, P).get_view("INC 3", ALICE)
+    assert res["flagDefs"] == [{"key": rule["id"], "label": "Rebar", "color": "red",
+                                "active": True}]
+    assert flags_by_id(res)[r["id"]] == [rule["id"]]
+    errors = [rec for rec in caplog.records if rec.levelno == logging.ERROR
+              and "retired highlight source" in rec.getMessage()]
+    assert len(errors) == 1 and P in errors[0].getMessage()
+
+
+def test_group_cache_never_not_cacheable_for_highlights(memory_store):
+    """With the shadow gone every highlight evaluation is pure: a group of a project on the
+    retired source with enabled rules is cached and pre-warmable like any other."""
+    assert not hasattr(views_mod, "NotCacheable")
+    store = seed(memory_store, [impact_rfi(REBAR)], source="legacy")
+    add_rule(store, "Rebar", cond(impact_in(REBAR)))
+    svc = ViewService(store, P)
+    view = store.get_view_def(P, "inc-3")
+    views_mod.GROUP_CACHE.clear()
+
+    def build():
+        return svc._group_result(view, ALICE, [], None, saved_query=True,
+                                 project=store.get_project(P), group="with_nya",
+                                 gen=store.view_generation(P))
+
+    _, built, cacheable = build()
+    assert built is True and cacheable is True
+    _, built, cacheable = build()
+    assert built is False and cacheable is True  # served from GROUP_CACHE
+    views_mod.GROUP_CACHE.clear()
+    assert svc.prewarm_group("inc-3", ALICE, None, "with_nya") is True
+    assert svc.prewarm_group("inc-3", ALICE, None, "with_nya") is False  # already cached

@@ -86,11 +86,11 @@ def test_rescan_turns_a_number_field_of_epoch_values_into_a_date_field(memory_st
     s = memory_store
     s.create_project(P, "Dates", "acc", "x@nyase.com")
     s.record_discovered(P, "rfi", {DATE_ATTR: DiscoveredField(kinds={"number"}, options=set())}, T0)
-    assert load_catalog(s, P, source="catalog").field(DATE_ATTR).value_kind == "number"
+    assert load_catalog(s, P).field(DATE_ATTR).value_kind == "number"
     rfi = fx.make_rfi(customAttributes=[{"id": DATE_ATTR, "values": [OCT_30]}])
     s.upsert_detail_rows(P, [rfi])
     rescan(s, P, T0)
-    f = load_catalog(s, P, source="catalog").field(DATE_ATTR)
+    f = load_catalog(s, P).field(DATE_ATTR)
     assert (f.value_kind, f.type) == ("date", "date")
     assert s.get_rfi(P, rfi["id"]).data["customAttributes"][0]["values"] == [OCT_30]
 
@@ -99,7 +99,7 @@ def _sync_batch(s, values, at):
     """One incremental sync batch: discover the RFIs' custom fields and record them."""
     found = discover_rfi({"customAttributes": [{"id": DATE_ATTR, "values": list(values)}]})
     s.record_discovered(P, "rfi", found, at)
-    return load_catalog(s, P, source="catalog").field(DATE_ATTR).value_kind
+    return load_catalog(s, P).field(DATE_ATTR).value_kind
 
 
 def test_one_large_number_does_not_turn_a_number_field_into_a_date(memory_store):
@@ -128,7 +128,7 @@ def test_flatten_reads_epoch_dates_only_for_date_fields():
 
 def test_condition_date_leaf_reads_epoch_values(memory_store):
     s = discovered_store(memory_store, [])
-    catalog = load_catalog(s, P, source="catalog")
+    catalog = load_catalog(s, P)
     data = {"customAttributes": [{"id": DATE_ATTR, "values": [OCT_30]}]}
     assert cfields.date_values(data, DATE_ATTR, catalog) == [date(2026, 10, 30)]
 
@@ -161,7 +161,7 @@ def rfi_with_everything():
 def test_detail_panel_shows_unnamed_fields_marked_and_dates(memory_store):
     rfi = rfi_with_everything()
     s = discovered_store(memory_store, [rfi])
-    d = ViewService(s, P, catalog_source="catalog").rfi_detail(rfi["id"])
+    d = ViewService(s, P).rfi_detail(rfi["id"])
     by_label = {f["label"]: f for f in d["customFields"]}
     unnamed = {k: v for k, v in by_label.items() if v.get("unnamed")}
     # numbered by the catalog's unnamed order (first seen, then key)
@@ -178,7 +178,7 @@ def test_table_rows_carry_unnamed_values_and_dates(memory_store):
     # placed by its type: the Increment field is not named in this catalog
     rfi = {**rfi_with_everything(), "rfiTypeId": fx.TYPE_INC3}
     s = discovered_store(memory_store, [rfi])
-    svc = ViewService(s, P, catalog_source="catalog")
+    svc = ViewService(s, P)
     res = svc.get_view("INC 3", ALICE, fields=[TEXT_ATTR, OPTION_ATTR, DATE_ATTR])
     row = row_of(res, rfi["id"])[1]
     assert row[TEXT_ATTR] == "Needs a site visit"
@@ -188,7 +188,7 @@ def test_table_rows_carry_unnamed_values_and_dates(memory_store):
 
 def test_option_numbers_follow_first_seen(memory_store):
     s = discovered_store(memory_store, [])
-    f = load_catalog(s, P, source="catalog").field(OPTION_ATTR)
+    f = load_catalog(s, P).field(OPTION_ATTR)
     # both seen at T0: then by id
     assert [(o.id, o.label) for o in f.options] == [(OPT_A, "Unnamed option 1"),
                                                     (OPT_B, "Unnamed option 2")]
@@ -196,7 +196,7 @@ def test_option_numbers_follow_first_seen(memory_store):
 
 def test_activity_names_unnamed_and_date_fields(memory_store):
     s = discovered_store(memory_store, [])
-    catalog = load_catalog(s, P, source="catalog")
+    catalog = load_catalog(s, P)
     ctx = {"people": {}, "locations": {}, "types": {},
            "attr_labels": catalog.attribute_labels(),
            "option_map": catalog.option_display_labels(), "date_keys": catalog.date_keys()}
@@ -215,7 +215,7 @@ def test_activity_names_unnamed_and_date_fields(memory_store):
 
 def test_condition_schema_lists_unnamed_fields_and_options(memory_store):
     s = discovered_store(memory_store, [])
-    svc = ViewService(s, P, catalog_source="catalog")
+    svc = ViewService(s, P)
     schema = schema_json(s, P, svc._conditions_context(svc._catalog()))
     by_name = {f["name"]: f for f in schema["fields"]}
     opt = by_name["Unnamed field 2"]

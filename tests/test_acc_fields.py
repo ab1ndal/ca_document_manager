@@ -4,7 +4,6 @@ from backend.acc import fields as acc_fields
 from backend.acc.fields import (BUILTIN_KEYS, BUILTIN_RFI_FIELDS, RESERVED_FIELD_KEYS,
                                 STATUS_OPTIONS, builtin_value_kind, custom_key_allowed,
                                 discover_rfi, infer_value_kind)
-from backend.fields import load_field_list
 from backend.store import DiscoveredField
 
 UUID_A = "75373abc-2edc-41af-8b17-6ef43d7b369e"
@@ -13,16 +12,13 @@ ATTR_1 = "ba7a05f1-6973-45f6-afbd-62d30cf79979"
 ATTR_2 = "281a18b1-0f0a-441b-b5a8-cdb9059c7639"
 
 
-def test_builtins_match_field_list_groups():
-    groups = [g for g in load_field_list()["groups"] if g.get("category") != "customAttributes"]
-    assert [f["key"] for f in BUILTIN_RFI_FIELDS] == [g["key"] for g in groups]
-    for f, g in zip(BUILTIN_RFI_FIELDS, groups):
-        assert f["name"] == g["label"]
-        assert f["type"] == g["type"]
-        assert f["category"] == g["category"]
+def test_builtins_shape():
+    for f in BUILTIN_RFI_FIELDS:
         assert f["value_kind"] == builtin_value_kind(f["key"], f["type"])
         assert set(f) == {"key", "name", "type", "category", "value_kind"}
-    assert BUILTIN_KEYS == frozenset(g["key"] for g in groups)
+        assert f["category"] != "customAttributes"
+    assert BUILTIN_KEYS == frozenset(f["key"] for f in BUILTIN_RFI_FIELDS)
+    assert [f["key"] for f in BUILTIN_RFI_FIELDS][:3] == ["customIdentifier", "title", "question"]
 
 
 def test_builtin_value_kinds():

@@ -8,14 +8,6 @@ from tests.fakes import FakeAcc, FakeClock, InMemoryStore
 
 
 @pytest.fixture(autouse=True)
-def _legacy_field_source(monkeypatch):
-    """The app defaults to the project catalog (`FIELD_CATALOG_SOURCE=catalog`), but most test
-    stores are never seeded, so tests read the legacy source unless they set or delete the
-    variable themselves (tests of the default `delenv` it)."""
-    monkeypatch.setenv("FIELD_CATALOG_SOURCE", "legacy")
-
-
-@pytest.fixture(autouse=True)
 def _no_view_prewarm(monkeypatch):
     """The app's view pre-warm rebuilds groups on background threads after writes; off in
     tests (stray threads would touch other tests' stores and spies) unless a test turns it

@@ -508,22 +508,16 @@ def test_locations_failure_warns_and_keeps_old_map(clock):
 
 # ====================================================================== field catalog (Task 8)
 
-def test_lookups_from_catalog(monkeypatch):
-    from backend.fields import attribute_labels, option_labels
+def test_lookups_from_catalog():
     attr, opt = "aaaaaaaa-0000-4000-8000-000000000001", "aaaaaaaa-0000-4000-8000-0000000000f1"
     store = InMemoryStore()
     store.create_project(PID, "Lookups", "acc", "x@nyase.com")
+    # learned labels (the retired legacy table) are never read
     store.merge_attribute_labels(PID, {attr: "14 - Impact"}, {attr: {opt: "Rebar"}})
-    learned = store.get_attribute_labels(PID)
-    legacy = lookups.build_lookups(store, PID)  # default source: legacy
-    assert legacy["attributes"] == attribute_labels(learned)
-    assert legacy["options"] == option_labels(learned)
-
+    assert lookups.build_lookups(store, PID)["attributes"] == {}
     store.set_catalog_names(PID, "rfi", "import", {attr: "Impact (catalog)"},
                             {attr: {opt: "Rebar (catalog)"}}, "test")
-    got = lookups.build_lookups(store, PID, source="catalog")
+    got = lookups.build_lookups(store, PID)
     assert got["attributes"] == {attr: "Impact (catalog)"}
     assert got["options"] == {attr: {opt: "Rebar (catalog)"}}
-    assert set(got) == set(legacy)
-    monkeypatch.setenv("FIELD_CATALOG_SOURCE", "catalog")
-    assert lookups.build_lookups(store, PID)["attributes"] == {attr: "Impact (catalog)"}
+    assert set(got) == {"people", "locations", "options", "attributes", "companies"}

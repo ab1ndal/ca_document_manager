@@ -20,12 +20,10 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
-from backend import flags as flag_rules
 from backend import highlights, inc3_log
 from backend.attachments import display_files
 from backend.activity import received_fallback
-from backend.catalog import Catalog, default_source, load_catalog
-from backend.catalog_legacy import LEGACY_VERSION
+from backend.catalog import Catalog, load_catalog
 from backend.conditions import project as cproject
 from backend.conditions.engine import Compiled, CompiledBase, compile_base
 from backend.conditions.engine import compile as compile_condition
@@ -38,7 +36,6 @@ from backend.errors import Conflict, NotFound
 from backend.history import activity_timeline, comment_list, replace_mentions
 from backend.fields import (
     ROW_META,
-    custom_field_order,
     flatten_custom_attributes,
     matches_query,
     parse_query,
@@ -663,11 +660,6 @@ PREWARM_BUILD_SLOT = threading.Lock()
 PREWARM_PERSIST_VERSION = 1
 
 
-class NotCacheable(Exception):
-    """The group can't be cached (e.g. legacy highlights compared with rules): never
-    pre-warmed or remembered for pre-warm."""
-
-
 @dataclass
 class _Recent:
     """A recently requested group: what `ViewService.prewarm_group` needs to rebuild it.
@@ -678,7 +670,6 @@ class _Recent:
     fields: Any
     group: str
     saved_query: bool
-    highlight_shadow: bool
     at: float  # monotonic
     wall: float = 0.0  # epoch seconds (kept across restarts)
 
@@ -700,13 +691,14 @@ def _recent_record(r: _Recent, landing: bool) -> dict:
     return {"view": r.view_id, "group": r.group, "fields": fields,
             "admin": bool(getattr(r.user, "is_admin", False)),
             "upn": str(getattr(r.user, "upn", "") or ""),
-            "savedQuery": bool(r.saved_query), "shadow": bool(r.highlight_shadow),
+            "savedQuery": bool(r.saved_query),
             "at": int(r.wall // 60) * 60, "landing": landing}
 
 
 def _parse_record(rec) -> tuple | None:
-    """(view, group, fields, user, saved_query, shadow, at, landing) of a stored record;
-    None when it is not one (an older or damaged value is ignored, never raised)."""
+    """(view, group, fields, user, saved_query, at, landing) of a stored record;
+    None when it is not one (an older or damaged value is ignored, never raised; the retired
+    highlight-shadow field `shadow` of older records is ignored)."""
     if not isinstance(rec, dict):
         return None
     view, group, fields, at = rec.get("view"), rec.get("group"), rec.get("fields"), rec.get("at")
@@ -724,15 +716,15 @@ def _parse_record(rec) -> tuple | None:
     if not math.isfinite(at):
         return None
     user = _PrewarmUser(upn=str(rec.get("upn") or ""), is_admin=bool(rec.get("admin")))
-    return (view, group, fields, user, bool(rec.get("savedQuery", True)),
-            bool(rec.get("shadow", True)), at, bool(rec.get("landing")))
+    return (view, group, fields, user, bool(rec.get("savedQuery", True)), at,
+            bool(rec.get("landing")))
 
 
-def _recent_key(project_id: str, view_id: str, group: str, fields, user, saved_query: bool,
-                highlight_shadow: bool) -> tuple:
+def _recent_key(project_id: str, view_id: str, group: str, fields, user,
+                saved_query: bool) -> tuple:
     fkey = tuple(fields) if isinstance(fields, list) else fields
     return (project_id, view_id, group, fkey, bool(getattr(user, "is_admin", False)),
-            saved_query, highlight_shadow)
+            saved_query)
 
 
 class GroupPrewarmer:
@@ -750,8 +742,7 @@ class GroupPrewarmer:
     (`PREWARM_BUILD_SLOT`, across projects), each started only once no request build runs
     (`FOREGROUND_BUILDS`, waited up to `PREWARM_YIELD_SECONDS`), a group someone else is
     building is skipped, and builds read through the service's own pre-warm store (its own
-    small pool) when it has one. Uncacheable groups are never remembered. Failures are
-    logged, never raised.
+    small pool) when it has one. Failures are logged, never raised.
 
     Besides the recent groups, every pass also rebuilds the project's entry point, whatever
     its age and also right after a restart (nothing requested yet): the "With NYA now" group
@@ -807,14 +798,13 @@ class GroupPrewarmer:
         with self._mu:
             self._services[service.project_id] = service
 
-    def note(self, service, view_id: str, user, fields, group: str, *, saved_query: bool,
-             highlight_shadow: bool) -> None:
-        key = _recent_key(service.project_id, view_id, group, fields, user, saved_query,
-                          highlight_shadow)
+    def note(self, service, view_id: str, user, fields, group: str, *,
+             saved_query: bool) -> None:
+        key = _recent_key(service.project_id, view_id, group, fields, user, saved_query)
         with self._mu:
             new = key not in self._recent
             recent = _Recent(service, view_id, user, fields, group, saved_query,
-                             highlight_shadow, self.monotonic(), self.wall())
+                             self.monotonic(), self.wall())
             self._recent[key] = recent
             self._recent.move_to_end(key)
             if group == DEFAULT_GROUP:
@@ -823,17 +813,6 @@ class GroupPrewarmer:
                 self._recent.popitem(last=False)
         if new:
             self._persist_soon(service.project_id, service)
-
-    def forget(self, service, view_id: str, user, fields, group: str, *, saved_query: bool,
-               highlight_shadow: bool) -> None:
-        """Drop a group from the recents (it can't be cached: pre-warming it is wasted)."""
-        key = _recent_key(service.project_id, view_id, group, fields, user, saved_query,
-                          highlight_shadow)
-        with self._mu:
-            self._recent.pop(key, None)
-            landing = self._landing.get(service.project_id)
-            if landing is not None and landing[0] == key:
-                del self._landing[service.project_id]
 
     def kick(self, project_id: str, *, write: bool = False) -> bool:
         """Pre-warm the project's entry point and recent groups in the background; False
@@ -930,13 +909,13 @@ class GroupPrewarmer:
         # newest first: by stored time, then by stored position (the list is oldest first)
         parsed = [p for _, p in sorted(
             ((i, p) for i, p in enumerate(map(_parse_record, records)) if p is not None),
-            key=lambda ip: (ip[1][6], ip[0]), reverse=True)]
+            key=lambda ip: (ip[1][5], ip[0]), reverse=True)]
         restored = 0
         with self._mu:
-            for view, group, fields, user, sq, sh, at, landing in parsed:
+            for view, group, fields, user, sq, at, landing in parsed:
                 age = max(0.0, now_w - at)
-                key = _recent_key(pid, view, group, fields, user, sq, sh)
-                r = _Recent(service, view, user, fields, group, sq, sh, now_m - age, at)
+                key = _recent_key(pid, view, group, fields, user, sq)
+                r = _Recent(service, view, user, fields, group, sq, now_m - age, at)
                 if landing and pid not in self._landing:
                     self._landing[pid] = (key, r)
                 if age <= self.max_age and key not in self._recent:
@@ -1024,8 +1003,8 @@ class GroupPrewarmer:
             log.exception("project %s: view pre-warm entry point not read", pid)
             return []
         user = _PrewarmUser()
-        return [(_recent_key(pid, view_id, group, fields, user, True, True),
-                 _Recent(service, view_id, user, fields, group, True, True, self.monotonic()),
+        return [(_recent_key(pid, view_id, group, fields, user, True),
+                 _Recent(service, view_id, user, fields, group, True, self.monotonic()),
                  True)
                 for view_id, fields, group in groups]
 
@@ -1077,11 +1056,11 @@ class GroupPrewarmer:
                             return
                     built += bool(r.service.prewarm_group(
                         r.view_id, r.user, r.fields, r.group, saved_query=r.saved_query,
-                        highlight_shadow=r.highlight_shadow, health=entry))
-            except (NotFound, NotCacheable):
+                        health=entry))
+            except NotFound:
                 with self._mu:
                     if self._recent.get(k) is r:
-                        del self._recent[k]  # the view is gone (or no longer theirs / cacheable)
+                        del self._recent[k]  # the view is gone (or no longer theirs)
                     if self._landing.get(pid, (None, None))[1] is r:
                         del self._landing[pid]
             except Exception:  # noqa: BLE001 - one group never stops the others
@@ -1157,8 +1136,6 @@ def _name_mentions(flat: dict, people: dict) -> None:
 
 class ViewService:
     def __init__(self, store, project_id: str, now: Callable[[], datetime] | None = None, *,
-                 catalog_source: str | None = None,
-                 highlight_source: str | None = None, highlight_shadow: bool = True,
                  prewarm: GroupPrewarmer | None = None, prewarm_store=None,
                  generation_ttl: float = 0.0):
         self.store = store
@@ -1178,12 +1155,6 @@ class ViewService:
         self._catalog_owner: ViewService = self
         self.project_id = project_id
         self.now = now or getattr(store, "now", None) or (lambda: datetime.now(timezone.utc))
-        # None = `FIELD_CATALOG_SOURCE`, read per request (switching needs no rebuild)
-        self.catalog_source = catalog_source
-        # None = the project's `highlight_source`, read per request; else an in-process override
-        self.highlight_source = highlight_source
-        # False: the legacy source never compares with (or counts) the project's rules
-        self.highlight_shadow = highlight_shadow
         # (data version, project catalog, catalog with value lists): the conditions catalog
         # needs every stored RFI, so it is rebuilt only when a sync ran or the catalog changed
         self._conditions_catalog: tuple | None = None
@@ -1195,45 +1166,23 @@ class ViewService:
     def _catalog(self, store=None) -> Catalog:
         """The project's field catalog; built once per request (`_context` / `rfi_detail`),
         never per RFI. `store`: read through it instead (`rfi_detail`'s read-once store)."""
-        return load_catalog(store if store is not None else self.store, self.project_id,
-                            source=self.catalog_source)
+        return load_catalog(store if store is not None else self.store, self.project_id)
 
     @staticmethod
     def _detail_order(catalog: Catalog) -> list[str]:
-        """Visible custom field keys in detail-panel order: the catalog's order, except that the
-        legacy source keeps today's order (field-list fields in file order, then learned names
-        by `norm_attr_name`), so UCSF is unchanged until the switch (removed in Task 17)."""
-        keys = [f.key for f in catalog.fields if f.origin == "custom" and f.visible]
-        if catalog.version == LEGACY_VERSION:
-            rank = {k: i for i, k in enumerate(
-                custom_field_order({"attributes": catalog.attribute_names()}))}
-            keys.sort(key=lambda k: rank.get(k, len(rank)))
-        return keys
-
-    def _highlight_source(self, project: dict | None = None) -> str:
-        """`legacy` | `rules`: the override, else the project's column (a project without a
-        row, or an unknown value, keeps the legacy flags). `project`: the row the request
-        already read (saves a round trip)."""
-        source = self.highlight_source
-        if source is None:
-            if project is None:
-                project = self.store.get_project(self.project_id)
-            source = (project or {}).get("highlight_source")
-        return source if source in highlights.SOURCES else highlights.DEFAULT_SOURCE
+        """Visible custom field keys in detail-panel order: the catalog's order."""
+        return [f.key for f in catalog.fields if f.origin == "custom" and f.visible]
 
     def _highlights(self, catalog: Catalog, cctx: ConditionContext | None = None, *,
-                    shadow: bool = True, project: dict | None = None
-                    ) -> highlights.HighlightEval:
-        """The request's highlights. Rules compile with `cctx` when the request already built
-        one (conditions mode); otherwise with a context built only when there is an enabled
-        rule: the bare catalog (no read of every RFI) unless a rule uses a value-list field,
-        then the cached conditions context."""
+                    project: dict | None = None) -> highlights.HighlightEval:
+        """The request's highlights (the project's rules). Rules compile with `cctx` when the
+        request already built one; otherwise with a context built only when there is an
+        enabled rule: the bare catalog (no read of every RFI) unless a rule uses a value-list
+        field, then the cached conditions context. `project`: the row the request read."""
         def factory(conds: list) -> ConditionContext:
             return cctx if cctx is not None else self.rules_context(conds, catalog)
 
-        return highlights.for_view(self.store, self.project_id, catalog, factory,
-                                   self._highlight_source(project),
-                                   shadow=shadow and self.highlight_shadow)
+        return highlights.for_view(self.store, self.project_id, factory, project=project)
 
     def rules_context(self, conds: list, catalog: Catalog | None = None) -> ConditionContext:
         """The condition context to compile, validate or describe `conds` (highlight rule
@@ -1428,9 +1377,6 @@ class ViewService:
             warnings.append(WARN_STALE)
         if pending:
             warnings.append(f"details pending for {pending} RFIs")
-        if getattr(user, "is_admin", False) and ctx["highlights"].legacy_inactive:
-            # only an admin can fix this (import an ACC export), so only admins see it
-            warnings.append(flag_rules.WARN_FLAGS_INACTIVE)
         if ctx["highlights"].unreadable:
             # anyone could mistake "no highlights" for "nothing matched": say it to everyone
             warnings.append(highlights.WARN_RULES_UNREADABLE)
@@ -1515,14 +1461,13 @@ class ViewService:
         return defn, cproject.received_hash(defn, cctx.tag_sets, cctx.catalog.version,
                                             cctx.connection_user_id)
 
-    def _conditions_ctx(self, *, highlight_shadow: bool = True, project: dict | None = None
+    def _conditions_ctx(self, *, project: dict | None = None
                         ) -> tuple[dict, ConditionContext]:
         """The request context (as `_context`, with the v2 received definition) and the
         condition context, sharing one catalog read."""
         ctx = self._base_context()
         cctx = self._conditions_context(ctx["catalog"])
-        ctx["highlights"] = self._highlights(ctx["catalog"], cctx, shadow=highlight_shadow,
-                                             project=project)
+        ctx["highlights"] = self._highlights(ctx["catalog"], cctx, project=project)
         ctx["received"] = self._received_spec(cctx)
         # the condition context read the people already: mention names reuse that read
         ctx["people"] = cctx.people_names
@@ -1788,11 +1733,9 @@ class ViewService:
                             evaluated=len(todo), reused=len(rfis) - len(todo))
 
     def _ctx_key(self, gen: str, kind) -> tuple:
-        """What a cached request context depends on besides the store (`gen`): the catalog
-        source (`FIELD_CATALOG_SOURCE` when not overridden) and the Pacific date ("today" of
-        date conditions)."""
-        return (gen, kind, self.catalog_source or default_source(),
-                self.now().astimezone(PT).date())
+        """What a cached request context depends on besides the store (`gen`): the Pacific date
+        ("today" of date conditions)."""
+        return (gen, kind, self.now().astimezone(PT).date())
 
     def _cached_ctx(self, gen: str | None, kind, build: Callable[[], Any]):
         """`build()` (a request context), reused while `gen` and `_ctx_key` are unchanged
@@ -1807,31 +1750,29 @@ class ViewService:
         self._ctx_cache[kind] = (key, value)
         return value
 
-    def _row_memo(self, view: dict, fields, saved_query: bool, highlight_shadow: bool,
-                  gen: str, ctx: dict, cctx: ConditionContext) -> _RowMemo:
+    def _row_memo(self, view: dict, fields, saved_query: bool, gen: str, ctx: dict, cctx: ConditionContext) -> _RowMemo:
         """The view's per-RFI results (`ROW_MEMOS`). Its key holds everything of the build
         that is not per RFI and not in the store (view, fields, saved query, overrides); its
         context everything a result depends on besides the RFI's own row, derived row and
         decision: the view generation's context part (views, settings, rules, catalog,
         people, config, project row, ACC identity: any write to them starts the memo over),
         the Pacific date the results are computed with (`cctx.now_pt`'s, the date of the
-        cached context: never the clock's now, which may be past midnight already), the
-        catalog source, and both catalogs of the request (the conditions one holds
+        cached context: never the clock's now, which may be past midnight already) and both
+        catalogs of the request (the conditions one holds
         Discipline / Category values read from every RFI)."""
         key = (id(self._cache_store), self.project_id, view["id"],
-               fields if not isinstance(fields, list) else tuple(fields), saved_query,
-               highlight_shadow, self.highlight_source, self.highlight_shadow)
-        context = (split_generation(gen)[1], self.catalog_source or default_source(),
+               fields if not isinstance(fields, list) else tuple(fields), saved_query)
+        context = (split_generation(gen)[1],
                    cctx.now_pt.astimezone(PT).date(), ctx["catalog"], cctx.catalog)
         return ROW_MEMOS.get(key, context, self._cache_store)
 
     def _group_result(self, view: dict, user, terms: list[str], fields, *, saved_query: bool,
-                      highlight_shadow: bool, project: dict | None, group: str | None,
+                      project: dict | None, group: str | None,
                       gen: str | None, foreground: bool = True
                       ) -> tuple[_GroupResult | None, bool, bool]:
         """(the built group (`fields` parsed), built here (False: cached or, for a pre-warm,
-        skipped), cacheable). Cached in `GROUP_CACHE` under `gen` for a group without `terms`
-        (pure highlights); one build per key at a time: a request finding the same key being
+        skipped), cacheable). Cached in `GROUP_CACHE` under `gen` for a group without `terms`;
+        one build per key at a time: a request finding the same key being
         built (by a pre-warm or another request) waits for it up to
         `GROUP_BUILD_WAIT_SECONDS`, then at most one waiter builds it too
         (`GroupResultCache.take_fallback`). `foreground` False (a pre-warm): never waits, and
@@ -1841,20 +1782,17 @@ class ViewService:
         if gen is not None and group is not None:
             key = (id(self._cache_store), self.project_id, view["id"], group,
                    fields if not isinstance(fields, list) else tuple(fields), saved_query,
-                   highlight_shadow, bool(getattr(user, "is_admin", False)),
-                   self._ctx_key(gen, "group"), self.highlight_source,
-                   self.highlight_shadow)
+                   bool(getattr(user, "is_admin", False)), self._ctx_key(gen, "group"))
         built = GROUP_CACHE.get(key) if key is not None else None
         if built is not None:
             return built, False, True
         if not foreground and key is not None and GROUP_CACHE.building(key):
             return None, False, True  # someone builds it: nothing to pre-warm
-        ctx, cctx = self._cached_ctx(gen, ("conditions", highlight_shadow), lambda: (
-            self._conditions_ctx(highlight_shadow=highlight_shadow, project=project)))
-        cache = key is not None and not terms and ctx["highlights"].pure
+        ctx, cctx = self._cached_ctx(gen, "conditions", lambda: (
+            self._conditions_ctx(project=project)))
+        cache = key is not None and not terms
         # a cacheable build reuses the per-RFI results of the view's earlier builds
-        memo = self._row_memo(view, fields, saved_query, highlight_shadow, gen, ctx,
-                              cctx) if cache else None
+        memo = self._row_memo(view, fields, saved_query, gen, ctx, cctx) if cache else None
 
         def build() -> _GroupResult:
             if not foreground:
@@ -1903,10 +1841,7 @@ class ViewService:
         if self.prewarm_store is None or self.prewarm_store is self.store:
             return self
         if self._prewarm_view is None:
-            sib = ViewService(self.prewarm_store, self.project_id, now=self.now,
-                              catalog_source=self.catalog_source,
-                              highlight_source=self.highlight_source,
-                              highlight_shadow=self.highlight_shadow)
+            sib = ViewService(self.prewarm_store, self.project_id, now=self.now)
             sib._cache_store = self._cache_store
             sib._catalog_owner = self
             self._prewarm_view = sib
@@ -1926,23 +1861,18 @@ class ViewService:
         return [(first["id"], column_keys(first.get("columns")) or None, DEFAULT_GROUP)]
 
     def prewarm_group(self, view_id: str, user, fields, group: str, *,
-                      saved_query: bool = True, highlight_shadow: bool = True,
-                      health: bool = False) -> bool:
+                      saved_query: bool = True, health: bool = False) -> bool:
         """Build (and cache) a saved view's group as `get_view_rows` does, without any
         per-user state, at the current view generation, through `prewarm_store`; True if
         built, False if already cached or being built elsewhere. `health` (an entry-point group): also the project's coverage
-        counts managers' requests add (`HEALTH_CACHE`). NotFound: the view is gone;
-        NotCacheable: the group can't be cached (nothing to pre-warm)."""
+        counts managers' requests add (`HEALTH_CACHE`). NotFound: the view is gone."""
         svc = self._prewarm_service()
         gen = svc.store.view_generation(self.project_id)  # first: see get_view_rows
         project = svc.store.get_project(self.project_id) or {}
         view = svc._own_view(view_id, user)
-        _, built, cacheable = svc._group_result(
+        _, built, _ = svc._group_result(
             view, user, [], svc._parse_fields(fields), saved_query=saved_query,
-            highlight_shadow=highlight_shadow, project=project, group=group, gen=gen,
-            foreground=False)
-        if not cacheable:
-            raise NotCacheable()
+            project=project, group=group, gen=gen, foreground=False)
         if health:
             HEALTH_CACHE.get((id(self._cache_store), self.project_id, gen),
                              lambda: svc.store.view_health(self.project_id), self._cache_store)
@@ -1950,7 +1880,7 @@ class ViewService:
 
     def _view_rows(self, view: dict, user, terms: list[str], fields, *,
                    saved_query: bool = True, t0: float | None = None,
-                   highlight_shadow: bool = True, project: dict | None = None,
+                   project: dict | None = None,
                    group: str | None = None, notices: bool = False,
                    gen: str | None = None) -> dict:
         """`group` None: every scope row.
@@ -1959,13 +1889,11 @@ class ViewService:
         is unchanged; None = built from the store."""
         t0 = time.perf_counter() if t0 is None else t0
         fields = self._parse_fields(fields)
-        built, fresh, cacheable = self._group_result(
-            view, user, terms, fields, saved_query=saved_query,
-            highlight_shadow=highlight_shadow, project=project, group=group, gen=gen)
+        built, fresh, _ = self._group_result(
+            view, user, terms, fields, saved_query=saved_query, project=project, group=group,
+            gen=gen)
         if self.prewarm is not None and gen is not None and group is not None and not terms:
-            remember = self.prewarm.note if cacheable else self.prewarm.forget
-            remember(self, view["id"], user, fields, group, saved_query=saved_query,
-                     highlight_shadow=highlight_shadow)
+            self.prewarm.note(self, view["id"], user, fields, group, saved_query=saved_query)
         ctx = built.ctx
         warnings = list(built.warnings)
         last = self.store.get_last_seen(self.project_id, user.oid, view["id"])

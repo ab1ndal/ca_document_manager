@@ -336,8 +336,9 @@ class _Unset:
 UNSET: Any = _Unset()  # "leave unchanged" for update_catalog_field / update_catalog_option
 CATALOG_ITEM_KINDS = ("rfi",)
 MAX_CATALOG_NAME_LENGTH = 120
-# set_catalog_names source -> the column it writes ("seed" = the legacy seed, a manual name)
-CATALOG_NAME_COLUMNS = {"import": "name_import", "sync": "name_sync", "seed": "name_manual"}
+# set_catalog_names source -> the column it writes (manual names: `update_catalog_field` /
+# `update_catalog_option`, the editor)
+CATALOG_NAME_COLUMNS = {"import": "name_import", "sync": "name_sync"}
 CATALOG_FIELD_COLS = ("field_key", "origin", "name_sync", "name_import", "name_manual",
                       "value_kind", "hidden", "first_seen_at", "last_seen_at", "updated_at",
                       "updated_by")
@@ -908,9 +909,11 @@ def check_view_decisions(view_id: str, rows: list["ViewDecision"]) -> None:
 # every Store implementation: each one locks the project row, reads the project's rules of
 # the kind, plans with the pure functions below and writes the planned rows with their audit
 # row, all in one transaction. Names are unique per project and kind (`fold_name`); position 0
-# is the highest priority. Which path serves a project's highlights: `projects.highlight_source`.
+# is the highest priority. The legacy `flags.json` source is retired: views always serve the
+# rules; `projects.highlight_source` keeps its column values until the schema contract, and only
+# `rules` may be written (a row still on `legacy` is served its rules).
 
-HIGHLIGHT_SOURCES = ("legacy", "rules")
+HIGHLIGHT_SOURCES = ("legacy", "rules")  # the column's values
 MAX_RULES = 30
 MAX_RULE_NAME_LENGTH = 60
 RULE_COLS = ("id", "kind", "name", "color", "condition", "position", "enabled", "version",
@@ -921,7 +924,10 @@ RULE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 
 
 def check_highlight_source(source) -> None:
-    if source not in HIGHLIGHT_SOURCES:
+    """Only `rules` may be written (ValueError otherwise; `legacy` is retired)."""
+    if source != "rules":
+        if source == "legacy":
+            raise ValueError("the legacy highlight source is retired")
         raise ValueError(f"invalid highlight source {source!r}")
 
 
@@ -1370,12 +1376,12 @@ class Store(Protocol):
         """One transaction: delete the kind's rules, insert `plan_replace_rules(rules)`.
         Audit `highlight_rules_migrated` `{kind, before, after}` (full rules). Returns the
         number inserted. `expect_empty`: the kind has rules (checked under the same lock as the
-        write) -> RulesChanged(current), nothing written. Only for the legacy import
-        (highlights_cli)."""
+        write) -> RulesChanged(current), nothing written. No app caller since the legacy
+        `flags.json` import was removed (tests seed rules with it)."""
         ...
 
     def set_highlight_source(self, project_id: str, source: str, *, by: str) -> dict:
-        """Set `highlight_source` (HIGHLIGHT_SOURCES, else ValueError, nothing written) and
+        """Set `highlight_source` (only `rules`, else ValueError, nothing written) and
         `updated_at`/`updated_by`; audit `highlight_source_set {from, to}` only when it
         changed. Returns the project."""
         ...
@@ -1721,7 +1727,7 @@ class Store(Protocol):
     def set_catalog_names(self, project_id: str, kind: str, source: str,
                           fields: dict[str, str], options: dict[str, dict[str, str]],
                           by: str, *, clear: dict | None = None) -> dict[str, int]:
-        """Write only `name_<source>` (`"seed"` writes `name_manual`), creating missing custom
+        """Write only `name_<source>` (`import` | `sync`), creating missing custom
         field/option rows (unseen, `value_kind` unknown); `clear` empties that column of rows
         still holding an expected name (compare-and-clear); see `plan_names`. Returns
         `{"fields": n, "options": n}` changed (written or cleared)."""

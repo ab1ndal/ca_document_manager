@@ -185,7 +185,7 @@ def test_duplicate_tie_names_neither(store):
 
 def test_duplicate_with_existing_name_not_given(store):
     seed(store)
-    store.set_catalog_names(PID, "rfi", "seed", {F2: "Materiality"}, {F1: {O1: "Yes"}}, "t")
+    store.set_catalog_names(PID, "rfi", "import", {F2: "Materiality"}, {F1: {O1: "Yes"}}, "t")
     hn.apply(store, PID, {F1: ("2026-05-01", "materiality")},
              {(F1, O2): ("2026-05-01", "YES")})
     fields, options = rows(store)
@@ -251,7 +251,7 @@ def test_clash_with_new_search_name_clears_history_name(store):
 
 def test_hidden_rows_names_count_as_taken(store):
     seed(store, options=())
-    store.set_catalog_names(PID, "rfi", "seed", {F2: "Area"}, {}, "t")
+    store.set_catalog_names(PID, "rfi", "import", {F2: "Area"}, {}, "t")
     store.update_catalog_field(PID, "rfi", F2, hidden=True,
                                expected_version=store.get_catalog(PID, "rfi")["version"],
                                by="t")

@@ -241,14 +241,16 @@ def test_writes_are_serialised_no_group_lost(monkeypatch):
 
 
 def test_prewarm_records_from_previous_version_still_parse(monkeypatch):
-    """Records stored by the version before the legacy mode was retired (with `"shadow": true`
-    and every key it wrote) still parse and are rebuilt after the restart."""
+    """Records stored by the version before the legacy mode and the highlight shadow were
+    retired (with `"shadow": true` and every key it wrote) still parse (the shadow field is
+    ignored) and are rebuilt after the restart."""
     rec = {"view": "inc-3", "group": "closed", "fields": ["title", "status"], "admin": False,
            "upn": "", "savedQuery": True, "shadow": True, "at": 1_800_000_000 - 60,
            "landing": False}
     parsed = views_mod._parse_record(rec)
     assert parsed is not None
-    assert parsed[0:3] == ("inc-3", "closed", ["title", "status"]) and parsed[5] is True
+    assert parsed[0:3] == ("inc-3", "closed", ["title", "status"]) and parsed[4] is True
+    assert parsed[5] == 1_800_000_000 - 60 and len(parsed) == 7
     store = _small_store()
     wall = Wall()
     store.set_config(P, PREWARM_RECENT_KEY, {"v": 1, "groups": [

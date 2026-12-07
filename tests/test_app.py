@@ -139,10 +139,9 @@ def setup_project(store, *, connect=True, views=True):
     if connect:
         store.replace_connection("global", "at", "rt", 3600, fx.NYA_USER_ID, "NYA")
     store.register_existing(P, "Test project", "admin@nya.com", {})
-    # INC 1-6 as views (conditions mode; `views=False`: none yet); flags.json until Phase D
+    # INC 1-6 as views (conditions mode; `views=False`: none yet)
     if views:
         fx.seed_inc_views(store, P)
-    force_highlight_source(store, P, "legacy")
     store.upsert_member(P, USER.upn, "staff", "admin@nya.com")
     store.upsert_member(P, PM.upn, "pm", "admin@nya.com")
 
@@ -2453,6 +2452,7 @@ def test_rfi_detail_route(env):
                                         {"id": "11111111-2222-4333-8444-555555555555",
                                          "values": ["hidden"]}])
     env.store.upsert_detail_rows(P, [rfi])
+    fx.seed_increment_catalog(env.store, P)
     env.store.set_attachment_names(P, {rfi["id"]: ["A-101.pdf"]})
     r = env.http.get(f"{BASE}/rfis/{rfi['id']}", headers=AUTH)
     assert r.status_code == 200
@@ -2538,6 +2538,7 @@ def test_find_rfi_route(env):
 def test_lookups_db_only(env):
     env.store.merge_people(P, {"U1": "Ann Lee"}, "attachment")
     env.store.set_locations(P, {"l1": "Level 1"})
+    fx.seed_increment_catalog(env.store, P)
     r = env.http.get(f"{BASE}/lookups", headers=AUTH)
     assert r.status_code == 200
     body = r.json()
@@ -2570,10 +2571,10 @@ def test_view_maps_location_ids(clock):
 
 # ====================================================================== learned labels
 
-def test_learned_labels_in_lookups_and_attribute_catalog(env):
+def test_catalog_names_in_lookups_and_attribute_catalog(env):
     impact = "743dfa2d-01d5-405c-ac06-56636ca2ec4f"
-    env.store.merge_attribute_labels(P, {impact: "14 - Impact To Ongoing Work"},
-                                     {impact: {"o1": "Rebar"}})
+    env.store.set_catalog_names(P, "rfi", "import", {impact: "14 - Impact To Ongoing Work"},
+                                {impact: {"o1": "Rebar"}}, "test")
     env.store.merge_people(P, {"U1": "Ann Lee"}, "activity", companies={"U1": "HBW"})
     body = env.http.get(f"{BASE}/lookups", headers=AUTH).json()
     assert body["attributes"][impact] == "14 - Impact To Ongoing Work"
@@ -2873,16 +2874,13 @@ def test_import_export_too_large_has_its_own_code(clock, monkeypatch):
 
 
 def test_rfi_attributes_alias_shape_unchanged(env):
-    from backend.fields import field_catalog
-    env.store.merge_attribute_labels(P, {IMPACT: "14 - Impact To Ongoing Work"},
-                                     {IMPACT: {REBAR: "Rebar"}})
-    learned = env.store.get_attribute_labels(P)
+    env.store.set_catalog_names(P, "rfi", "import", {IMPACT: "14 - Impact To Ongoing Work"},
+                                {IMPACT: {REBAR: "Rebar"}}, "test")
     attrs = env.http.get(f"{BASE}/rfis/attributes", headers=AUTH).json()["attributes"]
-
-    def sig(rows):
-        return {(a["key"], a["label"], a["type"], a["category"]) for a in rows}
-
-    assert sig(attrs) == sig(field_catalog(learned))
+    assert all(set(a) <= {"key", "label", "type", "category", "options"} for a in attrs)
+    from backend.acc.fields import BUILTIN_RFI_FIELDS
+    builtins = {(f["key"], f["name"], f["type"], f["category"]) for f in BUILTIN_RFI_FIELDS}
+    assert builtins <= {(a["key"], a["label"], a["type"], a["category"]) for a in attrs}
     by_key = {a["key"]: a for a in attrs}
     assert by_key[IMPACT]["options"] == [{"key": REBAR, "label": "Rebar"}]
     assert "options" not in by_key["status"]  # legacy shape: options on custom fields only
@@ -2892,7 +2890,7 @@ def test_rfi_attributes_db_down_builtins_only(env, monkeypatch):
     def down(*a, **k):
         raise ServiceUnavailable()
 
-    monkeypatch.setattr(env.store, "get_attribute_labels", down)
+    monkeypatch.setattr(env.store, "get_catalog", down)
     r = env.http.get(f"{BASE}/rfis/attributes", headers=AUTH)
     assert r.status_code == 200
     keys = [a["key"] for a in r.json()["attributes"]]
@@ -3199,25 +3197,18 @@ def test_get_reads_every_rfi_only_for_value_list_rules(env, monkeypatch):
     assert r.status_code == 201 and calls == []
 
 
-def test_admin_health_shadow_counts(env):
-    from backend import highlights
-    highlights.SHADOW.clear()
-    try:
-        highlights.SHADOW.record(P, "001", ["a"], ["a"])
-        highlights.SHADOW.record(P, "002", ["a"], ["b"])
-        other = _second_project(env.store, "other-1")
-        body = env.http.get("/api/admin/health", headers=ADMIN_AUTH).json()
-        proj = {p["id"]: p for p in body["projects"]}
-        assert proj[P]["highlightSource"] == "legacy"
-        assert proj[P]["highlightShadowChecked"] == 2
-        assert proj[P]["highlightShadowMismatches"] == 1
-        assert proj[other]["highlightSource"] == "rules"
-        assert proj[other]["highlightShadowChecked"] == 0
-        assert proj[other]["highlightShadowMismatches"] == 0
-        public = env.http.get("/api/health").json()
-        assert not any(k.startswith("highlight") for k in public)
-    finally:
-        highlights.SHADOW.clear()
+def test_admin_health_shows_a_retired_highlight_source(env):
+    """A row still on the retired `legacy` source stays visible to admins (served its rules);
+    the shadow counters are gone."""
+    force_highlight_source(env.store, P, "legacy")
+    other = _second_project(env.store, "other-1")
+    body = env.http.get("/api/admin/health", headers=ADMIN_AUTH).json()
+    proj = {p["id"]: p for p in body["projects"]}
+    assert proj[P]["highlightSource"] == "legacy"
+    assert proj[other]["highlightSource"] == "rules"
+    assert not any(k.startswith("highlightShadow") for p in proj.values() for k in p)
+    public = env.http.get("/api/health").json()
+    assert not any(k.startswith("highlight") for k in public)
 
 
 def test_try_highlight_requires_edit_rules(env):

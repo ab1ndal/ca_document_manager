@@ -93,9 +93,9 @@ def test_candidates_equal_acc_assignedTo_search(env):
 
 
 def test_stored_open_rows_equal_detail(env):
-    from backend.fields import load_field_list
+    from backend.acc.fields import BUILTIN_RFI_FIELDS
 
-    keys = [f["key"] for f in load_field_list()["groups"] if f.get("category") != "customAttributes"]
+    keys = [f["key"] for f in BUILTIN_RFI_FIELDS]
     rows = env["store"].open_candidates(env["pid"], env["user_id"])
     assert rows, "no open candidates stored"
     mismatches = []

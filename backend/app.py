@@ -52,7 +52,7 @@ from fastapi.responses import (
 )
 from pydantic import BaseModel, Field
 
-from backend import attachments, db, highlights
+from backend import attachments, db
 from backend.access import allowed, permissions, resolve_access
 from backend import obs
 from backend.acc import stats as acc_stats
@@ -1049,16 +1049,14 @@ def _add_routes(app: FastAPI) -> None:
     @app.get("/api/admin/health")
     def admin_health(request: Request, user: User = Depends(require_admin)):
         store = request.app.state.store
-        shadow = highlights.SHADOW.counts()  # per process (reset on restart)
         projects = [{"id": p["id"], "name": p["name"], "status": p["status"],
                      "syncable": syncable, "connected": bool((ident or {}).get("connected")),
                      "sync": store.sync_health(p["id"]),
-                     # a row still on a retired mode stays visible here (served as
-                     # conditions; fix: projects_cli set-conditions-mode)
+                     # a row still on a retired mode / highlight source stays visible
+                     # here (served as conditions / rules; fix: projects_cli
+                     # set-conditions-mode, highlights_cli set-source rules)
                      "conditionsMode": p.get("conditions_mode") or "legacy",
-                     "highlightSource": p.get("highlight_source") or highlights.DEFAULT_SOURCE,
-                     "highlightShadowChecked": shadow.get(p["id"], {}).get("checked", 0),
-                     "highlightShadowMismatches": shadow.get(p["id"], {}).get("mismatches", 0)}
+                     "highlightSource": p.get("highlight_source") or "legacy"}
                     for p, ident, syncable in _syncable_health(store)]
         return {"version": APP_VERSION, "db": True, "projects": projects}
 
@@ -1101,7 +1099,7 @@ def _add_routes(app: FastAPI) -> None:
 
     @app.get("/api/projects/{pid}/lookups")
     def lookups(request: Request, ctx: ProjectCtx = Depends(project_access("view"))):
-        """People, locations and custom-attribute labels; database + field list only."""
+        """People, locations and custom-attribute labels; database + field catalog only."""
         return json_response(build_lookups(request.app.state.store, ctx.pid))
 
     # The retired increments config (legacy mode): stubs for stale browser tabs, removed in

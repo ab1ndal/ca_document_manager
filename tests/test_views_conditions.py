@@ -63,6 +63,7 @@ def seed(store, rfis=None):
     store.replace_connection(P, "at", "rt", 3600, fx.NYA_USER_ID, "NYA")
     store.set_config(P, "rfi_types", fx.RFI_TYPES)
     store.upsert_detail_rows(P, fx.real_rfis() + extra_rfis() if rfis is None else rfis)
+    fx.seed_increment_catalog(store, P)  # the project's catalog names the Increment field
     return store
 
 

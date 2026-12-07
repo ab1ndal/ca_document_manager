@@ -10,8 +10,7 @@ import pytest
 from backend import catalog as cat_mod
 from backend.acc.fields import BUILTIN_RFI_FIELDS, STATUS_OPTIONS
 from backend.catalog import (UNLABELLED_OPTION, Catalog, CatalogField, Resolution, Usage,
-                             build_catalog, catalog_json, catalog_usage, default_source,
-                             load_catalog)
+                             build_catalog, catalog_json, catalog_usage, load_catalog)
 from backend.store import DiscoveredField
 from tests import fixtures as fx
 
@@ -70,10 +69,10 @@ def test_clear_manual_falls_back_to_import(memory_store):
     s.create_project(PID, "Catalog", "acc", "x@nyase.com")
     s.set_catalog_names(PID, "rfi", "import", {ATTR: "From export"}, {}, "import")
     v = s.update_catalog_field(PID, "rfi", ATTR, name="By hand", expected_version=1, by="a@x")
-    c = load_catalog(s, PID, source="catalog")
+    c = load_catalog(s, PID)
     assert (c.field(ATTR).name, c.field(ATTR).name_source) == ("By hand", "manual")
     s.update_catalog_field(PID, "rfi", ATTR, name=None, expected_version=v, by="a@x")
-    c = load_catalog(s, PID, source="catalog")
+    c = load_catalog(s, PID)
     assert (c.field(ATTR).name, c.field(ATTR).name_source) == ("From export", "import")
 
 
@@ -165,13 +164,13 @@ def test_naming_one_field_or_option_keeps_the_others_numbers(memory_store):
         ATTR2: DiscoveredField(kinds={"options"}, options={OPT1})}, T0 + timedelta(days=1))
     s.record_discovered(PID, "rfi", {
         ATTR2: DiscoveredField(kinds={"options"}, options={OPT2})}, T0 + timedelta(days=2))
-    c = load_catalog(s, PID, source="catalog")
+    c = load_catalog(s, PID)
     assert (c.field(ATTR).label, c.field(ATTR2).label) == ("Unnamed field 1", "Unnamed field 2")
     assert [o.label for o in c.field(ATTR2).options] == ["Unnamed option 1", "Unnamed option 2"]
     v = s.get_catalog(PID, "rfi")["version"]
     v = s.update_catalog_field(PID, "rfi", ATTR, name="Vendor ref", expected_version=v, by="a@x")
     s.update_catalog_option(PID, "rfi", ATTR2, OPT1, name="Schuff", expected_version=v, by="a@x")
-    c = load_catalog(s, PID, source="catalog")
+    c = load_catalog(s, PID)
     assert c.field(ATTR2).label == "Unnamed field 2"
     assert c.field(ATTR2).option(OPT2).label == "Unnamed option 2"
     assert catalog_json(c)["fields"][-1]["label"] == "Unnamed field 2"
@@ -388,51 +387,30 @@ def test_catalog_usage_counts_examples_samples(memory_store):
     assert catalog_usage(s, "other-project") == {}
 
 
-# ---------------------------------------------------------------- source switch / load
+# ---------------------------------------------------------------- load
 
-def test_default_source_env(monkeypatch):
-    monkeypatch.delenv("FIELD_CATALOG_SOURCE", raising=False)
-    assert default_source() == "catalog"
-    monkeypatch.setenv("FIELD_CATALOG_SOURCE", "catalog")
-    assert default_source() == "catalog"
-    monkeypatch.setenv("FIELD_CATALOG_SOURCE", "bogus")
-    with pytest.raises(ValueError):
-        default_source()
+def test_load_catalog_has_no_source_param(memory_store, monkeypatch):
+    """One source: the store's catalog. A leftover `FIELD_CATALOG_SOURCE` changes nothing, and
+    the legacy module and the source switch are gone."""
+    import inspect
 
-
-def test_load_catalog_catalog_source(memory_store, monkeypatch):
     s = memory_store
     s.create_project(PID, "Catalog", "acc", "x@nyase.com")
     s.set_config(PID, "rfi_types", {fx.TYPE_INC3: "INC 3 - Structural RFI"})
     s.set_catalog_names(PID, "rfi", "import", {ATTR: "Increment"}, {ATTR: {OPT1: "INC 1"}},
                         "import")
-    monkeypatch.setenv("FIELD_CATALOG_SOURCE", "catalog")
+    assert "source" not in inspect.signature(load_catalog).parameters
+    assert not hasattr(cat_mod, "default_source") and not hasattr(cat_mod, "CATALOG_SOURCES")
+    monkeypatch.setenv("FIELD_CATALOG_SOURCE", "legacy")
     c = load_catalog(s, PID)
     assert (c.project_id, c.item_kind, c.version) == (PID, "rfi", 1)
     assert c.attribute_names() == {ATTR: "Increment"}
     assert c.field("rfiTypeId").option_text(fx.TYPE_INC3) == "INC 3 - Structural RFI"
-    with pytest.raises(ValueError):
-        load_catalog(s, PID, source="bogus")
-
-
-def test_load_catalog_legacy_source_delegates(memory_store, monkeypatch):
-    sentinel = build()
-    calls = []
-
-    class FakeLegacy:
-        @staticmethod
-        def legacy_catalog(store, pid):
-            calls.append((store, pid))
-            return sentinel
-
-    import sys
-    monkeypatch.setitem(sys.modules, "backend.catalog_legacy", FakeLegacy)
-    monkeypatch.setenv("FIELD_CATALOG_SOURCE", "legacy")
-    assert load_catalog(memory_store, PID) is sentinel
-    assert calls == [(memory_store, PID)]
+    with pytest.raises(ModuleNotFoundError):
+        __import__("backend.catalog_legacy")
 
 
 def test_catalog_module_has_no_increment_policy():
-    # User decision: Increment options stay field-list-only until piece 3; the catalog
-    # offers names, never an increment-option map of its own.
+    # The catalog offers names, never an increment-option map of its own (the Increment
+    # field is found by name: `named_fields.increment_field`).
     assert not [n for n in dir(cat_mod) if "increment" in n.lower()]
