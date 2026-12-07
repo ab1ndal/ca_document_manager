@@ -3497,6 +3497,19 @@ directory.
   `people_directory.display_suffix` ("(inactive)", "(left NYA)"). Parity test
   `test_engineer_counts_match_people_tally` and `test_engineer_breakdown_and_stamp_key` are in
   `tests/test_dashboard_service.py` (where the stage-6 engineer test lives), not `test_dashboard.py`.
+- Review fix round (2026-12-06, binding over the route text above): the answer carries **no
+  person id and no `internalPeople`**: people entries carry response-local keys `p1`, `p2`, ...
+  (their order), `unassigned` / `unknown`; status entries `s<n>` (the n-th option of the column),
+  `none`, `unknown` (typed: an option labelled "No status" never meets the empty bucket). The
+  strip follows a filtered person across answers by label + initials, ties every answer and
+  filter to its scope (view id + both column picks: another scope's counts are never shown and
+  its filter is dropped; a failed refresh clears the chips), drops a column the server refuses
+  (400 `not_person_column` / `not_choice_column`) and asks once with the next pick, matches
+  view-scope columns on view id + creation time (views now carry `createdAt`), and restarts its
+  202 retry count on every fresh request. MainPage applies the filter to the table and the
+  review lists and announces the shown count; the strip refreshes on a fresh (non-cached) rows
+  answer or a saved value, 300 ms debounced. People order shared with the dashboard
+  (`people_tally.sort_key`). The firm headlines build reads no Person column.
 - Frontend: `components/internal/PersonTally.jsx` (chips are `aria-pressed` buttons with the
   full name in a hover / focus tooltip; "N overdue" is its own button filtering to the overdue
   subset; status counts are buttons; pill "Filtered: AZ (3)" with "Clear filter <name>"; a polite

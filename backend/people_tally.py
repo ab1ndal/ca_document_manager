@@ -6,8 +6,9 @@ redefined here): `awaiting` (NYA owes an answer this round, may be overdue) or
 `answered_waiting` (answered, still open in ACC: shown apart, never in the workload number).
 A team counts the RFI for each member; the first member is the lead. Labels come from the
 caller's `people` map (`internal_overlay.people_map`: an id the directory does not know is
-already "Unknown person"); the payload never carries an option id, and a person id only as
-`personId` (the key the UI resolves labels with)."""
+already "Unknown person"). The payload never carries a person id or an option id: entries
+carry response-local keys (`p1`, `p2`, ... in the listed order; `s<n>` = the n-th option of the
+column, `none`, `unknown`, `unassigned`), which only tie a chip to its RFI ids."""
 from __future__ import annotations
 
 import logging
@@ -108,7 +109,9 @@ def counts(items: list[TallyItem], values: dict[str, object], people: dict[str, 
     unknown?: {label, ...}, answeredWaiting: {count, rfiIds}}`. `values`: rfi id -> the
     stored Person value; `people`: `people_map` of those ids. `rfiIds` are the awaiting
     RFIs (the chip's number), `answeredIds` the answered-waiting ones (apart). People sorted
-    by awaiting (most first), then label; inactive / left people kept with their status."""
+    by `sort_key` (shared with the dashboard's rows); inactive / left people kept with their
+    status. `key` = `p<n>` in that order, local to this answer (no person id leaves the
+    server)."""
     entries: dict[str, _Entry] = {}
     unassigned = _Entry()
     answered_all: list[str] = []
@@ -145,20 +148,31 @@ def counts(items: list[TallyItem], values: dict[str, object], people: dict[str, 
         if key == _UNKNOWN_KEY:
             continue
         info = people.get(key) or {}
-        rows.append({"personId": key, "label": str(info.get("label") or UNKNOWN_PERSON),
-                     "initials": str(info.get("initials") or ""),
-                     "status": str(info.get("status") or "active"), **e.out()})
-    rows.sort(key=lambda r: (-r["awaiting"], r["label"].casefold(), r["personId"]))
-    out = {"people": rows, "unassigned": {"label": UNASSIGNED, **unassigned.out()},
+        rows.append((key, {"label": str(info.get("label") or UNKNOWN_PERSON),
+                           "initials": str(info.get("initials") or ""),
+                           "status": str(info.get("status") or "active"), **e.out()}))
+    rows.sort(key=lambda kr: (*sort_key(kr[1]["awaiting"], kr[1]["label"]), kr[0]))
+    people_out = [{"key": f"p{n}", **row} for n, (_, row) in enumerate(rows, 1)]
+    out = {"people": people_out,
+           "unassigned": {"key": "unassigned", "label": UNASSIGNED, **unassigned.out()},
            "answeredWaiting": {"count": len(answered_all), "rfiIds": answered_all}}
     if _UNKNOWN_KEY in entries:
-        out["unknown"] = {"label": UNKNOWN_PERSON, **entries[_UNKNOWN_KEY].out()}
+        out["unknown"] = {"key": "unknown", "label": UNKNOWN_PERSON,
+                          **entries[_UNKNOWN_KEY].out()}
     return out
 
 
+def sort_key(awaiting: int, label: str) -> tuple:
+    """People order shared with the dashboard's "Open RFIs per engineer" rows: most awaiting
+    first, then the label casefolded, then the label."""
+    return (-awaiting, label.casefold(), label)
+
+
 def choice_counts(items: list[TallyItem], values: dict[str, object], column: dict) -> dict:
-    """The Status part: `{options: [{label, retired, count, rfiIds}], noValue: {count,
-    rfiIds}, unknown?: {count, rfiIds}}`, options in the column's order (a retired option
+    """The Status part: `{options: [{key, label, retired, count, rfiIds}], noValue: {key,
+    label, count, rfiIds}, unknown?: {key, label, count, rfiIds}}` (keys `s<n>` = the n-th
+    option of the column, `none`, `unknown`: distinct even when an option is labelled "No
+    status"), options in the column's order (a retired option
     only while it holds RFIs). A value matching no option -> "Unknown option" (WARNING);
     never an option id in the answer."""
     options = [o for o in column.get("options") or [] if isinstance(o, dict)]
@@ -178,15 +192,16 @@ def choice_counts(items: list[TallyItem], values: dict[str, object], column: dic
         log.warning("column tally: %d value(s) of column %s match no option", len(unknown),
                     column.get("id"))
     out_opts = []
-    for o in options:
+    for n, o in enumerate(options, 1):
         ids = by_id[str(o.get("id"))]
         retired = bool(o.get("retired"))
         if retired and not ids:
             continue
-        out_opts.append({"label": str(o.get("label") or ""), "retired": retired,
-                         "count": len(ids), "rfiIds": ids})
+        out_opts.append({"key": f"s{n}", "label": str(o.get("label") or ""),
+                         "retired": retired, "count": len(ids), "rfiIds": ids})
     out = {"options": out_opts,
-           "noValue": {"label": NO_STATUS, "count": len(none), "rfiIds": none}}
+           "noValue": {"key": "none", "label": NO_STATUS, "count": len(none), "rfiIds": none}}
     if unknown:
-        out["unknown"] = {"label": UNKNOWN_OPTION, "count": len(unknown), "rfiIds": unknown}
+        out["unknown"] = {"key": "unknown", "label": UNKNOWN_OPTION, "count": len(unknown),
+                          "rfiIds": unknown}
     return out

@@ -8,11 +8,28 @@ const STATUS_DEFAULT_NAME = "nya status";
 
 const fold = (s) => String(s ?? "").normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/\s+/g, " ").trim().toLowerCase();
 const live = (c) => c && !c.archivedAt;
-const listable = (c, viewId) => c.scope === "project" || (c.scope === "view" && c.viewId === viewId);
+const sameTime = (a, b) => {
+  const x = Date.parse(a ?? "");
+  const y = Date.parse(b ?? "");
+  return Number.isNaN(x) || Number.isNaN(y) ? a === b : x === y;
+};
+/**
+ * The server's `internal_columns.may_list`: project scope, or view scope owned by this very view
+ * (same id and, when the view says when it was created, the same creation time: a view recreated
+ * under the same id is another view).
+ */
+const listable = (c, viewId, viewCreatedAt) =>
+  c.scope === "project" ||
+  (c.scope === "view" && c.viewId === viewId && (viewCreatedAt == null || sameTime(c.viewCreatedAt, viewCreatedAt)));
 
-/** The columns the strip can count on a view: {person: [...], status: [...]} in column order. */
-export function tallyColumns(columns, viewId) {
-  const all = (columns || []).filter((c) => live(c) && listable(c, viewId) && (c.itemKind ?? "rfi") === "rfi");
+/**
+ * The columns the strip can count on a view: {person: [...], status: [...]} in column order.
+ * `skip`: column ids the server refused for this view (dropped until the view changes).
+ */
+export function tallyColumns(columns, viewId, viewCreatedAt = null, skip = null) {
+  const all = (columns || []).filter(
+    (c) => live(c) && listable(c, viewId, viewCreatedAt) && (c.itemKind ?? "rfi") === "rfi" && !skip?.has(c.id)
+  );
   return {
     person: all.filter((c) => c.type === "person"),
     status: all.filter((c) => c.type === "choice"),
@@ -88,21 +105,29 @@ export function shownText(n, noun = "RFIs") {
   return `${n} ${n === 1 ? noun.replace(/s$/, "") : noun} shown`;
 }
 
-/** A status line: "NYA status: Ready for PM review 4 · No status 31" parts, as {label, count, ids}. */
+/**
+ * A status line: "NYA status: Ready for PM review 4 · No status 31" parts, as {key, label, count,
+ * ids}. Keys are typed ("s:o:<server key>", "s:unknown", "s:none"): an option labelled "No
+ * status" or two "(retired)" labels never share one.
+ */
 export function statusParts(status) {
   if (!status) return [];
   const out = (status.options || [])
     .filter((o) => o.count > 0 || !o.retired)
-    .map((o) => ({ label: o.retired ? `${o.label} (retired)` : o.label, count: o.count, ids: o.rfiIds || [] }));
-  if (status.unknown?.count) out.push({ label: status.unknown.label || "Unknown option", count: status.unknown.count, ids: status.unknown.rfiIds || [] });
-  out.push({ label: status.noValue?.label || "No status", count: status.noValue?.count ?? 0, ids: status.noValue?.rfiIds || [] });
+    .map((o, i) => ({ key: `s:o:${o.key ?? i}`, label: o.retired ? `${o.label} (retired)` : o.label, count: o.count, ids: o.rfiIds || [] }));
+  if (status.unknown?.count) out.push({ key: "s:unknown", label: status.unknown.label || "Unknown option", count: status.unknown.count, ids: status.unknown.rfiIds || [] });
+  out.push({ key: "s:none", label: status.noValue?.label || "No status", count: status.noValue?.count ?? 0, ids: status.noValue?.rfiIds || [] });
   return out;
 }
 
-/** The person chips in the server's order, then Unknown person and Unassigned (when they hold RFIs). */
+/**
+ * The person chips in the server's order, then Unknown person and Unassigned (when they hold
+ * RFIs). A person's key is the answer's local key ("p:p1"; no person id is sent), so a filter
+ * follows a person across answers by `match` (label + initials), never by key.
+ */
 export function personChips(person) {
   if (!person) return [];
-  const chips = (person.people || []).map((p) => ({ ...p, key: `p:${p.personId}` }));
+  const chips = (person.people || []).map((p, i) => ({ ...p, key: `p:${p.key ?? i}`, match: `${p.label}\u0000${p.initials || ""}` }));
   if (person.unknown && (person.unknown.awaiting || person.unknown.answeredWaiting)) chips.push({ ...person.unknown, key: "unknown", initials: "" });
   if (person.unassigned && (person.unassigned.awaiting || person.unassigned.answeredWaiting)) chips.push({ ...person.unassigned, key: "unassigned", initials: "" });
   return chips;
@@ -114,18 +139,25 @@ export function sharedRfis(chips) {
   return new Set(ids).size < ids.length;
 }
 
+/** The request a tally answer belongs to: the view and the counted columns. */
+export const tallyScope = (viewId, chosen) => `${viewId}\u0000${chosen?.person || ""}\u0000${chosen?.status || ""}`;
+
 /**
- * The RFI ids a filter stands for in fresh counts (`key`: "p:<personId>" | "unknown" |
- * "unassigned" | "answered" | "s:<status label>"), null when that entry is gone.
+ * The RFI ids a filter stands for in fresh counts (`key`: "p:<local key>" (followed by `match`)
+ * | "unknown" | "unassigned" | "answered" | "s:..."), null when that entry is gone or the
+ * counts are for another view / column pick (`scope`).
  */
 export function filterIds(data, filter) {
+  if (filter.scope != null && data?.scope != null && filter.scope !== data.scope) return null;
   if (filter.key === "answered") return data?.person?.answeredWaiting?.count ? data.person.answeredWaiting.rfiIds : null;
   if (filter.key.startsWith("s:")) {
-    const part = statusParts(data?.status).find((p) => `s:${p.label}` === filter.key);
+    const part = statusParts(data?.status).find((p) => p.key === filter.key);
     return part && part.count ? part.ids : null;
   }
-  const chip = personChips(data?.person).find((c) => c.key === filter.key);
-  if (!chip) return null;
+  const chips = personChips(data?.person);
+  const found = filter.key.startsWith("p:") ? chips.filter((c) => c.key.startsWith("p:") && c.match === filter.match) : chips.filter((c) => c.key === filter.key);
+  if (found.length !== 1) return null;
+  const chip = found[0];
   const ids = filter.overdue ? chip.overdueIds : chip.rfiIds;
   return ids?.length ? ids : null;
 }

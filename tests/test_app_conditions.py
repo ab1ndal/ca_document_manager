@@ -237,7 +237,7 @@ def test_views_list_shape(cenv):
     assert out["notices"] == []
     v = out["views"][2]
     assert set(v) == {"id", "name", "visibility", "mine", "hasReview", "position", "version",
-                      "canEdit", "canEditBase", "filter", "baseFilter", "filterSummary",
+                      "canEdit", "canEditBase", "createdAt", "filter", "baseFilter", "filterSummary",
                       "query", "columns", "rulesWithoutIncrementField",
                       "decisionsToRecheck", "incrementFieldTooMany"}
     assert v["rulesWithoutIncrementField"] is False and v["decisionsToRecheck"] == 0

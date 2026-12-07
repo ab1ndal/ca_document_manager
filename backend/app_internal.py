@@ -752,8 +752,8 @@ def add_internal_routes(app: FastAPI) -> None:
         `status`. 400 `column_required` (neither given), `not_person_column` /
         `not_choice_column` (archived, not listable on the view, or another type),
         `not_rfi_view`; 202 `{preparing: true}` while the group is still being built. RFI
-        ids only as filter lists, person ids only as `personId` / `internalPeople` keys,
-        never an option id. Not cached; not a view input."""
+        ids only as filter lists; never a person id or an option id (entries carry
+        response-local keys). Not cached; not a view input."""
         if not person and not status:
             return _err("column_required", 400)
         store = store_of(request)
@@ -799,7 +799,6 @@ def add_internal_routes(app: FastAPI) -> None:
             warnings.append(TALLY_NO_ACCOUNT)
         out: dict[str, Any] = {"groupTotal": len(ids), "today": today.isoformat(),
                                "built": got.built}
-        people: dict[str, dict] = {}
         if pcol is not None:
             values = values_of(pcol)
             team_ids = [i for v in values.values() for i in ic.stored_person_ids(v)]
@@ -808,15 +807,12 @@ def add_internal_routes(app: FastAPI) -> None:
             if "unknown" in part:
                 warnings.append(TALLY_UNKNOWN_PERSON)
             out["person"] = {"column": {"name": pcol["name"]}, **part}
-            people = {p["personId"]: people[p["personId"]] for p in part["people"]
-                      if p["personId"] in people}
         if scol is not None:
             part = people_tally.choice_counts(got.items, values_of(scol), scol)
             if "unknown" in part:
                 warnings.append(TALLY_UNKNOWN_OPTION)
             out["status"] = {"column": {"name": scol["name"]}, **part}
         out["warnings"] = warnings
-        out["internalPeople"] = people
         return json_response(out)
 
     # ------------------------------------------------------------ values

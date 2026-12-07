@@ -1473,10 +1473,10 @@ def test_column_tally_counts_match_group(penv):
              + s.get("unknown", {}).get("count", 0))
     assert total == out["groupTotal"]
     assert s["options"][0]["rfiIds"] == [a] and s["options"][1]["count"] == 0
-    assert set(out["internalPeople"]) == {penv.es, penv.az}
+    assert "internalPeople" not in out  # labels are on the entries; no identity map
 
 
-def test_column_tally_no_ids_outside_rfiIds_and_people_keys(penv):
+def test_column_tally_no_ids_outside_rfi_lists(penv):
     status = _status_col(penv)
     listed = [r["id"] for b in ("items", "review") for r in _with_nya(penv)[b]]
     assert put_team(penv, [penv.es, penv.hdr], rfi=listed[0]).status_code == 200
@@ -1488,11 +1488,8 @@ def test_column_tally_no_ids_outside_rfiIds_and_people_keys(penv):
     def walk(obj, key=None):
         if isinstance(obj, dict):
             for k, v in obj.items():
-                if k == "internalPeople":
-                    assert set(v) <= {penv.es, penv.hdr}  # person ids as keys only
-                    walk(list(v.values()), k)
-                elif k != "personId":
-                    walk(v, k)
+                assert k not in ids, k  # no id as a key either
+                walk(v, k)
         elif isinstance(obj, list):
             for v in obj:
                 walk(v, key)
@@ -1500,6 +1497,8 @@ def test_column_tally_no_ids_outside_rfiIds_and_people_keys(penv):
             assert obj not in ids or key in allowed_lists, (key, obj)
 
     walk(out)
+    assert [p["key"] for p in out["person"]["people"]] == ["p1", "p2"]  # response-local
+    assert "internalPeople" not in out
 
 
 def test_column_tally_status_without_person_column(env):
@@ -1507,7 +1506,7 @@ def test_column_tally_status_without_person_column(env):
     listed = [r["id"] for b in ("items", "review") for r in _with_nya(env)[b]]
     assert put(env, "o1", rfi=listed[0], column=status["id"]).status_code == 200
     out = tally(env, status=status["id"]).json()
-    assert "person" not in out and out["internalPeople"] == {}
+    assert "person" not in out and "internalPeople" not in out
     assert out["status"]["column"] == {"name": "NYA status"}
     assert out["status"]["options"][0]["count"] == 1
     assert out["status"]["noValue"]["count"] == out["groupTotal"] - 1

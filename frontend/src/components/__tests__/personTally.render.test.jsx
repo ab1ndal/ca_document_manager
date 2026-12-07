@@ -20,33 +20,32 @@ const ANSWER = {
   groupTotal: 9,
   today: "2026-12-06",
   warnings: [],
-  internalPeople: {},
   person: {
     column: { name: "Engr" },
     people: [
-      entry({ personId: AZ, label: "Ana Zhou (AZ)", initials: "AZ", status: "active", awaiting: 3, overdue: 1, lead: 2, rfiIds: ["r1", "r2", "r3"], overdueIds: ["r2"] }),
-      entry({ personId: ES, label: "Eleanor Siow (ES)", initials: "ES", status: "inactive", awaiting: 1, lead: 1, rfiIds: ["r1"] }),
+      entry({ key: "p1", label: "Ana Zhou (AZ)", initials: "AZ", status: "active", awaiting: 3, overdue: 1, lead: 2, rfiIds: ["r1", "r2", "r3"], overdueIds: ["r2"] }),
+      entry({ key: "p2", label: "Eleanor Siow (ES)", initials: "ES", status: "inactive", awaiting: 1, lead: 1, rfiIds: ["r1"] }),
     ],
     unassigned: entry({ label: "Unassigned", awaiting: 2, rfiIds: ["r4", "r5"], answeredWaiting: 1, answeredIds: ["r9"] }),
     answeredWaiting: { count: 4, rfiIds: ["r6", "r7", "r8", "r9"] },
   },
   status: {
     column: { name: "NYA status" },
-    options: [{ label: "Ready for PM review", retired: false, count: 4, rfiIds: ["r1", "r2", "r3", "r6"] }],
-    noValue: { label: "No status", count: 5, rfiIds: ["r4", "r5", "r7", "r8", "r9"] },
+    options: [{ key: "s1", label: "Ready for PM review", retired: false, count: 4, rfiIds: ["r1", "r2", "r3", "r6"] }],
+    noValue: { key: "none", label: "No status", count: 5, rfiIds: ["r4", "r5", "r7", "r8", "r9"] },
   },
 };
 
-function Harness({ api, columns = [ENGR, STATUS], onFilterSpy }) {
+function Harness({ api, columns = [ENGR, STATUS], onFilterSpy, viewId = "inc-3", refreshKey = 0 }) {
   const [filter, setFilter] = useState(null);
   return (
     <>
       <PersonTally
         api={api}
         projectId="p1"
-        viewId="inc-3"
+        viewId={viewId}
         columns={columns}
-        refreshKey={0}
+        refreshKey={refreshKey}
         filter={filter}
         onFilter={(f) => {
           onFilterSpy?.(f);
@@ -146,5 +145,45 @@ describe("PersonTally", () => {
     expect(await screen.findByRole("alert")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByRole("button", { name: AZ_CHIP })).toBeTruthy();
+  });
+
+  it("counts of the previous view are never shown; the filter of that view is dropped", async () => {
+    let resolveNext;
+    const api = { get: vi.fn(() => Promise.resolve(ANSWER)) };
+    const { rerender } = render(<Harness api={api} />);
+    fireEvent.click(await screen.findByRole("button", { name: AZ_CHIP }));
+    expect(screen.getByTestId("shown").textContent).toBe("r1,r2,r3");
+    api.get.mockImplementation(() => new Promise((r) => (resolveNext = r)));
+    rerender(<Harness api={api} viewId="inc-4" />);
+    // the next view's counts are still on their way: no old chip, no old filter
+    await waitFor(() => expect(screen.queryByRole("button", { name: AZ_CHIP })).toBeNull());
+    expect(screen.getByTestId("shown").textContent).toBe("all");
+    resolveNext(ANSWER);
+    expect(await screen.findByRole("button", { name: AZ_CHIP })).toBeTruthy();
+  });
+
+  it("a failed refresh leaves no stale clickable chips", async () => {
+    const api = { get: vi.fn(() => Promise.resolve(ANSWER)) };
+    const { rerender } = render(<Harness api={api} />);
+    await screen.findByRole("button", { name: AZ_CHIP });
+    api.get.mockImplementation(() => Promise.reject(new Error("down")));
+    rerender(<Harness api={api} refreshKey={1} />);
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: AZ_CHIP })).toBeNull();
+  });
+
+  it("a column the server refuses is dropped and the next one asked once", async () => {
+    const OTHER = { ...ENGR, id: "engr2", key: "nya:engr2", name: "Engr 2" };
+    const api = {
+      get: vi.fn((path) =>
+        path.includes("person=engr&")
+          ? Promise.reject(Object.assign(new Error("400"), { status: 400, body: { error: "not_person_column" } }))
+          : Promise.resolve(ANSWER)
+      ),
+    };
+    render(<Harness api={api} columns={[ENGR, OTHER, STATUS]} />);
+    expect(await screen.findByRole("button", { name: AZ_CHIP })).toBeTruthy();
+    expect(api.get).toHaveBeenCalledWith("/views/inc-3/column-tally?person=engr2&status=nya-status", expect.anything());
+    expect(api.get).toHaveBeenCalledTimes(2);
   });
 });

@@ -852,9 +852,26 @@ export default function MainPage({
   const [tallyFilter, setTallyFilter] = useState(null);
   const showTally = isRfi && group === DEFAULT_GROUP && !!selectedView;
   useEffect(() => setTallyFilter(null), [viewId, group, projectId]);
-  // every new rows answer and every saved value (both replace `data`) moves it
+  // a fresh rows answer or a saved value (both replace `data`; never the cached copy) moves it,
+  // once per burst (300 ms)
   const [tallyRefresh, setTallyRefresh] = useState(0);
-  useEffect(() => setTallyRefresh((n) => n + 1), [data]);
+  useEffect(() => {
+    if (!data || v.fromCache) return undefined;
+    const t = setTimeout(() => setTallyRefresh((n) => n + 1), 300);
+    return () => clearTimeout(t);
+  }, [data, v.fromCache]);
+  // the strip counts included + needs review: its filter narrows both lists
+  const tallyIds = useMemo(
+    () => (showTally && tallyFilter ? new Set(tallyFilter.ids.map(String)) : null),
+    [showTally, tallyFilter]
+  );
+  const inTally = useCallback((rows) => (tallyIds ? (rows || []).filter((r) => tallyIds.has(String(r?.id))) : rows), [tallyIds]);
+  // what the filtered table (with "Back with NYA") and the review list show: the announced count
+  const tallyShown = useMemo(() => {
+    if (!tallyIds) return null;
+    const table = tableRows.filter((r) => tallyIds.has(String(r?.id)) && (!backOnly || r?._backWithNya)).length;
+    return table + (isInc ? (data?.review || []).filter((r) => tallyIds.has(String(r?.id))).length : 0);
+  }, [tallyIds, tableRows, backOnly, isInc, data]);
   // "Back with NYA" is off for submittals in this release (always blank): no chip
   const backCount = useMemo(() => (isRfi ? tableRows.filter((r) => r?._backWithNya).length : 0), [tableRows, isRfi]);
   useEffect(() => {
@@ -1432,9 +1449,9 @@ export default function MainPage({
                   <ReviewPanel
                     open={reviewOpen}
                     onOpenChange={changeReviewOpen}
-                    review={data.review}
-                    accepted={acceptedRows}
-                    rejected={data.rejected}
+                    review={inTally(data.review)}
+                    accepted={inTally(acceptedRows)}
+                    rejected={inTally(data.rejected)}
                     onDecide={v.decide}
                     canDecide={canDecide}
                     allowDecide={allowDecide}
@@ -1497,10 +1514,12 @@ export default function MainPage({
                       api={api}
                       projectId={projectId}
                       viewId={viewId}
+                      viewCreatedAt={selectedView?.createdAt ?? null}
                       columns={fieldSource?.internal}
                       refreshKey={tallyRefresh}
                       filter={tallyFilter}
                       onFilter={setTallyFilter}
+                      shown={tallyShown}
                       noun={ui.countMany}
                     />
                   ) : null}

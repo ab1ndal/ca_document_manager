@@ -123,8 +123,12 @@ def test_choice_counts_option_order_retired_unknown_novalue():
     assert [(o["label"], o["retired"], o["count"]) for o in out["options"]] == [
         ("Ready for PM review", False, 2), ("DPOR reviewed, needs follow-up", False, 1),
         ("Old state", True, 1)]
-    assert out["noValue"] == {"label": "No status", "count": 1, "rfiIds": ["r5"]}
-    assert out["unknown"] == {"label": "Unknown option", "count": 1, "rfiIds": ["r4"]}
+    assert out["noValue"] == {"key": "none", "label": "No status", "count": 1,
+                              "rfiIds": ["r5"]}
+    assert out["unknown"] == {"key": "unknown", "label": "Unknown option", "count": 1,
+                              "rfiIds": ["r4"]}
+    keys = [o["key"] for o in out["options"]] + ["none", "unknown"]
+    assert len(set(keys)) == len(keys)  # typed, distinct keys
     total = (sum(o["count"] for o in out["options"]) + out["noValue"]["count"]
              + out["unknown"]["count"])
     assert total == len(items)
@@ -134,3 +138,23 @@ def test_choice_counts_no_option_id():
     out = choice_counts([item("r1"), item("r2")], {"r1": "o1", "r2": "o77"}, COLUMN)
     text = json.dumps(out)
     assert '"o1"' not in text and '"o77"' not in text and "o2" not in text
+
+
+def test_choice_counts_keys_distinct_when_option_named_no_status():
+    column = {"id": "c", "options": [{"id": "x1", "label": "No status"},
+                                     {"id": "x2", "label": "Done", "retired": True}]}
+    out = choice_counts([item("r1"), item("r2"), item("r3")],
+                        {"r1": "x1", "r2": "x2"}, column)
+    assert [o["key"] for o in out["options"]] == ["s1", "s2"]
+    assert out["options"][0]["label"] == out["noValue"]["label"] == "No status"
+    assert out["noValue"]["key"] == "none"
+
+
+def test_tally_people_carry_local_keys_not_ids():
+    out = counts([item("r1"), item("r2")], {"r1": [ES, AZ], "r2": [AZ]}, PEOPLE,
+                 today=TODAY, ball=BALL)
+    assert [(p["key"], p["label"]) for p in out["people"]] == [
+        ("p1", "Ana Zhou (AZ)"), ("p2", "Eleanor Siow (ES)")]
+    assert out["unassigned"]["key"] == "unassigned"
+    text = json.dumps(out)
+    assert ES not in text and AZ not in text and "personId" not in text
