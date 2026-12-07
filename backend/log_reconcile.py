@@ -1,10 +1,15 @@
 """Reconcile NYA's Excel RFI log with the app (spec Revision 1, R8.3, rollout gate step 3):
 every RFI number in the log must be in the app's All group or explained (not in ACC, never
 with the NYA account as proven by a current activity log, deleted in ACC, draft, void or private).
-Reads the store only; the CLI is `python -m backend.snapshot_cli reconcile-log`."""
+Reads the store only; the CLI is `python -m backend.snapshot_cli reconcile-log`.
+
+Submittals (`--kind submittal`, per revision): every (submittal number, version) pair of the
+log's Submittals sheet is a revision row of the All group or explained (`reconcile_submittals`).
+"""
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 from backend.store import VIEW_GROUPS, number_key
@@ -150,4 +155,179 @@ def reconcile(store, project_id: str, numbers: list[str]) -> dict:
         else:
             cls = "unexplained"
         out[cls].append(n)
+    return out
+
+
+# ====================================================================== submittals (per revision)
+
+# header spellings (folded) of the submittal number and version columns
+SUB_NUMBER_HEADERS = ("submittal no", "submittal #", "submittal number")
+SUB_VERSION_HEADERS = ("version", "rev", "revision")
+SUB_CLASSES = ("in_all", "not_in_acc", "unofficial_number", "revision_not_read",
+               "nya_not_party", "void_draft_or_private", "bad_version", "unexplained")
+SUB_WORDS = {"in_all": "in All",
+             "not_in_acc": "not in ACC (never synced, or deleted there)",
+             "unofficial_number": "unofficial number",
+             "revision_not_read": "revision not read yet",
+             "nya_not_party": "NYA not a party in that revision (ball history unknown)",
+             "void_draft_or_private": "void, draft or private",
+             "bad_version": "version unreadable",
+             "unexplained": "unexplained"}
+SUB_FAILING = ("bad_version", "unexplained")  # exit 1 when any pair lands here
+_VERSION = re.compile(r"(\d+)(?:\.0+)?(\s*\(\s*reopened\s*\))?", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class LogPair:
+    number: str            # as the log shows it (stripped)
+    version: int | None    # None: blank or unreadable
+    reopened: bool = False
+
+
+def fold_submittal_number(value) -> str:
+    """One fold for submittal numbers: case and inner whitespace ("03 30 00-12")."""
+    return re.sub(r"\s+", " ", str(value or "")).strip().casefold()
+
+
+def _cell_text(value) -> str:
+    if value is None or isinstance(value, bool):
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    return str(value).strip()
+
+
+def _log_version(value) -> tuple[int | None, bool]:
+    """(version, reopened) of a log cell: 0, 1.0, "2", "0 (reopened)" -> 0, 1, 2, 0."""
+    if value is None or isinstance(value, bool):
+        return None, False
+    if isinstance(value, int):
+        return (value, False) if value >= 0 else (None, False)
+    if isinstance(value, float):
+        return (int(value), False) if value.is_integer() and value >= 0 else (None, False)
+    m = _VERSION.fullmatch(str(value).strip())
+    if m is None:
+        return None, False
+    return int(m.group(1)), bool(m.group(2))
+
+
+def read_log_pairs(path: Path, sheet: str = "Submittals") -> list[LogPair]:
+    """(number, version) pairs of the log's submittal sheet, first occurrence order, no
+    repeats (a reopened row and another row of the same pair are one pair, `reopened` kept).
+    The header row: the first within HEADER_SCAN_ROWS holding a number header (folded:
+    "submittal no" / "submittal #" / "submittal number"); its version column folds to
+    "version" / "rev" / "revision". Blank numbers are skipped. No such sheet, number or
+    version header -> ValueError naming what is missing and the headers seen."""
+    import openpyxl
+
+    wb = openpyxl.load_workbook(Path(path), read_only=True, data_only=True)
+    try:
+        if sheet not in wb.sheetnames:
+            raise ValueError(f"no sheet {sheet!r} (sheets: {', '.join(wb.sheetnames)})")
+        rows = wb[sheet].iter_rows(values_only=True)
+        seen: list[str] = []
+        num_col = ver_col = None
+        for i, row in enumerate(rows):
+            if i >= HEADER_SCAN_ROWS:
+                break
+            folded = [_fold(c) for c in row]
+            if any(f in SUB_NUMBER_HEADERS for f in folded):
+                num_col = next(j for j, f in enumerate(folded) if f in SUB_NUMBER_HEADERS)
+                ver_col = next((j for j, f in enumerate(folded) if f in SUB_VERSION_HEADERS),
+                               None)
+                if ver_col is None:
+                    shown = ", ".join(repr(str(c).strip()) for c in row
+                                      if c is not None and str(c).strip())
+                    raise ValueError(f"no version column in sheet {sheet!r} "
+                                     f"(headers seen: {shown})")
+                break
+            seen.extend(str(c).strip() for c in row if c is not None and str(c).strip())
+        if num_col is None:
+            shown = ", ".join(repr(s) for s in seen[:40])
+            raise ValueError(f"no submittal number column in sheet {sheet!r} "
+                             f"(headers seen: {shown})")
+        order: list[tuple[str, int | None]] = []
+        pairs: dict[tuple[str, int | None], LogPair] = {}
+        for row in rows:  # continues after the header row
+            number = _cell_text(row[num_col]) if num_col < len(row) else ""
+            if not number:
+                continue
+            version, reopened = _log_version(row[ver_col] if ver_col < len(row) else None)
+            key = (fold_submittal_number(number), version)
+            got = pairs.get(key)
+            if got is None:
+                order.append(key)
+                pairs[key] = LogPair(number, version, reopened)
+            elif reopened and not got.reopened:
+                pairs[key] = LogPair(got.number, got.version, True)
+        return [pairs[k] for k in order]
+    finally:
+        wb.close()
+
+
+def pair_label(pair: LogPair) -> str:
+    """How the report names a pair: "03 30 00-12 rev 2" (never a key or id)."""
+    from backend.submittal_revisions import submittal_revision_label
+
+    if pair.version is None:
+        return f"{pair.number} (version unreadable)"
+    return submittal_revision_label(pair.number, pair.version)
+
+
+def _sub_item_class(item, derived: dict, marks: dict, version: int, nya,
+                    groups: set) -> str:
+    from backend import submittal_revisions
+    from backend.sync_submittals import merged_parties
+
+    row = marks.get(version)
+    current = item.revision if item.revision is not None else 0
+    is_current = bool(row["is_current"]) if row is not None else version == current
+    if submittal_revisions.row_ignored(item.state, item.inaccessible_at is not None,
+                                       is_current):
+        return "void_draft_or_private"
+    if row is None:
+        if not item.has_detail or version > current:
+            return "revision_not_read"
+        return "unexplained"
+    if row.get("nya_first_seen_at") is not None:
+        return ("in_all" if item.in_scope and row.get("view_group") in groups
+                else "unexplained")
+    parties = merged_parties(derived.get("parties") or [], derived.get("revisions"),
+                             derived.get("parties") or [])
+    took = submittal_revisions.took_part_in(version, current, parties,
+                                            derived.get("revisions"), item.data, nya)
+    return "unexplained" if took else "nya_not_party"
+
+
+def reconcile_submittals(store, project_id: str, pairs: list[LogPair]) -> dict:
+    """`{class: [label]}` (`SUB_CLASSES`, labels by `pair_label`, the log's order) of each
+    log pair by the stored items with that number (`fold_submittal_number`) and their
+    revision rows. One read of the items (`submittal_rederive_rows`, deleted ones left out:
+    "not in ACC" covers deleted there) and one of the revision rows."""
+    from backend import submittal_parties
+
+    items = store.submittal_rederive_rows(project_id)
+    marks = store.submittal_revision_marks(project_id, [item.id for item, _ in items])
+    by_number: dict[str, list] = {}
+    for item, derived in items:
+        by_number.setdefault(fold_submittal_number(item.number), []).append(
+            (item, derived or {}))
+    nya = submittal_parties.stored_nya_parties(store, project_id)
+    groups = set(VIEW_GROUPS.values())
+    out: dict[str, list[str]] = {c: [] for c in SUB_CLASSES}
+    for pair in pairs:
+        folded = fold_submittal_number(pair.number)
+        if not folded or not any(ch.isdigit() for ch in folded):
+            cls = "unofficial_number"
+        elif pair.version is None:
+            cls = "bad_version"
+        elif folded not in by_number:
+            cls = "not_in_acc"
+        else:
+            found = [_sub_item_class(item, derived, marks.get(item.id) or {}, pair.version,
+                                     nya, groups)
+                     for item, derived in by_number[folded]]
+            cls = ("in_all" if "in_all" in found
+                   else "unexplained" if "unexplained" in found else found[0])
+        out[cls].append(pair_label(pair))
     return out
