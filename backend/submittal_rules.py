@@ -20,8 +20,10 @@ from datetime import datetime
 from typing import Iterable
 
 # Neutral states (definitions, binding); ACC's own words live only in the adapter.
+# `superseded`: an earlier revision of a submittal (its table row once a newer revision exists;
+# never an item state from the source).
 STATES = ("draft", "awaiting_submission", "submitted", "in_review", "reviewed", "closed",
-          "void", "unknown")
+          "void", "unknown", "superseded")
 STATE_WORDS: dict[str, str] = {
     "draft": "Draft",
     "awaiting_submission": "Waiting for submission",
@@ -31,17 +33,18 @@ STATE_WORDS: dict[str, str] = {
     "closed": "Closed",
     "void": "Void",
     "unknown": "Other",
+    "superseded": "Superseded",
 }
 # Open = the states of a live review cycle (group 1 possible); `unknown` is non-terminal but
 # never group 1 (it lands in "Open, with others", Review Focus 5).
 OPEN_STATES = frozenset({"awaiting_submission", "submitted", "in_review", "reviewed"})
-TERMINAL_STATES = frozenset({"closed", "void"})
+TERMINAL_STATES = frozenset({"closed", "void", "superseded"})
 IGNORED_STATES = frozenset({"draft", "void"})
 _NOT_WITH_NYA_STATES = frozenset({"closed", "void", "draft"})
 # Condition-editor state groups, in display order; every state in exactly one group.
 STATE_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Open", ("awaiting_submission", "submitted", "in_review", "reviewed")),
-    ("Closed", ("closed",)),
+    ("Closed", ("closed", "superseded")),
     ("Void", ("void",)),
     ("Draft", ("draft",)),
     ("Other", ("unknown",)),

@@ -18,11 +18,11 @@ def party(role, kind="user", id_="U1", **kw) -> dict:
 
 def test_states_and_words():
     assert sr.STATES == ("draft", "awaiting_submission", "submitted", "in_review", "reviewed",
-                         "closed", "void", "unknown")
+                         "closed", "void", "unknown", "superseded")
     assert set(sr.STATE_WORDS) == set(sr.STATES)
     assert sr.STATE_WORDS["awaiting_submission"] == "Waiting for submission"
     assert sr.STATE_WORDS["unknown"] == "Other"
-    assert sr.TERMINAL_STATES == frozenset({"closed", "void"})
+    assert sr.TERMINAL_STATES == frozenset({"closed", "void", "superseded"})
     assert sr.IGNORED_STATES == frozenset({"draft", "void"})
     grouped = [s for _, group in sr.STATE_GROUPS for s in group]
     assert sorted(grouped) == sorted(sr.STATES)  # every state in exactly one group

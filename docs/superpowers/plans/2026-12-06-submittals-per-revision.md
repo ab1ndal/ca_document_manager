@@ -743,8 +743,9 @@ Regression risk, task order, testability:
 
 ### Build-time entries
 
-- Task 0 Step 5 (old-shape and join inventory): (to fill)
-- Task 0 Step 6 (bare-id tests, file:line -> task): (to fill)
-- Task 1 Step 5 (`test_submittal_rules.py` asserts updated): (to fill)
+- Task 0 Step 1-3 (build 2026-12-06): worktree `.claude/worktrees/subrev`, branch `feat/submittals-rev` (head `4ee53ad`, people-directory merged at `1837659`). `db.MIGRATIONS` ends at 25; this change takes 26. The migration-list assert count is **9** (people added one, at :8737), plus `db.migrate(pool) == [20, 22, 23, 24, 25]` (:6660). `cadocmgr_test_subrev` created (owner `cadocmgr_app`). Baseline fast suite: 4454 passed, 698 skipped.
+- Task 0 Step 5 (old-shape and join inventory, line numbers at `4ee53ad`): views.py old-shape reads at 117, 221-271 (`_ItemSnapshot`), 1596, 1846, 2299-2346 (`_kind_group_rows` fallback), 3014-3040 (`item_detail`), 3174-3326 (find / current-view / listed-in-view) -> Task 4 (find / health item-level on purpose); app_conditions.py 67, 601, 1547 -> Task 4; submittal_rows.py 241-243 -> Task 4. pg_store.py `s.id =` / `v.item_id` joins at 684, 687 (`_LIVE_NOT_IGNORED`), 4520, 4533, 4661, 5015, 5473, 5572, 5647 -> Task 4 re-checks each (table-row id -> row key; submittal id -> unchanged). views.py `data.get("id")` / `decisions.get(` at 1609, 1767, 1853, 2231, 2439, 2508, 2513, 2545, 2644, 2765, 3051 -> Task 4.
+- Task 0 Step 6 (bare-id tests): candidate sites (kind-addressed submittal calls) test_store_contract.py ~116, test_app_conditions_submittal.py 10, test_views_submittals.py 4, test_app_submittals.py 4; Tasks 1-3 rewrote none (every read stays item-level until Task 4, which rewrites what it breaks).
+- Task 1 Step 5: `tests/test_submittal_rules.py::test_states_and_words` `STATES` and `TERMINAL_STATES` asserts gain `superseded` (no other edit). Build note: `took_part_in` / `parties_in` for the current revision with no stored revision manager use the listed `manager` parties first, then the record's `manager` (same party, already in stored shape).
 - Task 8 Step 5 (reconcile explained counts): (to fill, blocked on the live probe)
 - Live probe (state ACC gives an item when a new revision starts): (to fill, blocked on the live probe)
