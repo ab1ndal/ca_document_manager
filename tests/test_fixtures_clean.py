@@ -1,0 +1,34 @@
+"""The submittal fixtures hold no real ids, emails, URLs or storage urns (plan Task 0 Step 1):
+the documented examples today, the anonymized probe payloads once Task 0 has run."""
+from pathlib import Path
+
+import pytest
+
+from backend.submittals_probe import fixture_leaks
+
+FIX = Path(__file__).parent / "fixtures" / "submittals"
+FILES = sorted(p for p in FIX.iterdir() if p.is_file())
+
+
+def test_fixture_dir_present():
+    assert any(p.suffix == ".json" for p in FILES)
+
+
+@pytest.mark.parametrize("path", FILES, ids=lambda p: p.name)
+def test_fixture_is_clean(path):
+    assert fixture_leaks(path.read_text(encoding="utf-8")) == []
+
+
+@pytest.mark.parametrize("text, reason", [
+    ("someone@example.com", "'@'"),
+    ("urn:adsk.objects:os.object:bucket/key", "'urn:'"),
+    ("see https://developer.api.autodesk.com/x", "a URL"),
+    ("?X-Amz-Signature=abc", "an x-amz string"),
+    ("3f2a9c1e-1b2c-4d5e-8f90-1234567890ab", "a real UUID"),
+])
+def test_scanner_catches(text, reason):
+    assert reason in fixture_leaks(text)
+
+
+def test_scanner_allows_stable_fakes():
+    assert fixture_leaks('{"id": "00000000-0000-0000-0000-000000000007", "u": "user-0001"}') == []
