@@ -159,7 +159,23 @@ PD = `.../2026-12-05-people-directory.md`.
   - **#55 change:** answers by earlier NYA ACC account(s) **count as NYA's** (user to name the accounts;
     build: extra NYA accounts per project used by the dashboard and "Responded by NYA").
   - Questions paused at #55 (accounts to be named); #46a, #49, #54, #56-#74 still open (defaults stand).
-- **Release 2026-12-07 done:** PRs #8, #18, #10-#17 merged and deployed (live migration 26, healthy, clean syncs); #9 replaced by #18. Next: #19 submittals probe + adapter fixes (review fix round), #20 export, flaky grid tests, unlisted pre-warm; submittals switch-on needs the user's base columns.
+- **RESUME HERE (2026-12-07 ~14:30 PT):** release live (PRs #8, #18, #10-#17; migration 26; healthy). Also merged:
+  #20 export (Needs review follows highlight), #21 docs/Gantt, #22 unlisted pre-warm tests (pre-warm itself was
+  already in main since be4c5cd: cold 1.5 s, warm 0.1 ms; Monday Q (b) done). Open:
+  - [~] **#19** `feat/submittals-probe`: live probe (Task 0) + adapter fixes; `sort=id asc` verified live (0 dupes of
+    2,969). Reviews: Codex + Claude, no blockers; fix round running (full-run watermark, recovery overshoot,
+    phantom revision, package id vs legacy name in conditions, refresh-redirect GET guard, fixture name leak).
+    Then CI -> merge (submittals stay off; API deploy, low risk).
+  - [~] `fix/flaky-grid-tests` (worktree `.claude/worktrees/flaky`): rfiTable.grid "Enter on an editable NYA
+    cell" + rfiTable.locks "opening an editor begins..." flake on CI -> PR when green.
+  - [ ] Local ACC still connected on `cadocmgr_dev` (for probe reruns): disconnect after #19 merges.
+  - [ ] Submittals Task 14 switch-on: **(you)** base column list per view first.
+  - [ ] Build: #53 co-reviewer answered -> "Open, with others" (prove moves first); #55 earlier NYA ACC accounts
+    count as NYA's (**(you)** name the accounts).
+  - [ ] Questions paused at #55; #46a, #49, #54, #56-#74 open (defaults stand). IT: Graph `User.Read.All`.
+  - [ ] Locked leftover folders `.claude/worktrees/{c3-main,review-final,release-next2}`: delete after a restart.
+  - [ ] Later: ag-grid 36, lucide 1.x, eslint 10 (+22 react-hooks 7.1 refactors), httpx2 (breaks one SSE test).
+  - [ ] Tomorrow AM: check tonight's full sync (01-05 PT) changed ~0, no ERROR (C3 done criterion).
 **Release and live access**
 1. How do stages 1-6 go to `main`? **Default:** PRs in build order from each stage's merge commit on
    `release/next2`: small-batch; retire-legacy A, B, C1+C2, C3 (weekday 06-18 PT), D1; internal-columns;
