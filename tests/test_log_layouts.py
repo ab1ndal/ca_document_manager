@@ -83,6 +83,19 @@ def test_match_log_columns():
     assert LL.match_log_columns(INC3, []) == {"mapping": {}, "notInLayout": []}
 
 
+def test_engr_matches_engineer_assigned():
+    """The project's "Engineer assigned" Person column fills the log's Engr (RFI and submittal
+    logs); next to an "Engr" column it is ambiguous, never a silent pick."""
+    for layout in (INC3, LL.LAYOUTS["inc3-submittals"]):
+        got = LL.match_log_columns(layout, [_c("ea", " engineer  ASSIGNED ")])
+        assert got["mapping"]["Engr"] == {"key": "nya:ea"}
+        assert got["notInLayout"] == []
+    both = LL.match_log_columns(INC3, [_c("old", "Engr"), _c("ea", "Engineer assigned")])
+    assert both["mapping"]["Engr"] == {"ambiguous": ["Engr", "Engineer assigned"]}
+    other = LL.match_log_columns(INC3, [_c("x", "Engineer")])
+    assert "Engr" not in other["mapping"] and other["notInLayout"] == ["Engineer"]
+
+
 @pytest.mark.parametrize("case", CASES["cases"], ids=[c["name"] for c in CASES["cases"]])
 def test_merge_team_value_cases(case):
     layout = LL.LAYOUTS[CASES["layout"]]
