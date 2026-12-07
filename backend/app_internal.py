@@ -56,7 +56,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from backend import cell_locks as cl
 from backend import internal_columns as ic
-from backend import item_kinds
+from backend import item_kinds, submittal_revisions
 from backend import log_layouts as LL
 from backend import people_tally
 from backend import person_convert as pconv
@@ -137,7 +137,7 @@ class VersionBody(_Body):
 
 
 class ValueBody(_Body):
-    rfiId: str = Field(min_length=1, max_length=64)
+    rfiId: str = Field(min_length=1, max_length=96)
     columnId: str = Field(pattern=_ID)
     value: Any = None
     expectedVersion: StrictInt | None = Field(None, ge=1)
@@ -252,15 +252,35 @@ def _view_kind(view: dict) -> str:
     return view.get("item_kind") or "rfi"
 
 
+def _row_label(number: str | None, item_id: str) -> str:
+    """A submittal table row's name: "03 30 00-12 rev 2" for a row key (never the key), the
+    bare number for a bare id ("" when none)."""
+    try:
+        _, rev = submittal_revisions.parse_row_key(item_id)
+    except ValueError:
+        rev = None
+    if rev is None:
+        return number or ""
+    return submittal_revisions.submittal_revision_label(number, rev)
+
+
 def _item_number(store, pid: str, kind: str, item_id: str) -> tuple[bool, str | None]:
-    """(the item is stored and live, its number) of an RFI or another kind's item."""
+    """(the item is stored and live, its number) of an RFI or another kind's item. A
+    submittal table row: its revision label ("03 30 00-12 rev 2"), so audits name the row;
+    a malformed key is not stored."""
     if kind == "rfi":
         rfi = store.get_rfi(pid, item_id)
         return rfi is not None, ((rfi.data or {}).get("customIdentifier")
                                  if rfi is not None else None)
-    row = store.get_submittal_row(pid, item_id)
-    return (row is not None and row.item.deleted_at is None,
-            row.item.number if row is not None else None)
+    try:
+        row = store.get_submittal_row(pid, item_id)
+    except ValueError:
+        return False, None
+    if row is None:
+        return False, None
+    number = (submittal_revisions.submittal_revision_label(row.item.number, row.revision_no)
+              if row.row_key else row.item.number)
+    return row.item.deleted_at is None, number
 
 
 def _owning_view(column: dict, views: dict[str, dict]) -> dict | None:
@@ -691,7 +711,7 @@ def add_internal_routes(app: FastAPI) -> None:
             heads = store.submittal_heads(ctx.pid, [c["rfiId"] for c in cells])
             for cell in cells:
                 number, title = heads.get(cell["rfiId"], (None, None))
-                values.append({"itemNumber": number or "",
+                values.append({"itemNumber": _row_label(number, cell["rfiId"]),
                                "title": title or "",
                                "viewName": view["name"] if view is not None else None,
                                "value": cell["value"],
@@ -819,7 +839,7 @@ def add_internal_routes(app: FastAPI) -> None:
 
     @app.get(f"{base}/views/{{view}}/internal-values")
     def detail_values(request: Request, view: str, rfi_id: str = Query(alias="rfiId",
-                                                                         max_length=64),
+                                                                         max_length=96),
                       ctx: ProjectCtx = Depends(project_access("view"))):
         store = store_of(request)
         saved = _visible_view(store, ctx, view)

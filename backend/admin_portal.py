@@ -474,6 +474,15 @@ def _submittal(d: dict, names: AuditNames, key: str = "rfi",
                fallback: str | None = None) -> str:
     sid = d.get(key)
     num = names.submittal_numbers.get(sid) if isinstance(sid, str) and sid else None
+    if num and isinstance(sid, str):
+        # a table row key (one revision row): "Submittal 03 30 00-12 rev 2", never the key
+        from backend.submittal_revisions import parse_row_key, submittal_revision_label
+        try:
+            _, rev = parse_row_key(sid)
+        except ValueError:
+            rev = None
+        if rev is not None:
+            num = submittal_revision_label(num, rev)
     num = num or (fallback if _s(fallback) else None)
     return f"Submittal {num}" if num else "a submittal no longer stored"
 

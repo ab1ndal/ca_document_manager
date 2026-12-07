@@ -17,6 +17,7 @@ def business_days(start: date, end: date) -> int:
     return weeks * 5 + sum(1 for i in range(1, rest + 1) if (wd + i) % 7 < 5)
 
 
+@lru_cache(maxsize=1 << 16)
 def add_business_days(d: date, n: int) -> date:
     """The `n`-th Mon-Fri day after `d`."""
     while n > 0:

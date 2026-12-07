@@ -624,3 +624,29 @@ def test_rederive_counts_keep_revision_rows():
     out = ac._rederive_counts({"marked": 1, "revisionRows": 7, "items": 3})
     assert out == {"marked": 1, "unmarked": 0, "regrouped": 0, "rescoped": 0,
                    "revisionRows": 7}
+
+
+def test_try_kind_counts_revision_rows(senv):
+    """Scope counts submittals (a second revision adds none); filter / base count the revision
+    rows NYA took part in; examples name each row by its key and revision label."""
+    nya = task("user", NYA_U, "completed")
+    seed(senv, [rec("1", revision=2, ball=[("user", NYA_U)], received=T0),
+                rec("2", revision=1, ball=[("user", NYA_U)], received=T0)],
+         revisions={"1": (rev(1, [nya]), rev(2, [task("user", NYA_U, "in_progress")])),
+                    "2": (rev(1, [task("user", NYA_U, "in_progress")]),)})
+    every = scond({"all": []})
+    r = senv.http.post(f"{BASE}/conditions/try", headers=PM_AUTH, json={
+        "kind": "submittal", "target": "scope", "condition": every})
+    assert r.status_code == 200, r.text
+    assert r.json()["count"] == 2
+    r = senv.http.post(f"{BASE}/conditions/try", headers=AUTH, json={
+        "kind": "submittal", "target": "filter", "condition": every})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["count"] == 3, body
+    keys = [e["id"] for e in body["examples"]]
+    assert len(keys) == len(set(keys)) == 3
+    from backend.submittal_revisions import row_key
+    assert set(keys) == {row_key("1", 1), row_key("1", 2), row_key("2", 1)}
+    assert {e["revisionLabel"] for e in body["examples"]} == {
+        "S-1 rev 1", "S-1 rev 2", "S-2 rev 1"}

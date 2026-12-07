@@ -19,6 +19,7 @@ from backend import submittal_fields, sync_submittals as ss
 from backend import views as views_mod
 from backend.conditions import presets
 from backend.store import SubmittalRow
+from backend.submittal_revisions import row_key
 from backend.sync import NO_PICK_CHECK
 from backend.views import ViewService
 from tests import fixtures as fx
@@ -117,6 +118,11 @@ def svc(store, **kw) -> ViewService:
     return ViewService(store, P, kind=KIND, **kw)
 
 
+def K(sid: str, revision: int = 1) -> str:
+    """The table row key of a seeded record (`rec` lists revision 1 by default)."""
+    return row_key(sid, revision)
+
+
 def ids(res: dict, bucket="items") -> list[str]:
     return sorted(r["id"] for r in res[bucket])
 
@@ -143,12 +149,13 @@ def test_submittal_groups_and_counts(store, clock):
     view = all_view(store)
     s = svc(store)
     one = s.get_view_rows(view["id"], ALICE, group="with_nya")
-    assert every_id(one) == ["1"]
+    assert every_id(one) == [K("1")]
     counts = one["groupCounts"]
     assert counts["with_nya"] == 1 and counts["open_other"] == 1 and counts["closed"] == 1
     assert counts["all"] == 3
-    assert every_id(s.get_view_rows(view["id"], ALICE, group="all")) == ["1", "2", "3"]
-    assert every_id(s.get_view_rows(view["id"], ALICE, group="closed")) == ["3"]
+    assert every_id(s.get_view_rows(view["id"], ALICE, group="all")) == [
+        K("1"), K("2"), K("3")]
+    assert every_id(s.get_view_rows(view["id"], ALICE, group="closed")) == [K("3")]
     assert one["kind"] == KIND and one["hasReview"] is False
     row = one["items"][0]
     assert row["number"] == "S-1" and row["state"] == "In review"
@@ -158,15 +165,18 @@ def test_submittal_groups_and_counts(store, clock):
     assert NYA_U not in json.dumps(one["items"])
 
 
-def test_revision_bump_makes_decision_stale(store, clock):
+def test_revision_bump_adds_row_and_keeps_decision(store, clock):
+    """Rewritten from `test_revision_bump_makes_decision_stale` (one row per revision): an
+    Accept on the rev 1 row of a title-only view stays fresh when rev 2 arrives; the rev 1 row
+    moves to "Closed" and rev 2 is a new row with no decision."""
     seed(store, clock, [rec("1", ball=[("user", NYA_U)], title="Steel")])
     view = review_view(store, include=scond(contains("title", "nothing")),
                        review=scond(contains("title", "Steel")))
     s = svc(store)
     res = s.get_view_rows(view["id"], ALICE, group="all")
     [row] = res["review"]
-    assert row["signature"].endswith("|rev:1")
-    s.decide_view(view["id"], "1", "accepted", None, row["signature"], ADMIN)
+    assert row["id"] == K("1") and row["signature"].endswith("|rev:1")
+    s.decide_view(view["id"], K("1"), "accepted", None, row["signature"], ADMIN)
     res = s.get_view_rows(view["id"], ALICE, group="all")
     [row] = res["items"]
     assert row["decision"] == "accepted" and not row["decisionStale"]
@@ -175,8 +185,33 @@ def test_revision_bump_makes_decision_stale(store, clock):
                           updated=clock())])
     ss.run_submittal_sync(src, store, P, "full", expect_platform=NO_PICK_CHECK, now=clock)
     res = s.get_view_rows(view["id"], ALICE, group="all")
-    [row] = res["review"]
-    assert row["decisionStale"] is True and row["signature"].endswith("|rev:2")
+    [old] = res["items"]
+    assert old["id"] == K("1") and old["decision"] == "accepted" and not old["decisionStale"]
+    assert old["state"] == "Superseded"
+    [new] = res["review"]
+    assert new["id"] == K("1", 2) and new["decision"] is None
+    assert new["signature"].endswith("|rev:2")
+    closed = s.get_view_rows(view["id"], ALICE, group="closed")
+    assert every_id(closed) == [K("1")]
+
+
+def test_supersede_stales_state_based_decision(store, clock):
+    """The stated limit: a view whose rule reads the state sees its decision on the rev 1
+    row go stale when that row is superseded."""
+    seed(store, clock, [rec("1", ball=[("user", NYA_U)], title="Steel")])
+    view = review_view(store, include=scond(contains("title", "nothing")),
+                       review=scond({"field": "state", "op": "in",
+                                     "values": ["in_review", "superseded"]}))
+    s = svc(store)
+    [row] = s.get_view_rows(view["id"], ALICE, group="all")["review"]
+    s.decide_view(view["id"], K("1"), "accepted", None, row["signature"], ADMIN)
+    clock.advance(minutes=10)
+    src = FakeSource([rec("1", ball=[("user", NYA_U)], title="Steel", revision=2,
+                          updated=clock())])
+    ss.run_submittal_sync(src, store, P, "full", expect_platform=NO_PICK_CHECK, now=clock)
+    res = s.get_view_rows(view["id"], ALICE, group="all")
+    old = next(r for b in ("items", "review") for r in res[b] if r["id"] == K("1"))
+    assert old["decisionStale"] is True
 
 
 def test_decide_submittal_through_view_service(store, clock):
@@ -186,13 +221,14 @@ def test_decide_submittal_through_view_service(store, clock):
     s = svc(store)
     res = s.get_view_rows(view["id"], ALICE, group="all")
     [row] = res["items"]
-    out = s.decide_view(view["id"], "1", "rejected", None, row["signature"], ADMIN)
-    assert out["bucket"] == "rejected" and out["row"]["id"] == "1"
-    assert s.listed_in_view(view, "1") is True
-    assert s.listed_in_view(view, "2") is False
+    out = s.decide_view(view["id"], K("1"), "rejected", None, row["signature"], ADMIN)
+    assert out["bucket"] == "rejected" and out["row"]["id"] == K("1")
+    assert s.listed_in_view(view, K("1")) is True
+    assert s.listed_in_view(view, "1") is False  # a bare id is never listed
+    assert s.listed_in_view(view, K("2")) is False
     assert s.listed_in_view(view, fx.make_rfi()["id"]) is False
     res = s.get_view_rows(view["id"], ALICE, group="all")
-    assert ids(res, "rejected") == ["1"]
+    assert ids(res, "rejected") == [K("1")]
 
 
 def test_find_items_and_detail(store, clock):
@@ -200,8 +236,9 @@ def test_find_items_and_detail(store, clock):
          revisions={"1": (rev(1, [task("user", NYA_U, "in_progress")]),)})
     s = svc(store)
     [hit] = s.find_items("S-1")
-    assert hit == {"id": "1", "number": "S-1", "title": "Steel beams", "state": "In review",
-                   "group": "with_nya", "match": "exact"}
+    assert hit == {"id": K("1"), "number": "S-1", "revision": 1, "revisionLabel": "S-1 rev 1",
+                   "title": "Steel beams", "state": "In review", "group": "with_nya",
+                   "match": "exact"}
     with pytest.raises(ValueError):
         s.find_items("  ")
     got = s.item_detail("1")
@@ -233,16 +270,17 @@ def test_derived_filter_decide_and_listed(store, clock):
     counting = Counting(store)
     s = svc(counting)
     res = s.get_view_rows(view["id"], ALICE, group="all")
-    assert every_id(res) == ["1"]
+    assert every_id(res) == [K("1")]
     assert res["items"][0]["ballInCourt"] == [{"name": "Ann Lee", "isNya": False}]
-    assert s.listed_in_view(view, "1") is True
-    assert s.listed_in_view(view, "2") is False
-    out = s.decide_view(view["id"], "1", "accepted", None, res["items"][0]["signature"], ADMIN)
+    assert s.listed_in_view(view, K("1")) is True
+    assert s.listed_in_view(view, K("2")) is False
+    out = s.decide_view(view["id"], K("1"), "accepted", None, res["items"][0]["signature"],
+                        ADMIN)
     assert out["row"]["decision"] == "accepted"
     assert counting.calls["get_submittal_row"] >= 1
     assert counting.calls["get_submittal"] == 0 and counting.calls["get_submittal_derived"] == 0
     with pytest.raises(Exception):  # an excluded item cannot be decided
-        s.decide_view(view["id"], "2", "accepted", None, "x|rev:1", ADMIN)
+        s.decide_view(view["id"], K("2"), "accepted", None, "x|rev:1", ADMIN)
 
 
 def test_derived_filter_end_to_end(store, clock):
@@ -254,7 +292,7 @@ def test_derived_filter_end_to_end(store, clock):
         "filter": scond(contains("ballInCourt", "Nia")),
         "columns": submittal_fields.default_columns()}, BY)
     s = svc(store)
-    assert every_id(s.get_view_rows(by_ball["id"], ALICE, group="all")) == ["1"]
+    assert every_id(s.get_view_rows(by_ball["id"], ALICE, group="all")) == [K("1")]
     everything = s.get_view_rows(all_view(store)["id"], ALICE, group="all",
                                  fields=["receivedByNyaAt"])
     received = sorted(r["id"] for r in everything["items"] if r.get("receivedByNyaAt"))
@@ -361,12 +399,12 @@ def test_name_change_reevaluates_rows(memory_store, clock, caplog):
     view = all_view(store)
     s = svc(store)
     res = s.get_view_rows(view["id"], ALICE, group="all")
-    ann = next(r for r in res["items"] if r["id"] == "1")
+    ann = next(r for r in res["items"] if r["id"] == K("1"))
     assert ann["ballInCourt"][0]["name"].startswith("Unnamed person")
     store.merge_people(P, {"U-ANN": "Ann Lee"}, "export")
     with caplog.at_level(logging.DEBUG, logger="backend.views"):
         res = s.get_view_rows(view["id"], ALICE, group="all")
-    ann = next(r for r in res["items"] if r["id"] == "1")
+    ann = next(r for r in res["items"] if r["id"] == K("1"))
     assert ann["ballInCourt"] == [{"name": "Ann Lee", "isNya": False}]
     assert "2 evaluated, 0 reused" in _built(caplog)
 
@@ -399,13 +437,14 @@ def test_unread_detail_notice(memory_store, clock):
     s = svc(store)
     res = s.get_view_rows(view["id"], ADMIN, group="all", notices=True)
     assert res["coverage"] == {"detailUnread": 3}
-    assert "3 submittals not read yet" in res["noticeTexts"]
+    assert ("3 submittals not read in full yet: their earlier revisions are not listed"
+            in res["noticeTexts"])
     src.revs = {}
     clock.advance(minutes=5)
     ss.run_submittal_sync(src, store, P, "full", expect_platform=NO_PICK_CHECK, now=clock)
     assert store.item_health(P, KIND)["detail_unread"] == 0
     res = s.get_view_rows(view["id"], ADMIN, group="all", notices=True)
-    assert not any("not read yet" in t for t in res["noticeTexts"])
+    assert not any("not read" in t for t in res["noticeTexts"])
 
 
 def test_submittal_view_sync_field_is_submittal(memory_store, clock):
@@ -683,15 +722,15 @@ def test_submittal_spec_filter_and_search_end_to_end(memory_store, clock):
         "filter": scond({"field": "specSection", "op": "in", "values": ["05 12 00"]}),
         "columns": submittal_fields.default_columns()}, BY)
     s = svc(store)
-    assert every_id(s.get_view_rows(view["id"], ALICE, group="all")) == ["1", "2"]
+    assert every_id(s.get_view_rows(view["id"], ALICE, group="all")) == [K("1"), K("2")]
     every = all_view(store)
-    assert every_id(s.get_view_rows(every["id"], ALICE, q="S-3", group="all")) == ["3"]
-    assert every_id(s.get_view_rows(every["id"], ALICE, q="Hollow", group="all")) == ["3"]
+    assert every_id(s.get_view_rows(every["id"], ALICE, q="S-3", group="all")) == [K("3")]
+    assert every_id(s.get_view_rows(every["id"], ALICE, q="Hollow", group="all")) == [K("3")]
     rule = store.create_highlight_rule(P, KIND, name="Steel", color="red", condition=scond(
         {"field": "specSection", "op": "in", "values": ["05 12 00"]}), by=BY)
     res = s.get_view_rows(every["id"], ALICE, group="all")
     flagged = sorted(r["id"] for r in res["items"] if r["flags"] == [str(rule["id"])])
-    assert flagged == ["1", "2"]
+    assert flagged == [K("1"), K("2")]
     # the decision signature reads the spec section when the rule does
     rv = review_view(store, include=scond(contains("title", "nothing")),
                      review=scond({"field": "specSection", "op": "has_value"}), name="Spec")
@@ -704,7 +743,7 @@ def test_submittal_spec_filter_and_search_end_to_end(memory_store, clock):
     ss.run_submittal_sync(src, store, P, "incremental", expect_platform=NO_PICK_CHECK,
                           now=clock, profile="manual", open_pass=False)
     res = s.get_view_rows(rv["id"], ALICE, group="all")
-    assert {r["id"]: r["signature"] for r in res["review"]}["1"] != sig["1"]
+    assert {r["id"]: r["signature"] for r in res["review"]}[K("1")] != sig[K("1")]
 
 
 def test_settings_saves_show_in_next_view(memory_store, clock):
@@ -715,12 +754,13 @@ def test_settings_saves_show_in_next_view(memory_store, clock):
          revisions={"1": (rev(1, [task("company", "C1")]),)})
     view = all_view(store)
     s = svc(store)
-    assert every_id(s.get_view_rows(view["id"], ALICE, group="all")) == ["2", "3"]
+    assert every_id(s.get_view_rows(view["id"], ALICE, group="all")) == [K("2"), K("3")]
     nya = frozenset({("user", NYA_U), ("company", "C1")})
     ss.rederive_submittals(store, P, nya=nya, setup_parties=frozenset({("company", "C1")}),
                            scope_pred=ss.all_in_scope, now=clock)
-    assert every_id(s.get_view_rows(view["id"], ALICE, group="closed")) == ["1"]
-    assert every_id(s.get_view_rows(view["id"], ALICE, group="all")) == ["1", "2", "3"]
+    assert every_id(s.get_view_rows(view["id"], ALICE, group="closed")) == [K("1")]
+    assert every_id(s.get_view_rows(view["id"], ALICE, group="all")) == [
+        K("1"), K("2"), K("3")]
     doc = store.get_settings_doc(P, "scope:submittal")
     store.put_settings_doc(P, "scope:submittal", scond(
         {"none": [{"field": "package", "op": "in", "values": ["P"]}]}),
@@ -729,7 +769,7 @@ def test_settings_saves_show_in_next_view(memory_store, clock):
     with store.try_sync_lock(P, kind="submittal") as held:
         assert held is not None
         cproject.ensure_scope(store, P, kind=KIND)
-    assert every_id(s.get_view_rows(view["id"], ALICE, group="all")) == ["3"]
+    assert every_id(s.get_view_rows(view["id"], ALICE, group="all")) == [K("3")]
 
 
 def test_seeded_submittal_view_places_items(clock):
@@ -748,7 +788,7 @@ def test_seeded_submittal_view_places_items(clock):
     assert views and all(v["base_filter"]["review"] is not None for v in views)
     res = s.get_view_rows("sub-inc-3", ALICE, group="all")
     assert res["hasReview"] is True
-    assert ids(res) == ["1"] and ids(res, "review") == ["2"]
+    assert ids(res) == [K("1")] and ids(res, "review") == [K("2")]
 
 
 def test_all_submittals_preset_rows_and_decision(memory_store, clock):
@@ -757,11 +797,11 @@ def test_all_submittals_preset_rows_and_decision(memory_store, clock):
     view = all_view(store)
     s = svc(store)
     res = s.get_view_rows(view["id"], ALICE, group="all")
-    assert res["hasReview"] is False and ids(res) == ["1", "2"]
+    assert res["hasReview"] is False and ids(res) == [K("1"), K("2")]
     assert res["review"] == [] and res["rejected"] == []
     assert all(r["signature"] is None and not r["decisionStale"] for r in res["items"])
     with pytest.raises(ValueError, match="no_review_pile"):
-        s.decide_view(view["id"], "1", "accepted", None, "x", ADMIN)
+        s.decide_view(view["id"], K("1"), "accepted", None, "x", ADMIN)
 
 
 def test_fresh_service_shows_account_nya(memory_store, clock):
@@ -780,7 +820,7 @@ def test_fresh_service_shows_account_nya(memory_store, clock):
     [row] = res["items"]
     assert row["ballInCourt"][0]["isNya"] is True
     assert row["nyaDueDate"] == "2026-12-01"
-    out = s.decide_view(view["id"], "1", "accepted", None, row["signature"], ADMIN)
+    out = s.decide_view(view["id"], K("1"), "accepted", None, row["signature"], ADMIN)
     assert out["row"]["signature"] == row["signature"]
 
 
@@ -886,7 +926,9 @@ def test_all_3000_submittals_within_budget(pg_store, clock):
     t = time.perf_counter()
     out = s.get_view_rows(view["id"], ALICE, group="all")
     full = time.perf_counter() - t
-    assert len(every_id(out)) == N
+    # one row per revision NYA took part in (the fixture's revision rows, read so far)
+    n_rows = sum(store.item_group_counts(pid, KIND).values())
+    assert n_rows > N and len(every_id(out)) == n_rows
     rss1 = _rss_mb()
     # 10 items change (a later incremental sync), then the next build re-reads only them;
     # the median of INCREMENTAL_ROUNDS rounds (one local round trip is ~2.5 ms on Windows)
@@ -905,10 +947,11 @@ def test_all_3000_submittals_within_budget(pg_store, clock):
         t = time.perf_counter()
         again = s.get_view_rows(view["id"], ALICE, group="all")
         samples.append(time.perf_counter() - t)
-        assert len(every_id(again)) == N
+        # the sync's detail reads may add earlier revisions of the changed items
+        assert len(every_id(again)) == sum(store.item_group_counts(pid, KIND).values())
     incremental = statistics.median(samples)
     assert views_mod.ROW_SNAPSHOTS.reads["partial"] >= 1
-    print(f"\nAll {N} submittals: full {full * 1000:.0f} ms, incremental (10 changed) "
+    print(f"\nAll {N} submittals ({n_rows} rows): full {full * 1000:.0f} ms, incremental (10 changed) "
           f"median {incremental * 1000:.0f} ms of {[round(x * 1000) for x in samples]}; "
           f"RSS {rss0} -> {rss1} MB")
     assert full < FULL_BUDGET_S
@@ -944,3 +987,325 @@ def test_item_health_follows_crawl_only_writes(store, clock, monkeypatch):
     monkeypatch.setattr(views_mod, "ITEM_HEALTH_TTL_SECONDS", 0.0)
     assert views_mod.coverage_counts(store, store, P, generation_ttl=0,
                                      kind=KIND)["detail_failing"] == 1
+
+
+# ====================================================================== one row per revision (Task 4)
+
+def _nya(status="completed"):
+    return task("user", NYA_U, status)
+
+
+def _other(status="completed"):
+    return task("user", OTHER_U, status)
+
+
+def _three_revs(store, clock, sid="1", *, ball=None, nya_in=(0, 2), cur=2, title=None):
+    """Item `sid` at revision `cur`, revisions 0..cur read, NYA's started task in `nya_in`."""
+    revs = tuple(rev(n, [_nya("in_progress" if n == cur else "completed") if n in nya_in
+                         else _other()]) for n in range(cur + 1))
+    return seed(store, clock, [rec(sid, revision=cur, title=title,
+                                   ball=ball if ball is not None else [("user", NYA_U)])],
+                revisions={sid: revs})
+
+
+def test_rows_per_revision_listed_and_counted(store, clock):
+    _three_revs(store, clock)
+    view = all_view(store)
+    s = svc(store)
+    res = s.get_view_rows(view["id"], ALICE, group="all")
+    assert every_id(res) == [K("1", 0), K("1", 2)]
+    assert res["groupCounts"] == {"with_nya": 1, "open_other": 0, "closed": 1, "all": 2}
+    assert every_id(s.get_view_rows(view["id"], ALICE, group="with_nya")) == [K("1", 2)]
+    assert every_id(s.get_view_rows(view["id"], ALICE, group="closed")) == [K("1", 0)]
+    old = next(r for r in res["items"] if r["id"] == K("1", 0))
+    assert old["state"] == "Superseded" and old["revisionLabel"] == "S-1 rev 0"
+    assert old["isCurrentRevision"] is False and old["currentRevision"] == 2
+    assert "~" not in old["revisionLabel"]
+
+
+def test_row_order_revision_desc(memory_store, clock):
+    store = memory_store
+    two = (rev(0, [_nya()]), rev(1, [_nya("in_progress")]))
+    seed(store, clock, [rec("A", ball=[("user", NYA_U)]), rec("B", ball=[("user", NYA_U)]),
+                        rec("X", ball=[("user", NYA_U)], number=None),
+                        rec("Y", ball=[("user", NYA_U)], number=None)],
+         revisions={"A": two, "B": two, "X": two, "Y": two})
+    res = svc(store).get_view_rows(all_view(store)["id"], ALICE, group="all")
+    order = [r["id"] for r in res["items"]]
+    assert order[:4] == [K("B"), K("B", 0), K("A"), K("A", 0)]
+    tail = order[4:]
+    assert sorted(tail) == sorted([K("X"), K("X", 0), K("Y"), K("Y", 0)])
+    # each unnumbered submittal's rows stay together, newest revision first
+    assert tail in ([K("Y"), K("Y", 0), K("X"), K("X", 0)],
+                    [K("X"), K("X", 0), K("Y"), K("Y", 0)])
+
+
+def test_snapshot_listing_per_revision(memory_store, clock):
+    store = memory_store
+    _three_revs(store, clock)
+    s = svc(store)
+    gen = s._generation()
+    _, cctx = s._conditions_ctx(gen=gen)
+    normal = s._kind_group_rows(cctx, ALICE, "all", gen)
+    assert sorted(r.row_key for r in normal[0]) == [K("1", 0), K("1", 2)]
+    # a scope saved but not applied yet: the fallback lists the same rows (each row's mark)
+    store.put_settings_doc(P, "scope:submittal", scond(
+        {"none": [{"field": "package", "op": "in", "values": ["ZZ"]}]}), 0, BY)
+    views_mod.GENERATIONS.clear()
+    gen = s._generation()
+    _, cctx = s._conditions_ctx(gen=gen)
+    for g in (gen, None):
+        rows, warnings, counts, _ = s._kind_group_rows(cctx, ALICE, "all", g)
+        assert warnings, "the fallback path"
+        assert sorted(r.row_key for r in rows) == [K("1", 0), K("1", 2)]
+        assert counts == {1: 1, 2: 0, 3: 1}
+        closed = s._kind_group_rows(cctx, ALICE, "closed", g)[0]
+        assert [r.row_key for r in closed] == [K("1", 0)]
+
+
+def test_decision_applied_in_group_build(store, clock):
+    _three_revs(store, clock, title="INC 3 steel")
+    view = review_view(store)
+    s = svc(store)
+    res = s.get_view_rows(view["id"], ALICE, group="closed")
+    [row] = res["items"]
+    assert row["id"] == K("1", 0)
+    out = s.decide_view(view["id"], K("1", 0), "rejected", None, row["signature"], ADMIN)
+    assert out["bucket"] == "rejected"
+    for _ in range(2):  # a fresh build, then the cached / memo one
+        res = s.get_view_rows(view["id"], ALICE, group="closed")
+        assert ids(res, "rejected") == [K("1", 0)] and res["items"] == []
+    res = s.get_view_rows(view["id"], ALICE, group="with_nya")
+    assert ids(res) == [K("1", 2)] and res["rejected"] == []
+
+
+def test_decide_superseded_row(store, clock):
+    _three_revs(store, clock, title="Steel")
+    view = review_view(store, include=scond(contains("title", "nothing")),
+                       review=scond(contains("title", "Steel")))
+    s = svc(store)
+    res = s.get_view_rows(view["id"], ALICE, group="all")
+    old = next(r for r in res["review"] if r["id"] == K("1", 0))
+    out = s.decide_view(view["id"], K("1", 0), "accepted", None, old["signature"], ADMIN)
+    assert out["bucket"] == "items" and out["row"]["id"] == K("1", 0)
+    res = s.get_view_rows(view["id"], ALICE, group="all")
+    assert ids(res) == [K("1", 0)] and ids(res, "review") == [K("1", 2)]
+
+
+def test_find_returns_newest_listed_row(memory_store, clock):
+    store = memory_store
+    revs = (rev(0, [_nya()]), rev(1, [_nya()]), rev(2, [_other("in_progress")]))
+    seed(store, clock, [rec("1", revision=2, ball=[("user", OTHER_U)], title="Steel"),
+                        rec("2", revision=1, ball=[("user", OTHER_U)], title="Doors"),
+                        rec("3", revision=1, ball=[("user", OTHER_U)], title="Glass")],
+         revisions={"1": revs, "2": (rev(0, [_nya()]), rev(1, [_other("in_progress")])),
+                    "3": (rev(0, [_other()]), rev(1, [_other("in_progress")]))})
+    s = svc(store)
+    [hit] = s.find_items("S-1")
+    assert (hit["id"], hit["revisionLabel"], hit["group"]) == (K("1", 1), "S-1 rev 1", "closed")
+    [hit] = s.find_items("S-2")
+    assert (hit["id"], hit["group"]) == (K("2", 0), "closed")
+    [hit] = s.find_items("S-3")
+    assert (hit["id"], hit["group"]) == (K("3", 1), None)
+
+
+def test_detail_focus_revision(memory_store, clock):
+    from backend.errors import NotFound
+
+    store = memory_store
+    _three_revs(store, clock)
+    s = svc(store)
+    got = s.item_detail(K("1", 0))
+    assert (got["focusRevision"], got["currentRevision"]) == (0, 2)
+    assert [r["number"] for r in got["revisions"]] == [0, 1, 2]
+    assert got["submittal"]["id"] == K("1", 0) and got["submittal"]["state"] == "Superseded"
+    assert got["revisionRows"] == [{"id": K("1", n), "revision": n, "listed": n in (0, 2)}
+                                   for n in (0, 1, 2)]
+    assert got["involvement"] is not None
+    cur = s.item_detail("1")
+    assert cur["focusRevision"] == 2 and cur["submittal"]["id"] == K("1", 2)
+    for bad in ("1~x", "~2", K("nope", 0)):
+        with pytest.raises(NotFound):
+            s.item_detail(bad)
+
+
+def test_party_facts_and_live_items_item_level(memory_store, clock):
+    from backend.store import SubmittalUpsert
+
+    store = memory_store
+    _three_revs(store, clock)
+    view = all_view(store)
+    counting = Counting(store)
+    s = svc(counting)
+    s.get_view_rows(view["id"], ALICE, group="all")
+    assert counting.calls["item_rows_live"] == 0  # snapshot-only with a generation
+    facts = frozenset().union(*s._live_facts(s._generation()))
+    assert sum(1 for f in facts if f[1] == NYA_U) == 1  # once, whatever the row count
+    # an item stored without a revision row (written before migration 26): its facts come
+    # from the item-level read while the store counts it missing
+    store.upsert_submittals(P, [SubmittalUpsert(
+        id="9", data={"id": "9", "number": "S-9", "state": "in_review", "revision": 0,
+                      "ballInCourt": [{"kind": "user", "id": "U-LONE", "name": "Lone"}],
+                      "source": {"name": "fake"}},
+        number="S-9", number_sort="9", title="Lone", state="in_review", revision=0,
+        spec_section=None, package=None, due_date=None, required_on_site_date=None,
+        source_updated_at=clock(), parties=[{"role": "ball", "kind": "user", "id": "U-LONE",
+                                             "name": "Lone", "revision": 0, "open": True}],
+        in_scope=True, took_part=False, view_group=2)], now=clock())
+    views_mod.GENERATIONS.clear()
+    assert store.item_health(P, KIND)["revision_rows_missing"] == 1
+    facts = frozenset().union(*s._live_facts(s._generation()))
+    assert ("user", "U-LONE", "Lone") in facts
+    assert counting.calls["item_rows_live"] == 1
+
+
+def test_draft_bump_keeps_closed_row(memory_store, clock, monkeypatch):
+    from backend import internal_columns as ic
+
+    monkeypatch.setattr(ic, "ROUTE_ITEM_KINDS", ("rfi", "submittal"))
+    store = memory_store
+    seed(store, clock, [rec("1", ball=[("user", NYA_U)], title="INC 3 steel")])
+    view = review_view(store)
+    s = svc(store)
+    [row] = s.get_view_rows(view["id"], ALICE, group="all")["items"]
+    s.decide_view(view["id"], K("1"), "accepted", None, row["signature"], ADMIN)
+    col, _ = store.create_internal_column(P, ic.check_new_column(
+        {"name": "Engr", "type": "text", "scope": "project", "itemKind": "submittal"}),
+        by="oid|pm@nya.com", by_name="Pat")
+    store.set_internal_value(P, column_id=col["id"], rfi_id=K("1"), value="AB",
+                             expected_version=None, by="oid|pm@nya.com", by_name="Pat",
+                             audit={"column": col["id"]})
+    clock.advance(minutes=10)
+    src = FakeSource([rec("1", ball=[("user", NYA_U)], title="INC 3 steel", revision=2,
+                          state="draft", updated=clock())])
+    ss.run_submittal_sync(src, store, P, "full", expect_platform=NO_PICK_CHECK, now=clock)
+    closed = s.get_view_rows(view["id"], ALICE, group="closed")
+    [old] = closed["items"]
+    assert old["id"] == K("1") and old["decision"] == "accepted"
+    res = s.get_view_rows(view["id"], ALICE, group="all")
+    assert every_id(res) == [K("1")] and res["groupCounts"]["all"] == 1
+    cells = store.internal_cells(P, [(col["id"], K("1")), (col["id"], K("1", 2))], None)
+    assert [k[1] for k in cells] == [K("1")]
+
+
+def test_pending_counts_items(memory_store, clock):
+    from backend.sources.submittals import SourceError
+
+    store = memory_store
+    env(store)
+    src = FakeSource([rec("1", revision=1, ball=[("user", NYA_U)])],
+                     revisions={"1": SourceError("failed", status=500)})
+    ss.run_submittal_sync(src, store, P, "full", expect_platform=NO_PICK_CHECK, now=clock)
+    # a second (stored) revision row of the unread item
+    marks = store.submittal_revision_marks(P, ["1"])["1"]
+    assert list(marks) == [1]
+    clock.advance(minutes=5)
+    src.records["1"] = rec("1", revision=2, ball=[("user", NYA_U)], updated=clock())
+    ss.run_submittal_sync(src, store, P, "incremental", expect_platform=NO_PICK_CHECK,
+                          now=clock, profile="manual", open_pass=False)
+    assert sorted(store.submittal_revision_marks(P, ["1"])["1"]) == [1, 2]
+    view = all_view(store)
+    s = svc(store)
+    built, _, _ = s._group_result(view, ALICE, [], None, saved_query=True, project=None,
+                                  group="all", gen=None)
+    assert built.in_scope == 2 and built.pending == 1
+
+
+def test_review_days_change_rebuilds_submittal_only(clock):
+    from backend.submittal_revisions import REVIEW_DAYS_KEY
+
+    store, view = _rfi_and_submittal_store(clock)
+    pid = fx.PROJECT_ID
+    rfi_s = ViewService(store, pid)
+    sub_s = ViewService(store, pid, kind=KIND)
+    rfi_view = store.get_view_def(pid, "inc-3")
+    rfi_before, _, _ = rfi_s._group_result(rfi_view, ALICE, [], None, saved_query=True,
+                                           project=None, group="all", gen=rfi_s._generation())
+    first = sub_s.get_view_rows(view["id"], ALICE, group="all", fields="*")
+    assert first["meta"] == {"reviewBusinessDays": 21}
+    store.set_config(pid, REVIEW_DAYS_KEY, 10)
+    views_mod.GENERATIONS.clear()
+    built, fresh, _ = sub_s._group_result(view, ALICE, [], "*", saved_query=True,
+                                          project=None, group="all",
+                                          gen=sub_s._generation())
+    assert fresh and built.evaluated > 0
+    again = sub_s.get_view_rows(view["id"], ALICE, group="all", fields="*")
+    assert again["meta"] == {"reviewBusinessDays": 10}
+    rfi_after, fresh_rfi, _ = rfi_s._group_result(rfi_view, ALICE, [], None, saved_query=True,
+                                                  project=None, group="all",
+                                                  gen=rfi_s._generation())
+    assert rfi_after is rfi_before and not fresh_rfi
+
+
+def test_review_days_in_due_date(memory_store, clock):
+    from backend.submittal_revisions import REVIEW_DAYS_KEY
+
+    store = memory_store
+    seed(store, clock, [rec("1", ball=[("user", NYA_U)])],
+         revisions={"1": (rev(1, [_nya("in_progress")]),)})
+    view = all_view(store)
+    s = svc(store)
+    [row] = s.get_view_rows(view["id"], ALICE, group="all", fields="*")["items"]
+    assert row["receivedByNyaAt"] and row["nyaReviewDue"]
+    due21 = row["nyaReviewDue"]
+    store.set_config(P, REVIEW_DAYS_KEY, 5)
+    views_mod.GENERATIONS.clear()
+    [row] = s.get_view_rows(view["id"], ALICE, group="all", fields="*")["items"]
+    assert row["nyaReviewDue"] < due21
+
+
+_LISTING_SITES = ("_kind_group_rows", "_ItemSnapshot", "_place", "_listed",
+                  "_kind_current_view", "_kind_listed_in_view")
+# the only view-path functions that may read the per-submittal mark / group (item-level on
+# purpose: find by number, coverage health)
+_ITEM_LEVEL_ALLOWED = ("find_items", "item_health", "_kind_group_payload", "coverage_counts")
+
+
+def _functions(source: str) -> dict[str, str]:
+    """name -> source of every top-level def / class and method (indentation-based)."""
+    import re as _re
+
+    return {name: bodies[0] for name, bodies in _all_functions(source).items()}
+
+
+def _all_functions(source: str) -> dict[str, list[str]]:
+    """name -> the source of every def / class of that name (methods of several classes)."""
+    import re as _re
+
+    out: dict[str, list[str]] = {}
+    lines = source.splitlines()
+    starts = [(i, m.group(2), len(m.group(1))) for i, line in enumerate(lines)
+              if (m := _re.match(r"^(\s*)(?:def|class) (\w+)", line))]
+    for n, (i, name, indent) in enumerate(starts):
+        end = len(lines)
+        for j, _, ind in starts[n + 1:]:
+            if ind <= indent:
+                end = j
+                break
+        out.setdefault(name, []).append("\n".join(lines[i:end]))
+    return out
+
+
+def test_no_view_path_reads_item_mark():
+    import re as _re
+
+    banned = _re.compile(r"\b(item\.nya_first_seen_at|item\.view_group|r\.item\.view_group|"
+                         r"r\.item\.nya_first_seen_at|s\.view_group)\b")
+    for path in ("backend/views.py", "backend/app_conditions.py"):
+        source = (Path(__file__).parent.parent / path).read_text(encoding="utf-8")
+        for name, body in _functions(source).items():
+            if name in _ITEM_LEVEL_ALLOWED or body.lstrip().startswith("class "):
+                continue  # a class is checked through its methods
+            hits = banned.findall(body)
+            # `_sub_when` and class bodies are checked through their methods; RFI paths read
+            # `rfi.` names, never these
+            assert not hits, (path, name, hits)
+    views = _all_functions((Path(__file__).parent.parent / "backend/views.py").read_text(
+        encoding="utf-8"))
+    for site in _LISTING_SITES:
+        for body in views[site]:
+            if "r: StoredRfi" in body.splitlines()[0]:
+                continue  # the RFI snapshot's own rule
+            assert "_live_items(" not in body, site
+            assert not _re.search(r"\b(item|r)\.ignored\b", body), site
+    assert "_live_rows(" in views["_kind_group_rows"][0]

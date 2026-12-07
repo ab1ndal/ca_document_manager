@@ -32,7 +32,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from backend import (highlights, inc3_log, item_kinds, nya_ball, obs, people_tally,
-                     submittal_parties, submittal_rows, submittal_rules)
+                     submittal_parties, submittal_revisions, submittal_rows, submittal_rules)
 from backend.internal_columns import NOTES_PREVIEW, parse_key, split_fields
 from backend.internal_overlay import overlay
 from backend.attachments import display_files
@@ -241,9 +241,11 @@ class _Snapshot:
 
 
 class _ItemSnapshot(_Snapshot):
-    """`_Snapshot` of another kind's rows (`Store.item_rows_versioned`: `SubmittalRow`s, the
-    record without `source.raw` plus its derived values); listed / grouped as
-    `Store.item_view_rows` decides (the item's stored `in_scope`, mark, group, ignored)."""
+    """`_Snapshot` of another kind's table rows (`Store.item_rows_versioned`: one
+    `SubmittalRow` per revision, keyed by row key: the record without `source.raw` plus its
+    derived values and the revision row's own); listed / grouped as `Store.item_view_rows`
+    decides (the item's stored `in_scope`, the revision row's own mark, group and ignore
+    rule)."""
 
     __slots__ = ()
 
@@ -251,15 +253,14 @@ class _ItemSnapshot(_Snapshot):
         return [self.rows[rid].item.data for rid in self.order]
 
     def _listed(self, r: SubmittalRow, rid: str) -> bool:
-        item = r.item
-        return (rid in self.in_scope and item.nya_first_seen_at is not None
-                and item.view_group is not None and not item.ignored)
+        return (rid in self.in_scope and r.rev_nya_first_seen_at is not None
+                and r.rev_view_group is not None and not r.rev_ignored)
 
     def view_rows(self, group: int | None) -> list[SubmittalRow]:
         out = []
         for rid in self.order:
             r = self.rows[rid]
-            if self._listed(r, rid) and (group is None or r.item.view_group == group):
+            if self._listed(r, rid) and (group is None or r.rev_view_group == group):
                 out.append(r)
         return out
 
@@ -267,8 +268,8 @@ class _ItemSnapshot(_Snapshot):
         out = dict.fromkeys(VIEW_GROUPS.values(), 0)
         for rid in self.order:
             r = self.rows[rid]
-            if self._listed(r, rid) and r.item.view_group in out:
-                out[r.item.view_group] += 1
+            if self._listed(r, rid) and r.rev_view_group in out:
+                out[r.rev_view_group] += 1
         return out
 
 
@@ -310,11 +311,18 @@ class PartyFactsCache:
         with self._mu:
             old = (self._items.get(key) or ({}, None))[0]
         out: dict[str, tuple[str, frozenset]] = {}
+        # the revision rows of one item share its decoded parties (one read): walked once
+        shared: dict[tuple[int, int], frozenset] = {}
         for rid in snap.order:
             version = snap.versions.get(rid)
             got = old.get(rid)
             if got is None or version is None or got[0] != version:
-                got = (version, submittal_rows.row_facts(snap.rows[rid]))
+                row = snap.rows[rid]
+                pair = (id(row.item), id(row.parties))
+                facts = shared.get(pair)
+                if facts is None:
+                    facts = shared[pair] = submittal_rows.row_facts(row)
+                got = (version, facts)
             out[rid] = got
         with self._mu:
             self._items[key] = (out, key_store)
@@ -1567,7 +1575,11 @@ class _SubmittalItem:
 
     @property
     def id(self) -> str:
-        return self.row.item.id
+        """The table row's key (`submittal_revisions.row_key`); never the bare item id."""
+        key = self.row.row_key
+        if not key:
+            raise ValueError("a submittal table row needs its row key")
+        return key
 
     @property
     def has_detail(self) -> bool:
@@ -1575,7 +1587,7 @@ class _SubmittalItem:
 
     @property
     def revision(self):
-        return self.row.item.revision
+        return self.row.revision_no
 
 
 @dataclass(frozen=True)
@@ -1592,16 +1604,32 @@ class ItemAccess:
 
 
 def _sub_when(s: _SubmittalItem) -> tuple:
-    item = s.row.item
-    return (parse_ts((item.data or {}).get("createdAt")), item.nya_first_seen_at,
-            item.first_seen_at, item.source_updated_at)
+    # created = revision r's received-from-submitter (r > 0), else the record's createdAt;
+    # joined / first seen = the revision row's; updated: the current row only (history rows
+    # never flash "updated")
+    row = s.row
+    item = row.item
+    created = None
+    if row.revision_no:
+        rev = next((x for x in row.revisions or () if isinstance(x, dict)
+                    and x.get("number") == row.revision_no), None)
+        created = parse_ts((rev or {}).get("receivedFromSubmitter"))
+    if created is None:
+        created = parse_ts((item.data or {}).get("createdAt"))
+    return (created, row.rev_nya_first_seen_at,
+            row.rev_first_seen_at or item.first_seen_at,
+            item.source_updated_at if row.is_current else None)
 
 
 def _sub_order(s: _SubmittalItem) -> tuple:
-    # numbered first (newest number first, natural order), unnumbered last
-    item = s.row.item
+    # numbered first (newest number first, natural order), unnumbered last; then the
+    # submittal id (keeps one submittal's rows together) and the revision (the bucket sort is
+    # descending: rev 1 above rev 0)
+    row = s.row
+    item = row.item
     return (item.number is not None,
-            str((item.data or {}).get("numberSort") or item.number or ""))
+            str((item.data or {}).get("numberSort") or item.number or ""),
+            item.id, row.revision_no if row.revision_no is not None else -1)
 
 
 ITEM_ACCESS: dict[str, ItemAccess] = {
@@ -1614,7 +1642,7 @@ ITEM_ACCESS: dict[str, ItemAccess] = {
         order=lambda r: None,
         back_with_nya_since=lambda r: None),  # RFIs: `_row` computes it (nya_ball)
     item_kinds.SUBMITTAL: ItemAccess(
-        id=lambda s: s.row.item.id,
+        id=lambda s: s.id,
         number=lambda s: str(s.row.item.number or ""),
         hay=lambda s: search_text(s.row.item.data or {}, item_kinds.SUBMITTAL).lower(),
         when=_sub_when,
@@ -2098,23 +2126,37 @@ class ViewService:
         ctx["people"] = cctx.people_names
         return ctx, cctx
 
-    def _live_items(self, gen: str | None) -> list:
-        """Every live item of this (non-RFI) kind: from the row snapshot at `gen`'s rows part,
-        else one bulk read."""
+    def _live_rows(self, gen: str | None) -> list:
+        """Every live table row of this (non-RFI) kind (one `SubmittalRow` per revision, with
+        its `rev_*` values): from the row snapshot at `gen`'s rows part, else one bulk read."""
         if gen is not None:
             snap = self._snapshot(("gen", split_generation(gen)[0]))
             return [snap.rows[rid] for rid in snap.order]
         return [r for _, r, _ in _rows_versioned(self.store, self.project_id, self.kind,
                                                  None).values()]
 
+    def _live_items(self, gen: str | None) -> list:
+        """One item-level row per live item of this (non-RFI) kind (`Store.item_rows_live`;
+        items without a revision row included). Never a table row: no `rev_*` values."""
+        return self.store.item_rows_live(self.project_id, self.kind)
+
     def _live_facts(self, gen: str | None) -> list:
         """The party facts (`submittal_rows.row_facts`) of every live item of this kind: per
-        row version from `PARTY_FACTS` when `gen` is given (only new or changed rows are
-        walked), else from one bulk read."""
+        row version from `PARTY_FACTS` over the table-row snapshot when `gen` is given (only
+        new or changed rows are walked; an item's facts repeated on its revision rows are
+        removed by the caller's union), plus the items without a revision row when the
+        store counts some; else from one item-level read."""
         if gen is None:
             return [submittal_rows.row_facts(r) for r in self._live_items(None)]
         snap = self._snapshot(("gen", split_generation(gen)[0]))
-        return PARTY_FACTS.facts(self._cache_store, self.project_id, self.kind, snap)
+        facts = PARTY_FACTS.facts(self._cache_store, self.project_id, self.kind, snap)
+        health = coverage_counts(self.store, self._cache_store, self.project_id,
+                                 generation_ttl=self.generation_ttl, gen=gen, kind=self.kind)
+        if int(health.get("revision_rows_missing") or 0) > 0:
+            have = {snap.rows[rid].item.id for rid in snap.order}
+            facts = list(facts) + [submittal_rows.row_facts(r)
+                                   for r in self._live_items(None) if r.item.id not in have]
+        return facts
 
     def _kind_conditions_ctx(self, gen: str | None, *, project: dict | None = None
                              ) -> tuple[dict, ConditionContext]:
@@ -2133,11 +2175,16 @@ class ViewService:
         # account parties | setup, as `submittal_parties.stored_nya_parties`)
         state = store.get_kind_state(pid, self.kind)
         setup = submittal_parties.setup_parties(store, pid)
+        raw_days = store.get_config(pid, submittal_revisions.REVIEW_DAYS_KEY)
+        review_days = submittal_revisions.review_days(raw_days)
+        if raw_days is not None and review_days != raw_days:
+            log.warning("project %s: NYA review time %r out of range, using %d", pid, raw_days,
+                        review_days)
         names = submittal_rows.SubmittalNames.from_facts(
             people=cctx.people_names, lookups=lookups,
             facts=frozenset().union(*self._live_facts(gen)),
             nya=submittal_parties.parties_from_state(state) | setup,
-            today=cctx.now_pt.astimezone(PT).date())
+            today=cctx.now_pt.astimezone(PT).date(), review_days=review_days)
         identity = store.get_acc_identity(pid)
         ctx = {
             "identity": identity,
@@ -2145,6 +2192,7 @@ class ViewService:
             "catalog": catalog,
             "names": names,
             "names_key": submittal_rows.names_key(names),
+            "review_days": review_days,
             "lookups": lookups,
             "people": cctx.people_names,
             # the source could not report NYA's company / role and setup adds none: only items
@@ -2294,13 +2342,12 @@ class ViewService:
             warnings.append(WARN_PARTIES_UPDATING.format(noun=self.spec.noun))
         counts = dict.fromkeys(VIEW_GROUPS.values(), 0)
         listed = []
-        for r in self._live_items(gen):
-            item = r.item
-            if (item.nya_first_seen_at is None or item.view_group not in counts
-                    or item.ignored or not in_scope(item)):
+        for r in self._live_rows(gen):  # table rows: each revision row's own mark and group
+            if (r.rev_nya_first_seen_at is None or r.rev_view_group not in counts
+                    or r.rev_ignored or not in_scope(r.item)):
                 continue
-            counts[item.view_group] += 1
-            if want is None or item.view_group == want:
+            counts[r.rev_view_group] += 1
+            if want is None or r.rev_view_group == want:
                 listed.append(r)
         return listed, warnings, counts, None
 
@@ -2397,7 +2444,16 @@ class ViewService:
         unread = int(health.get("detail_unread") or 0)
         if unread > 0:
             out["coverage"] = {"detailUnread": unread}
-            texts.append(f"{_count_noun(unread, self.kind)} not read yet")
+            if self.kind == item_kinds.SUBMITTAL:
+                texts.append(f"{_count_noun(unread, self.kind)} not read in full yet: their "
+                             "earlier revisions are not listed")
+            else:
+                texts.append(f"{_count_noun(unread, self.kind)} not read yet")
+        missing = int(health.get("revision_rows_missing") or 0)
+        if missing > 0:
+            out["coverage"] = {**(out["coverage"] or {}), "revisionRowsMissing": missing}
+            texts.append(f"{_count_noun(missing, self.kind)} not listed yet: the next sync "
+                         "adds their revision rows")
         if notices:
             gone = int(health.get("gone") or 0)
             failing = int(health.get("detail_failing") or 0)
@@ -2436,7 +2492,10 @@ class ViewService:
         where = base.bucket(data)
         if where is not None:
             meta.update((base.include if where == "include" else base.review).explain(data))
-        d = decisions.get(data.get("id"))
+        # the table row's id (a submittal: its row key, the memo's key too; `data["id"]` is the
+        # record's submittal id)
+        rid = data.get("id") if self.kind == RFI else ITEM_ACCESS[self.kind].id(rfi)
+        d = decisions.get(rid)
         fresh = d is not None and d.signature is not None and d.signature == sig
         decided = self._decision_first(meta, d, fresh, where is not None)
         if decided is not None:
@@ -2542,7 +2601,8 @@ class ViewService:
         if plan.filter is not None and not plan.filter.matches(data):
             return False
         if plan.base is not None:
-            if data.get("id") in decisions:  # decision-first: as the view places it
+            rid = data.get("id") if self.kind == RFI else ITEM_ACCESS[self.kind].id(rfi)
+            if rid in decisions:  # decision-first: as the view places it
                 if self._place(rfi, plan, decisions)[0] is None:
                     return False
             elif plan.base.bucket(data) is None:
@@ -2632,12 +2692,16 @@ class ViewService:
         saved = parse_query(view.get("query")) if saved_query else []
 
         pending = 0
+        pending_items: set = set()  # another kind: unread items, each once (not per row)
         results: list = []  # per row: _Placed, None (not listed) or _MISS (evaluate)
         keys: dict[int, tuple] = {}  # position -> (rfi id, row key) to remember
         todo: list[int] = []
         for i, rfi in enumerate(rfis):
             if not rfi.has_detail:
-                pending += 1
+                if self.kind == RFI:
+                    pending += 1
+                else:
+                    pending_items.add(rfi.item.id)
             rid = acc.id(rfi)
             got = _MISS
             if memo is not None and rid and versions.get(rid) is not None:
@@ -2656,6 +2720,7 @@ class ViewService:
             got = self._select(rfis[i], plan, decisions, saved, terms)
             if got is not None:
                 shown.append((i, *got))
+        pending += len(pending_items)
         derived = self._derived([rfis[i] for i, _, _ in shown], fields)
         for i, bucket, meta in shown:
             rfi = rfis[i]
@@ -2962,6 +3027,9 @@ class ViewService:
         else:
             extra = {"kind": self.kind,
                      **self._kind_group_payload(group, counts_by_group, notices, gen, ctx)}
+        if self.kind != RFI and "review_days" in ctx:
+            # the N of every row's `nyaReviewDue` (same build): the export header reads it
+            extra["meta"] = {"reviewBusinessDays": ctx["review_days"]}
         return {
             "view": view["name"],
             "viewId": view["id"],
@@ -3008,12 +3076,29 @@ class ViewService:
             raise ValueError("bad_number")
         q = value.lower()
         out = []
-        for s in self.store.find_submittals_by_number(self.project_id, value):
+        hits = self.store.find_submittals_by_number(self.project_id, value)
+        marks = (self.store.submittal_revision_marks(self.project_id, [s.id for s in hits])
+                 if hits else {})
+        for s in hits:
             num = (s.number or "").lower()
             match = "exact" if num == q else "prefix" if num.startswith(q) else "title"
-            group = (_GROUP_KEY_OF.get(s.view_group)
-                     if s.nya_first_seen_at is not None else None)
-            out.append({"id": s.id, "number": s.number or "", "title": s.title or "",
+            # the newest revision row NYA took part in, else the current row (group None)
+            revs = marks.get(s.id) or {}
+            marked = [r for r, m in revs.items() if m.get("nya_first_seen_at") is not None]
+            current = [r for r, m in revs.items() if m.get("is_current")]
+            group = None
+            if marked:
+                rev = max(marked)
+                group = _GROUP_KEY_OF.get(revs[rev].get("view_group"))
+            elif current:
+                rev = max(current)
+            else:
+                rev = submittal_revisions.current_revision(s.revision, None)[0]
+            out.append({"id": submittal_revisions.row_key(s.id, rev), "number": s.number or "",
+                        "revision": rev,
+                        "revisionLabel": submittal_revisions.submittal_revision_label(
+                            s.number, rev),
+                        "title": s.title or "",
                         "state": submittal_rows.state_word(s.state), "group": group,
                         "match": match})
         return out
@@ -3027,17 +3112,31 @@ class ViewService:
         `involvement` (`{"source": "list" | "detail", "since"}` of a NYA-marked item)."""
         if self.kind == RFI:
             return self.rfi_detail(item_id, project=project)
-        row = (self.store.get_submittal_row(self.project_id, item_id)
-               if isinstance(item_id, str) and item_id else None)
-        if row is None or row.item.deleted_at is not None or row.item.ignored:
+        if not isinstance(item_id, str) or not item_id:
+            raise NotFound()
+        try:  # a row key (one revision row) or a bare submittal id (its current row)
+            sid, _ = submittal_revisions.parse_row_key(item_id)
+        except ValueError:
+            raise NotFound() from None
+        row = self.store.get_submittal_row(self.project_id, item_id)
+        if row is None or row.item.deleted_at is not None or (
+                row.rev_ignored if row.row_key else row.item.ignored):
             raise NotFound()
         gen = self._generation()
         ctx, _ = self._cached_ctx(gen, "conditions", lambda: (
             self._conditions_ctx(project=project, gen=gen)))
-        derived = self.store.get_submittal_derived(self.project_id, item_id) or {}
+        derived = self.store.get_submittal_derived(self.project_id, sid) or {}
         files = derived.get("files")
         out = submittal_rows.detail(row, ctx, files if isinstance(files, list) else None)
-        since = row.item.nya_first_seen_at
+        marks = self.store.submittal_revision_marks(self.project_id, [sid]).get(sid) or {}
+        out["revisionRows"] = [
+            {"id": submittal_revisions.row_key(sid, r), "revision": r,
+             "listed": (m.get("nya_first_seen_at") is not None
+                        and m.get("view_group") is not None)}
+            for r, m in sorted(marks.items())]
+        # the revision row's own mark (an item without a revision row yet: the item's)
+        since = (row.rev_nya_first_seen_at if row.row_key
+                 else derived.get("nya_first_seen_at"))
         out["involvement"] = (
             {"source": derived.get("nya_seen_source") or "list", "since": since.isoformat()}
             if since is not None else None)
@@ -3171,11 +3270,13 @@ class ViewService:
                 return None, decision is None
             item = row.item
             data = submittal_rows.engine_data(row, names)
-            listed = (item.deleted_at is None and item.nya_first_seen_at is not None
-                      and not item.ignored and in_scope(item)
+            # the revision row's own mark and ignore rule (a table row: always a row key)
+            listed = (item.deleted_at is None and bool(row.row_key)
+                      and row.rev_nya_first_seen_at is not None
+                      and not row.rev_ignored and in_scope(item)
                       and (plan.filter is None or plan.filter.matches(data))
                       and base.bucket(data) is not None)
-            sig = base.signature(data) + submittal_rules.signature_suffix(item.revision)
+            sig = base.signature(data) + submittal_rules.signature_suffix(row.revision_no)
             return sig, listed or decision is None
 
         try:
@@ -3256,13 +3357,14 @@ class ViewService:
                            in_scope: Callable[[Any], bool]
                            ) -> tuple[dict | None, str | None, dict[str, dict]]:
         """`_current_view` of another kind, from `Store.get_submittal_row` (one joined read;
-        never the bare record) evaluated on its engine data."""
-        row = self.store.get_submittal_row(self.project_id, item_id)
+        never the bare record) evaluated on its engine data. A row key only: a bare id or a
+        malformed key is never listed."""
+        row = self._table_row(item_id)
         if row is None:
             return None, None, {}
         item = row.item
-        if (item.deleted_at is not None or item.nya_first_seen_at is None or item.ignored
-                or not in_scope(item)):
+        if (item.deleted_at is not None or row.rev_nya_first_seen_at is None
+                or row.rev_ignored or not in_scope(item)):
             return None, None, {}
         sub = _SubmittalItem(row, ctx["names"])
         if plan.filter is not None and not plan.filter.matches(sub.data):
@@ -3280,15 +3382,28 @@ class ViewService:
                           raw=False) if keys else {})
         return out, bucket, people
 
+    def _table_row(self, item_id) -> SubmittalRow | None:
+        """The table row of a row key (`get_submittal_row`); a bare id, a malformed key or an
+        unknown row -> None."""
+        try:
+            _, rev = submittal_revisions.parse_row_key(item_id)
+        except ValueError:
+            return None
+        if rev is None:
+            return None
+        row = self.store.get_submittal_row(self.project_id, item_id)
+        return row if row is not None and row.row_key else None
+
     def _kind_listed_in_view(self, view: dict, item_id: str) -> bool:
         """`listed_in_view` of another kind: the item's row (`get_submittal_row`), the cached
-        context and plan, its engine data through scope, filter and base filter."""
-        row = self.store.get_submittal_row(self.project_id, item_id)
+        context and plan, its engine data through scope, filter and base filter. A row key
+        only (the revision row's own mark and group); a bare id is never listed."""
+        row = self._table_row(item_id)
         if row is None:
             return False
         item = row.item
-        if (item.deleted_at is not None or item.nya_first_seen_at is None
-                or item.view_group is None or item.ignored):
+        if (item.deleted_at is not None or row.rev_nya_first_seen_at is None
+                or row.rev_view_group is None or row.rev_ignored):
             return False
         gen = self._generation()
         ctx, cctx = self._cached_ctx(gen, "conditions", lambda: (

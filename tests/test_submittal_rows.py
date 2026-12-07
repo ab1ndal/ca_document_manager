@@ -54,7 +54,7 @@ def srow(*, ball=(), parties=(), revisions=None, revision=1, data=None, files=0,
                            source_updated_at=T0, deleted_at=None, has_detail=True,
                            in_scope=True, view_group=1, nya_first_seen_at=T0,
                            inaccessible_at=None)
-    return SubmittalRow(item, list(parties), revisions, received, responded, files, ())
+    return SubmittalRow.item_level(item, list(parties), revisions, received, responded, files, ())
 
 
 def ctx_for(row, *, people=None, nya=NYA, lookups=LOOKUPS):
@@ -149,7 +149,8 @@ def test_pick_fields_keeps_meta():
     out = build_row(row, ctx_for(row), ["specSection"])
     assert set(out) == {"specSection", "id", "number", "title", "state", "matchedBy", "reason",
                         "signature", "decision", "decisionVersion", "decisionStale",
-                        "newState", "flags"}
+                        "newState", "flags", "revision", "submittalId", "revisionLabel",
+                        "isCurrentRevision", "currentRevision"}
     default = build_row(row, ctx_for(row), None)
     assert "ballInCourt" in default and "daysHeld" in default and "watchers" not in default
 
@@ -167,7 +168,8 @@ def test_detail_has_rounds_and_files_without_ids():
     # the ref is opaque (by name, never the source's file id; Task 10, harden-3 #8)
     [ref] = attachments.file_refs(["Shop.pdf"])
     assert got["files"] == [{"ref": ref, "name": "Shop.pdf", "category": "For review",
-                             "revision": 2, "uploaded": True}]
+                             "revision": 2, "uploaded": True, "thisRevision": True}]
+    assert (got["focusRevision"], got["currentRevision"]) == (2, 2)
     # a file listed but not uploaded yet says so (the zip leaves it out)
     pending = detail(row, ctx_for(row), [{**files[0], "uploaded": False}])["files"]
     assert pending[0]["uploaded"] is False
@@ -185,3 +187,134 @@ def test_names_key_moves_with_names_only():
     assert a == names_key(ctx_for(row)["names"])
     assert a != names_key(ctx_for(row, people={"U-NYA": "Nia"})["names"])
     assert a != names_key(ctx_for(row, nya=frozenset())["names"])
+
+
+# ---------------------------------------------------------------- one row per revision (Task 4)
+
+from backend.submittal_revisions import row_key  # noqa: E402
+from backend.submittal_rows import (SUPERSEDED_BLANK_KEYS, SUPERSEDED_BLANK_REASON,  # noqa: E402
+                                    engine_data, nya_review_due)
+
+
+def rev_row(base: SubmittalRow, revision: int, *, current: bool, received=None,
+            responded=None) -> SubmittalRow:
+    """`base` (item-level) as the table row of `revision`."""
+    import dataclasses
+
+    return dataclasses.replace(
+        base, received_at=received, responded_at=responded,
+        row_key=row_key(base.item.id, revision), revision_no=revision, is_current=current,
+        rev_nya_first_seen_at=T0, rev_view_group=1 if current else 3, rev_first_seen_at=T0)
+
+
+def _two_rev_item():
+    revs = [{**rev(0, [task("company", "C-NYA", status="completed", response="r0")]),
+             "response": "r0", "receivedFromSubmitter": "2026-02-01T17:00:00+00:00",
+             "returnedAt": "2026-02-10T17:00:00+00:00"},
+            rev(2, [task("user", "U-NYA")])]
+    record = {"statusLabel": "In review", "respondedAt": "2026-03-05T17:00:00+00:00",
+              "dueDate": "2026-03-20", "managerDueDate": "2026-03-18",
+              "submitterDueDate": "2026-03-01", "responseComment": "see markups",
+              "sentToReviewAt": "2026-03-02T17:00:00+00:00",
+              "requiredOnSiteDate": "2026-05-01", "requiredApprovalDate": "2026-04-01",
+              "leadTimeDays": 30}
+    base = srow(revision=2, revisions=revs, data=record,
+                parties=[party("reviewer", "company", "C-NYA", revision=0, started=True),
+                         party("reviewer", "user", "U-NYA", revision=2, started=True)],
+                ball=[("user", "U-NYA")])
+    return base
+
+
+def test_engine_data_overlays_revision():
+    from backend.conditions import engine, model
+
+    base = _two_rev_item()
+    past = rev_row(base, 0, current=False)
+    cur = rev_row(base, 2, current=True)
+    names = ctx_for(base)["names"]
+    d = engine_data(past, names)
+    assert d["state"] == "superseded" and d["revision"] == 0
+    assert d["ballInCourt"] == []
+    assert d["response"] == "r0"
+    assert d["receivedFromSubmitter"] == "2026-02-01T17:00:00+00:00"
+    for key in ("responseComment", "sentToReviewAt", "statusLabel", "respondedAt", "dueDate",
+                "managerDueDate", "submitterDueDate"):
+        assert d[key] is None, key
+    assert d["reviewers"] == ["Unnamed company 1"]
+    assert d["title"] == "Steel shop drawings"
+    assert (d["requiredOnSiteDate"], d["requiredApprovalDate"], d["leadTimeDays"]) == (
+        "2026-05-01", "2026-04-01", 30)
+    assert d["id"] == "S1"
+    c = engine_data(cur, names)
+    assert c["state"] == "in_review" and c["statusLabel"] == "In review"
+    assert c["respondedAt"] == "2026-03-05T17:00:00+00:00"
+    # filters on round fields match the current row only
+    from tests.test_conditions_kinds import scond, sctx
+
+    ctx = sctx()
+    status = engine.compile(scond({"field": "statusLabel", "op": "contains",
+                                   "values": ["In review"]}), ctx)
+    responded = engine.compile(scond({"field": "respondedAt", "op": "after",
+                                      "value": "2026-01-01"}), ctx)
+    for f in (status, responded):
+        assert not isinstance(f, model.CompileError), f
+        assert f.matches(c) and not f.matches(d)
+
+
+def test_engine_data_current_row_unchanged():
+    base = _two_rev_item()
+    names = ctx_for(base)["names"]
+    today = engine_data(base, names)
+    cur = engine_data(rev_row(base, 2, current=True), names)
+    assert cur == today
+
+
+def test_nya_review_due_business_days():
+    received = datetime(2026, 12, 1, 17, 0, tzinfo=UTC)  # PT 12-01
+    assert nya_review_due(received, 21) == "2026-12-30"
+    assert nya_review_due(received, 5) == "2026-12-08"
+    assert nya_review_due(None, 21) is None
+    base = srow(received=received)
+    row = rev_row(base, 1, current=True, received=received)
+    ctx = ctx_for(base)
+    import dataclasses
+    ctx["names"] = dataclasses.replace(ctx["names"], review_days=5)
+    assert engine_data(row, ctx["names"])["nyaReviewDue"] == "2026-12-08"
+    assert names_key(ctx["names"]) != names_key(ctx_for(base)["names"])
+
+
+def test_days_held_superseded_none():
+    received = datetime(2026, 3, 1, 18, 0, tzinfo=UTC)
+    assert days_held(received, None, date(2026, 3, 10), superseded=True) is None
+    assert days_held(received, None, date(2026, 3, 10)) == 9
+    base = _two_rev_item()
+    names = ctx_for(base)["names"]
+    assert engine_data(rev_row(base, 0, current=False, received=received), names)[
+        "daysHeld"] is None
+    assert engine_data(rev_row(base, 2, current=True, received=received), names)[
+        "daysHeld"] == 9
+
+
+def test_build_row_superseded():
+    base = _two_rev_item()
+    past = rev_row(base, 0, current=False)
+    ctx = ctx_for(base)
+    for fields in ("*", None, ["title"]):
+        row = build_row(past, ctx, fields)
+        assert row["id"] == row_key("S1", 0) and row["submittalId"] == "S1"
+        assert row["revision"] == 0 and row["revisionLabel"] == "05 12 00-1 rev 0"
+        assert row["state"] == "Superseded"
+        assert row["isCurrentRevision"] is False and row["currentRevision"] == 2
+        blank = row["_blank"]
+        assert set(blank) == {k for k in SUPERSEDED_BLANK_KEYS
+                              if k not in ("response", "receivedFromSubmitter", "returnedAt")}
+        assert set(blank.values()) == {SUPERSEDED_BLANK_REASON}
+    row = build_row(past, ctx, "*")
+    assert row["response"] == "Unnamed response"  # r0 has no stored word: a word, never a key
+    assert row["ballInCourt"] == [] and row["statusLabel"] is None
+    assert row["respondedAt"] is None
+    cur = build_row(rev_row(base, 2, current=True), ctx, "*")
+    assert "_blank" not in cur and cur["isCurrentRevision"] is True
+    assert cur["id"] == row_key("S1", 2) and cur["state"] == "In review"
+    uuidish = [v for v in _walk(row) if isinstance(v, str) and v.startswith(("U-", "C-"))]
+    assert uuidish == []

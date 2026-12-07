@@ -17,6 +17,7 @@ from backend.rfi_columns import parse_ts
 from backend.errors import AccAuthExpired, AccError, Conflict
 from backend.secrets_box import PREFIX, SecretBox, TokenCryptoError, generate_key
 from backend.store import OPEN_STATUSES, STALE_SIGNATURE, StoredRfi, ViewDecision
+from backend.submittal_revisions import row_key
 from tests import fixtures as fx
 from tests.fakes import InMemoryStore, force_conditions_mode, force_highlight_source
 
@@ -6769,8 +6770,10 @@ SUB_BY = "pm@nya.com"
 
 
 def _sub(sid, *, number=None, title="Doors", state="in_review", revision=0, updated=None,
-         parties=(), took_part=False, group=2, in_scope=True, seen_by=(), raw=None, **extra):
-    """A SubmittalUpsert in the stored shapes (Task 5's record_json / parties_json)."""
+         parties=(), took_part=False, group=2, in_scope=True, seen_by=(), raw=None,
+         revisions=(), **extra):
+    """A SubmittalUpsert in the stored shapes (Task 5's record_json / parties_json);
+    `revisions`: its revision rows (`RevisionDerivation`s, migration 26; none by default)."""
     from datetime import datetime, timezone
 
     from backend.store import SubmittalUpsert
@@ -6784,7 +6787,8 @@ def _sub(sid, *, number=None, title="Doors", state="in_review", revision=0, upda
         id=sid, data=data, number=number, number_sort=number, title=title, state=state,
         revision=revision, spec_section="081113", package=None, due_date=None,
         required_on_site_date=None, source_updated_at=updated, parties=list(parties),
-        in_scope=in_scope, took_part=took_part, view_group=group, seen_by=list(seen_by))
+        in_scope=in_scope, took_part=took_part, view_group=group, seen_by=list(seen_by),
+        revisions=tuple(revisions))
 
 
 BALL_NYA = {"role": "ball", "kind": "user", "id": ME, "name": "NYA", "revision": 0,
@@ -7427,20 +7431,24 @@ def _sub_eval(sig_base="base"):
     def ev(row):
         if not isinstance(row, SubmittalRow):
             return None, False
-        return sig_base + sr.signature_suffix(row.item.revision), True
+        return sig_base + sr.signature_suffix(row.revision_no), True
     return ev
 
 
 def _sub_full(store, sid, clock, *, revision=1, took_part=True, group=1, files=None,
               number=None, state="in_review"):
+    """A detail-read item with its current revision row (marked when NYA took part)."""
+    mark = clock() if took_part else None
     store.upsert_submittals(P, [_sub(sid, number=number or sid, revision=revision,
                                      parties=[BALL_NYA] if took_part else [],
-                                     took_part=took_part, group=group, state=state)],
+                                     took_part=took_part, group=group, state=state,
+                                     revisions=[_rv(revision, mark=mark, group=group)])],
                             now=clock())
     store.set_submittal_detail(
         P, sid, revisions=[{"number": revision, "steps": []}],
         parties=[BALL_NYA] if took_part else [], received_at=clock(), responded_at=None,
-        took_part=took_part, view_group=group, sig=f"sig-{sid}", now=clock())
+        took_part=took_part, view_group=group, sig=f"sig-{sid}", now=clock(),
+        revision_rows=(_rv(revision, mark=mark, group=group, rec=clock()),))
     if files is not None:
         store.set_submittal_files(P, sid, files, f"f-{sid}", now=clock())
 
@@ -7473,12 +7481,13 @@ def test_submittal_writes_keep_rfi_generation(store, clock):
         seen.append(s)
 
     store.upsert_submittals(P, [_sub("s1", number="1", parties=[BALL_NYA], took_part=True,
-                                     group=1)], now=clock())
+                                     group=1, revisions=[_rv(0, mark=clock(), group=1)])],
+                            now=clock())
     moved("upsert")
     view = _sub_view(store)
     moved("create view")
-    store.decide_view_atomic(P, SUB_VIEW, "s1", "accepted", None, "base|rev:0", _sub_eval(),
-                             SUB_BY, kind="submittal")
+    store.decide_view_atomic(P, SUB_VIEW, row_key("s1", 0), "accepted", None, "base|rev:0",
+                             _sub_eval(), SUB_BY, kind="submittal")
     moved("decide")
     store.update_view(P, SUB_VIEW, {"name": "Submittals INC 3 (MEP)"}, view["version"], SUB_BY)
     moved("edit view")
@@ -7528,11 +7537,12 @@ def test_decide_submittal_view_accept(store, clock):
     _sub_store(store)
     _sub_full(store, "s1", clock, revision=2)
     _sub_view(store)
-    d = store.decide_view_atomic(P, SUB_VIEW, "s1", "accepted", None, "base|rev:2",
+    key = row_key("s1", 2)
+    d = store.decide_view_atomic(P, SUB_VIEW, key, "accepted", None, "base|rev:2",
                                  _sub_eval(), SUB_BY, kind="submittal")
-    assert (d.decision, d.version, d.view_id, d.rfi_id) == ("accepted", 1, SUB_VIEW, "s1")
+    assert (d.decision, d.version, d.view_id, d.rfi_id) == ("accepted", 1, SUB_VIEW, key)
     assert d.signature.endswith("|rev:2")
-    assert store.get_view_decisions(P, SUB_VIEW) == {"s1": d}
+    assert store.get_view_decisions(P, SUB_VIEW) == {key: d}
     seen = []
 
     def spy(row):
@@ -7540,31 +7550,38 @@ def test_decide_submittal_view_accept(store, clock):
         return _sub_eval()(row)
 
     with pytest.raises(Conflict):  # no RFI row with that id
-        store.decide_view_atomic(P, SUB_VIEW, "s1", "rejected", 1, "base|rev:2", spy, SUB_BY,
+        store.decide_view_atomic(P, SUB_VIEW, key, "rejected", 1, "base|rev:2", spy, SUB_BY,
                                  kind="rfi")
     assert seen == [None]
     with pytest.raises(ValueError):
-        store.decide_view_atomic(P, SUB_VIEW, "s1", "rejected", 1, "base|rev:2", spy, SUB_BY,
+        store.decide_view_atomic(P, SUB_VIEW, key, "rejected", 1, "base|rev:2", spy, SUB_BY,
                                  kind="bogus")
     row = store.get_submittal_row(P, "s1")
     assert row.revisions == [{"number": 2, "steps": []}] and row.parties == [BALL_NYA]
     # the audit row names the kind (Task 10: "Accepted Submittal <number>")
     [audit] = [e for e in store.list_audit(P, limit=50) if e["action"] == "decision_set"]
-    assert audit["detail"] == {"view": SUB_VIEW, "rfi": "s1", "from": None, "to": "accepted",
+    assert audit["detail"] == {"view": SUB_VIEW, "rfi": key, "from": None, "to": "accepted",
                                "itemKind": "submittal"}
 
 
 def test_decide_submittal_stale_revision_conflict(store, clock):
+    """Rewritten for per-revision rows: a decision read on rev 1 sent to the rev 2 row (its
+    own revision suffix) conflicts; the rev 1 row keeps its own signature."""
     _sub_store(store)
     _sub_full(store, "s1", clock, revision=1)
     _sub_view(store)
     expected = "base|rev:1"  # the signature the client read
     store.upsert_submittals(P, [_sub("s1", number="s1", revision=2, parties=[BALL_NYA],
-                                     took_part=True, group=1)], now=clock())
+                                     took_part=True, group=1,
+                                     revisions=[_rv(1, cur=False, mark=clock(), group=3),
+                                                _rv(2, mark=clock(), group=1)])], now=clock())
     with pytest.raises(Conflict):
-        store.decide_view_atomic(P, SUB_VIEW, "s1", "accepted", None, expected, _sub_eval(),
-                                 SUB_BY, kind="submittal")
+        store.decide_view_atomic(P, SUB_VIEW, row_key("s1", 2), "accepted", None, expected,
+                                 _sub_eval(), SUB_BY, kind="submittal")
     assert store.get_view_decisions(P, SUB_VIEW) == {}
+    d = store.decide_view_atomic(P, SUB_VIEW, row_key("s1", 1), "accepted", None, expected,
+                                 _sub_eval(), SUB_BY, kind="submittal")
+    assert d.rfi_id == row_key("s1", 1)
 
 
 def test_detail_unread_counts_unmarked(store, clock):
@@ -7680,13 +7697,16 @@ def test_item_rows_versioned_submittal_one_read(store, clock, monkeypatch):
     _sub_store(store)
     ids = [f"s{i:02d}" for i in range(50)]
     store.upsert_submittals(P, [_sub(i, number=i, parties=[BALL_NYA], took_part=True,
-                                     group=1, raw={"id": i, "big": "x" * 50}) for i in ids],
-                            now=clock())
+                                     group=1, raw={"id": i, "big": "x" * 50},
+                                     revisions=[_rv(0, mark=clock(), group=1)])
+                                for i in ids], now=clock())
     for i in ids:
         store.set_submittal_detail(P, i, revisions=[{"number": 0, "steps": [1]}],
                                    parties=[BALL_NYA], received_at=clock(),
                                    responded_at=clock(), took_part=True, view_group=1,
-                                   sig="s", now=clock())
+                                   sig="s", now=clock(),
+                                   revision_rows=(_rv(0, mark=clock(), group=1, rec=clock(),
+                                                      resp=clock()),))
         store.set_submittal_files(P, i, [{"name": f"{i}.pdf"}, {"name": "b.pdf"}], "f",
                                   now=clock())
     pg = hasattr(store, "_pool")
@@ -7701,23 +7721,26 @@ def test_item_rows_versioned_submittal_one_read(store, clock, monkeypatch):
             return real(self, query, *a, **kw)
 
         monkeypatch.setattr(psycopg.Connection, "execute", counting)
-    got = store.item_rows_versioned(P, "submittal", ids)
+    keys = [row_key(i, 0) for i in ids]
+    got = store.item_rows_versioned(P, "submittal", keys)
     if pg:
         monkeypatch.undo()
         assert len([q for q in executed if "submittal" in q]) == 1
-    assert sorted(got) == ids
+    assert sorted(got) == keys
+    assert store.item_rows_versioned(P, "submittal", ids) == {}  # bare ids match nothing
     versions = store.item_versions(P, "submittal")
-    for i in ids:
-        version, row, in_scope = got[i]
+    for i, k in zip(ids, keys):
+        version, row, in_scope = got[k]
         assert isinstance(row, SubmittalRow) and in_scope is True
+        assert row.row_key == k and row.revision_no == 0 and row.is_current
         assert row.item.id == i and row.parties == [BALL_NYA]
         assert row.revisions == [{"number": 0, "steps": [1]}]
         assert row.received_at == clock() == row.responded_at
         assert row.files_count == 2 and row.file_names == (f"{i}.pdf", "b.pdf")
         assert "raw" not in row.item.data.get("source", {})
-        assert version == versions[i]
+        assert version == versions[k]
     assert store.item_rows_versioned(P, "submittal", []) == {}
-    assert sorted(store.item_rows_versioned(P, "submittal", None)) == ids
+    assert sorted(store.item_rows_versioned(P, "submittal", None)) == keys
 
 
 def test_get_submittal_row_matches_bulk(store, clock):
@@ -7728,11 +7751,19 @@ def test_get_submittal_row_matches_bulk(store, clock):
                                received_at=clock(), responded_at=clock(), took_part=True,
                                view_group=1, sig="x", now=clock())
     for sid in ("a", "b", "c"):
-        one = store.get_submittal_row(P, sid)
-        assert one == store.item_rows_versioned(P, "submittal", [sid])[sid][1]
+        key = row_key(sid, 1)
+        one = store.get_submittal_row(P, key)
+        assert one == store.item_rows_versioned(P, "submittal", [key])[key][1]
+        assert store.get_submittal_row(P, sid) == one  # a bare id: the current row
         assert "raw" not in one.item.data.get("source", {})
     assert store.get_submittal_row(P, "missing") is None
+    assert store.get_submittal_row(P, row_key("a", 7)) is None
     assert store.get_submittal_row("other-project", "a") is None
+    with pytest.raises(ValueError):
+        store.get_submittal_row(P, "a~x")
+    store.upsert_submittals(P, [_sub("norev")], now=clock())  # no revision row: item-level
+    bare = store.get_submittal_row(P, "norev")
+    assert bare.item.id == "norev" and bare.row_key == "" and bare.revision_no is None
     # the detail route still reads the raw payload
     assert "raw" in store.get_submittal(P, "a").data["source"]
 
@@ -7743,17 +7774,18 @@ def test_submittal_version_moves_on_derived_change(store, clock):
     _sub_store(store)
     _sub_full(store, "s1", clock, group=1)
     _sub_full(store, "s2", clock, group=1)
+    k1, k2 = row_key("s1", 1), row_key("s2", 1)
     v0 = store.item_versions(P, "submittal")
     store.apply_submittal_derivations(P, [SubmittalDerivation(
         "s1", took_part=True, seen_by=[], view_group=2, in_scope=True,
         received_at=clock(), responded_at=None)], now=clock())
     v1 = store.item_versions(P, "submittal")
-    assert v1["s1"] != v0["s1"] and v1["s2"] == v0["s2"]
+    assert v1[k1] != v0[k1] and v1[k2] == v0[k2]
     clock.advance(days=1)
     store.set_submittal_detail_error(P, "s1", "failed", inaccessible=False, now=clock())
-    assert store.item_versions(P, "submittal")["s1"] == v1["s1"]  # a crawl stamp: no change
+    assert store.item_versions(P, "submittal")[k1] == v1[k1]  # a crawl stamp: no change
     store.mark_submittals_deleted(P, {"s2"}, now=clock())
-    assert set(store.item_versions(P, "submittal")) == {"s1"}
+    assert set(store.item_versions(P, "submittal")) == {k1}
 
 
 def test_hide_submittal_builtin_field(store):
@@ -11704,3 +11736,198 @@ def test_review_days_setting_is_submittal_context(store, clock):
     store.set_config(P, "review_business_days:submittal", 15)
     assert store.view_generation(P, "submittal") != sub
     assert store.view_generation(P) == rfi
+
+
+# ---------------------------------------------------------------- table rows per revision (Task 4)
+
+def _rev_item(store, clock, sid, revs, *, state="in_review", number=None, cur=None):
+    """Item `sid` at its highest revision of `revs` ({revision: (marked, group)})."""
+    top = max(revs) if cur is None else cur
+    rows = [_rv(r, cur=r == top, mark=clock() if marked else None, group=group,
+                rec=clock() if marked else None)
+            for r, (marked, group) in sorted(revs.items())]
+    store.upsert_submittals(P, [_sub(sid, number=number or sid, revision=top, state=state,
+                                     parties=[BALL_NYA], took_part=True, group=1,
+                                     revisions=rows)], now=clock())
+
+
+def test_revision_counts_and_view_rows(store, clock):
+    _sub_store(store)
+    _rev_item(store, clock, "s1", {0: (True, 3), 1: (False, 3), 2: (True, 1)})
+    _rev_item(store, clock, "s2", {0: (True, 3)}, state="closed")
+    assert store.item_group_counts(P, "submittal") == {1: 1, 2: 0, 3: 2}
+    closed = store.item_view_rows(P, "submittal", 3)
+    assert [r.row_key for r in closed] == [row_key("s1", 0), row_key("s2", 0)]
+    assert [(r.revision_no, r.is_current) for r in closed] == [(0, False), (0, True)]
+    [now] = store.item_view_rows(P, "submittal", 1)
+    assert (now.row_key, now.revision_no, now.is_current, now.rev_view_group) == (
+        row_key("s1", 2), 2, True, 1)
+    assert now.rev_nya_first_seen_at is not None and now.received_at == clock()
+    assert len(store.item_view_rows(P, "submittal", None)) == 3
+
+
+def test_view_rows_per_project(store, clock):
+    _sub_store(store)
+    store.create_project("other-proj", "Other", "acc", "a@nyase.com")
+    _rev_item(store, clock, "s1", {0: (True, 1)})
+    q_row = _rv(0, mark=clock(), group=1)
+    store.upsert_submittals("other-proj", [_sub("q1", number="q1", parties=[BALL_NYA], took_part=True,
+                                       group=1, revisions=[q_row])], now=clock())
+    assert [r.row_key for r in store.item_view_rows(P, "submittal", None)] == [
+        row_key("s1", 0)]
+    assert store.item_group_counts(P, "submittal")[1] == 1
+    assert [r.row_key for r in store.item_view_rows("other-proj", "submittal", None)] == [
+        row_key("q1", 0)]
+
+
+def test_item_versions_by_row_key(store, clock):
+    from backend.store import SubmittalDerivation
+
+    _sub_store(store)
+    _rev_item(store, clock, "s1", {0: (True, 3), 1: (True, 1)})
+    v0 = store.item_versions(P, "submittal")
+    assert set(v0) == {row_key("s1", 0), row_key("s1", 1)}
+    # the revision row alone: only its version moves
+    store.upsert_submittals(P, [_sub("s1", number="s1", revision=1, parties=[BALL_NYA],
+                                     took_part=True, group=1,
+                                     revisions=[_rv(0, cur=False, mark=clock(), group=3,
+                                                    rec=clock(), resp=clock())])],
+                            now=clock())
+    v1 = store.item_versions(P, "submittal")
+    assert v1[row_key("s1", 0)] != v0[row_key("s1", 0)]
+    assert v1[row_key("s1", 1)] == v0[row_key("s1", 1)]
+    # the derived row: every row of the item moves
+    store.apply_submittal_derivations(P, [SubmittalDerivation(
+        "s1", took_part=True, seen_by=[], view_group=2, in_scope=True,
+        received_at=clock(), responded_at=None)], now=clock())
+    v2 = store.item_versions(P, "submittal")
+    assert all(v2[k] != v1[k] for k in v1)
+
+
+def test_decide_by_row_key(store, clock):
+    _sub_store(store)
+    _rev_item(store, clock, "s1", {0: (True, 3), 1: (True, 1)})
+    _sub_view(store)
+    seen = []
+
+    def spy(row):
+        seen.append(row)
+        return _sub_eval()(row)
+
+    d0 = store.decide_view_atomic(P, SUB_VIEW, row_key("s1", 0), "accepted", None,
+                                  "base|rev:0", spy, SUB_BY, kind="submittal")
+    assert seen[-1].revision_no == 0 and seen[-1].row_key == row_key("s1", 0)
+    d1 = store.decide_view_atomic(P, SUB_VIEW, row_key("s1", 1), "rejected", None,
+                                  "base|rev:1", spy, SUB_BY, kind="submittal")
+    assert seen[-1].revision_no == 1
+    got = store.get_view_decisions(P, SUB_VIEW)
+    assert got == {row_key("s1", 0): d0, row_key("s1", 1): d1}
+    with pytest.raises(Conflict):  # an unknown revision row: evaluate(None)
+        store.decide_view_atomic(P, SUB_VIEW, row_key("s1", 7), "accepted", None,
+                                 "base|rev:7", spy, SUB_BY, kind="submittal")
+    assert seen[-1] is None
+
+
+def test_decide_bare_id_refused(store, clock):
+    _sub_store(store)
+    _rev_item(store, clock, "s1", {0: (True, 1)})
+    _sub_view(store)
+    for decision, sig in (("accepted", "base|rev:0"), (None, None)):
+        with pytest.raises(Conflict):
+            store.decide_view_atomic(P, SUB_VIEW, "s1", decision, None, sig, _sub_eval(),
+                                     SUB_BY, kind="submittal")
+        with pytest.raises(Conflict):  # a malformed key too
+            store.decide_view_atomic(P, SUB_VIEW, "s1~x", decision, None, sig, _sub_eval(),
+                                     SUB_BY, kind="submittal")
+    assert store.get_view_decisions(P, SUB_VIEW) == {}
+
+
+@pytest.mark.db
+def test_decide_two_revision_rows_at_once_pg(pg_store, clock):
+    """Two decisions on two revision rows of one item, from two threads, both succeed (the
+    item row lock serializes them; neither conflicts)."""
+    store = pg_store
+    _sub_store(store)
+    _rev_item(store, clock, "s1", {0: (True, 3), 1: (True, 1)})
+    _sub_view(store)
+    errors: list = []
+
+    def go(rev):
+        try:
+            store.decide_view_atomic(P, SUB_VIEW, row_key("s1", rev), "accepted", None,
+                                     f"base|rev:{rev}", _sub_eval(), SUB_BY, kind="submittal")
+        except Exception as e:  # noqa: BLE001 - reported below
+            errors.append(e)
+
+    threads = [threading.Thread(target=go, args=(r,)) for r in (0, 1)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    assert set(store.get_view_decisions(P, SUB_VIEW)) == {row_key("s1", 0), row_key("s1", 1)}
+
+
+def test_internal_changes_excludes_ignored_revision_row(store, clock, monkeypatch):
+    from backend import internal_columns as ic
+
+    monkeypatch.setattr(ic, "ROUTE_ITEM_KINDS", ("rfi", "submittal"))
+    _sub_store(store)
+    _rev_item(store, clock, "s1", {0: (True, 3), 1: (True, 1)})
+    col, _ = store.create_internal_column(P, ic.check_new_column(
+        {"name": "Engr", "type": "text", "scope": "project", "itemKind": "submittal"}),
+        by=IC_BY, by_name=IC_NAME)
+    since = store.now() - timedelta(minutes=1)
+    k0, k1 = row_key("s1", 0), row_key("s1", 1)
+    for k, v in ((k0, "AB"), (k1, "CD")):
+        store.set_internal_value(P, column_id=col["id"], rfi_id=k, value=v,
+                                 expected_version=None, by=IC_BY, by_name=IC_NAME,
+                                 audit={"column": col["id"]})
+    cells = store.internal_cells(P, [(col["id"], k0), (col["id"], k1)], None)
+    assert {k[1]: c["value"] for k, c in cells.items()} == {k0: "AB", k1: "CD"}
+    changes = store.internal_changes_since(P, [col["id"]], since, 50, None)
+    assert sorted(c["itemId"] for c in changes) == [k0, k1]
+    # a draft item state hides its current row's cell only
+    _rev_item(store, clock, "s1", {0: (True, 3), 1: (True, None)}, state="draft")
+    cells = store.internal_cells(P, [(col["id"], k0), (col["id"], k1)], None)
+    assert [k[1] for k in cells] == [k0]
+    # a void item hides every row's cells
+    _rev_item(store, clock, "s1", {0: (True, None), 1: (True, None)}, state="void")
+    assert store.internal_cells(P, [(col["id"], k0), (col["id"], k1)], None) == {}
+    assert store.internal_changes_since(P, [col["id"]], since, 50, None) == []
+
+
+def test_heads_and_numbers_by_row_key(store, clock):
+    _sub_store(store)
+    _rev_item(store, clock, "s1", {2: (True, 1)}, number="03 30 00-12")
+    key = row_key("s1", 2)
+    assert store.submittal_heads(P, [key]) == {key: ("03 30 00-12", "Doors")}
+    assert store.submittal_heads(P, ["s1"]) == {"s1": ("03 30 00-12", "Doors")}
+    assert store.submittal_numbers(P, [key, "s1", "nope", "s1~x"]) == {
+        key: "03 30 00-12", "s1": "03 30 00-12"}
+
+
+def test_item_scope_ids_are_submittal_ids(store, clock):
+    _sub_store(store)
+    _rev_item(store, clock, "s1", {0: (True, 3), 1: (True, 1)})
+    assert store.item_scope_ids(P, "submittal") == {"s1"}
+
+
+def test_new_revision_rows_not_new(store, clock):
+    """Past revision rows a detail read adds get first_seen_at == their mark (one now)."""
+    _sub_store(store)
+    _rev_item(store, clock, "s1", {2: (True, 1)})
+    clock.advance(minutes=5)
+    store.set_submittal_detail(
+        P, "s1", revisions=[{"number": n, "steps": []} for n in (0, 1, 2)],
+        parties=[BALL_NYA], received_at=None, responded_at=None, took_part=True,
+        view_group=1, sig="s", now=clock(),
+        revision_rows=(_rv(0, cur=False, mark=clock(), group=3),
+                       _rv(1, cur=False, mark=None, group=3),
+                       _rv(2, mark=clock(), group=1)))
+    seen = 0
+    for _, row, _ in store.item_rows_versioned(P, "submittal", None).values():
+        if row.revision_no == 0:
+            assert row.rev_first_seen_at == row.rev_nya_first_seen_at == clock()
+            seen += 1
+    assert seen == 1

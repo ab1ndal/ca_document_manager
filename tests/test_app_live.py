@@ -29,7 +29,7 @@ from tests.test_app_conditions import EMPTY, new_view
 from tests.test_app_internal import col, list_on, rows
 from tests.test_app_internal import VOID, conditions
 from tests.test_app_conditions_submittal import _env as submittal_env
-from tests.test_app_submittals import SID, SID3, boot
+from tests.test_app_submittals import KEY as SID, KEY3 as SID3, boot  # table row keys
 from tests.test_app_submittals import _fresh_caches  # noqa: F401 - autouse fixture
 from tests.test_app_submittals import create as create_sub
 from tests.test_app_submittals import list_on as list_on_sub
@@ -1037,3 +1037,10 @@ def test_injected_store_lifespan_uses_memory_listener(env):
 
 def test_user_exp_field_default():
     assert User("o", "u", "n").exp is None
+
+
+def test_lock_item_id_max_96(env):
+    key = "s" * 88 + "~12"
+    assert acquire(env, item=key).status_code != 422
+    assert acquire(env, item="s" * 97).status_code == 422
+    assert renew(env.http, "lease-x", item="s" * 97).status_code == 422
