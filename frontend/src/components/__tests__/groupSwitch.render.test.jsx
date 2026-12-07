@@ -47,3 +47,17 @@ describe("GroupSwitch", () => {
     expect(nextGroupKey("closed", "Enter")).toBeNull();
   });
 });
+
+describe("GroupSwitch counts title by kind", () => {
+  it("submittals count revision rows; RFIs unchanged", async () => {
+    const { ItemKindProvider } = await import("@/hooks/useItemKind");
+    const sub = renderToStaticMarkup(
+      <ItemKindProvider kind="submittal">
+        <GroupSwitch value="with_nya" counts={COUNTS} onChange={() => {}} />
+      </ItemKindProvider>
+    );
+    expect(sub).toContain('title="Counts are submittal revisions NYA took part in; each revision is its own row"');
+    const rfi = renderToStaticMarkup(<GroupSwitch value="with_nya" counts={COUNTS} onChange={() => {}} />);
+    expect(rfi).toContain('title="Counts are RFIs NYA took part in"');
+  });
+});

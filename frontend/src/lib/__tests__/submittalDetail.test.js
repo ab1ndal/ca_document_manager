@@ -55,11 +55,15 @@ describe("revisions and files", () => {
     ];
     const groups = fileGroups(files);
     expect(groups.map((g) => g.label)).toEqual([
-      "Submission · Revision 1",
-      "Review response · Revision 1",
-      "Previous submission · Revision 0",
+      "Submission · rev 1",
+      "Review response · rev 1",
+      "Previous submission · rev 0",
       "Other files",
     ]);
+    expect(groups.every((g) => g.thisRow === false)).toBe(true);
+    // the files of the revision the panel was opened on mark their group "This row"
+    const focused = fileGroups(files.map((f) => ({ ...f, thisRevision: f.revision === 0 })));
+    expect(focused.filter((g) => g.thisRow).map((g) => g.label)).toEqual(["Previous submission · rev 0"]);
     expect(groups[0].files.map((f) => f.name)).toEqual(["sub.pdf", "sub2.pdf"]);
     expect(fileGroups(null)).toEqual([]);
   });
@@ -89,5 +93,29 @@ describe("refused downloads (409 download_unavailable)", () => {
     expect(DOWNLOAD_UNAVAILABLE_TEXT).toBe("ACC didn't allow the download; the file names are listed so you can open them in ACC.");
     expect(downloadErrorText(refused, "033100-01")).toBe(DOWNLOAD_UNAVAILABLE_TEXT);
     expect(fileErrorText(refused, "a.pdf")).toBe(DOWNLOAD_UNAVAILABLE_TEXT);
+  });
+});
+
+describe("revision rows", () => {
+  const rows = [
+    { id: "k0", revision: 0, listed: true },
+    { id: "k1", revision: 1, listed: false },
+    { id: "k2", revision: 2, listed: true },
+    { id: "k3", revision: 3, listed: true },
+  ];
+
+  it("the previous listed revision is the highest listed one below the focus, not always r-1", async () => {
+    const { previousListedRevision } = await import("../submittalDetail.js");
+    expect(previousListedRevision(rows, 3)).toEqual(rows[2]);
+    expect(previousListedRevision(rows, 2)).toEqual(rows[0]);
+    expect(previousListedRevision(rows, 0)).toBeNull();
+    expect(previousListedRevision(null, 2)).toBeNull();
+    expect(previousListedRevision(rows, null)).toBeNull();
+  });
+
+  it("finds a revision's row", async () => {
+    const { revisionRowOf } = await import("../submittalDetail.js");
+    expect(revisionRowOf(rows, 1)).toEqual(rows[1]);
+    expect(revisionRowOf(rows, 9)).toBeNull();
   });
 });

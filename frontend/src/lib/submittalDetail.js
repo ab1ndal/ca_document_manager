@@ -53,7 +53,8 @@ export function revisionsNewestFirst(revisions) {
 
 /**
  * Files grouped for the panel: newest revision first, then by category in display order;
- * `label` = "Submission · Revision 1" ("Other files" alone when it has no revision).
+ * `label` = "Submission · rev 1" ("Other files" alone when it has no revision); `thisRow` = the
+ * group holds the files of the revision the panel was opened on (the server's `thisRevision`).
  */
 export function fileGroups(files) {
   if (!Array.isArray(files)) return [];
@@ -64,10 +65,12 @@ export function fileGroups(files) {
     const revision = typeof f.revision === "number" ? f.revision : null;
     const key = `${revision ?? ""}|${category}`;
     if (!groups.has(key)) {
-      const label = revision === null ? category : `${category} · Revision ${revision}`;
-      groups.set(key, { key, category, revision, label, files: [] });
+      const label = revision === null ? category : `${category} · rev ${revision}`;
+      groups.set(key, { key, category, revision, label, thisRow: false, files: [] });
     }
-    groups.get(key).files.push(f);
+    const group = groups.get(key);
+    group.files.push(f);
+    if (f.thisRevision === true) group.thisRow = true;
   }
   return [...groups.values()].sort(
     (a, b) => (b.revision ?? -1) - (a.revision ?? -1) || CATEGORY_ORDER.get(a.category) - CATEGORY_ORDER.get(b.category)
@@ -105,3 +108,23 @@ export const DOWNLOAD_UNAVAILABLE_TEXT =
 /** 409 `{error: "download_unavailable"}`: the source refused the download. */
 export const isDownloadUnavailable = (e) =>
   e instanceof ApiError && e.status === 409 && e.body?.error === "download_unavailable";
+
+/**
+ * The revision row to copy NYA values from: the highest revision below `focus` that is listed
+ * (`detail.revisionRows`: [{id, revision, listed}]), else null. The server picks the same one.
+ */
+export function previousListedRevision(revisionRows, focus) {
+  if (!Array.isArray(revisionRows) || !Number.isInteger(focus)) return null;
+  let best = null;
+  for (const r of revisionRows) {
+    if (!r?.listed || !Number.isInteger(r.revision) || r.revision >= focus || typeof r.id !== "string") continue;
+    if (!best || r.revision > best.revision) best = r;
+  }
+  return best;
+}
+
+/** The revision row of `revision` in `detail.revisionRows`, else null. */
+export function revisionRowOf(revisionRows, revision) {
+  if (!Array.isArray(revisionRows) || !Number.isInteger(revision)) return null;
+  return revisionRows.find((r) => r?.revision === revision && typeof r.id === "string") ?? null;
+}

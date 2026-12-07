@@ -361,9 +361,13 @@ export default function MainPage({
     if (!found?.id) return;
     openSeqRef.current += 1;
     const row = { id: found.id, [ui.numberKey]: found.number, title: found.title };
-    setOpenRfi({ id: found.id, row, list: [row], seq: openSeqRef.current, byNumber: true });
+    // a submittal hit is a revision row (the newest NYA took part in); "rev N" typed or in the
+    // link asks for that revision, opened once the detail names its rows
+    if (Number.isInteger(found.revision)) row.revision = found.revision;
+    const wantRevision = Number.isInteger(found.wantRevision) ? found.wantRevision : null;
+    setOpenRfi({ id: found.id, row, list: [row], seq: openSeqRef.current, byNumber: true, wantRevision });
     // a link only for a numbered item (an unnumbered submittal has nothing to link by)
-    writeItemParam(found.number || "", ui.kind);
+    writeItemParam(found.number || "", ui.kind, wantRevision ?? row.revision ?? null);
   }, [ui.numberKey, ui.kind]);
   const closeDetail = useCallback(() => {
     setOpenRfi(null);
@@ -737,6 +741,25 @@ export default function MainPage({
     const all = [...(data.items || []), ...(data.review || []), ...(data.rejected || [])];
     return all.find((r) => r?.id === openRfi.id) || null;
   }, [openRfi, data]);
+  // Another revision row of the open submittal ("Open rev N", a link's rev): the loaded row
+  // when the view lists it (Previous / Next keep the list), else the row by its id.
+  const openRevision = useCallback(
+    (target) => {
+      if (!target?.id || !openRfi) return;
+      const all = data ? [...(data.items || []), ...(data.review || []), ...(data.rejected || [])] : [];
+      const loaded = all.find((r) => r?.id === target.id);
+      const base = openRfi.row || {};
+      const row = loaded || { id: target.id, [ui.numberKey]: base[ui.numberKey], title: base.title, revision: target.revision };
+      const inList = Array.isArray(openRfi.list) && openRfi.list.some((r) => r?.id === target.id);
+      stopTableEditing();
+      openSeqRef.current += 1;
+      setOpenRfi({ id: row.id, row, list: inList ? openRfi.list : [row], seq: openSeqRef.current, byNumber: !loaded && !!openRfi.byNumber });
+      if (openRfi.byNumber) writeItemParam(row[ui.numberKey] || "", ui.kind, target.revision);
+    },
+    [openRfi, data, ui.numberKey, ui.kind, stopTableEditing]
+  );
+  // NYA fields re-read after a carry-forward (or its Undo) wrote cells
+  const [nyaReadSeq, setNyaReadSeq] = useState(0);
   const counts = data?.counts || {};
   const warnings = useMemo(() => data?.warnings || [], [data]);
   // The group switch shows when the server answers with groups; while another group loads (no
@@ -1599,10 +1622,29 @@ export default function MainPage({
         onDismissToast={dismissToast}
         focusFallbacks={detailFocusFallbacks}
         notInView={openRfi?.byNumber && data && !openListedRow ? shownView || "" : null}
+        {...(isRfi
+          ? {}
+          : {
+              bodyProps: {
+                onOpenRevision: openRevision,
+                wantRevision: openRfi?.wantRevision ?? null,
+                reviewDays: data?.meta?.reviewBusinessDays ?? null,
+                carry: {
+                  api,
+                  viewId: selectedView?.id,
+                  canEdit: allowEditInternal && !v.fromCache && !(openRfi?.byNumber && data && !openListedRow),
+                  onToast: toast,
+                  onCarried: () => {
+                    setNyaReadSeq((n) => n + 1);
+                    v.reloadQuietly();
+                  },
+                },
+              },
+            })}
         nyaFields={
           openRfi && viewNyaColumns.length ? (
             <InternalFields
-              key={`${selectedView?.id}|${openRfi.id}`}
+              key={`${selectedView?.id}|${openRfi.id}|${nyaReadSeq}`}
               api={api}
               viewId={selectedView?.id}
               rfiId={openRfi.id}
