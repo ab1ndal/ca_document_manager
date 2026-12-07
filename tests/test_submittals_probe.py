@@ -94,8 +94,6 @@ class FakeAcc:
         if parts[0] == "items" and parts[2] == "steps" and len(parts) == 3:
             if parts[1] != "item-0001":
                 return page([], params)
-            if str(params.get("filter[revision]")) == "0":
-                return page(fx("steps_rev0.json")["results"], params)
             return page(fx("steps.json")["results"], params)
         if parts[0] == "items" and parts[-1] == "tasks":
             return page(fx("tasks.json")["results"], params)
@@ -217,6 +215,17 @@ def test_anonymizer_stable_fakes_and_enums_kept():
     assert again["itemId"] == "item-0001"  # same real value -> same fake, across payloads
 
 
+def test_anonymizer_keeps_field_names_and_fakes_ball_in_court():
+    """The live probe turned `createdAt` into `id-0011dAt` (a permission id `create` was faked
+    and then replaced inside keys) and kept a real id in `ballInCourt`: keys stay ACC's field
+    names, `ballInCourt` ids are faked like `ballInCourtUsers`."""
+    an = sp.Anonymizer()
+    out = an.anonymize({"permittedActions": [{"id": "create"}], "createdAt": "2024-01-01",
+                        "createdBy": "REALUSER01", "ballInCourt": ["REALUSER02"]}, "item")
+    assert {"createdAt", "createdBy", "ballInCourt"} <= set(out)
+    assert out["ballInCourt"] == ["user-0002"] and out["createdBy"] == "user-0001"
+
+
 def test_anonymizer_strips_urls_urns_emails_names_text():
     an = sp.Anonymizer(names=["UCSF Mission Bay", "Acme Builders"])
     payload = {
@@ -291,13 +300,14 @@ def test_probe_report_shape_without_inputs():
     assert all(c["status"] in allowed for c in report["checks"].values())
     assert report["checks"]["5"]["status"] == sp.NEEDS_INPUT
     assert report["checks"]["11"]["status"] == sp.NEEDS_INPUT
-    assert report["checks"]["6"]["answer"]["rows"] == 3
+    assert report["checks"]["6"]["answer"]["rows"] == len(fake.items)
     assert report["calls"]["total"] == len(fake.calls) <= sp.MAX_CALLS
     for key in ("A1", "A2", "A6", "A7", "A8", "A10", "S1", "S5", "S7", "T1", "T2", "C3",
                 "V2", "D1", "R1", "R4"):
         assert key in report["assumptions"], key
     assert report["assumptions"]["S1"]["verdict"] == sp.HOLDS
-    assert report["assumptions"]["A7"]["verdict"] == sp.HOLDS  # filter[revision] honoured
+    # the live payloads: the revisions list never holds the current revision (A7 wrong)
+    assert report["assumptions"]["A7"]["verdict"] == sp.WRONG
     assert report["assumptions"]["T2"]["verdict"] == sp.NEEDS_INPUT
     assert report["notes"] == []
     text = sp.format_report(report)
@@ -336,7 +346,7 @@ def test_probe_fixtures_anonymize_clean():
     probe, _ = make_probe(opts=sp.ProbeOptions(private_item="private-1"))
     probe.run()
     expected = {"items_page.json", "item.json", "revisions.json", "steps.json",
-                "steps_rev0.json", "tasks.json", "attachments.json", "responses.json",
+                "tasks.json", "attachments.json", "responses.json",
                 "metadata.json", "users_me.json", "error_bad_filter.json", "item_keys.json",
                 "error_private.json"}
     assert set(probe.fixtures) == expected
@@ -372,5 +382,6 @@ def test_main_refuses_raw_fixtures_under_tests(capsys):
 
 
 def test_anonymizer_keeps_short_enum_ids():
-    out = sp.Anonymizer().anonymize(fx("metadata.json"), "meta")
-    assert out == fx("metadata.json")
+    meta = {"statuses": [{"id": "1", "value": "Open"}, {"id": "12", "value": "Void"}],
+            "responses": [{"id": "3", "categoryId": "2", "value": "Revise"}]}
+    assert sp.Anonymizer().anonymize(copy.deepcopy(meta), "meta") == meta

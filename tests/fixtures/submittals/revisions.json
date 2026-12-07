@@ -2,24 +2,133 @@
   "pagination": {
     "limit": 50,
     "offset": 0,
-    "totalResults": 2
+    "totalResults": 1
   },
   "results": [
     {
+      "itemId": "item-0001",
+      "manager": "user-0005",
+      "managerType": "1",
+      "subcontractor": "user-0005",
+      "subcontractorType": "1",
       "revision": 0,
-      "receivedFromSubmitter": "2026-10-10T16:00:00Z",
-      "receivedFromReview": "2026-10-25T20:00:00Z",
-      "responseId": "response-rr",
-      "manager": "user-gc-1",
-      "managerType": "1"
-    },
-    {
-      "revision": 1,
-      "receivedFromSubmitter": "2026-11-04T16:30:00Z",
-      "receivedFromReview": null,
-      "responseId": null,
-      "manager": "user-gc-1",
-      "managerType": "1"
+      "sentToSubmitter": "2024-06-20T14:52:06.828121Z",
+      "submitterDueDate": "2024-06-20",
+      "receivedFromSubmitter": "2024-06-20T15:00:20.936192Z",
+      "submittedBy": "user-0005",
+      "sentToReview": "2024-06-20T15:00:54.433116Z",
+      "managerDueDate": null,
+      "sentToReviewBy": "user-0005",
+      "reviewerDueDate": null,
+      "receivedFromReview": "2024-06-20T18:47:12.151892Z",
+      "responseId": "id-0216",
+      "responseComment": "",
+      "respondedAt": "2024-06-24T20:37:39.984443Z",
+      "respondedBy": "user-0005",
+      "publishedDate": "2024-06-24T20:37:39.983365Z",
+      "publishedBy": "user-0005",
+      "steps": [
+        {
+          "stepId": "step-0001",
+          "revision": 0,
+          "stepNumber": 1,
+          "daysToRespond": 15,
+          "dueDate": "2024-06-21",
+          "dueDateCalculationMethod": null,
+          "startedAt": "2024-06-20T15:00:54.437232Z",
+          "completedAt": "2024-06-20T17:20:54.266157Z",
+          "createdAt": "2024-06-24T20:37:55.571638Z",
+          "updatedAt": "2024-06-24T20:37:55.571647Z",
+          "tasks": [
+            {
+              "itemId": "item-0001",
+              "taskId": "task-0001",
+              "stepId": "step-0001",
+              "revision": 0,
+              "assignedTo": "user-nya-1",
+              "assignedToType": "1",
+              "isRequired": true,
+              "responseId": "id-0219",
+              "responseComment": null,
+              "respondedAt": "2024-06-20T17:20:54.091052Z",
+              "respondedBy": "user-nya-1",
+              "startedAt": "2024-06-20T15:00:54.540590Z",
+              "completedAt": "2024-06-20T17:20:54.091052Z",
+              "completedBy": "user-nya-1",
+              "createdAt": "2024-06-24T20:37:55.573126Z",
+              "updatedAt": "2024-06-24T20:37:55.573135Z"
+            }
+          ]
+        },
+        {
+          "stepId": "step-0002",
+          "revision": 0,
+          "stepNumber": 2,
+          "daysToRespond": 3,
+          "dueDate": "2024-06-23",
+          "dueDateCalculationMethod": null,
+          "startedAt": "2024-06-20T17:20:54.309183Z",
+          "completedAt": "2024-06-20T18:47:12.079045Z",
+          "createdAt": "2024-06-24T20:37:55.571670Z",
+          "updatedAt": "2024-06-24T20:37:55.571675Z",
+          "tasks": [
+            {
+              "itemId": "item-0001",
+              "taskId": "task-0002",
+              "stepId": "step-0002",
+              "revision": 0,
+              "assignedTo": "user-0011",
+              "assignedToType": "1",
+              "isRequired": false,
+              "responseId": null,
+              "responseComment": null,
+              "respondedAt": null,
+              "respondedBy": null,
+              "startedAt": "2024-06-20T17:20:54.387527Z",
+              "completedAt": null,
+              "completedBy": null,
+              "createdAt": "2024-06-24T20:37:55.573168Z",
+              "updatedAt": "2024-06-24T20:37:55.573173Z"
+            },
+            {
+              "itemId": "item-0001",
+              "taskId": "task-0003",
+              "stepId": "step-0002",
+              "revision": 0,
+              "assignedTo": "user-0010",
+              "assignedToType": "1",
+              "isRequired": true,
+              "responseId": "id-0216",
+              "responseComment": "text-0022",
+              "respondedAt": "2024-06-20T18:47:11.799801Z",
+              "respondedBy": "user-0010",
+              "startedAt": "2024-06-20T17:20:54.387527Z",
+              "completedAt": "2024-06-20T18:47:11.799801Z",
+              "completedBy": "user-0010",
+              "createdAt": "2024-06-24T20:37:55.573205Z",
+              "updatedAt": "2024-06-24T20:37:55.573210Z"
+            },
+            {
+              "itemId": "item-0001",
+              "taskId": "task-0004",
+              "stepId": "step-0002",
+              "revision": 0,
+              "assignedTo": "user-0012",
+              "assignedToType": "1",
+              "isRequired": false,
+              "responseId": null,
+              "responseComment": null,
+              "respondedAt": null,
+              "respondedBy": null,
+              "startedAt": "2024-06-20T17:20:54.387527Z",
+              "completedAt": null,
+              "completedBy": null,
+              "createdAt": "2024-06-24T20:37:55.573240Z",
+              "updatedAt": "2024-06-24T20:37:55.573244Z"
+            }
+          ]
+        }
+      ]
     }
   ]
 }

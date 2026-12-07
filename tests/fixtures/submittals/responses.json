@@ -2,26 +2,120 @@
   "pagination": {
     "limit": 50,
     "offset": 0,
-    "totalResults": 3
+    "totalResults": 8
   },
   "results": [
     {
-      "id": "response-ap",
+      "id": "id-0214",
+      "key": "approved",
       "value": "Approved",
+      "platformId": "approved",
       "categoryId": "1",
-      "isActive": true
+      "isApproval": true,
+      "isActive": false,
+      "isInUse": true,
+      "createdAt": "2023-05-19T14:50:03.789534Z",
+      "createdBy": "user-0004",
+      "updatedAt": "2024-01-08T19:13:32.388095Z",
+      "updatedBy": "user-0008"
     },
     {
-      "id": "response-rr",
-      "value": "Revise and Resubmit",
+      "id": "id-0215",
+      "key": "approved_as_noted",
+      "value": "Approved as noted",
+      "platformId": "approved_as_noted",
+      "categoryId": "1",
+      "isApproval": true,
+      "isActive": false,
+      "isInUse": true,
+      "createdAt": "2023-05-19T14:50:03.789635Z",
+      "createdBy": "user-0004",
+      "updatedAt": "2024-01-08T19:13:32.388095Z",
+      "updatedBy": "user-0008"
+    },
+    {
+      "id": "id-0216",
+      "key": "exceptions_as_noted",
+      "value": "Exceptions as Noted",
+      "platformId": null,
+      "categoryId": "1",
+      "isApproval": true,
+      "isActive": true,
+      "isInUse": true,
+      "createdAt": "2024-01-08T19:11:25.084431Z",
+      "createdBy": "user-0008",
+      "updatedAt": "2024-01-08T19:11:32.387131Z",
+      "updatedBy": "user-0008"
+    },
+    {
+      "id": "id-0217",
+      "key": "for_record_only",
+      "value": "For record only",
+      "platformId": "for_record_only",
+      "categoryId": "1",
+      "isApproval": true,
+      "isActive": false,
+      "isInUse": false,
+      "createdAt": "2023-05-19T14:50:03.789697Z",
+      "createdBy": "user-0004",
+      "updatedAt": "2024-01-08T19:14:02.386704Z",
+      "updatedBy": "user-0008"
+    },
+    {
+      "id": "id-0218",
+      "key": "no_action_taken",
+      "value": "No Action Taken",
+      "platformId": null,
+      "categoryId": "1",
+      "isApproval": true,
+      "isActive": true,
+      "isInUse": true,
+      "createdAt": "2024-01-08T19:13:48.491345Z",
+      "createdBy": "user-0008",
+      "updatedAt": "2024-01-08T19:14:02.386704Z",
+      "updatedBy": "user-0008"
+    },
+    {
+      "id": "id-0219",
+      "key": "no_exceptions_taken",
+      "value": "No Exceptions Taken",
+      "platformId": null,
+      "categoryId": "1",
+      "isApproval": true,
+      "isActive": true,
+      "isInUse": true,
+      "createdAt": "2024-01-08T19:11:36.202632Z",
+      "createdBy": "user-0008",
+      "updatedAt": "2024-01-08T19:12:02.391232Z",
+      "updatedBy": "user-0008"
+    },
+    {
+      "id": "id-0220",
+      "key": "rejected",
+      "value": "Rejected",
+      "platformId": "rejected",
       "categoryId": "2",
-      "isActive": true
+      "isApproval": false,
+      "isActive": true,
+      "isInUse": true,
+      "createdAt": "2023-05-19T14:50:03.789813Z",
+      "createdBy": "user-0004",
+      "updatedAt": "2023-05-19T14:50:12.328155Z",
+      "updatedBy": "user-0004"
     },
     {
-      "id": "response-x",
-      "value": "Reviewed - No Exceptions Taken",
-      "categoryId": "9",
-      "isActive": false
+      "id": "id-0221",
+      "key": "revise_and_resubmit",
+      "value": "Revise and resubmit",
+      "platformId": "revise_and_resubmit",
+      "categoryId": "3",
+      "isApproval": false,
+      "isActive": true,
+      "isInUse": true,
+      "createdAt": "2023-05-19T14:50:03.789755Z",
+      "createdBy": "user-0004",
+      "updatedAt": "2023-05-19T14:50:12.328155Z",
+      "updatedBy": "user-0004"
     }
   ]
 }

@@ -6,20 +6,42 @@
   },
   "results": [
     {
-      "id": "task-11",
-      "stepId": "step-11",
-      "assignedTo": "company-gc",
-      "assignedToType": "2",
-      "status": "in-progress",
+      "id": "task-0001",
+      "stepId": "step-0001",
+      "createdBy": "user-0005",
+      "createdAt": "2024-06-20T15:00:38.108179Z",
+      "updatedBy": "user-nya-1",
+      "updatedAt": "2024-07-02T00:13:19.918256Z",
+      "status": "completed",
+      "assignedTo": "user-nya-1",
+      "assignedToType": "1",
       "isRequired": true,
-      "responseId": null,
+      "stepDueDate": "2024-07-16",
+      "stepDueDateCalculationMethod": null,
       "responseComment": null,
-      "startedAt": "2026-11-12T17:00:00Z",
-      "respondedAt": null,
-      "respondedBy": null,
-      "completedAt": null,
-      "completedBy": null,
-      "dueDate": "2026-11-26"
+      "respondedAt": "2024-07-02T00:13:07.106827Z",
+      "respondedBy": "user-nya-1",
+      "startedAt": "2024-07-01T20:06:27.640379Z",
+      "completedAt": "2024-07-02T00:13:07.106827Z",
+      "completedBy": "user-nya-1",
+      "responseId": "id-0219",
+      "permittedActions": [
+        {
+          "id": "id-0245",
+          "fields": {},
+          "mandatoryFields": [],
+          "transitions": []
+        },
+        {
+          "id": "id-0246",
+          "fields": {
+            "startedAt": [],
+            "completedAt": []
+          },
+          "mandatoryFields": [],
+          "transitions": []
+        }
+      ]
     }
   ]
 }

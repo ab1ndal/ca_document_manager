@@ -231,7 +231,7 @@ ID_KEYS = {"itemId": "item", "stepId": "step", "taskId": "task", "specId": "spec
            "packageId": "package", "typeId": "type", "responseId": "response",
            "companyId": "company", "roleId": "role", "roleIds": "role", "userId": "user",
            "autodeskId": "user", "projectId": "project", "accountId": "account",
-           "memberGroupId": "group", "ballInCourtUsers": "user",
+           "memberGroupId": "group", "ballInCourtUsers": "user", "ballInCourt": "user",
            "ballInCourtCompanies": "company", "ballInCourtRoles": "role",
            "attachmentId": "att", "revisionId": "revision", "parentId": "id"}
 PARTY_KEYS = {"assignedTo": "assignedToType", "manager": "managerType",
@@ -339,9 +339,19 @@ class Anonymizer:
             return obj
         out = {}
         for k, v in obj.items():
-            key = self.scrub(k) if isinstance(k, str) else k
+            key = self._key(k) if isinstance(k, str) else k
             out[key] = self._value(obj, k, v, hint)
         return out
+
+    def _key(self, k: str) -> str:
+        """A dict key: ACC's own field names are kept as they are (a substring replace once
+        turned `createdAt` into `id-0011dAt`, `create` being a faked permission id); only a
+        key that is itself a known id or a UUID is replaced."""
+        if k in self.table:
+            return self.table[k]
+        if UUID_RE.fullmatch(k) and not FAKE_UUID_RE.fullmatch(k):
+            return self.fake(k, "uuid")
+        return k
 
     def _value(self, parent: dict, k, v, hint: str | None):
         if v is None or isinstance(v, bool | int | float):
@@ -1796,7 +1806,7 @@ def main(argv: list[str] | None = None) -> int:
             known = {ctx.platform_id: "project-0001", ctx.hub_id: "account-0001"}
             if probe.me_id:
                 known[probe.me_id] = "user-nya-1"
-            u = probe.admin.get("user")
+            u = probe.got.get("user")
             if isinstance(u, Answer) and u.ok and filled((u.body or {}).get("companyId")):
                 known[str(u.body["companyId"])] = "company-nya"
             anon = Anonymizer(known=known, names=[*ctx.names, *probe.names_seen])
