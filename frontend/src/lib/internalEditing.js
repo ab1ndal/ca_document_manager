@@ -141,8 +141,8 @@ export function classifySaveError(err, column, row, kind = DEFAULT_KIND) {
 /** The server's current value already equals mine (a retry after a commit that looked failed). */
 export const alreadySaved = (current, mine) => !!current && sameInternalValue(current.value, mine);
 
-/** A cell's text for a stored value (blank -> "—"). */
-export const cellText = (column, value) => displayInternal(column, value) ?? "—";
+/** A cell's text for a stored value (blank -> "—"); `people` = the view's Person labels. */
+export const cellText = (column, value, people = undefined) => displayInternal(column, value, people) ?? "—";
 
 /** A teammate's value marks its cell this long, then the mark fades over FLASH_FADE_MS. */
 export const FLASH_MS = 1500;

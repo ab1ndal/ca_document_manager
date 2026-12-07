@@ -1,7 +1,8 @@
-import React, { useEffect, useId, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { internalValuesFor } from "@/lib/api";
 import { LIMITS, displayInternal } from "@/lib/internalColumns";
+import { mergePeopleMaps } from "@/lib/people";
 import { CONFLICT_MARK, NOT_SAVED, backSentence, changeTime, heldLine } from "@/lib/internalEditing";
 import { lockOnCell, panelChangedLine } from "@/lib/cellLocks";
 import { formatDate } from "@/lib/dates";
@@ -86,7 +87,7 @@ function CopyMine({ column, value }) {
  */
 function FieldRow({
   column, rfiId, row, fetched, edit, canEdit, onSave, onRetry, onDiscard,
-  lock, cellLock, canTakeOver, onTakeOver, lockEditing,
+  lock, cellLock, canTakeOver, onTakeOver, lockEditing, people = undefined,
 }) {
   const id = useId();
   const lockLineId = useId();
@@ -213,7 +214,7 @@ function FieldRow({
         </form>
       ) : (
         <p id={id} className="whitespace-pre-wrap text-sm text-slate-900">
-          {displayInternal(column, shown) ?? <span className="text-slate-400">—</span>}
+          {displayInternal(column, shown, people) ?? <span className="text-slate-400">—</span>}
         </p>
       )}
       {mine ? <IdleCountdown editing={mine} anchor={() => formRef.current} /> : null}
@@ -344,10 +345,24 @@ function PanelStatus({ announcement }) {
 export default function InternalFields({
   api, viewId, rfiId, columns, edits, canEdit, notInView, onSave, onRetry, onDiscard, backSince = null,
   row = null, lastChange = null, locks = null, cellLock = null, canTakeOver = false, onTakeOver, lockEditing = null,
-  announcement = null,
+  announcement = null, internalPeople = undefined, onPeople = undefined,
 }) {
   const ui = useItemKind();
   const [state, setState] = useState({ loading: true, error: null, fields: {} });
+  // Person labels: the view's map, plus what this panel's own reads brought (handed to the
+  // view too, so the table resolves the same ids)
+  const [readPeople, setReadPeople] = useState(null);
+  const people = useMemo(() => mergePeopleMaps(internalPeople, readPeople), [internalPeople, readPeople]);
+  const onPeopleRef = useRef(onPeople);
+  useEffect(() => {
+    onPeopleRef.current = onPeople;
+  });
+  const gotPeople = useCallback((res) => {
+    const map = res?.internalPeople;
+    if (!map || typeof map !== "object" || !Object.keys(map).length) return;
+    setReadPeople((prev) => mergePeopleMaps(prev, map));
+    onPeopleRef.current?.(map);
+  }, []);
   // read on open (the parent keys this by view and RFI) and on Retry (`attempt`)
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
@@ -356,14 +371,16 @@ export default function InternalFields({
     internalValuesFor(api, viewId, rfiId, { timeoutMs: FETCH_TIMEOUT_MS }).then(
       (res) => {
         const fields = Object.fromEntries((res?.fields || []).map((f) => [f.key, f]));
-        if (alive) setState({ loading: false, error: null, fields });
+        if (!alive) return;
+        gotPeople(res);
+        setState({ loading: false, error: null, fields });
       },
       (e) => alive && setState({ loading: false, error: e, fields: {} })
     );
     return () => {
       alive = false;
     };
-  }, [api, viewId, rfiId, notInView, attempt]);
+  }, [api, viewId, rfiId, notInView, attempt, gotPeople]);
 
   // A teammate's shortened Notes value: read the whole text again, quietly (no loading state,
   // so drafts stay), and take only fields newer than the ones shown.
@@ -377,6 +394,7 @@ export default function InternalFields({
     internalValuesFor(api, viewId, rfiId, { timeoutMs: FETCH_TIMEOUT_MS }).then(
       (res) => {
         if (!alive) return;
+        gotPeople(res);
         setState((s) => {
           const fields = { ...s.fields };
           for (const f of res?.fields || []) {
@@ -390,7 +408,7 @@ export default function InternalFields({
     return () => {
       alive = false;
     };
-  }, [wantFull, state.loading, state.error, api, viewId, rfiId]);
+  }, [wantFull, state.loading, state.error, api, viewId, rfiId, gotPeople]);
 
   const fields = useMemo(() => withLive(state.fields, row, lastChange, rfiId, columns), [state.fields, row, lastChange, rfiId, columns]);
 
@@ -450,7 +468,9 @@ export default function InternalFields({
             row={row}
             fetched={fields[c.key]}
             edit={edits?.[`${rfiId}|${c.key}`]}
-            canEdit={canEdit && !c.archivedAt}
+            // a team is edited with the person picker (people-directory Task 9)
+            canEdit={canEdit && !c.archivedAt && c.type !== "person"}
+            people={people}
             onSave={save}
             onRetry={onRetry}
             onDiscard={onDiscard}

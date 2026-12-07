@@ -71,8 +71,12 @@ function flashClass(params) {
   return phase === "on" ? " nya-flash" : phase === "fade" ? " nya-flash-fade" : "";
 }
 
-/** An NYA column: editors by type, sort and header filter on what the cell shows. */
-export function internalColumn(field, canEditInternal) {
+/**
+ * An NYA column: editors by type, sort and header filter on what the cell shows. Person labels
+ * come from the grid context's `internalPeople` (the view's map), and the comparator reads them
+ * through `getPeople()` at sort time, so the definition never depends on them.
+ */
+export function internalColumn(field, canEditInternal, getPeople = undefined) {
   const column = field.internal;
   const key = field.key;
   const t = column?.type;
@@ -88,9 +92,9 @@ export function internalColumn(field, canEditInternal) {
     flex: 1,
     minWidth: 140,
     editable: internalEditable,
-    valueFormatter: (p) => displayInternal(column, p.value) ?? "—",
-    filterValueGetter: (p) => internalFilterText(column, p.data?.[key]),
-    comparator: internalComparator(column),
+    valueFormatter: (p) => displayInternal(column, p.value, p.context?.internalPeople) ?? "—",
+    filterValueGetter: (p) => internalFilterText(column, p.data?.[key], p.context?.internalPeople),
+    comparator: internalComparator(column, getPeople),
     cellRenderer: InternalCell,
     cellClass: (p) => (internalEditable(p) || cutEditable(p) ? "nya-cell nya-editable" : "nya-cell") + flashClass(p),
     suppressKeyboardEvent: (p) => retryKey(p) || lockKey(p),
@@ -108,6 +112,8 @@ export function internalColumn(field, canEditInternal) {
     };
   }
   if (t === "date") return { ...col, cellEditor: "agDateStringCellEditor", flex: 0, width: 150 };
+  // a team is edited with the person picker (people-directory Task 9), never as typed text
+  if (t === "person") return { ...col, editable: false, cellRendererParams: { clamp: 2 } };
   if (t === "number") return { ...col, cellEditor: "agNumberCellEditor", flex: 0, width: 140 };
   if (t === "yesno") {
     return {

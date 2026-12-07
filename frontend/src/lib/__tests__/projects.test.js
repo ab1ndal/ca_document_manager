@@ -142,3 +142,13 @@ describe("last project", () => {
     expect(() => saveLastProject("p")).not.toThrow();
   });
 });
+
+describe("left company (people-directory R2.7)", () => {
+  it("names the refusal of a person marked Left NYA, nothing else", async () => {
+    const { isLeftCompany, LEFT_COMPANY_TEXT } = await import("../projects.js");
+    expect(isLeftCompany({ status: 403, body: { error: "left_company" } })).toBe(true);
+    expect(isLeftCompany({ status: 403, body: { error: "forbidden" } })).toBe(false);
+    expect(isLeftCompany({ status: 404, body: { error: "left_company" } })).toBe(false);
+    expect(LEFT_COMPANY_TEXT).toBe("Your NYA account no longer has access to this app. Ask an Admin if this is wrong.");
+  });
+});

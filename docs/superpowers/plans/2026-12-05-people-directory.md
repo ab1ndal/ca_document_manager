@@ -2766,6 +2766,55 @@ user's OK; the CLI prints the database host before any `--confirm` write.
   picker is not reachable then anyway (an old API lists no Person columns), and the setup page
   keeps listing members (Task 8).
 
+**As built (2026-12-06; binding for Tasks 8, 8b, 9, 9b):**
+- `lib/people.js`: `personLabel`, `displaySuffix`, `searchKey`, `fold`, `comparePeople` /
+  `sortPeople`, `assignable`, `isInactive`, `pickerOptions(people, {showInactive, query})` (a flat
+  sorted list: active first, then inactive / inactive at NYA / left NYA; named people only),
+  `peopleMap(list)` (-> the `internalPeople` shape), `personEntry` / `personDisplay` ("Unknown
+  person", never an id), `teamIds`, `mergePeopleMaps` (later entry wins; identity kept when nothing
+  changes), `UNKNOWN_PERSON`, `MAX_TEAM`, `PERSON_ID_RE`. Parity fixture
+  `tests/data/people_label_cases.json` (labels, suffixes, search keys, sort order, assignability),
+  read by `tests/test_people_directory.py` (`test_parity_*`) and `lib/__tests__/people.test.js`.
+- `lib/internalColumns.js`: `displayInternal(column, value, people = undefined)` (Person: labels +
+  status suffix joined "; "), `displayInternalInitials`, `internalFilterText(column, value, people)`
+  (Person: the labels, then " | " and every member's initials), `internalComparator(column,
+  getPeople)` (lead's label, then team size; the map read at sort time), `formatInternalForExport(
+  column, value, people)` (labels without marker), `validateInternal` Person (`bad_person`,
+  `unknown_person`, `duplicate_person`, `too_many_people`; `[]` -> null), `sameInternalValue`
+  compares arrays in order. Other types ignore the extra argument.
+- The per-view map lives in `data.internalPeople` (`viewState.withPeople`): `load/success` keeps the
+  same list's earlier labels, `decide/settled`, `internal/settled` (`result.internalPeople`),
+  `internal/conflict` / `internal/full` (`action.people`) and the new `people/merge` (`{view,
+  people}`; another view's merge is ignored) merge into it. `useView` passes the decision / 409 /
+  PUT / detail answers' maps, exposes `mergePeople(map)` and `peopleStamp` (the last refresh
+  answer's), and forwards `setInternal(..., {allowInactive})` to `setInternalValue`.
+- Backend: `POST /views/refresh` answers `peopleStamp` (`store.people_stamp(pid)`; a failed read
+  only logs, the answer never fails for it). Tests `test_views_refresh_carries_people_stamp_that_
+  moves_on_status`, `test_views_refresh_survives_a_people_stamp_failure`.
+- `hooks/usePeople.js` (`{people, canSeeInactive, canManage, loading, error, oldServer, reload}`;
+  `reload()` resolves to the list, or null on an error). Old API = a 404 **without** an app error
+  code (FastAPI's `{detail}`; `api.isMissingRoute`); the app's `{error: "not_found"}` (unknown
+  project) is an error. `memberAsPerson` maps a member (`id` = `member:<email>`, never shown).
+- MainPage reads `/people` only while the view lists a Person column; the table map =
+  `peopleMap(people list)` overlaid with `data.internalPeople` (fills ids a live value brought);
+  RFITable takes `internalPeople` (grid context + a stable reader for the comparator; Person
+  columns are redrawn on a change, the column definitions are not rebuilt); the detail panel
+  (`InternalFields`) takes `internalPeople` + `onPeople` (its reads' maps go to the view). A
+  people-stamp change reloads `/people` and merges `peopleMap(list)` (no row reload). The Excel
+  export takes the same map through `lookups.internalPeople`.
+- Until Task 9, a Person cell is not editable in the grid (`editable: false`) nor in the detail
+  panel (shown as text): no Person editor exists yet, and a text editor would write the list as text.
+- `api.js`: `listPeople`, `addPerson` (`addProjectPerson` kept as an alias), `updatePerson`,
+  `setPersonActive(api, id, active, version)`, `peopleCandidates`, `listFirmPeople` and
+  `setFirmStatus(api, id, status, version)` (root api; replaces the plan's `setFirmLeft`: the
+  route takes a status), `isMissingRoute`, `setInternalValue` gains `allowInactive`.
+- `App.jsx`: a 403 `left_company` on `/api/projects` shows `LEFT_COMPANY_TEXT` ("Your NYA account no
+  longer has access to this app. Ask an Admin if this is wrong.") with Sign out only
+  (`lib/projects.js` `isLeftCompany`).
+- Dependencies (U2): `@radix-ui/react-popover`, `@radix-ui/react-dropdown-menu`,
+  `@radix-ui/react-radio-group` through `npx shadcn@latest add popover dropdown-menu radio-group`
+  (`components/ui/popover.jsx`, `dropdown-menu.jsx`, `radio-group.jsx`; lockfile committed).
+
 ### Task 8: Project setup - People section (staff from the NYA list, outside people, companies, mark inactive)
 
 > **Revision 2:** binding over this task where they differ: R2.7 (PM assignment stays unreviewed), R2.9 (section "Revision 2" above).

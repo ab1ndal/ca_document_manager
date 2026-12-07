@@ -37,7 +37,9 @@ import {
   writeKindToUrl,
 } from "./lib/kindLocation";
 import {
+  LEFT_COMPANY_TEXT,
   can,
+  isLeftCompany,
   isProjectGoneError,
   readLastProject,
   readLocation,
@@ -86,6 +88,7 @@ function readAccNotice() {
 }
 
 function describeProjectsError(err) {
+  if (isLeftCompany(err)) return LEFT_COMPANY_TEXT;
   if (err instanceof AuthError) return "Your sign-in has expired — please sign in again.";
   if (err instanceof TimeoutError) return "The server is taking too long to answer.";
   if (err?.status === 0) return "Can't reach the server.";
@@ -405,14 +408,16 @@ function Workspace({ api, onLogout }) {
       <CenteredStatus>
         <p className="text-base font-medium text-slate-800" role="alert">{describeProjectsError(loadError)}</p>
         <div className="flex gap-3">
-          <Button
-            onClick={() => {
-              setLoadError(null);
-              setAttempt((n) => n + 1);
-            }}
-          >
-            Try again
-          </Button>
+          {isLeftCompany(loadError) ? null : (
+            <Button
+              onClick={() => {
+                setLoadError(null);
+                setAttempt((n) => n + 1);
+              }}
+            >
+              Try again
+            </Button>
+          )}
           <Button variant="outline" onClick={onLogout}>Sign out</Button>
         </div>
       </CenteredStatus>

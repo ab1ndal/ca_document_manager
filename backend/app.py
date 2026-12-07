@@ -1229,7 +1229,7 @@ def _add_routes(app: FastAPI) -> None:
     # ------------------------------------------------------------ views
 
     @app.post("/api/projects/{pid}/views/refresh")
-    def views_refresh(kind: str | None = None,
+    def views_refresh(request: Request, kind: str | None = None,
                       ctx: ProjectCtx = Depends(project_access("view"))):
         """`?kind=` (default rfi; unknown 400 `invalid_kind`, not enabled 404
         `kind_not_enabled`): the kind's on-open delta."""
@@ -1242,6 +1242,10 @@ def _add_routes(app: FastAPI) -> None:
             out = {**out, "internalStamp": views.internal_stamp()}
         except Exception:  # noqa: BLE001 - the refresh answer never fails for it
             logger.warning("internal stamp read failed for %s", ctx.pid, exc_info=True)
+        try:  # people: open tabs re-read the people list when a name / status moved (C19)
+            out = {**out, "peopleStamp": request.app.state.store.people_stamp(ctx.pid)}
+        except Exception:  # noqa: BLE001 - the refresh answer never fails for it
+            logger.warning("people stamp read failed for %s", ctx.pid, exc_info=True)
         return out
 
     @app.get("/api/projects/{pid}/views/{view}")

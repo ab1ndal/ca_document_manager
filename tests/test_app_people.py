@@ -875,3 +875,26 @@ def _timed(fn) -> float:
     r = fn()
     assert r.status_code == 200
     return time.perf_counter() - t0
+
+
+def test_views_refresh_carries_people_stamp_that_moves_on_status(env):
+    """R2.9 C19: an open tab sees a people change through the refresh answer's stamp."""
+    first = env.http.post(f"{BASE}/views/refresh", headers=PM_AUTH).json()
+    assert isinstance(first.get("peopleStamp"), str) and first["peopleStamp"]
+    again = env.http.post(f"{BASE}/views/refresh", headers=PM_AUTH).json()
+    assert again["peopleStamp"] == first["peopleStamp"]  # nothing changed: same stamp
+    p = _person(env.store, "user@nya.com")
+    r = env.http.post(f"{BASE}/people/{p['id']}/inactive", headers=PM_AUTH,
+                      json={"version": p["version"]})
+    assert r.status_code == 200
+    moved = env.http.post(f"{BASE}/views/refresh", headers=PM_AUTH).json()
+    assert moved["peopleStamp"] != first["peopleStamp"]
+
+
+def test_views_refresh_survives_a_people_stamp_failure(menv, monkeypatch):
+    def boom(_pid):
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(menv.store, "people_stamp", boom)
+    r = menv.http.post(f"{BASE}/views/refresh", headers=PM_AUTH)
+    assert r.status_code == 200 and "peopleStamp" not in r.json()

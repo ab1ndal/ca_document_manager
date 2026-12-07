@@ -43,6 +43,8 @@ import { useCellLock, useEditSession } from "@/hooks/useCellLock";
 import { projectKey } from "@/lib/viewCache";
 import { can, isProjectGoneError } from "@/lib/projects";
 import { useView } from "@/hooks/useView";
+import { usePeople } from "@/hooks/usePeople";
+import { peopleMap } from "@/lib/people";
 import { findPlacement } from "@/lib/rfiDetail";
 import { readItemParam, writeItemParam } from "@/lib/findItem";
 import { REVIEW_HEADING_ID } from "@/lib/focus";
@@ -791,6 +793,30 @@ export default function MainPage({
     const byKey = new Map((fieldSource?.internal || []).map((c) => [c.key, c]));
     return (selectedView?.columns || []).map((c) => byKey.get(c?.key)).filter((c) => c && !c.archivedAt);
   }, [fieldSource, selectedView]);
+  // Person labels: the view's map (every answer's `internalPeople`, merged by the view state),
+  // filled in from the project's people list for ids no answer named yet (a teammate's live
+  // value). The list is read only while the view lists a Person column, in memory only.
+  const viewHasPerson = viewNyaColumns.some((c) => c.type === "person");
+  const people = usePeople(viewHasPerson ? api : null, { canManage: can(project, "manage_members") });
+  const directoryLabels = useMemo(() => peopleMap(people.people || []), [people.people]);
+  const viewPeople = data?.internalPeople;
+  const tablePeople = useMemo(() => ({ ...directoryLabels, ...(viewPeople || {}) }), [directoryLabels, viewPeople]);
+  const exportLookups = useMemo(() => ({ ...lookups, internalPeople: tablePeople }), [lookups, tablePeople]);
+  // A refresh answer's people stamp moved (a rename, initials, a status): read the people list
+  // again and re-resolve the labels the view holds (no row reload).
+  const peopleStampRef = useRef(null);
+  const { mergePeople } = v;
+  const reloadPeople = people.reload;
+  useEffect(() => {
+    const stamp = v.peopleStamp;
+    if (stamp == null) return;
+    const before = peopleStampRef.current;
+    peopleStampRef.current = stamp;
+    if (before == null || before === stamp || !viewHasPerson) return;
+    reloadPeople().then((list) => {
+      if (Array.isArray(list)) mergePeople(peopleMap(list));
+    });
+  }, [v.peopleStamp, viewHasPerson, reloadPeople, mergePeople]);
   // A cut note: its whole text is read into the row, then the editor opens on it (never on the
   // preview). The effect below opens it once the row with the whole text is in the table.
   const pendingCutRef = useRef(null);
@@ -1297,7 +1323,7 @@ export default function MainPage({
                       <ExportButton
                         data={data}
                         fields={tableFields}
-                        lookups={lookups}
+                        lookups={exportLookups}
                         meta={{ view: shownView, q: searchedText, viewId: data?.viewId ?? selectedView?.id }}
                         group={exportGroup}
                         api={api}
@@ -1468,6 +1494,7 @@ export default function MainPage({
                     flagDefs={flagDefs}
                     fields={tableFields}
                     lookups={lookups}
+                    internalPeople={tablePeople}
                     api={api}
                     onToast={toast}
                     canDownload={allowExport}
@@ -1544,6 +1571,8 @@ export default function MainPage({
               onTakeOver={takeOverCell}
               lockEditing={cellLock.editing}
               announcement={announcement}
+              internalPeople={tablePeople}
+              onPeople={mergePeople}
               onDiscard={(column) => v.discardInternal(openRfi.id, column.key)}
             />
           ) : null

@@ -29,9 +29,9 @@ export async function fullNotesData(api, data, fields, meta, group, opts) {
 }
 
 /** Excel value of one cell of a sheet column. */
-function cellValue(c, row, formatCellForExport) {
+function cellValue(c, row, formatCellForExport, people) {
   const nya = baseType(c.type);
-  if (nya) return formatInternalForExport(c.internal ?? { type: nya }, row?.[c.key]);
+  if (nya) return formatInternalForExport(c.internal ?? { type: nya }, row?.[c.key], people);
   return formatCellForExport(row?.[c.key], c.type);
 }
 
@@ -39,6 +39,8 @@ const textWidth = (v) => (v instanceof Date ? 10 : String(v).split("\n")[0].leng
 
 export function buildViewWorkbook(ExcelJS, data, fields, lookups, meta, exportedAt) {
   const formatCellForExport = makeExportFormatter(lookups);
+  // Person cells: labels from the view's `internalPeople` (Name (INI), no status marker)
+  const people = { ...(lookups?.internalPeople || {}), ...(data?.internalPeople || {}) };
   const sheets = buildSheets(data, fields, { ...meta, exportedAt });
   const wb = new ExcelJS.Workbook();
   wb.creator = "CA Document Manager";
@@ -48,7 +50,7 @@ export function buildViewWorkbook(ExcelJS, data, fields, lookups, meta, exported
     const ws = wb.addWorksheet(sheet.name, { views: [{ state: "frozen", ySplit: 1 }] });
     const cells = sheet.rows.map((row) => {
       const values = {};
-      for (const c of sheet.columns) values[c.key] = cellValue(c, row, formatCellForExport);
+      for (const c of sheet.columns) values[c.key] = cellValue(c, row, formatCellForExport, people);
       return values;
     });
 

@@ -68,3 +68,9 @@ export function saveLastProject(projectId) {
     /* storage blocked: the URL still carries the project */
   }
 }
+
+/** Words for a person marked "Left NYA" on the NYA list (every API call answers 403 `left_company`). */
+export const LEFT_COMPANY_TEXT = "Your NYA account no longer has access to this app. Ask an Admin if this is wrong.";
+
+/** Whether `err` is the API's refusal of a person marked "Left NYA". */
+export const isLeftCompany = (err) => err?.status === 403 && err?.body?.error === "left_company";

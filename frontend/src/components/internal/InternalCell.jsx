@@ -56,7 +56,7 @@ export default function InternalCell(props) {
   const status = data?._editState?.[key];
   const held = status === "held" ? heldLine(context?.edits?.[`${data?.id}|${key}`], !!lock) : null;
   const earlier = Array.isArray(data?._earlierRound) && data._earlierRound.includes(key);
-  const text = cellText(column, value);
+  const text = cellText(column, value, context?.internalPeople);
   const shown = cut ? `${text}…` : text;
   const last = context?.lastChange?.[`${data?.id}|${key}`];
   const changed = last?.updatedBy ? `Changed by ${last.updatedBy}${last.updatedAt ? `, ${changeTime(last.updatedAt)}` : ""}` : "";

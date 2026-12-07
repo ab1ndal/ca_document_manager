@@ -2,6 +2,9 @@
 the matching of typed / imported text to directory people."""
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pytest
 
 from backend import people_directory as pd
@@ -321,3 +324,34 @@ def test_match_person_cell_too_many_and_empty():
 def test_match_person_cell_whole_match_reports_one_part():
     m = pd.match_person_cell(PEOPLE, "Eleanor Siow")
     assert m.ids == ["es"] and m.parts == [("Eleanor Siow", "name")]
+
+
+# --- parity with frontend/src/lib/people.js (tests/data/people_label_cases.json) -----------------
+
+_PARITY = json.loads((Path(__file__).parent / "data" / "people_label_cases.json")
+                     .read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("case", _PARITY["labels"], ids=lambda c: c["person"]["id"])
+def test_parity_person_label(case):
+    assert pd.person_label(case["person"]) == case["label"]
+
+
+@pytest.mark.parametrize("case", _PARITY["suffixes"], ids=lambda c: c["status"])
+def test_parity_display_suffix(case):
+    assert pd.display_suffix(case["status"]) == case["suffix"]
+
+
+@pytest.mark.parametrize("case", _PARITY["searchKeys"], ids=lambda c: c["key"] or "blank")
+def test_parity_search_key(case):
+    assert pd.search_key(case["person"]) == case["key"]
+
+
+def test_parity_sort_order():
+    order = _PARITY["sortOrder"]
+    assert [p["id"] for p in sorted(order["people"], key=pd.sort_key)] == order["ids"]
+
+
+@pytest.mark.parametrize("case", _PARITY["assignable"])
+def test_parity_assignable(case):
+    assert pd.assignable(case["person"], allow_inactive=case["allowInactive"]) == case["code"]

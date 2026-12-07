@@ -321,14 +321,17 @@ export const logReviewDays = (api, kind, opts) => api.get(`/log-review-days${kin
 export const setLogReviewDays = (api, kind, days, opts) => api.put(`/log-review-days${kindQuery(kind)}`, days, opts);
 
 /**
- * One cell, compare-and-set: {rfiId, columnId, value, expectedVersion[, lease, session]} ->
- * {value, version, updatedAt, updatedBy}. `lease` / `session` (the caller's cell edit lock) are
- * sent only when given; 423 (someone else is editing the cell) -> LockedError.
+ * One cell, compare-and-set: {rfiId, columnId, value, expectedVersion[, lease, session,
+ * allowInactive]} -> {value, version, updatedAt, updatedBy, internalPeople}. `lease` / `session`
+ * (the caller's cell edit lock) are sent only when given; 423 (someone else is editing the cell)
+ * -> LockedError. `allowInactive` (Person; a PM / Admin who asked to show inactive people) lets
+ * the save add someone inactive or left NYA (the server records it).
  */
-export function setInternalValue(api, viewId, { rfiId, columnId, value, expectedVersion, lease, session }, opts) {
+export function setInternalValue(api, viewId, { rfiId, columnId, value, expectedVersion, lease, session, allowInactive }, opts) {
   const body = { rfiId, columnId, value, expectedVersion };
   if (lease) body.lease = lease;
   if (session) body.session = session;
+  if (allowInactive) body.allowInactive = true;
   return api.put(`${viewPath(viewId)}/internal-values`, body, opts);
 }
 
@@ -392,9 +395,43 @@ export const liveUrl = (api, viewId, session) =>
 export const convertColumnsToPerson = (api, body, opts) =>
   api.post("/internal-columns/convert-to-person", body, opts);
 
-/** POST /people {kind: "outside_person" | "company" | "staff", ...} -> the person. */
-export const addProjectPerson = (api, body, opts) => api.post("/people", body, opts);
+// ---------------------------------------------------------------- people (project directory)
+// Project-relative (`api` = api.forProject(id)), except the NYA-list calls (`api` = the root api).
+
+/**
+ * GET /people -> {people, canSeeInactive, canManage}: every person of the project, every status
+ * (a caller without manage_members gets {id, kind, name, initials, company, status} only).
+ */
+export const listPeople = (api, opts) => api.get("/people", opts);
+
+/**
+ * POST /people -> the person. {kind: "staff", firmPersonId, role, initials?, reactivate?} (from the
+ * NYA list) | {kind: "outside_person" | "company", name, company?, email?, initials?,
+ * confirmDuplicate?}.
+ */
+export const addPerson = (api, body, opts) => api.post("/people", body, opts);
+export const addProjectPerson = addPerson;
+
+/** PATCH /people/{id} {version, name?, company?, email?, initials?} -> the person (staff: initials only). */
+export const updatePerson = (api, id, body, opts) => api.patch(`/people/${encodeURIComponent(id)}`, body, opts);
+
+/** "Mark inactive on this project" / "Make active again" (compare-and-set on `version`) -> the person. */
+export const setPersonActive = (api, id, active, version, opts) =>
+  api.post(`/people/${encodeURIComponent(id)}/${active ? "active" : "inactive"}`, { version: version ?? null }, opts);
 
 /** GET /people/candidates?q= -> {kept, new, truncated}: NYA staff a PM can add. */
 export const peopleCandidates = (api, q, opts) =>
   api.get(`/people/candidates?q=${encodeURIComponent(q ?? "")}`, opts);
+
+/** The NYA list (firm Admins; root api): GET /api/firm/people -> {people, refresh, ...}. */
+export const listFirmPeople = (api, opts) => api.get("/api/firm/people", opts);
+
+/** A firm person's NYA status ("active" | "inactive" | "left"), compare-and-set (root api). */
+export const setFirmStatus = (api, id, status, version, opts) =>
+  api.post(`/api/firm/people/${encodeURIComponent(id)}/status`, { status, version: version ?? null }, opts);
+
+/**
+ * A 404 from a route an older API does not have (FastAPI's own `{detail}` answer), not the app's
+ * `{error: "not_found"}` (an unknown project or person).
+ */
+export const isMissingRoute = (e) => isNotFound(e) && !e?.body?.error;
