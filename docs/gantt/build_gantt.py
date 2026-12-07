@@ -38,24 +38,26 @@ FEATURES = [
     ("Release 2026-12", "5/8 Retire legacy C3 (real-sync check)", "Backend", "PR #8", "", "Live", "2026-12-07", "2026-12-07", "Real-sync check identical"),
     ("Release 2026-12", "6/8 Retire legacy B2+D1", "Full stack", "PR #18", "", "Live", "2026-12-07", "2026-12-07", ""),
     ("Release 2026-12", "7/8 Internal (NYA) columns", "Full stack", "PR #10", "18", "Live", "2026-12-04", "2026-12-07", ""),
-    ("Release 2026-12", "8a Instrumentation + admin portal + dashboard", "Full stack", "ef7bca9", "19-20", "Live", "2026-12-05", "2026-12-05", "Built 2026-12-05; PR planned 2026-12-09"),
-    ("Release 2026-12", "8b User answers (sentence case, hints, export...)", "Full stack", "f5c8211", "", "Live", "2026-12-05", "2026-12-06", "PR planned 2026-12-09"),
-    ("Release 2026-12", "8c Submittals view", "Full stack", "6902198", "22-23", "Live", "2026-12-05", "2026-12-06", "Switch-on after Task 0 probe + Task 14"),
-    ("Release 2026-12", "8d Cell lock + live updates", "Full stack", "307a97c", "24", "Live", "2026-12-05", "2026-12-06", "LIVE_UPDATES default on"),
-    ("Release 2026-12", "8e People directory (firm list from Entra)", "Full stack", "1837659", "25", "Live", "2026-12-05", "2026-12-06", "CSV until IT grants User.Read.All"),
-    ("Release 2026-12", "8f Submittals rows per revision", "Full stack", "5865db6", "", "Live", "2026-12-05", "2026-12-07", ""),
+    ("Release 2026-12", "8a Instrumentation + admin portal + dashboard", "Full stack", "PR #11", "19-20", "Live", "2026-12-05", "2026-12-07", "Deployed 2026-12-07"),
+    ("Release 2026-12", "8b User answers (sentence case, hints, export...)", "Full stack", "PR #12", "", "Live", "2026-12-05", "2026-12-07", "Deployed 2026-12-07"),
+    ("Release 2026-12", "8c Submittals view", "Full stack", "PR #13", "22-23", "Built, switched off", "2026-12-05", "2026-12-07", "Live but off; switch-on = Task 14"),
+    ("Release 2026-12", "8d Cell lock + live updates", "Full stack", "PR #14", "24", "Live", "2026-12-05", "2026-12-06", "LIVE_UPDATES default on"),
+    ("Release 2026-12", "8e People directory (firm list from Entra)", "Full stack", "PR #15", "25", "Live", "2026-12-05", "2026-12-06", "CSV until IT grants User.Read.All"),
+    ("Release 2026-12", "8f Submittals rows per revision", "Full stack", "PR #16", "26", "Built, switched off", "2026-12-05", "2026-12-07", "Off with submittals"),
     ("Release 2026-12", "Release checks: full PG suite + timing set", "QA", "release/next2", "", "Live", "2026-12-07", "2026-12-07", "PG 5320 passed; 1 stale test fixed (6d6cfbf)"),
     ("Release 2026-12", "Dependency upgrades phase 1-2 (patches, fastapi/starlette)", "Ops", "chore/deps-phase2", "", "Live", "2026-12-04", "2026-12-05", "pip-audit clean"),
     ("Release 2026-12", "Dependency upgrades phase 3a + vite 8", "Ops", "PR #17", "", "Live", "2026-12-07", "2026-12-07", ""),
     ("Next", "Dependency majors: ag-grid 36, lucide 1.x", "Frontend", "chore/deps-phase3", "", "Planned", "2026-12-08", "2026-12-09", "One at a time"),
     ("Next", "eslint 10 + react-hooks 7.1 (22 effect refactors)", "Frontend", "", "", "Planned", "2026-12-10", "2026-12-11", "Lint only; no runtime impact"),
     ("Release 2026-12", "PRs 8a-8g to main (deploy)", "Ops", "PR #11-#17", "", "Live", "2026-12-07", "2026-12-07", "Migrations 19-26 live"),
-    ("Next", "Submittals Task 0 live probe + adapter fixes", "Backend", "PR #19", "", "In progress", "2026-12-07", "2026-12-07", "Probe done; fixes in review"),
-    ("Next", "Submittals Task 14 switch-on", "Ops", "main", "", "Planned", "2026-12-08", "2026-12-08", "After PR #19; user gives base columns"),
+    ("Release 2026-12", "Submittals Task 0 live probe + adapter fixes", "Backend", "PR #19", "", "Live", "2026-12-07", "2026-12-07", "2,969 items read, 0 duplicates; still off"),
+    ("Next", "Submittals Task 14 switch-on", "Ops", "main", "", "Waiting on user", "2026-12-08", "2026-12-09", "User gives base column list per view"),
     ("Next", "Graph User.Read.All consent (people sync)", "Ops", "", "", "Blocked", "2026-12-07", "2026-12-11", "Needs IT admin consent"),
-    ("Next", "Flaky grid test fix", "Frontend", "fix/flaky-grid-tests", "", "In progress", "2026-12-07", "2026-12-07", ""),
-    ("Next", "Export: Needs review follows highlight", "Frontend", "PR #20", "", "Live", "2026-12-07", "2026-12-07", ""),
-    ("Next", "User answers 2026-12-07 (co-reviewer group, old NYA accounts, export, pre-warm)", "Full stack", "", "", "Planned", "2026-12-08", "2026-12-10", "Prove group moves first"),
+    ("Next", "NYA editor closed by late grid updates + flaky grid tests", "Frontend", "PR #24", "", "In progress", "2026-12-07", "2026-12-08", "CI green; Codex review, then merge"),
+    ("Release 2026-12", "Export: Needs review follows highlight", "Frontend", "PR #20", "", "Live", "2026-12-07", "2026-12-07", ""),
+    ("Release 2026-12", "Unlisted-RFIs notice in the pre-warm", "Backend", "PR #22", "", "Live", "2026-12-07", "2026-12-07", "Cold 1.5 s -> warm 0.1 ms"),
+    ("Next", "#53 Co-reviewer RFI NYA answered -> Open, with others", "Full stack", "", "", "Planned", "2026-12-08", "2026-12-10", "Prove which RFIs move first"),
+    ("Next", "#55 Earlier NYA ACC accounts count as NYA's", "Full stack", "", "", "Waiting on user", "2026-12-08", "2026-12-11", "User names the accounts"),
     ("Next", "Excel log import (one log at a time)", "Full stack", "", "", "Planned", "2026-12-14", "2026-12-18", "After people directory; needs UCSF column mapping"),
     ("Next", "Multi-source intake (Procore, email/PDF, Excel)", "Full stack", "", "", "Planned", "2026-12-21", "2027-01-08", "Own plan; dates are a placeholder"),
 ]
@@ -90,7 +92,8 @@ def build() -> None:
     ws["A1"] = "CA Document Manager v2 - feature Gantt chart"
     ws["A1"].font = Font(name=FONT, size=14, bold=True)
     ws["A2"] = ("Edit Status / Start / End (or the FEATURES list in build_gantt.py, then rerun). "
-                "Bars colour by Status; today's column is outlined. Planned dates are estimates.")
+                "Bars are coloured when built: after changing Status / Start / End in Excel, rerun the script. "
+                "Today's column is outlined (in Excel). Planned dates are estimates.")
     ws["A2"].font = Font(name=FONT, size=9, italic=True, color="555555")
 
     hr = 4  # header row
@@ -119,7 +122,7 @@ def build() -> None:
 
     r = hr + 1
     for n, (phase, feat, area, br, mig, status, start, end, notes) in enumerate(FEATURES, start=1):
-        vals = [n, phase, feat, area, br, mig, status, D(start), D(end), f"=I{r}-H{r}+1", notes]
+        vals = [n, phase, feat, area, br, mig, status, D(start), D(end), (D(end) - D(start)).days + 1, notes]
         for i, v in enumerate(vals, start=1):
             c = ws.cell(r, i, v)
             c.font = Font(name=FONT, size=9, color="0000FF" if i in (7, 8, 9) else "000000")
@@ -131,8 +134,12 @@ def build() -> None:
         for d in range(ndays):
             c = ws.cell(r, g0 + d)
             c.border = BORDER
-            if (first_day + timedelta(days=d)).weekday() >= 5:
+            day = first_day + timedelta(days=d)
+            if D(start) <= day <= D(end):  # real fill: shows in every viewer, not only Excel
+                c.fill = PatternFill("solid", fgColor=STATUS_COLORS[status])
+            elif day.weekday() >= 5:
                 c.fill = PatternFill("solid", fgColor="F2F2F2")
+        ws.cell(r, 7).font = Font(name=FONT, size=9, bold=True, color=STATUS_COLORS[status])
         r += 1
     last = r - 1
 
@@ -171,10 +178,10 @@ def build() -> None:
         lg.cell(i, 1, s).fill = PatternFill("solid", fgColor=STATUS_COLORS[s])
         lg.cell(i, 1).font = Font(name=FONT, color="FFFFFF", bold=True)
         lg.cell(i, 2, meaning[s]).font = Font(name=FONT)
-        lg.cell(i, 3, f'=COUNTIF(Gantt!$G${hr + 1}:$G${last},A{i})').font = Font(name=FONT)
+        lg.cell(i, 3, sum(1 for f in FEATURES if f[5] == s)).font = Font(name=FONT)
     tot = len(STATUSES) + 2
     lg.cell(tot, 1, "Total").font = Font(name=FONT, bold=True)
-    lg.cell(tot, 3, f"=SUM(C2:C{tot - 1})").font = Font(name=FONT, bold=True)
+    lg.cell(tot, 3, len(FEATURES)).font = Font(name=FONT, bold=True)
     for c in ("A1", "B1", "C1"):
         lg[c].font = Font(name=FONT, bold=True, color="FFFFFF")
         lg[c].fill = HEAD_FILL
