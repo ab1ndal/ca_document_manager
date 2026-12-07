@@ -102,3 +102,36 @@ def test_audit_export_accepts_dashboard_kind(env):
     assert r.status_code == 200
     entry = env.store.list_audit(P, 1)[0]
     assert entry["action"] == "rfis_exported" and entry["detail"]["kind"] == "dashboard"
+
+
+# ---------------------------------------------------------------- per engineer (people 9c)
+
+def _column(env, **body):
+    body = {"name": "Engr", "type": "person", "scope": "project", **body}
+    r = env.http.post(f"{BASE}/internal-columns", headers=PM_AUTH, json=body)
+    assert r.status_code == 201, r.text
+    return r.json()["column"]
+
+
+def test_dashboard_invalid_person_column_400(env):
+    engr = _column(env)
+    archived = _column(env, name="Old engr")
+    text = _column(env, name="Notes", type="text")
+    view_text = _column(env, name="Mine", type="text", scope="view", viewId="inc-3")
+    r = env.http.post(f"{BASE}/internal-columns/{archived['id']}/archive", headers=PM_AUTH,
+                      json={"version": archived["version"]})
+    assert r.status_code == 200, r.text
+    assert _get(env, PM_AUTH, person=engr["id"]).status_code == 200
+    for bad in ("no-such-column", archived["id"], text["id"], view_text["id"]):
+        r = _get(env, PM_AUTH, person=bad)
+        assert r.status_code == 400 and r.json() == {"error": "invalid_person_column"}, bad
+    body = _get(env, PM_AUTH).json()
+    assert body["personColumns"] == [{"id": engr["id"], "name": "Engr"}]
+    assert body["byEngineer"]["column"] == {"id": engr["id"], "name": "Engr"}
+
+
+def test_dashboard_person_columns_hidden_without_can_see_people(env):
+    _column(env)
+    body = _get(env).json()  # Staff
+    assert "personColumns" not in body and "byEngineer" not in body
+    assert "personColumns" in _get(env, PRINCIPAL_AUTH).json()

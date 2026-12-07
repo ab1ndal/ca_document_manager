@@ -279,3 +279,137 @@ def _timed(fn) -> float:
     t = time.perf_counter()
     fn()
     return time.perf_counter() - t
+
+
+# ---------------------------------------------------------------- per engineer (people 9b / 9c)
+
+def _person_col(store, name="Engr") -> dict:
+    from backend import internal_columns as ic
+
+    store.now.advance(seconds=1)  # creation order = column order
+    definition = ic.check_new_column({"name": name, "type": "person", "scope": "project"})
+    col, _ = store.create_internal_column(P, definition, by=BY, by_name=None)
+    return col
+
+
+def _person(store, name, initials):
+    return store.add_directory_person(P, "outside_person", name=name, initials=initials,
+                                      by=BY)["id"]
+
+
+def _assign(store, col, rid, team):
+    cur = (store.get_internal_cell(P, [col["id"]], rid).get(col["id"]) or {}).get("version")
+    store.set_internal_value(P, column_id=col["id"], rfi_id=rid, value=team,
+                             expected_version=cur, by=BY, by_name=None,
+                             audit={"column": col["id"], "rfi": rid})
+
+
+def _awaiting_ids(store) -> list[str]:
+    out = DashboardService(svc(store)).summary(None, ALICE, can_see_people=True)
+    numbers = {r["number"] for r in out["open"] if r["awaiting"]}
+    return [d["id"] for d in store.list_rfis(P) if d.get("customIdentifier") in numbers]
+
+
+def test_engineer_breakdown_and_stamp_key(store, monkeypatch):
+    col = _person_col(store)
+    es = _person(store, "Eleanor Siow", "ES")
+    rid = _awaiting_ids(store)[0]
+    builds = _spy(store, monkeypatch, "rfi_received")  # (the fake's generation counts it)
+    d = DashboardService(svc(store))
+    gen = store.view_generation(P)
+    first = d.summary(None, ALICE, can_see_people=True)["byEngineer"]
+    assert first["column"] == {"id": col["id"], "name": "Engr"} and first["rows"] == []
+    _assign(store, col, rid, [es])
+    assert store.view_generation(P) == gen  # a Person value is no view input
+    views_mod.GENERATIONS.clear()
+    second = d.summary(None, ALICE, can_see_people=True)["byEngineer"]
+    assert [(r["label"], r["awaitingNya"], r["lead"]) for r in second["rows"]] == [
+        ("Eleanor Siow (ES)", 1, 1)]
+    n = len(builds)
+    d.summary(None, ALICE, can_see_people=True)
+    assert len(builds) == n  # nothing changed: a facts hit
+
+
+def test_engineer_breakdown_view_scope_person_column_does_not_count(store, monkeypatch):
+    # a view-scope Person column cannot be created (person_project_scope): stored data only
+    col = _person_col(store, name="Mine")
+    real = store.list_internal_columns
+    monkeypatch.setattr(store, "list_internal_columns", lambda *a, **k: [
+        {**c, "scope": "view", "viewId": "inc-3"} if c["id"] == col["id"] else c
+        for c in real(*a, **k)])
+    out = DashboardService(svc(store)).summary(None, ALICE, can_see_people=True)
+    assert out["byEngineer"] == {"column": None, "reason": "no_person_column"}
+    assert out["personColumns"] == []
+
+
+def test_engineer_breakdown_picks_person_column(store):
+    a = _person_col(store, "Engr")
+    b = _person_col(store, "Reviewer")
+    es = _person(store, "Eleanor Siow", "ES")
+    rid = _awaiting_ids(store)[0]
+    _assign(store, b, rid, [es])
+    d = DashboardService(svc(store))
+    out = d.summary(None, ALICE, can_see_people=True)
+    assert out["personColumns"] == [{"id": a["id"], "name": "Engr"},
+                                    {"id": b["id"], "name": "Reviewer"}]
+    assert out["byEngineer"]["column"]["id"] == a["id"] and out["byEngineer"]["rows"] == []
+    out = d.summary(None, ALICE, can_see_people=True, person_column=b["id"])
+    assert out["byEngineer"]["column"]["id"] == b["id"]
+    assert [r["label"] for r in out["byEngineer"]["rows"]] == ["Eleanor Siow (ES)"]
+    with pytest.raises(ValueError, match="invalid_person_column"):
+        d.summary(None, ALICE, can_see_people=True, person_column="nope")
+
+
+def test_engineer_breakdown_unknown_value_no_id(store, caplog, monkeypatch):
+    col = _person_col(store)
+    es = _person(store, "Eleanor Siow", "ES")
+    jd = _person(store, "Jane Doe", "JD")
+    ids = _awaiting_ids(store)
+    _assign(store, col, ids[0], [es, jd])
+    store.set_directory_active(P, jd, False, expected_version=None, by=BY)
+    ghost = "f" * 12
+    real = store.internal_column_values
+
+    def with_ghost(pid, cid):
+        cells = real(pid, cid)
+        return cells + [{"rfiId": ids[1], "value": [ghost]},
+                        {"rfiId": ids[2], "value": {"bad": 1}}]
+
+    monkeypatch.setattr(store, "internal_column_values", with_ghost)
+    caplog.set_level(logging.WARNING)
+    out = DashboardService(svc(store)).summary(None, ALICE, can_see_people=True)
+    labels = {r["label"]: r for r in out["byEngineer"]["rows"]}
+    assert labels["Unknown person"]["awaitingNya"] == 2
+    assert "Jane Doe (JD) (inactive)" in labels and labels["Eleanor Siow (ES)"]["lead"] == 1
+    text = str(out)
+    assert ghost not in text and "bad" not in text.replace("badge", "")
+    assert ghost not in caplog.text
+
+
+def test_engineer_counts_match_people_tally(store):
+    """The dashboard's per-engineer numbers over a view are the tally strip's (same RFIs, same
+    rules: `nya_ball`)."""
+    from backend.internal_overlay import people_map
+    from backend.people_tally import counts
+
+    col = _person_col(store)
+    es = _person(store, "Eleanor Siow", "ES")
+    az = _person(store, "Ana Zhou", "AZ")
+    v = svc(store)
+    view = store.get_view_def(P, "inc-3")
+    got = v.group_items(view, ALICE)
+    ids = [i.rfi.data["id"] for i in got.items]
+    assert len(ids) >= 2
+    _assign(store, col, ids[0], [es, az])
+    _assign(store, col, ids[1], [az])
+    views_mod.GENERATIONS.clear()
+    got = v.group_items(view, ALICE)
+    values = {c["rfiId"]: c["value"] for c in store.internal_column_values(P, col["id"])}
+    people = people_map(store, P, [es, az])
+    today = v.now().astimezone(views_mod.PT).date()
+    tally = counts(got.items, values, people, today=today, ball=got.ball)
+    dash = DashboardService(v).summary("inc-3", ALICE, can_see_people=True)["byEngineer"]
+    want = {p["label"]: (p["awaiting"], p["overdue"], p["lead"]) for p in tally["people"]}
+    have = {r["label"]: (r["awaitingNya"], r["overdue"], r["lead"]) for r in dash["rows"]}
+    assert want == have and want
+    assert dash["unassigned"]["awaitingNya"] == tally["unassigned"]["awaiting"]

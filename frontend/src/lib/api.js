@@ -241,12 +241,13 @@ export function createApi(getToken) {
 }
 
 /** Project-relative: use with `api.forProject(id)`. */
-/** GET /dashboard path (project-relative): `view` left out for project scope. */
-export function dashboardUrl(viewId, weeks = 26, detail = false) {
+/** GET /dashboard path (project-relative): `view` left out for project scope, `person` (a Person column id) when picked. */
+export function dashboardUrl(viewId, weeks = 26, detail = false, person = null) {
   const p = new URLSearchParams();
   if (viewId) p.set("view", viewId);
   p.set("weeks", String(weeks));
   if (detail) p.set("detail", "1");
+  if (person) p.set("person", person);
   return `/dashboard?${p.toString()}`;
 }
 

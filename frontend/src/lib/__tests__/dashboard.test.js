@@ -15,6 +15,7 @@ import {
   rfiLink,
   writeDashboardParams,
   clearDashboardParams,
+  engineerRows,
 } from "../dashboard.js";
 import { PAYLOAD } from "./dashboardFixture.js";
 
@@ -50,17 +51,51 @@ describe("URL params", () => {
   it("round trip with defaults dropped", () => {
     writeDashboardParams({ scope: "inc-3", weeks: 52 });
     expect(window.location.search).toBe("?project=p1&page=dashboard&scope=inc-3&weeks=52");
-    expect(readDashboardParams()).toEqual({ scope: "inc-3", weeks: 52 });
+    expect(readDashboardParams()).toEqual({ scope: "inc-3", weeks: 52, person: null });
     writeDashboardParams({ scope: null, weeks: 26 });
     expect(window.location.search).toBe("?project=p1&page=dashboard");
   });
   it("ignores an unknown weeks value", () => {
-    expect(readDashboardParams("?weeks=7")).toEqual({ scope: null, weeks: 26 });
+    expect(readDashboardParams("?weeks=7")).toEqual({ scope: null, weeks: 26, person: null });
+  });
+  it("person param round-trips in the URL", () => {
+    writeDashboardParams({ scope: null, weeks: 26, person: "reviewer" });
+    expect(window.location.search).toBe("?project=p1&page=dashboard&person=reviewer");
+    expect(readDashboardParams()).toEqual({ scope: null, weeks: 26, person: "reviewer" });
+    writeDashboardParams({ scope: null, weeks: 26, person: null });
+    expect(window.location.search).toBe("?project=p1&page=dashboard");
+    expect(dashboardUrl(null, 26, false, "reviewer")).toBe("/dashboard?weeks=26&person=reviewer");
   });
   it("clear drops both", () => {
-    writeDashboardParams({ scope: "x", weeks: 13 });
+    writeDashboardParams({ scope: "x", weeks: 13, person: "engr" });
     clearDashboardParams();
     expect(window.location.search).toBe("?project=p1&page=dashboard");
+  });
+});
+
+const ENGINEERS = {
+  column: { id: "engr", name: "Engr" },
+  rows: [
+    { label: "Ana Zhou (AZ)", initials: "AZ", status: "active", awaitingNya: 5, overdue: 2, dueSoon: 1, oldestAgeDays: 6, lead: 4, member: 1 },
+    { label: "Jane Doe (JD) (inactive)", initials: "JD", status: "inactive", awaitingNya: 2, overdue: 0, dueSoon: 0, oldestAgeDays: null, lead: 2, member: 0 },
+  ],
+  unassigned: { label: "No engineer assigned", awaitingNya: 3, overdue: 1, dueSoon: 0, oldestAgeDays: 2 },
+  total: { awaitingNya: 9, overdue: 3, dueSoon: 1, oldestAgeDays: 6 },
+};
+
+describe("engineer sheet", () => {
+  const meta = { project: "UCSF", scopeName: "All", dataAsOf: null, warnings: [] };
+  it("engineer sheet rows match the table", () => {
+    const sheet = buildDashboardSheets({ ...PAYLOAD, byEngineer: ENGINEERS }, meta).find((x) => x.name === "Open RFIs per engineer");
+    expect(sheet.rows).toEqual(engineerRows(ENGINEERS));
+    expect(sheet.rows.map((r) => r.label)).toEqual(["Ana Zhou (AZ)", "Jane Doe (JD) (inactive)", "No engineer assigned", "Total (each RFI once)"]);
+    expect(sheet.columns[0].header).toBe("Engineer (Engr)");
+    expect(JSON.stringify(sheet.rows)).not.toContain("engr");
+  });
+  it("no engineer sheet without person column", () => {
+    const sheets = buildDashboardSheets({ ...PAYLOAD, byEngineer: { column: null, reason: "no_person_column" } }, meta);
+    expect(sheets.map((x) => x.name)).not.toContain("Open RFIs per engineer");
+    expect(sheets[0].rows.some((r) => /not exported \(this project has no project-wide Person column\)/.test(r.value))).toBe(true);
   });
 });
 

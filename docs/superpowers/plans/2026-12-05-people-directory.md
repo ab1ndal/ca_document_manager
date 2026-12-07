@@ -3606,6 +3606,22 @@ the commit message), `frontend/src/lib/api.js` (the dashboard call gains `person
 - [ ] **Step 4: Run** fast suite green; `npx vitest run && npm run lint && npm run build`.
 - [ ] **Step 5: Commit** `feat(dashboard): open RFIs per engineer`.
 
+**As built (2026-12-06; binding for Task 10):**
+- `GET /dashboard?person=` -> `summary(person_column=)`; 400 `invalid_person_column` for an
+  unknown, archived, non-Person or view-scope column (a view-scope Person column cannot be created;
+  the service test fakes one).
+- Frontend: new `components/dashboard/EngineerTable.jsx` (not `AssigneeTable`: other columns:
+  due soon, lead; "No engineer assigned" row; total row; footnote; "Person column" select when
+  `personColumns.length > 1`). `readDashboardParams` / `writeDashboardParams` /
+  `clearDashboardParams` carry `person`; `dashboardUrl(view, weeks, detail, person)`. A 400
+  `invalid_person_column` drops the param and shows "That Person column is no longer available;
+  showing <first>." No Person column: `edit_settings` users get "Add a project-wide Person column
+  to see open RFIs per engineer." with "New Person column…" opening `InternalColumnDialog` on the
+  dashboard (new prop `initialType="person"`; created without `addTo`, then the dashboard
+  reloads); `manage_members` without settings rights see the sentence without the button;
+  everyone else "No project-wide Person column yet." Export: "Open RFIs per engineer" sheet
+  (`engineerRows`), else a Summary note saying why it is absent.
+
 ### Task 10: Docs, release checks, user / IT steps
 
 > **Revision 2:** binding over this task where they differ: R2.2 (gate), R2.4 (observability runbook), R2.7 (local-db scrub), R2.8 (section "Revision 2" above).

@@ -14,6 +14,7 @@ from datetime import date, datetime, timedelta
 from functools import lru_cache
 
 from backend import inc3_log, nya_ball
+from backend.people_directory import display_suffix
 from backend.conditions.fields import PT
 from backend.rfi_columns import parse_ts, people_ids
 
@@ -222,6 +223,8 @@ NO_INITIALS = "No initials in the response"
 UNKNOWN_PERSON = "Unknown person"
 NO_ENGINEER = "No engineer assigned"
 NO_PERSON_COLUMN = {"column": None, "reason": "no_person_column"}
+# a team entry standing for a stored value that is not an id list (never shown)
+BAD_PERSON_VALUE = "\0bad"
 
 
 @dataclass(frozen=True)
@@ -414,12 +417,14 @@ def _responses_by(dim: Dimension, answered: list[RfiFact], attributable: bool) -
 
 
 def _person(pid: str, labels: dict[str, dict]) -> dict:
+    """A team member's row head: the directory label with its status words ("(inactive)"
+    for project- or firm-inactive, "(left NYA)" for former), never an id."""
     info = labels.get(pid)
-    if not info:
+    if not info or info.get("status") == "unknown":
         return {"label": UNKNOWN_PERSON, "initials": "", "status": "unknown"}
     status = str(info.get("status") or "active")
     name = str(info.get("name") or info.get("label") or UNKNOWN_PERSON)
-    return {"label": name if status == "active" else f"{name} ({status})",
+    return {"label": name + display_suffix(status),
             "initials": str(info.get("initials") or ""), "status": status}
 
 

@@ -56,6 +56,7 @@ const RFI_WORDS_OK = new Set([
   "lib/dashboard.js",
   "components/dashboard/AgingBars.jsx",
   "components/dashboard/AssigneeTable.jsx",
+  "components/dashboard/EngineerTable.jsx",
   // the "Engr" tally strip: RFI views only ("With NYA now" ball rules; the server refuses others)
   "components/internal/PersonTally.jsx",
   "lib/personTally.js",

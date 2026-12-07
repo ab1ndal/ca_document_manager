@@ -31,6 +31,7 @@ const TYPE_HINTS = {
  * values; `stale` offers "Reload view", which calls `onReload`).
  *
  *   view        {name, visibility} the column goes on
+ *   initialType create only: the type picked first (default Text; the dashboard asks Person)
  *   rights      nyaRights(...) (create only: which scopes are allowed, with the reasons)
  *   fieldSource for the "also an ACC field" warning
  *   onArchive   edit only: "Archive column" (closes this dialog; the caller confirms)
@@ -46,13 +47,13 @@ export default function InternalColumnDialog({ open, onOpenChange, ...props }) {
   );
 }
 
-function ColumnForm({ mode = "create", column = null, view, rights, fieldSource, onSubmit, onReload, onArchive, onConvert, onCancel, returnFocus }) {
+function ColumnForm({ mode = "create", column = null, initialType = "text", view, rights, fieldSource, onSubmit, onReload, onArchive, onConvert, onCancel, returnFocus }) {
   const ids = {
     name: useId(), nameMsg: useId(), type: useId(), scope: useId(), options: useId(), optMsg: useId(), fixed: useId(),
   };
   const editing = mode === "edit";
   const [name, setName] = useState(editing ? column?.name ?? "" : "");
-  const [type, setType] = useState(editing ? column?.type : "text");
+  const [type, setType] = useState(editing ? column?.type : initialType);
   const defaultScope = rights?.view?.allowed ? "view" : "project";
   const [scope, setScope] = useState(editing ? column?.scope : defaultScope);
   const [options, setOptions] = useState(() => (editing ? optionsDraft(column) : []));

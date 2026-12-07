@@ -6,13 +6,26 @@ import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import DashboardPage from "../DashboardPage.jsx";
 import ProjectSwitcher from "../../components/ProjectSwitcher.jsx";
-import { NotFoundError } from "../../lib/api.js";
+import { ApiError, NotFoundError } from "../../lib/api.js";
 import { PAYLOAD } from "../../lib/__tests__/dashboardFixture.js";
 
 vi.mock("../../lib/download.js", () => ({ downloadXlsx: vi.fn() }));
 
 const PROJECT = { id: "p1", name: "UCSF", status: "active", permissions: ["view", "export"] };
 const VIEWS = { views: [{ id: "inc-3", name: "INC 3" }, { id: "inc-4", name: "INC 4" }] };
+
+const ENGR = { id: "engr", name: "Engr" };
+const REVIEWER = { id: "reviewer", name: "Reviewer" };
+const stats = (n, overdue = 0) => ({ awaitingNya: n, overdue, dueSoon: 1, oldestAgeDays: 4, rfis: { count: n, numbers: [], more: 0 } });
+const ENGINEERS = {
+  column: ENGR,
+  rows: [
+    { label: "Ana Zhou (AZ)", initials: "AZ", status: "active", lead: 4, member: 1, ...stats(5, 2) },
+    { label: "Jane Doe (JD) (inactive)", initials: "JD", status: "inactive", lead: 2, member: 0, ...stats(2) },
+  ],
+  unassigned: { label: "No engineer assigned", ...stats(3) },
+  total: stats(9, 2),
+};
 
 function makeApi(dashboard = () => Promise.resolve(PAYLOAD)) {
   return {
@@ -95,10 +108,57 @@ describe("DashboardPage", () => {
     expect(screen.queryByText(/history for it not read yet/)).toBeNull();
   });
 
-  it("no person column: the neutral line, no prompt", async () => {
-    renderPage({ api: makeApi(() => Promise.resolve({ ...PAYLOAD, byEngineer: { column: null, reason: "no_person_column" } })) });
-    expect(await screen.findByText("Open RFIs per engineer will appear once the people directory is set up.")).toBeTruthy();
-    expect(screen.queryByText(/Add a project-wide Person column/)).toBeNull();
+  it("stage 6 placeholder line gone", async () => {
+    renderPage({ api: makeApi(() => Promise.resolve({ ...PAYLOAD, byEngineer: { column: null, reason: "no_person_column" }, personColumns: [] })) });
+    expect(await screen.findByText("No project-wide Person column yet.")).toBeTruthy();
+    expect(screen.queryByText(/will appear once the people directory is set up/)).toBeNull();
+  });
+
+  it("add person column prompt for PM only", async () => {
+    const pm = { ...PROJECT, permissions: ["view", "export", "manage_members", "edit_settings"] };
+    const body = { ...PAYLOAD, byEngineer: { column: null, reason: "no_person_column" }, personColumns: [] };
+    renderPage({ project: pm, api: makeApi(() => Promise.resolve(body)) });
+    expect(await screen.findByText(/Add a project-wide Person column to see open RFIs per engineer/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "New Person column…" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("New NYA column")).toBeTruthy();
+    cleanup();
+    renderPage({ api: makeApi(() => Promise.resolve(body)) });
+    expect(await screen.findByText("No project-wide Person column yet.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "New Person column…" })).toBeNull();
+  });
+
+  it("engineer table renders sorted with total row", async () => {
+    renderPage({ api: makeApi(() => Promise.resolve({ ...PAYLOAD, byEngineer: ENGINEERS, personColumns: [ENGR] })) });
+    const fig = (await screen.findByText("Open RFIs per engineer")).closest("figure");
+    const rows = within(fig).getAllByRole("row").map((r) => r.textContent);
+    expect(rows[1]).toMatch(/^Ana Zhou \(AZ\)5/);
+    expect(rows[2]).toMatch(/^Jane Doe \(JD\) \(inactive\)2/);
+    expect(rows[3]).toMatch(/^No engineer assigned3/);
+    expect(rows[4]).toMatch(/^Total \(each RFI once\)9/);
+    expect(within(fig).getByText("An RFI with two engineers counts for both.")).toBeTruthy();
+    expect(within(fig).queryByRole("combobox", { name: "Person column" })).toBeNull();
+    expect(fig.textContent).not.toMatch(/[0-9a-f]{12}/);
+  });
+
+  it("picker shown only with several person columns", async () => {
+    const api = makeApi(() => Promise.resolve({ ...PAYLOAD, byEngineer: ENGINEERS, personColumns: [ENGR, REVIEWER] }));
+    renderPage({ api });
+    expect(await screen.findByRole("combobox", { name: "Person column" })).toBeTruthy();
+  });
+
+  it("invalid person column falls back with notice", async () => {
+    const api = makeApi((path) =>
+      path.includes("person=gone")
+        ? Promise.reject(new ApiError(400, { error: "invalid_person_column" }))
+        : Promise.resolve({ ...PAYLOAD, byEngineer: ENGINEERS, personColumns: [ENGR] })
+    );
+    window.history.replaceState({}, "", "/?project=p1&page=dashboard&person=gone");
+    renderPage({ api });
+    expect(await screen.findByText("That Person column is no longer available; showing Engr.")).toBeTruthy();
+    await waitFor(() => expect(api.get).toHaveBeenCalledWith("/dashboard?weeks=26"));
+    expect(window.location.search).not.toContain("person");
+    expect(screen.getByText("Open RFIs per engineer")).toBeTruthy();
   });
 
   it("overdue tile opens the sheet with RFI links", async () => {
