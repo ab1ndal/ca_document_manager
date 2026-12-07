@@ -144,6 +144,22 @@ PD = `.../2026-12-05-people-directory.md`.
   rounds: 6 then 4 applied); build after the people build. Its Q1-Q10 defaults: rows only for revisions NYA
   took part in; manual "Copy empty NYA fields from rev N"; Days Held in calendar days; past rows show
   current title/spec; one row per revision number (reopen shown in panel).
+- **Answers (user, 2026-12-07):**
+  - Submittals: NYA shows in ACC submittals only as the **NYA Team account** (matching by the connected
+    user is enough; no NYA parties setup needed). **Store every submittal field**; no new columns now: the
+    user gives a base column list per view later. Ship submittals switched off (done in the release chain).
+  - Merging + migrations approved (release chain 5/8-8g merged 2026-12-07).
+  - (a) >6 increments operator: **not now**. (c) Needs review sheet follows the highlight filter: **yes**
+    (build: today it exports whole). (b) Unlisted-RFIs check: **pre-warm it** (build).
+  - #47 business days Mon-Fri, no holidays (default). #48 aging buckets 0-2/3-5/6-10/11-20/21+ (default).
+    #52 due soon = 5 business days (default). #50 answer rate with 5-day grace (default). #51 estimated
+    received dates included, reason shown (default).
+  - **#53 change:** co-reviewer RFI that NYA already answered, still open -> **moves out of "With NYA now"**
+    to "Open, with others" (build; prove which RFIs move before switching).
+  - **#55 change:** answers by earlier NYA ACC account(s) **count as NYA's** (user to name the accounts;
+    build: extra NYA accounts per project used by the dashboard and "Responded by NYA").
+  - Questions paused at #55 (accounts to be named); #46a, #49, #54, #56-#74 still open (defaults stand).
+- **Release 2026-12-07 done:** PRs #8, #18, #10-#17 merged and deployed (live migration 26, healthy, clean syncs); #9 replaced by #18. Next: #19 submittals probe + adapter fixes (review fix round), #20 export, flaky grid tests, unlisted pre-warm; submittals switch-on needs the user's base columns.
 **Release and live access**
 1. How do stages 1-6 go to `main`? **Default:** PRs in build order from each stage's merge commit on
    `release/next2`: small-batch; retire-legacy A, B, C1+C2, C3 (weekday 06-18 PT), D1; internal-columns;
