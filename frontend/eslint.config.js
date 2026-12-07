@@ -38,7 +38,7 @@ export default defineConfig([
     plugins: { local: { rules: { 'jsx-no-undef': jsxNoUndef } } },
     languageOptions: {
       ecmaVersion: 2020,
-      globals: globals.browser,
+      globals: { ...globals.browser, __BUILD_ID__: 'readonly' },
       parserOptions: {
         ecmaVersion: 'latest',
         ecmaFeatures: { jsx: true },

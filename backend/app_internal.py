@@ -427,6 +427,10 @@ def add_internal_routes(app: FastAPI) -> None:
                       ctx: ProjectCtx = Depends(project_access("view"))):
         store = store_of(request)
         saved = _visible_view(store, ctx, view)
+        if store.get_rfi(ctx.pid, rfi_id) is None:
+            raise NotFound()
+        if not ctx.runtime.views.listed_in_view(saved, rfi_id):  # as put_value
+            return _err("not_in_view", 409)
         columns = _listable_on(store, ctx.pid, saved)
         cells = (store.get_internal_cell(ctx.pid, [c["id"] for c in columns], rfi_id)
                  if columns else {})

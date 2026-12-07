@@ -121,6 +121,7 @@ export default function ProjectSetupPage({
   onOpenHighlights,
   onEditViews,
   onNewProject,
+  onOpenAdmin,
   onProjectChanged,
   onLogout,
   initialNotice,
@@ -216,6 +217,7 @@ export default function ProjectSetupPage({
               onShowAll={onShowProjects}
               onNewProject={onNewProject}
               isAdmin={!!me?.isAdmin}
+              onOpenAdmin={onOpenAdmin}
             />
           </div>
           <div className="flex flex-wrap items-center justify-end gap-3">

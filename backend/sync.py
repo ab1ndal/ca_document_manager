@@ -70,7 +70,9 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Callable
 
-from backend import history_names
+from backend import history_names, obs
+from backend.acc import stats as acc_stats
+from backend.version import APP_VERSION
 from backend.activity import activity_signature, harvest_people, received_at
 from backend.catalog import load_catalog
 from backend.conditions import history as chistory
@@ -297,11 +299,33 @@ def enum_rejected(body: str, sent) -> set[str]:
 
 
 def _result(status: str, mode: str, counts=None, warnings=None, durations=None,
-            error: str | None = None) -> dict:
+            error: str | None = None, run_id: int | None = None) -> dict:
     counts = dict(counts or {})
     return {"status": status, "mode": mode, "counts": counts,
             "warnings": list(warnings or []), "durations_ms": dict(durations or {}),
-            "error": error, "changed": int(counts.get("changed", 0))}
+            "error": error, "changed": int(counts.get("changed", 0)), "runId": run_id}
+
+
+def _safe_history(what: str, fn, *args):
+    """A sync run history write (`sync_runs`): never fails or slows the sync; None on error."""
+    try:
+        return fn(*args)
+    except Exception as e:  # noqa: BLE001 - history is best effort, the sync result stands
+        logger.warning("sync run history: %s failed: %s", what, error_text(e, limit=200))
+        return None
+
+
+def record_run_extras(store: Store, project_id: str, result: dict, acc_calls: dict[str, int],
+                      now: Callable[[], datetime]) -> None:
+    """After a run (server and CLI alike): its ACC calls onto the run row, and a successful
+    full run prunes the project's old run rows (once a day)."""
+    run_id = (result or {}).get("runId")
+    if run_id is None:
+        return
+    _safe_history("acc calls", store.set_sync_run_acc, run_id, sum(acc_calls.values()),
+                  acc_calls)
+    if result.get("mode") == "full" and result.get("status") in ("ok", "warning"):
+        _safe_history("prune", store.prune_sync_runs, project_id, now())
 
 
 class _Run:
@@ -1804,7 +1828,7 @@ def _pick_still_valid(store: Store, project_id: str, expect_platform) -> bool:
 def _run_locked(acc: AccLike, store: Store, project_id: str, mode: str, lock: SyncLock,
                 now: Callable[[], datetime], max_attempts: int,
                 allow_full_fallback: bool = True, lookups: bool = True, *,
-                expect_platform) -> dict:
+                expect_platform, trigger: str = "cli") -> dict:
     if expect_platform is not NO_PICK_CHECK and not _pick_still_valid(
             store, project_id, expect_platform):
         # the pick or identity changed after the gate passed: write nothing (no sync_state,
@@ -1819,6 +1843,19 @@ def _run_locked(acc: AccLike, store: Store, project_id: str, mode: str, lock: Sy
     run_start = now()
     t0 = time.monotonic()
     store.start_sync(project_id, kind)
+    run_id = _safe_history("begin", store.begin_sync_run, project_id, kind, trigger,
+                           APP_VERSION)
+    token = obs.sync_run.set(run_id)  # this thread's log lines join the run row
+    try:
+        return _run_body(acc, store, project_id, kind, lock, now, max_attempts, lookups,
+                         watermark, run_start, t0, run_id)
+    finally:
+        obs.sync_run.reset(token)
+
+
+def _run_body(acc: AccLike, store: Store, project_id: str, kind: str, lock: SyncLock,
+              now: Callable[[], datetime], max_attempts: int, lookups: bool, watermark,
+              run_start: datetime, t0: float, run_id: int | None) -> dict:
     executor = ThreadPoolExecutor(DETAIL_WORKERS, thread_name_prefix="acc-detail")
     # the on-open refresh (no lookups) re-derives fewer received dates: it is awaited by a page
     run = _Run(acc, store, project_id, kind, lock, max_attempts, executor, now,
@@ -1859,13 +1896,16 @@ def _run_locked(acc: AccLike, store: Store, project_id: str, mode: str, lock: Sy
         # a verified full sync also restarts the incremental window from its start
         store.finish_sync(project_id, "incremental", status, run.counts, run.warnings, None,
                           new_watermark)
-    return _result(status, kind, run.counts, run.warnings, run.durations, error)
+    if run_id is not None:
+        _safe_history("finish", store.finish_sync_run, run_id, status, run.counts["changed"],
+                      run.counts, run.warnings, error, run.durations)
+    return _result(status, kind, run.counts, run.warnings, run.durations, error, run_id)
 
 
 def run_sync(acc: AccLike, store: Store, project_id: str, mode: str, *,
              lock: SyncLock | None = None, now: Callable[[], datetime] | None = None,
              max_attempts: int = DEFAULT_MAX_ATTEMPTS, allow_full_fallback: bool = True,
-             lookups: bool = True, expect_platform) -> dict:
+             lookups: bool = True, expect_platform, trigger: str = "cli") -> dict:
     """Run one sync. Returns `{"status": "ok"|"warning"|"error"|"skipped", "mode", "counts",
     "warnings", "durations_ms", "error", "changed"}`. `mode` "incremental" runs a full sync
     when no full sync has succeeded yet; the result's `mode` is the kind actually run. With
@@ -1876,7 +1916,9 @@ def run_sync(acc: AccLike, store: Store, project_id: str, mode: str, *,
     `expect_platform` (the platform project id `acc` was built for): once the lock is held,
     a project no longer syncable or whose stored platform project differs returns `"skipped"`
     with error `"platform_project_changed"` and writes nothing. Required: `NO_PICK_CHECK`
-    skips the re-check (tests only)."""
+    skips the re-check (tests only). A run that got past those checks is recorded in
+    `sync_runs` (`trigger`: what started it); the result's `runId` is its row id (None when
+    skipped or the history write failed)."""
     if mode not in SYNC_KINDS:
         raise ValueError(f"invalid sync mode {mode!r}")
     if max_attempts < 1:
@@ -1884,13 +1926,15 @@ def run_sync(acc: AccLike, store: Store, project_id: str, mode: str, *,
     clock = now or _utcnow
     if lock is not None:
         return _run_locked(acc, store, project_id, mode, lock, clock, max_attempts,
-                           allow_full_fallback, lookups, expect_platform=expect_platform)
+                           allow_full_fallback, lookups, expect_platform=expect_platform,
+                           trigger=trigger)
     with store.try_sync_lock(project_id) as held:
         if held is None:
             logger.info("sync %s %s skipped: another sync holds the lock", project_id, mode)
             return _result("skipped", mode)
         return _run_locked(acc, store, project_id, mode, held, clock, max_attempts,
-                           allow_full_fallback, lookups, expect_platform=expect_platform)
+                           allow_full_fallback, lookups, expect_platform=expect_platform,
+                           trigger=trigger)
 
 
 # ====================================================================== attachment backfill
@@ -2295,8 +2339,13 @@ def main(argv: list[str] | None = None) -> int:
                 if deps is None:
                     deps = _build(args.project)
                 acc, store, _pool, platform = deps
+                acc_before = acc_stats.calls_by_project(args.project)
                 result = run_sync(acc, store, args.project, args.mode,
-                                  expect_platform=platform)
+                                  expect_platform=platform, trigger="cli")
+                record_run_extras(store, args.project, result,
+                                  acc_stats.diff(acc_before,
+                                                 acc_stats.calls_by_project(args.project)),
+                                  _utcnow)
             except Exception as e:  # noqa: BLE001 - e.g. DB unreachable; the loop survives
                 logger.exception("sync %s failed", args.mode)
                 result = _result("error", args.mode, error=error_text(e, limit=MAX_ERROR_LEN))

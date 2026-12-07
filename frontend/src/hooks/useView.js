@@ -13,6 +13,8 @@ import {
 import { sameInternalValue, validateInternal } from "@/lib/internalColumns";
 import { classifySaveError } from "@/lib/internalEditing";
 import { rowsRequestUrl } from "@/lib/views";
+import { DEFAULT_GROUP } from "@/lib/viewGroups";
+import { parseServerTiming, reportViewLoad, trackViewLoad } from "@/lib/telemetry";
 
 // Responsiveness rule: nothing the UI waits on may block for long.
 export const VIEW_TIMEOUT_MS = 8000;
@@ -105,12 +107,37 @@ export function useView(api, { projectId, onToast } = {}) {
       if (argsRef.current?.view !== view || groupChanged) stampReloadedRef.current = false;
       argsRef.current = args;
 
+      // Telemetry (not for silent reloads): the load's time, the final attempt's Server-Timing,
+      // whether the cached copy showed first. Reported once, never for an aborted or superseded load.
+      const t0 = performance.now();
+      const timing = { answered: false, cachedFirst: false, retried: false, server: {} };
+      const endTrack = silent ? null : trackViewLoad();
+      const onResponse = (res) => {
+        timing.server = parseServerTiming(res?.headers?.get?.("server-timing") ?? null);
+      };
+      const report = (outcome) => {
+        if (silent) return;
+        reportViewLoad({
+          projectId,
+          ms: performance.now() - t0,
+          serverMs: timing.server.view,
+          totalMs: timing.server.total,
+          outcome,
+          retried: timing.retried,
+          cachedFirst: timing.cachedFirst,
+          group: group ?? DEFAULT_GROUP,
+        });
+      };
+
       dispatch({ type: "load/start", reqId, view, silent, reset: groupChanged });
       if (!stateRef.current.data || stateRef.current.view !== view || groupChanged) {
         // Shown as soon as it is read, unless a newer load started or the server answered first
         // (the reducer ignores it then: another reqId, or data already there).
         readView(projectId, view, q, group).then((cached) => {
-          if (cached && reqIdRef.current === reqId) dispatch({ type: "load/cached", reqId, data: cached });
+          if (cached && reqIdRef.current === reqId) {
+            if (!timing.answered) timing.cachedFirst = true;
+            dispatch({ type: "load/cached", reqId, data: cached });
+          }
         });
       }
 
@@ -127,7 +154,7 @@ export function useView(api, { projectId, onToast } = {}) {
         const url = rowsRequestUrl(args);
         let data;
         try {
-          data = await api.get(url, { timeoutMs: VIEW_TIMEOUT_MS, signal: ctrl.signal });
+          data = await api.get(url, { timeoutMs: VIEW_TIMEOUT_MS, signal: ctrl.signal, onResponse });
         } catch (first) {
           // Only a timeout of the current load is retried; an abort (a newer load, leaving the
           // page) or any other error goes straight to the handling below.
@@ -135,14 +162,20 @@ export function useView(api, { projectId, onToast } = {}) {
             throw first;
           }
           if (!silent) setPreparing(true);
-          data = await api.get(url, { timeoutMs: VIEW_RETRY_TIMEOUT_MS, signal: ctrl.signal });
+          timing.retried = true;
+          timing.server = {};
+          data = await api.get(url, { timeoutMs: VIEW_RETRY_TIMEOUT_MS, signal: ctrl.signal, onResponse });
         }
+        timing.answered = true;
         if (reqIdRef.current !== reqId) return;
+        report("ok");
         dispatch({ type: "load/success", reqId, data, same: sameInternalValue });
         void saveView(projectId, view, q, data, group);
         afterLoad?.();
       } catch (e) {
+        timing.answered = true;
         if (isAbortError(e) || reqIdRef.current !== reqId) return;
+        report(e instanceof TimeoutError ? "timeout" : isOfflineError(e) ? "offline" : "error");
         if (isOfflineError(e)) {
           const cached = await readView(projectId, view, q, group);
           if (reqIdRef.current !== reqId) return;
@@ -158,6 +191,7 @@ export function useView(api, { projectId, onToast } = {}) {
         }
         dispatch({ type: "load/failure", reqId, error: e });
       } finally {
+        endTrack?.();
         if (reqIdRef.current === reqId) {
           clearTimeout(slowTimerRef.current);
           setSlow(false);
@@ -347,6 +381,9 @@ export function useView(api, { projectId, onToast } = {}) {
   // ------------------------------------------------------------------ NYA cells
 
   const retryRef = useRef(null);
+  const savesRef = useRef(new Map()); // cell -> promise of its latest save (resolves, never rejects)
+  const latestAttemptRef = useRef(new Map()); // cell -> newest save attempt
+  const attemptRef = useRef(0);
   const cacheTimerRef = useRef(null);
   useEffect(() => () => clearTimeout(cacheTimerRef.current), []);
   // Write the patched rows through to the cached copy (debounced, last write wins), so reopening
@@ -366,12 +403,16 @@ export function useView(api, { projectId, onToast } = {}) {
   );
   /**
    * Save one NYA cell. `column` = the NYA column definition; `opts.baseVersion` = the version the
-   * caller read (detail panel), used when the live row doesn't carry the key (the row wins).
+   * caller's editor started from (detail panel; `null` = no stored cell). The base is the editor's,
+   * never a newer table version a refresh brought in meanwhile (that would skip the conflict
+   * check): an explicit `baseVersion` wins, else the passed row (read when the grid editor
+   * opened), else the live row. A newer version is adopted only by "Use mine" (retryInternal).
    * Pending edits stay in `edits` until the server settles them, whatever reloads happen.
    * Returns the server's answer, or null when not saved.
    */
   const setInternal = useCallback(
-    async (row, column, raw, { baseVersion = null, onArchived } = {}) => {
+    async (row, column, raw, opts = {}) => {
+      const { onArchived } = opts;
       const s = stateRef.current;
       if (!s.view || !row?.id || !column?.key) return null;
       const checked = validateInternal(column, raw);
@@ -383,39 +424,64 @@ export function useView(api, { projectId, onToast } = {}) {
       const viewGen = s.viewGen;
       const view = s.view;
       const live = ["items", "review", "rejected"].flatMap((b) => s.data?.[b] || []).find((r) => r.id === row.id) || row;
-      const base = live._internal && key in live._internal ? live._internal[key] : baseVersion;
+      const own = row._internal && key in row._internal;
+      const from = own ? row : live;
+      const explicit = opts.baseVersion !== undefined;
+      const base = explicit ? opts.baseVersion
+        : from._internal && key in from._internal ? from._internal[key] : null;
+      const baseValue = "baseValue" in opts ? opts.baseValue : from[key];
+      // Saves on one cell run one after the other: each is tagged, so an older answer never
+      // settles or removes a newer edit, and a queued save builds on our own saved version.
+      const cell = `${row.id}|${key}`;
+      const attempt = ++attemptRef.current;
+      latestAttemptRef.current.set(cell, attempt);
       dispatch({
-        type: "internal/optimistic", rfiId: row.id, key, value: checked.value, viewGen,
-        base: { value: live[key] ?? null, version: base ?? null },
+        type: "internal/optimistic", rfiId: row.id, key, value: checked.value, viewGen, attempt,
+        base: { value: baseValue ?? null, version: base ?? null },
       });
+      const prev = savesRef.current.get(cell);
+      let release;
+      const mine = new Promise((r) => {
+        release = r;
+      });
+      savesRef.current.set(cell, mine);
+      let outcome = null;
       try {
+        const prior = prev ? await prev : null;
+        const expected = prior?.saved ? prior.version : base ?? null;
         const res = await setInternalValue(
           api,
           view,
-          { rfiId: row.id, columnId: column.id ?? key.slice(4), value: checked.value, expectedVersion: base ?? null },
+          { rfiId: row.id, columnId: column.id ?? key.slice(4), value: checked.value, expectedVersion: expected },
           { timeoutMs: DECISION_TIMEOUT_MS }
         );
         ownWriteRef.current = true;
         stampReloadedRef.current = false;
-        dispatch({ type: "internal/settled", rfiId: row.id, key, result: { value: checked.value, ...(res || {}) }, viewGen });
+        outcome = { saved: true, version: res?.version ?? null };
+        dispatch({ type: "internal/settled", rfiId: row.id, key, attempt, result: { value: checked.value, ...(res || {}) }, viewGen });
         writeThrough(view);
         return res ?? {};
       } catch (e) {
         const { kind, toast: said } = classifySaveError(e, column, live);
+        if (latestAttemptRef.current.get(cell) !== attempt) {
+          // a newer edit of this cell is queued and decides what is shown; no toast for this one
+          if (kind === "conflict") outcome = { conflict: true };
+          return null;
+        }
         if (kind === "conflict") {
           const b = e.body || {};
           dispatch({
-            type: "internal/conflict", rfiId: row.id, key, viewGen,
+            type: "internal/conflict", rfiId: row.id, key, viewGen, attempt,
             current: { value: b.value ?? null, version: b.version ?? null, updatedAt: b.updatedAt ?? null, updatedBy: b.updatedBy ?? null },
           });
           toast(said, "warning");
           writeThrough(view);
         } else if (kind === "archived") {
-          dispatch({ type: "internal/conflict", rfiId: row.id, key, viewGen, current: null, reason: "column_archived" });
+          dispatch({ type: "internal/conflict", rfiId: row.id, key, viewGen, attempt, current: null, reason: "column_archived" });
           toast(said, "warning");
           onArchived?.();
         } else {
-          dispatch({ type: "internal/failed", rfiId: row.id, key, viewGen, reason: kind });
+          dispatch({ type: "internal/failed", rfiId: row.id, key, viewGen, attempt, reason: kind });
           const action = kind === "failed"
             ? { label: "Retry", ariaLabel: `Retry: ${said}`, onClick: () => retryRef.current?.(row.id, column) }
             : undefined;
@@ -425,10 +491,21 @@ export function useView(api, { projectId, onToast } = {}) {
           }
         }
         return null;
+      } finally {
+        release(outcome);
+        if (savesRef.current.get(cell) === mine) savesRef.current.delete(cell);
+        if (latestAttemptRef.current.get(cell) === attempt) latestAttemptRef.current.delete(cell);
       }
     },
     [api, fetchView, toast, writeThrough]
   );
+
+  /** Resolves once every NYA cell save in flight (and any queued behind it) has settled. */
+  const waitForSaves = useCallback(async () => {
+    while (savesRef.current.size) {
+      await Promise.all([...savesRef.current.values()]);
+    }
+  }, []);
 
   /** Re-send a failed or conflicting edit ("Use mine" sends it against their version). */
   const retryInternal = useCallback(
@@ -561,6 +638,7 @@ export function useView(api, { projectId, onToast } = {}) {
     decide,
     setInternal,
     retryInternal,
+    waitForSaves,
     discardInternal,
     loadFullInternal,
     markSeen,

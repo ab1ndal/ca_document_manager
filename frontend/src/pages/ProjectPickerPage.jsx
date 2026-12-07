@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronRight, Plus, Search } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { AppTitle } from "@/components/BrandMark";
+import AdminEntry from "@/components/AdminEntry";
 import { cn } from "@/lib/utils";
 import { FILTER_THRESHOLD, filterEntries, pickerEntries, pickerHeading, pickerSummary } from "@/lib/projectPicker";
 
@@ -62,7 +63,7 @@ function ProjectRow({ entry, onChoose }) {
  * whenever no project is selected (including when the user has none - the empty state).
  * `notice` is a one-shot message (e.g. the project that was open is no longer available).
  */
-export default function ProjectPickerPage({ projects, lastProjectId, me, notice, onChoose, onNewProject, onLogout }) {
+export default function ProjectPickerPage({ projects, lastProjectId, me, notice, onChoose, onNewProject, onOpenAdmin, onLogout }) {
   const [query, setQuery] = useState("");
   const entries = useMemo(() => pickerEntries(projects, lastProjectId), [projects, lastProjectId]);
   const shown = useMemo(() => filterEntries(entries, query), [entries, query]);
@@ -85,6 +86,7 @@ export default function ProjectPickerPage({ projects, lastProjectId, me, notice,
         <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3 rounded-2xl border border-slate-200 bg-white px-6 py-4 shadow-sm">
           <AppTitle />
           <div className="ml-auto flex items-center gap-3">
+            <AdminEntry onOpen={onOpenAdmin} isAdmin={!!me?.isAdmin} />
             {me?.name ? <span className="hidden text-sm text-slate-600 md:inline">{me.name}</span> : null}
             <Button variant="outline" onClick={onLogout} className="shadow-sm">
               Sign out

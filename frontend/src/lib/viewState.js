@@ -120,6 +120,11 @@ function placeRow(data, id, row, bucket) {
   return withCounts({ ...data, ...next });
 }
 
+/** An answer for an older save attempt than the edit now held for that cell. */
+function isStale(edit, action) {
+  return !!edit && action.attempt != null && edit.attempt != null && edit.attempt !== action.attempt;
+}
+
 export function viewReducer(state, action) {
   switch (action.type) {
     case "load/start": {
@@ -188,7 +193,8 @@ export function viewReducer(state, action) {
     case "internal/optimistic": {
       if (action.viewGen !== state.viewGen) return state;
       const k = editKey(action.rfiId, action.key);
-      const edit = { rfiId: action.rfiId, key: action.key, value: action.value, status: "saving", base: action.base };
+      // `attempt` tags this save: an older save's answer never settles or removes a newer edit.
+      const edit = { rfiId: action.rfiId, key: action.key, value: action.value, status: "saving", base: action.base, attempt: action.attempt };
       return { ...state, edits: { ...state.edits, [k]: edit } };
     }
     case "internal/settled": {
@@ -196,6 +202,10 @@ export function viewReducer(state, action) {
       const k = editKey(action.rfiId, action.key);
       const { value, version, updatedAt, updatedBy } = action.result || {};
       const data = state.data ? patchInternal(state.data, action.rfiId, action.key, value ?? null, version ?? null, { clearEarlier: true }) : state.data;
+      if (isStale(state.edits[k], action)) {
+        // an older save landed: the row shows the stored value, the newer edit stays pending
+        return { ...state, data, lastChange: { ...state.lastChange, [k]: { updatedAt: updatedAt ?? null, updatedBy: updatedBy ?? null } } };
+      }
       return {
         ...state,
         data,
@@ -208,6 +218,7 @@ export function viewReducer(state, action) {
       if (action.viewGen !== state.viewGen) return state;
       const k = editKey(action.rfiId, action.key);
       const mine = state.edits[k];
+      if (isStale(mine, action)) return state;
       const cur = action.current;
       const data = cur && state.data ? patchInternal(state.data, action.rfiId, action.key, cur.value ?? null, cur.version ?? null) : state.data;
       const edit = {
@@ -222,7 +233,7 @@ export function viewReducer(state, action) {
       if (action.viewGen !== state.viewGen) return state;
       const k = editKey(action.rfiId, action.key);
       const mine = state.edits[k];
-      if (!mine) return state;
+      if (!mine || isStale(mine, action)) return state;
       return { ...state, edits: { ...state.edits, [k]: { ...mine, status: "failed", reason: action.reason ?? null } } };
     }
     case "internal/full": {

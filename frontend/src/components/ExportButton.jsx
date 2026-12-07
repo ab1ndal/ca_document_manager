@@ -34,19 +34,41 @@ const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast,
   // The view's log layouts (one export item each), read when the list opens; null = older
   // server (today's INC 3 item), "error" = couldn't be read (said in the list, read again next open).
   const [layouts, setLayouts] = useState({ viewId: null, list: undefined });
+  // the latest rows: an export reads them after the outstanding saves settled
+  const dataRef = useRef(data);
+  dataRef.current = data;
+  // Wait for outstanding NYA saves; a message = unresolved ones (said loudly, nothing exported).
+  const ready = async () => {
+    const blocked = await onBeforeExport?.();
+    if (typeof blocked === "string" && blocked) {
+      onToast?.(blocked, "error");
+      return false;
+    }
+    return true;
+  };
   const viewId = meta?.viewId;
+  // Read on menu open / view change, or on an explicit Retry (`reload`); a failure waits for one
+  // of those, never retries by itself.
+  const [reload, setReload] = useState(0);
+  const layoutsRef = useRef(layouts);
+  layoutsRef.current = layouts;
   useEffect(() => {
     if (!open || !api || !viewId) return undefined;
-    if (layouts.viewId === viewId && layouts.list !== undefined && layouts.list !== "error") return undefined;
+    const cur = layoutsRef.current;
+    if (cur.viewId === viewId && cur.list !== undefined && (cur.list !== "error" || cur.reload === reload)) return undefined;
     let alive = true;
     viewLogLayouts(api, viewId, { timeoutMs: LAYOUTS_TIMEOUT_MS }).then(
-      (list) => alive && setLayouts({ viewId, list }),
-      () => alive && setLayouts({ viewId, list: "error" })
+      (list) => alive && setLayouts({ viewId, list, reload }),
+      () => alive && setLayouts({ viewId, list: "error", reload })
     );
     return () => {
       alive = false;
     };
-  }, [open, api, viewId, layouts]);
+  }, [open, api, viewId, reload]);
+  const retryLayouts = () => {
+    setLayouts((l) => ({ ...l, list: undefined }));
+    setReload((n) => n + 1);
+  };
   const shownLayouts = layouts.viewId === viewId ? layouts.list : undefined;
   const menuRef = useRef(null);
   const triggerRef = useRef(null);
@@ -83,9 +105,10 @@ const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast,
   const exportView = async () => {
     closeToTrigger();
     if (!enabled) return;
-    onBeforeExport?.();
     setBusy("view");
     try {
+      if (!(await ready())) return;
+      const data = dataRef.current;
       // Loaded on demand: keeps ExcelJS out of the initial bundle.
       const { default: ExcelJS } = await import("exceljs");
       // NYA Notes come cut to a preview in the table: the file gets the whole text.
@@ -93,7 +116,7 @@ const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast,
       const exportedAt = new Date();
       const wb = buildViewWorkbook(ExcelJS, rows, fields, lookups, { ...meta, group }, exportedAt);
       download(await wb.xlsx.writeBuffer(), exportFileName("RFI_Export", meta?.view, group, formatFileStamp(exportedAt)));
-      auditExport(api, { kind: "excel", view: meta?.view, group, rows: items.length + review.length });
+      auditExport(api, { kind: "excel", view: meta?.view, group, rows: (data?.items?.length || 0) + (data?.review?.length || 0) });
       if (fieldsWarning) onToast?.(fieldsWarning, "warning"); // loud: columns are missing
     } catch (err) {
       console.error("Excel export failed:", err);
@@ -107,10 +130,11 @@ const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast,
   const exportInc3Log = async (layout) => {
     closeToTrigger();
     if (!items.length || !api) return;
-    onBeforeExport?.();
     const name = layout?.name || "INC 3 log";
     setBusy(name);
     try {
+      if (!(await ready())) return;
+      const data = dataRef.current;
       const n = await runInc3LogExport({
         api, data, meta, group, layout, columns: nyaColumns, loadExcel: () => import("exceljs"), save: download,
         // a field the log reads is missing in this project: say which columns are blank
@@ -142,8 +166,11 @@ const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast,
         size="sm"
         className="shadow-sm gap-2 aria-disabled:cursor-wait aria-disabled:opacity-50"
         onClick={() => {
-          onBeforeExport?.(); // an open NYA editor commits before anything is exported
-          if (!busy) setOpen((o) => !o);
+          void onBeforeExport?.(); // an open NYA editor commits before anything is exported
+          if (busy) return;
+          // opening again after a failed read reads again
+          if (!open && layouts.list === "error") setReload((n) => n + 1);
+          setOpen((o) => !o);
         }}
         disabled={!enabled}
         aria-disabled={busy ? true : undefined}
@@ -167,7 +194,10 @@ const ExportButton = ({ data, fields, lookups, meta, group = null, api, onToast,
             </p>
           ) : shownLayouts === "error" ? (
             <p className="px-3 py-2 text-sm text-amber-800" role="status">
-              Log exports couldn&apos;t be loaded. Close and open this list to try again.
+              Log exports couldn&apos;t be loaded.{" "}
+              <button type="button" className="font-medium underline underline-offset-2" onClick={retryLayouts}>
+                Retry
+              </button>
             </p>
           ) : (
             (shownLayouts === null || !api || !viewId ? FALLBACK_LAYOUTS : shownLayouts).map((layout) => (

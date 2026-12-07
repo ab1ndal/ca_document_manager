@@ -90,6 +90,7 @@ from backend.conditions.fields import RECEIVED_KEY
 from backend.conditions.model import CompileError
 from backend.errors import NotFound
 from backend.fields import matches_query, parse_query
+from backend.rfi_columns import people_ids
 from backend.store import OPEN_STATUSES, fallback_involved
 from backend.views import WARN_BASE_SKIPPED, WARN_FILTER_SKIPPED, ViewService
 
@@ -178,8 +179,7 @@ def _received_section(views_service, ids: set[str], spec) -> dict:
     return out
 
 
-def _people(value) -> set[str]:
-    return {p["id"] for p in value or [] if isinstance(p, dict) and p.get("id")}
+_people = people_ids  # moved to `rfi_columns.people_ids` (shared with the dashboard)
 
 
 def _listed(entry: dict) -> set[str]:
@@ -807,7 +807,7 @@ def diff(a: dict, b: dict, labels: Labels = ID_LABELS) -> list[str]:
 
 READ_PREFIXES = ("get_", "list_", "open_", "sync_", "all_", "candidate_", "scope_",
                  "received_backlog", "view_", "detail_", "rfi_marks", "rfi_versions",
-                 "rfi_rows_versioned")
+                 "rfi_rows_versioned", "conditions_since")
 
 
 def _freeze(value: Any) -> Any:

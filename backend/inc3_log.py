@@ -90,6 +90,20 @@ def _responses(data: dict, user_id: str | None) -> list[dict]:
     return sorted(out, key=lambda r: _ts(r.get("createdAt")))
 
 
+nya_responses = _responses  # public: NYA's responses, oldest `createdAt` first
+
+
+def responses_by_any(data: dict, user_ids) -> list[dict]:
+    """Responses by any of `user_ids` (e.g. NYA's current and earlier ACC accounts), oldest
+    `createdAt` first."""
+    ids = {u for u in user_ids or () if u}
+    if not ids:
+        return []
+    out = [r for r in data.get("responses") or []
+           if isinstance(r, dict) and r.get("createdBy") in ids and _ts(r.get("createdAt"))]
+    return sorted(out, key=lambda r: _ts(r.get("createdAt")))
+
+
 def first_response_at(data: dict, received: datetime | None,
                       user_id: str | None) -> datetime | None:
     """First response by `user_id` (NYA) created at/after `received` (any, when `received` is
@@ -99,21 +113,6 @@ def first_response_at(data: dict, received: datetime | None,
         if received is None or at >= received:
             return at
     return None
-
-
-def back_with_nya_since(data: dict, became: datetime | None, first_seen: datetime | None,
-                        user_id: str | None, *, view_group: int | None) -> datetime | None:
-    """"Back with NYA": `became` (the RFI's latest entry into "With NYA now") when the RFI is
-    in that group (`view_group` 1), the entry is a return (after the first import, as
-    `newState`'s "joined" rule) and NYA (`user_id`) answered it before, its latest response
-    created before `became`; else None. An RFI already back when the project was first synced
-    is not flagged (`became == first_seen`)."""
-    if view_group != 1 or became is None or first_seen is None or became <= first_seen:
-        return None
-    mine = _responses(data, user_id)
-    if not mine:
-        return None
-    return became if _ts(mine[-1].get("createdAt")) < became else None
 
 
 def nya_rounds(data: dict, received: datetime | None, user_id: str | None) -> int:

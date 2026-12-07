@@ -154,7 +154,7 @@ def test_overlay_never_mutates_cached_rows(store):
 def test_nya_keys_do_not_change_group_cache_key(store, caplog):
     svc = ViewService(store, P)
     _col(store, "Hot")
-    with caplog.at_level(logging.INFO, logger="backend.views"):
+    with caplog.at_level(logging.DEBUG, logger="backend.views"):
         svc.get_view_rows("inc-3", ALICE, fields="title")
         svc.get_view_rows("inc-3", ALICE, fields="title,nya:hot")
     assert _hows(caplog)[-1] == "hit"
@@ -166,7 +166,7 @@ def test_edit_shows_on_next_request_with_cache_hit(store, caplog):
     _col(store, "Hot")
     svc.get_view_rows("inc-3", ALICE, fields="title,nya:hot")
     _set(store, "hot", rid, "new")
-    with caplog.at_level(logging.INFO, logger="backend.views"):
+    with caplog.at_level(logging.DEBUG, logger="backend.views"):
         res = svc.get_view_rows("inc-3", ALICE, fields="title,nya:hot")
     assert _hows(caplog)[-1] == "hit"
     row = _row(res, rid)
@@ -336,7 +336,7 @@ def test_prewarm_and_request_share_key_with_nya_columns(store, caplog):
     [(view_id, fields, group)] = svc.entry_groups()
     assert "nya:hot" in fields
     assert svc.prewarm_group(view_id, ALICE, fields, group)
-    with caplog.at_level(logging.INFO, logger="backend.views"):
+    with caplog.at_level(logging.DEBUG, logger="backend.views"):
         svc.get_view_rows(view_id, ALICE, fields=",".join(fields), group=group)
     assert _hows(caplog)[-1] == "hit"
 
@@ -369,10 +369,22 @@ def test_row_back_with_nya_marker_and_field(caplog):
     assert _row(res, rid)["backWithNyaSince"] == since.isoformat()
     assert all(r["backWithNyaSince"] is None for r in _rows_of(res) if r["id"] != rid)
     views_mod.GROUP_CACHE.clear()
-    with caplog.at_level(logging.INFO, logger="backend.views"):
+    with caplog.at_level(logging.DEBUG, logger="backend.views"):
         again = svc.get_view_rows("inc-3", ALICE, fields="title", group="with_nya")
     assert _hows(caplog)[-1] == "incremental"  # memo reuse keeps the marker
     assert _row(again, rid)["_backWithNya"] == since.isoformat()
+
+
+def test_row_back_with_nya_legacy_stamp_not_flagged():
+    # the stamp predates the switch into conditions mode: no evidence of a re-entry
+    store, rid = _back_store()
+    store.now.advance(minutes=1)
+    store.add_audit(P, "t@nya.com", "conditions_mode_set",
+                    {"before": "legacy", "after": "conditions"})
+    res = ViewService(store, P).get_view_rows("inc-3", ALICE, fields="title,backWithNyaSince",
+                                              group="with_nya")
+    row = _row(res, rid)
+    assert "_backWithNya" not in row and row["backWithNyaSince"] is None
 
 
 def test_overlay_earlier_round_keys():

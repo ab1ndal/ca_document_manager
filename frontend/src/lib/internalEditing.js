@@ -36,6 +36,20 @@ export const discardTitle = (n) => `Discard ${n} NYA ${n === 1 ? "change" : "cha
 export const openProblems = (edits) =>
   Object.values(edits || {}).filter((e) => e.status === "failed" || e.status === "conflict");
 
+const tick = () => new Promise((r) => setTimeout(r, 0));
+/**
+ * Before leaving the table (switch, export): commit the open editor, wait for every NYA save in
+ * flight, then read the edits again -> the failed / conflicting ones (a save that fails while
+ * waiting counts; nothing is lost by moving on).
+ */
+export async function settledProblems(commit, waitForSaves, readEdits) {
+  commit?.();
+  await tick(); // the committed value reaches its save
+  await waitForSaves?.();
+  await tick(); // the settled state reaches readEdits
+  return openProblems(readEdits());
+}
+
 /**
  * The table's rows with pending edits shown: only rows with an edit get a new object
  * ({...row, [key]: mine, _editState: {[key]: status}}); every other row keeps its identity.

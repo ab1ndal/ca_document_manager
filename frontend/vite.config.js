@@ -1,6 +1,7 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import path from "path";
+import process from "node:process";
 import { fileURLToPath } from "url";
 
 const root = fileURLToPath(new URL(".", import.meta.url));
@@ -23,6 +24,10 @@ function manualChunks(id) {
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [react()],
+  // The deployed build's id, sent with browser telemetry ("dev" for local builds).
+  define: {
+    __BUILD_ID__: JSON.stringify(process.env.VITE_BUILD_ID || process.env.GITHUB_SHA?.slice(0, 12) || "dev"),
+  },
   resolve: {
     alias: {
       "@": path.resolve(root, "src")

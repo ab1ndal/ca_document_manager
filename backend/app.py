@@ -58,6 +58,7 @@ from backend import obs
 from backend.acc import stats as acc_stats
 from backend.acc.client import authorize_url, safe_filename
 from backend.app_conditions import VIEW_DECISION_ERRORS, add_condition_routes, stored_view
+from backend.app_dashboard import add_dashboard_routes
 from backend.app_fields import (  # noqa: F401 - IMPORT_* re-exported
     IMPORT_MAX_BYTES,
     IMPORT_MAX_CELLS,
@@ -78,7 +79,10 @@ from backend.api_deps import (  # noqa: F401 - re-exported: backend.app.X keeps 
     public_error,
     require_admin,
     require_user,
+    syncable_health,
 )
+from backend.app_admin import add_admin_routes
+from backend.client_events import add_client_event_routes
 from backend.auth import TokenValidator, User
 from backend.errors import (
     AccAuthExpired,
@@ -102,6 +106,7 @@ from backend.store import (
     CONNECTION_CHANGED,
     LEGACY_CONNECTION_ID,
     PLATFORM_PROJECT_LOCKED,
+    SYNCABLE_STATUSES,
     check_project_name,
     error_text,
     is_syncable,
@@ -130,27 +135,12 @@ from backend.scheduler import (  # noqa: F401 - re-exported
     FULL_SYNC_TZ,
     Scheduler,
 )
+from backend.version import _BUILD_FILE, _SHA_RE, APP_VERSION, _app_version  # noqa: F401
 
 logger = logging.getLogger(__name__)
 
 UTC = timezone.utc
-_BUILD_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "BUILD")
-_SHA_RE = re.compile(r"[0-9a-f]{7,40}")
 
-
-def _app_version(build_file=_BUILD_FILE) -> str:
-    """`APP_VERSION` (default 2.0.0-dev) plus `+<commit[:12]>` when the deploy package carries
-    `backend/BUILD` (written by CI): /api/health then tells which build is serving."""
-    base = os.environ.get("APP_VERSION", "2.0.0-dev")
-    try:
-        with open(build_file, encoding="utf-8") as f:
-            sha = f.read().strip().lower()
-    except OSError:
-        return base
-    return f"{base}+{sha[:12]}" if _SHA_RE.fullmatch(sha) else base
-
-
-APP_VERSION = _app_version()
 NONCE_COOKIE = "acc_oauth_nonce"
 NONCE_MAX_AGE = 600
 
@@ -220,7 +210,7 @@ class FileBody(BaseModel):
 
 class ExportAuditBody(BaseModel):
     """A client-side export (built in the browser from a view) reported for the audit log."""
-    kind: Literal["excel", "inc3_log"]
+    kind: Literal["excel", "inc3_log", "dashboard"]
     view: str = Field("", max_length=200)
     group: str | None = Field(None, max_length=40)
     rows: int = Field(0, ge=0, le=1_000_000)
@@ -397,9 +387,11 @@ def create_app(settings: Settings | None = None, store=None, client_factory=None
             scheduler.start()
         app.state.scheduler = scheduler
         _prewarm_at_startup(app)
+        stop_snapshot = obs.start_snapshot_logger()
         try:
             yield
         finally:
+            stop_snapshot()
             if scheduler is not None:
                 scheduler.stop()
             for p in (prewarm_pool, sync_pool, pool):
@@ -421,6 +413,8 @@ def create_app(settings: Settings | None = None, store=None, client_factory=None
         allow_origins=list(settings.frontend_origins),
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type"],
+        # the browser reads view timings (view-load reports) and the id it quotes in errors
+        expose_headers=["Server-Timing", "X-Request-Id"],
         allow_credentials=False,
         max_age=7200,  # browsers cache a preflight for 2 h (Chrome caps it there)
     )
@@ -1012,6 +1006,7 @@ def _add_routes(app: FastAPI) -> None:
             return _error("seen_moved", 409)
         return {"ok": True}
 
+    add_dashboard_routes(app)  # GET /api/projects/{pid}/dashboard
     add_condition_routes(app)  # saved views, Try it, schema, settings (/views/order first)
     add_highlight_routes(app)  # /highlight-rules (/highlight-rules/order first)
     add_internal_routes(app)  # NYA internal columns, values, log layouts
@@ -1026,64 +1021,48 @@ def _add_routes(app: FastAPI) -> None:
         new runs (`{"started": false, "recent": true}`) and views/refresh serves that result."""
         mode = body.mode if body is not None else "incremental"
         if allowed(ctx.access, "connect"):
-            return {"started": ctx.runtime.sync.start(mode) is not None}
+            started = ctx.runtime.sync.start(mode) is not None
+            if mode == "full":  # holds the sync lock for minutes: audited (incremental not)
+                ctx.runtime.sync.store.add_audit(ctx.pid, ctx.user.upn, "sync_requested",
+                                                 {"mode": "full", "started": started})
+            return {"started": started}
         if mode == "full":
             raise Forbidden()
         job, recent = ctx.runtime.sync.start_unless_recent()
         return {"started": job is not None, **({"recent": True} if recent else {})}
 
-    def _syncable_health(store) -> list[tuple[dict, dict | None, bool]]:
-        """(project, identity, syncable) for every project."""
-        out = []
-        for p in store.list_projects():
-            ident = store.get_acc_identity(p["id"])
-            out.append((p, ident, is_syncable(p, ident)))
-        return out
-
     @app.get("/api/health")
     def health(request: Request):
-        """Unauthenticated, so aggregate only: no project ids, names or accounts."""
+        """Unauthenticated, so aggregate only: no project ids, names or accounts. `stale` is
+        true when the database is unreachable (freshness cannot be proven) or a project that
+        synced before is no longer syncable (`disconnected`: a dead ACC token, the
+        integration removed, ...); always 200 (the platform health check must not restart
+        the instance for a problem a restart cannot fix)."""
         st = request.app.state
         ok = st.db.ensure()
         out = dict(_EMPTY_HEALTH)
+        disconnected = 0
         if ok:
             try:
+                rows = syncable_health(st.store)
                 out = aggregate_health([st.store.sync_health(p["id"])
-                                        for p, _, syncable in _syncable_health(st.store)
-                                        if syncable])
+                                        for p, _, syncable in rows if syncable])
+                disconnected = sum(
+                    1 for p, _, syncable in rows
+                    if not syncable and p.get("status") in SYNCABLE_STATUSES
+                    and (st.store.get_sync_state(p["id"], "incremental")
+                         or st.store.get_sync_state(p["id"], "full")))
             except Exception as e:  # noqa: BLE001 - health never errors
                 logger.warning("health: database check failed: %s", e)
                 ok = False
-        return {**out, "version": APP_VERSION, "db": ok}
+                out, disconnected = dict(_EMPTY_HEALTH), 0
+        if not ok or disconnected:
+            out = {**out, "stale": True}
+        return {**out, "disconnected": disconnected, "version": APP_VERSION, "db": ok,
+                "ok": ok and not out["stale"]}
 
-    @app.get("/api/admin/health")
-    def admin_health(request: Request, user: User = Depends(require_admin)):
-        store = request.app.state.store
-        projects = [{"id": p["id"], "name": p["name"], "status": p["status"],
-                     "syncable": syncable, "connected": bool((ident or {}).get("connected")),
-                     "sync": store.sync_health(p["id"]),
-                     # a row still on a retired mode / highlight source stays visible
-                     # here (served as conditions / rules; fix: projects_cli
-                     # set-conditions-mode, highlights_cli set-source rules)
-                     "conditionsMode": p.get("conditions_mode") or "legacy",
-                     "highlightSource": p.get("highlight_source") or "legacy"}
-                    for p, ident, syncable in _syncable_health(store)]
-        return {"version": APP_VERSION, "db": True, "projects": projects}
-
-    @app.get("/api/admin/metrics")
-    async def admin_metrics(request: Request, user: User = Depends(require_admin)):
-        """Counters since process start (no ids, no user names): requests per route, ACC
-        calls per project and path template, DB pool stats, request threads, GC, memory."""
-        limiter = anyio.to_thread.current_default_thread_limiter()
-        pools = {}
-        for name, pool in (getattr(request.app.state, "pools", None) or {}).items():
-            try:
-                pools[name] = pool.get_stats()
-            except Exception as e:  # noqa: BLE001 - metrics never fail the call
-                pools[name] = {"error": type(e).__name__}
-        return {"version": APP_VERSION, "process": obs.metrics(), "acc": acc_stats.snapshot(),
-                "pools": pools,
-                "threads": {"limit": limiter.total_tokens, "busy": limiter.borrowed_tokens}}
+    add_admin_routes(app)  # /api/admin/... (health, metrics, sync runs)
+    add_client_event_routes(app)  # /api/client-events (browser errors, view-load timings)
 
     # ------------------------------------------------------------ config / fields
 

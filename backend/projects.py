@@ -9,11 +9,12 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from backend.acc.client import AccClient
+from backend.dashboard import FIRM_BUILDER, DashboardService
 from backend.runtime import RefreshCoordinator
 from backend.errors import NotFound
 from backend.store import SYNCABLE_STATUSES, is_syncable  # noqa: F401 - re-exported
-from backend.views import (GENERATION_TTL_SECONDS, GroupPrewarmer, ViewService,
-                           forget_generation)
+from backend.views import (GENERATION_TTL_SECONDS, HEALTH_CACHE, GroupPrewarmer,
+                           ViewService, forget_generation)
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +29,9 @@ class ProjectRuntime:
     client: Any
     views: ViewService
     sync: RefreshCoordinator
+    # optional and last: 4-argument test runtimes still build; consumers treat None as
+    # DashboardService(views) (never None from the registry)
+    dashboard: DashboardService | None = None
 
 
 class ProjectRegistry:
@@ -71,6 +75,12 @@ class ProjectRegistry:
             self._stale.discard(project_id)
             return rt
 
+    def peek(self, project_id: str) -> ProjectRuntime | None:
+        """The project's runtime if one was built (read-only: never builds, reads nothing,
+        ignores a pending rebuild). None = idle in this process."""
+        with self._lock:
+            return self._runtimes.get(project_id)
+
     def _build(self, project: dict, old: ProjectRuntime | None) -> ProjectRuntime:
         pid = project["id"]
         platform_id = _platform_id(project)
@@ -83,23 +93,54 @@ class ProjectRegistry:
             sync = RefreshCoordinator(self.sync_store, client, pid,
                                       now=self.now or getattr(self.sync_store, "now", None),
                                       slots=self.sync_slots, platform_id=platform_id,
-                                      on_finished=lambda: self.kick_prewarm(pid))
+                                      on_finished=lambda: self.after_sync(pid))
         else:
             # Never two coordinators for one project. An idle one is repointed at the new
             # client; a running one keeps its old client; get() retries the swap later.
             sync.replace_client_if_idle(client, platform_id)
         if self.prewarm is not None:
             self.prewarm.register(views)  # its entry point is warmed even with no recents
-        return ProjectRuntime(project, client, views, sync)
+        return ProjectRuntime(project, client, views, sync, DashboardService(views))
 
-    def kick_prewarm(self, project_id: str, *, write: bool = False) -> None:
+    def kick_prewarm(self, project_id: str, *, write: bool = False) -> bool:
         """After a sync run or a write route (`write`: debounced longer): rebuild the
         project's entry point and recently requested view groups in the background (never
         blocks, never raises). This process wrote: its next view request reads the
-        generation again."""
+        generation again. `GroupPrewarmer.kick`'s answer: False when pre-warm is off or the
+        project has nothing to warm (no runtime built, nothing requested)."""
         forget_generation(project_id)
-        if self.prewarm is not None:
-            self.prewarm.kick(project_id, write=write)
+        if self.prewarm is None:
+            return False
+        return bool(self.prewarm.kick(project_id, write=write))
+
+    def after_sync(self, project_id: str) -> None:
+        """A sync run finished: kick the pre-warm, then (a successful run) queue the
+        project's firm headline once per Pacific day (a background build like the
+        pre-warm: off with it, `VIEW_PREWARM=0`). Never raises."""
+        try:
+            self.kick_prewarm(project_id)
+        finally:
+            try:
+                self._firm_daily(project_id)
+            except Exception:  # noqa: BLE001 - never into the coordinator
+                logger.exception("firm headlines: daily hook failed")
+
+    def _firm_daily(self, project_id: str) -> bool:
+        from backend import admin_portal
+        from backend.conditions.fields import PT
+
+        if self.prewarm is None:
+            return False
+        rt = self.peek(project_id)
+        job = rt.sync.last_finished if rt is not None else None
+        if job is None or (job.result or {}).get("status") not in ("ok", "warning"):
+            return False
+        project = self.store.get_project(project_id)
+        if project is None or admin_portal.firm_headline_eligible(
+                project, self.store.get_acc_identity(project_id)) is not None:
+            return False
+        now = self.now() if self.now is not None else self.store.now()
+        return FIRM_BUILDER.daily(self, project_id, now.astimezone(PT).date())
 
     def prewarm_all(self) -> int:
         """At startup: pre-warm every syncable project's entry point (in the background, one
@@ -124,7 +165,10 @@ class ProjectRegistry:
         registry's); the listed row is handed to `get`, so no second project read."""
         store = store or self.store
         out = []
-        for p in store.list_projects():
+        projects = store.list_projects()
+        # one coverage-count entry per project and cache store, every project fits
+        HEALTH_CACHE.size_for(len(projects))
+        for p in projects:
             try:
                 if p.get("status") not in SYNCABLE_STATUSES:
                     continue  # skip the identity read for archived projects

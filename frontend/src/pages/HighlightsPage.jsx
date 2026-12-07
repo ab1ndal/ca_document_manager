@@ -52,6 +52,7 @@ export default function HighlightsPage({
   onSelectProject,
   onShowProjects,
   onNewProject,
+  onOpenAdmin,
   onBack,
   onProjectGone,
   onLogout,
@@ -387,6 +388,7 @@ export default function HighlightsPage({
           onShowAll={() => guard(onShowProjects)}
           onNewProject={onNewProject}
           isAdmin={!!me?.isAdmin}
+          onOpenAdmin={onOpenAdmin}
         />
       </div>
       <div className="flex flex-wrap items-center justify-end gap-3">

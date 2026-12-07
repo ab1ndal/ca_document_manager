@@ -63,7 +63,7 @@ function FieldRow({ column, fetched, edit, canEdit, onSave, onRetry, onDiscard }
   const save = async () => {
     setBusy(true);
     try {
-      await onSave(column, fromDraft(column, draft), fetched?.version ?? null);
+      await onSave(column, fromDraft(column, draft), fetched?.version ?? null, stored);
     } finally {
       setBusy(false);
     }
@@ -171,7 +171,9 @@ export default function InternalFields({ api, viewId, rfiId, columns, edits, can
   }, [api, viewId, rfiId, notInView, attempt]);
 
   if (!columns?.length) return null;
-  if (notInView) return <p className="text-sm text-slate-500">Open this RFI from a view to see its NYA fields.</p>;
+  // the server refuses an RFI the view no longer lists (409 not_in_view) or no longer has (404)
+  const refused = state.error && (state.error.status === 404 || state.error.body?.error === "not_in_view");
+  if (notInView || refused) return <p className="text-sm text-slate-500">Open this RFI from a view to see its NYA fields.</p>;
   if (state.loading) {
     return (
       <div className="space-y-2" aria-busy="true" aria-label="Loading NYA fields">
@@ -199,8 +201,8 @@ export default function InternalFields({ api, viewId, rfiId, columns, edits, can
       </div>
     );
   }
-  const save = async (column, value, baseVersion) => {
-    const res = await onSave(column, value, baseVersion);
+  const save = async (column, value, baseVersion, baseValue) => {
+    const res = await onSave(column, value, baseVersion, baseValue);
     if (res) {
       // keep the returned version: a second edit sends it
       setState((s) => ({

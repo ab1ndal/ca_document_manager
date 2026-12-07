@@ -56,6 +56,31 @@ OAUTH_STATE_TTL_SECONDS = 600
 RUNNING_HEARTBEAT_SECONDS = 120
 STALE_INCREMENTAL_SECONDS = 30 * 60
 STALE_FULL_SECONDS = 36 * 3600
+# sync run history (`sync_runs`, migration 19)
+SYNC_RUN_STATUSES = ("running", "ok", "warning", "error", "interrupted")
+SYNC_RUN_MAX_WARNINGS = 20
+SYNC_RUN_WARNING_LEN = 300
+SYNC_RUN_ERROR_LEN = 500  # = sync.MAX_ERROR_LEN
+SYNC_RUN_KEEP_DAYS = {"incremental": 90, "full": 400}
+SYNC_RUN_LIST_MAX = 200
+SYNC_RUN_LIST_KEYS = ("id", "project_id", "platform_project_id", "kind", "trigger", "status",
+                      "started_at", "finished_at", "changed", "error", "acc_calls",
+                      "app_version", "warning_count", "stopped")
+SYNC_RUN_DETAIL_KEYS = ("counts", "warnings", "durations_ms", "acc")
+
+
+def clip_sync_run(warnings, error):
+    """The stored form of a run's warnings and error (bounded row size)."""
+    ws = [str(w)[:SYNC_RUN_WARNING_LEN] for w in list(warnings or [])[:SYNC_RUN_MAX_WARNINGS]]
+    return ws, (None if error is None else str(error)[:SYNC_RUN_ERROR_LEN])
+
+
+def sync_run_limit(limit) -> int:
+    try:
+        n = int(limit)
+    except (TypeError, ValueError):
+        n = 50
+    return max(1, min(SYNC_RUN_LIST_MAX, n))
 # Scheduled incremental syncs run only in these Pacific hours ([start, end) local hour); outside
 # them only a user's Sync now / on-open refresh syncs (the scheduler and health share this).
 INCREMENTAL_SYNC_HOURS = (6, 20)
@@ -1132,6 +1157,39 @@ VIEW_GENERATION_SKIP_CONFIG = ("rfi_types_at", "locations_at", "open_detail_curs
                                "log_layouts")
 
 
+# ---------------------------------------------------------------- cross-project audit search
+
+AUDIT_PAGE_MAX = 1000
+AUDIT_REF_KEY_RE = re.compile(r"^[A-Za-z_]+$")  # letters and _ only; bound as parameters
+
+
+@dataclass(frozen=True)
+class AuditQuery:
+    """Filters of the Admin activity log (every field optional; all set ones must hold)."""
+    project_id: str | None = None      # None = all projects
+    firm_only: bool = False            # rows with project_id IS NULL (wins over project_id)
+    actions: tuple[str, ...] = ()      # any of these; () = every action
+    by: str | None = None              # exact match on the stored by_user
+    since: datetime | None = None      # inclusive
+    until: datetime | None = None      # exclusive
+    before: tuple[datetime, int] | None = None   # keyset cursor (at, id): rows strictly older
+    max_id: int | None = None          # export: only rows with id <= max_id
+
+
+def audit_limit(limit: int) -> int:
+    """A page size clamped to 1..AUDIT_PAGE_MAX."""
+    return max(1, min(AUDIT_PAGE_MAX, int(limit)))
+
+
+def check_audit_ref_keys(ref_keys: Iterable[str]) -> list[str]:
+    """The detail keys an export name pass may read: ValueError on anything but `^[A-Za-z_]+$`."""
+    keys = list(dict.fromkeys(ref_keys))
+    for k in keys:
+        if not isinstance(k, str) or not AUDIT_REF_KEY_RE.match(k):
+            raise ValueError(f"bad audit ref key {k!r}")
+    return keys
+
+
 class SyncLock(Protocol):
     def alive(self) -> bool: ...
 
@@ -1697,6 +1755,46 @@ class Store(Protocol):
                     watermark: datetime | None) -> None: ...
     def sync_health(self, project_id: str) -> dict: ...
 
+    # sync run history (migration 19; ops only: never a view input, never pins a pick)
+    def begin_sync_run(self, project_id: str, kind: str, trigger: str,
+                       app_version: str | None) -> int:
+        """Insert a `running` row at now (platform project id from the project's
+        connector_settings) and mark the project's other `running` incremental/full rows
+        `interrupted` (the caller holds the project's sync lock, so they are dead)."""
+        ...
+
+    def finish_sync_run(self, run_id: int, status: str, changed: int | None, counts: dict,
+                        warnings: list[str], error: str | None,
+                        durations_ms: dict) -> None:
+        """Warnings clipped to SYNC_RUN_MAX_WARNINGS x SYNC_RUN_WARNING_LEN, error to
+        SYNC_RUN_ERROR_LEN."""
+        ...
+
+    def set_sync_run_acc(self, run_id: int, total: int, by_template: dict[str, int]) -> None: ...
+
+    def list_sync_runs(self, project_ids: list[str] | None, kind: str | None, limit: int,
+                       before_id: int | None) -> list[dict]:
+        """Newest first (by id; `before_id`: keyset page), limit clamped 1..200. Display
+        columns only (SYNC_RUN_LIST_KEYS) incl. `warning_count` and `stopped` (a `running` row
+        that is not the newest of its (project, kind), or whose sync_state row is not
+        `running` or has no heartbeat within RUNNING_HEARTBEAT_SECONDS)."""
+        ...
+
+    def get_sync_run(self, run_id: int) -> dict | None:
+        """One row: the list keys plus counts, warnings, durations_ms, acc."""
+        ...
+
+    def sync_run_summary(self, project_ids: list[str] | None, since: datetime,
+                         tz: str = SYNC_TZ_NAME) -> list[dict]:
+        """Per (project, local day of `tz`, kind) since `since`: `runs`, `errors`, `changed`
+        (sum over full runs, else None) and `p95_ms` (percentile_disc of finished runs)."""
+        ...
+
+    def prune_sync_runs(self, project_id: str, now: datetime) -> int:
+        """Delete incremental rows older than SYNC_RUN_KEEP_DAYS["incremental"] and full rows
+        older than SYNC_RUN_KEEP_DAYS["full"]; returns the count."""
+        ...
+
     # visits
     def get_last_seen(self, project_id: str, user_oid: str, view: str) -> datetime | None: ...
     def set_last_seen(self, project_id: str, user_oid: str, view: str,
@@ -1810,6 +1908,23 @@ class Store(Protocol):
         "nyaLastSeenAt": datetime|None, "nyaSeenSource": "current"|"history"|None,
         "nyaSeenAccount": str|None, "viewGroup": 1|2|3|None, "detailStale": bool} for `ids`
         that have derived data."""
+        ...
+
+    def rfi_received(self, project_id: str, ids: Iterable[str]) -> dict[str, dict]:
+        """rfi_id -> {"receivedAt", "receivedAtV2", "receivedDefHash"} (as `get_rfi_derived`,
+        without the attachment lists) for `ids` that have derived data; {} for no ids.
+        Read-only, not a generation write."""
+        ...
+
+    def nya_seen_accounts(self, project_id: str) -> frozenset[str]:
+        """The distinct ACC accounts the project's NYA marks were made under
+        (`rfi_derived.nya_seen_account`, None left out). Read-only."""
+        ...
+
+    def conditions_since(self, project_id: str) -> datetime | None:
+        """When the project last switched into conditions mode: the latest `audit_log`
+        `conditions_mode_set` row with `after` = conditions and `before` not conditions; None
+        when there is none. Read-only."""
         ...
 
     # custom attribute labels learned from an ACC RFI export
@@ -1999,6 +2114,45 @@ class Store(Protocol):
     def add_audit(self, project_id: str | None, by: str, action: str, detail: dict) -> None: ...
     def list_audit(self, project_id: str, limit: int = 100) -> list[dict]:
         """`{at, by, action, detail}`, newest first."""
+        ...
+
+    # cross-project audit search (Admin activity log; migration 20 indexes)
+    def search_audit(self, q: AuditQuery, limit: int) -> list[dict]:
+        """`[{"id", "at" (datetime), "by", "projectId", "action", "detail"}]` matching `q`,
+        newest first (at DESC, id DESC); `limit` clamped 1..AUDIT_PAGE_MAX."""
+        ...
+
+    def count_audit(self, q: AuditQuery, cap: int) -> tuple[int, bool, int | None]:
+        """(matching rows up to `cap`, more than `cap` match, max id of the counted rows or
+        None when none match). Capped: never counts past cap + 1 rows."""
+        ...
+
+    def audit_detail_bytes(self, q: AuditQuery) -> int:
+        """Sum of the decoded detail text size (`octet_length(detail::text)`) of the matching
+        rows (`q.max_id` respected); 0 when none."""
+        ...
+
+    def audit_export_refs(self, q: AuditQuery, limit: int,
+                          ref_keys: Iterable[str]) -> list[dict]:
+        """As `search_audit` (same rows, same order) but `[{"id", "at", "projectId", "action",
+        "refs"}]`: `refs` holds only the detail keys in `ref_keys` that the row has (ValueError
+        on a key not matching `^[A-Za-z_]+$`), never the rest of the detail."""
+        ...
+
+    def audit_by_values(self) -> list[str]:
+        """Distinct by_user, sorted by Python string order (both stores)."""
+        ...
+
+    def audit_actions_seen(self) -> list[str]:
+        """Distinct action, sorted."""
+        ...
+
+    def rfi_numbers(self, project_id: str, ids: Iterable[str]) -> dict[str, str | None]:
+        """Stored RFI id -> custom_identifier (None when blank); ids not stored are absent."""
+        ...
+
+    def view_names(self, project_id: str, ids: Iterable[str]) -> dict[str, tuple[str, str]]:
+        """View id -> (name, visibility); ids with no view are absent."""
         ...
 
     # registering the existing (pre-projects) project in place

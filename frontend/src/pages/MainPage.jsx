@@ -26,7 +26,7 @@ import {
   unnamedFieldsWarning,
 } from "@/lib/fieldCatalog";
 import { savedAsToast, upsertInternal } from "@/lib/internalColumnsPanel";
-import { FULL_FAILED, backFilterText, openProblems, rowsWithEdits } from "@/lib/internalEditing";
+import { FULL_FAILED, backFilterText, openProblems, rowsWithEdits, settledProblems } from "@/lib/internalEditing";
 import LeaveEditsDialog from "@/components/internal/LeaveEditsDialog";
 import UnsavedChip from "@/components/internal/UnsavedChip";
 import InternalFields from "@/components/internal/InternalFields";
@@ -143,7 +143,9 @@ export default function MainPage({
   onShowProjects,
   onOpenSetup,
   onOpenHighlights,
+  onOpenDashboard,
   onNewProject,
+  onOpenAdmin,
   onProjectGone,
   onLogout,
   initialNotice,
@@ -185,10 +187,19 @@ export default function MainPage({
   // browser confirm): Retry, Discard and switch, or Stay. `proceed` runs the switch.
   const [leavePrompt, setLeavePrompt] = useState(null);
   const leaveCheckedRef = useRef(false);
+  const waitForSavesRef = useRef(v.waitForSaves);
+  waitForSavesRef.current = v.waitForSaves;
+  // Commit the open editor and wait for its save (and any in flight) before checking: a save
+  // that fails after the switch would otherwise be lost with the cleared edits.
   const guardLeave = useCallback(
-    (proceed, target) => {
-      stopTableEditing();
-      const problems = openProblems(editsRef.current);
+    async (proceed, target) => {
+      const grid = tableApiRef.current;
+      const editing = grid && !grid.isDestroyed?.() ? grid.getEditingCells?.().length ?? 0 : 0;
+      const saving = Object.values(editsRef.current || {}).some((e) => e.status === "saving");
+      // nothing open or in flight: check now (the switch stays immediate)
+      const problems = editing || saving
+        ? await settledProblems(stopTableEditing, () => waitForSavesRef.current?.(), () => editsRef.current)
+        : openProblems(editsRef.current);
       if (!problems.length) return proceed();
       setLeavePrompt({
         count: problems.length,
@@ -200,6 +211,14 @@ export default function MainPage({
     },
     [stopTableEditing]
   );
+  // Export: commit the open editor, wait for the saves, then read the rows; unresolved failed /
+  // conflicting changes stop it with a message (the file would hold the old value).
+  const beforeExport = useCallback(async () => {
+    const problems = await settledProblems(stopTableEditing, () => waitForSavesRef.current?.(), () => editsRef.current);
+    if (!problems.length) return null;
+    const n = problems.length;
+    return `${n} NYA ${n === 1 ? "change isn't" : "changes aren't"} saved — retry or discard ${n === 1 ? "it" : "them"} before exporting.`;
+  }, [stopTableEditing]);
   useEffect(() => {
     const onUnload = (e) => {
       const grid = tableApiRef.current;
@@ -775,8 +794,10 @@ export default function MainPage({
           onChange={onSelectProject}
           onShowAll={onShowProjects}
           onOpenSetup={onOpenSetup}
+          onOpenDashboard={onOpenDashboard ? () => onOpenDashboard(viewId) : undefined}
           onNewProject={onNewProject}
           isAdmin={!!me?.isAdmin}
+          onOpenAdmin={onOpenAdmin}
         />
       </div>
 
@@ -1082,7 +1103,7 @@ export default function MainPage({
                         api={api}
                         onToast={toast}
                         fieldsWarning={catalogMissing ? catalogMissingExportText(catalogMissing) : ""}
-                        onBeforeExport={stopTableEditing}
+                        onBeforeExport={beforeExport}
                         nyaColumns={viewNyaColumns}
                       />
                     ) : null}
@@ -1280,9 +1301,10 @@ export default function MainPage({
               canEdit={allowEditInternal && !v.fromCache}
               notInView={!!(openRfi.byNumber && data && !openListedRow)}
               backSince={(openPlacement?.row ?? openListedRow)?._backWithNya ?? null}
-              onSave={(column, value, baseVersion) =>
+              onSave={(column, value, baseVersion, baseValue) =>
                 v.setInternal(openPlacement?.row ?? openListedRow ?? { id: openRfi.id }, column, value, {
                   baseVersion,
+                  baseValue,
                   onArchived: reloadFields,
                 })
               }

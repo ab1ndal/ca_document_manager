@@ -130,6 +130,8 @@ class Settings:
     pg_port: int = DEFAULT_PG_PORT
     # Local database only (password auth); None on Azure (Entra token, backend/db.py).
     pg_password: str | None = field(default=None, repr=False)
+    # server log lines: "json" (one JSON object per line) or "text" (the rollback lever)
+    log_format: Literal["json", "text"] = "json"
 
     @property
     def frontend_url(self) -> str:
@@ -151,6 +153,9 @@ class Settings:
         if auth_mode not in ("entra", "dev"):
             raise RuntimeError(f"AUTH_MODE must be 'entra' or 'dev', got {auth_mode!r}")
         bind_host = _get("BIND_HOST") or ("127.0.0.1" if app_env == "dev" else "0.0.0.0")
+        log_format = (_get("LOG_FORMAT") or "json").lower()
+        if log_format not in ("json", "text"):
+            raise RuntimeError(f"LOG_FORMAT must be 'json' or 'text', got {log_format!r}")
 
         required = ["APS_CLIENT_ID", "APS_CLIENT_SECRET", "APS_REDIRECT_URI",
                     "FRONTEND_URL", "PG_USER"]
@@ -229,4 +234,5 @@ class Settings:
             token_plaintext_allowed=allow_plaintext and not token_keys,
             pg_port=pg_port,
             pg_password=pg_password,
+            log_format=log_format,
         )

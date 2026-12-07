@@ -339,3 +339,45 @@ describe("NYA column calls", () => {
     expect(await viewLogLayouts(old, "v1")).toBeNull();
   });
 });
+
+describe("api telemetry hooks", () => {
+  beforeEach(() => {
+    vi.stubGlobal("fetch", vi.fn());
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("onResponse receives the response; keepalive passed to fetch", async () => {
+    const { createApi } = await load();
+    const res = new Response(JSON.stringify({ ok: 1 }), {
+      status: 200,
+      headers: { "Server-Timing": "view;dur=12" },
+    });
+    fetch.mockResolvedValue(res);
+    const onResponse = vi.fn();
+    const api = createApi(async () => "t");
+    expect(await api.get("/api/x", { onResponse, keepalive: true })).toEqual({ ok: 1 });
+    expect(onResponse).toHaveBeenCalledWith(res);
+    expect(fetch.mock.calls[0][1].keepalive).toBe(true);
+
+    fetch.mockResolvedValue(new Response("{}", { status: 200 }));
+    await api.get("/api/y", { onResponse: () => { throw new Error("hook"); } });
+    expect("keepalive" in fetch.mock.calls[1][1]).toBe(false);
+  });
+
+  it("postNoContent resolves on 204 without reading a body", async () => {
+    const { createApi } = await load();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    fetch.mockResolvedValue(new Response(null, { status: 204 }));
+    const api = createApi(async () => "t");
+    await expect(api.postNoContent("/api/client-events", { events: [] }, { keepalive: true })).resolves.toBeNull();
+    const [url, init] = fetch.mock.calls[0];
+    expect(url).toContain("/api/client-events");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(init.body)).toEqual({ events: [] });
+    expect(init.keepalive).toBe(true);
+    expect(warn).not.toHaveBeenCalled();
+  });
+});

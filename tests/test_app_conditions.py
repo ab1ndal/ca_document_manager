@@ -382,7 +382,7 @@ def test_reorder_shared_only(cenv):
 def test_rows_payload_shape_and_server_timing(cenv):
     r = cenv.http.get(f"{BASE}/views/inc-3/rows?q=&fields=title,status", headers=AUTH)
     assert r.status_code == 200
-    assert re.fullmatch(r"view;dur=\d+\.\d", r.headers["Server-Timing"])
+    assert re.fullmatch(r"view;dur=\d+\.\d, total;dur=\d+\.\d", r.headers["Server-Timing"])
     body = r.json()
     assert {"view", "viewId", "increment", "hasReview", "items", "review", "rejected",
             "counts", "warnings", "sync", "flagDefs", "generatedAt"} <= set(body)
@@ -1543,6 +1543,52 @@ def test_starter_tag_set_exists(senv, saved):
     assert (r.status_code, r.json()) == (409, {"error": "tag_set_exists"})
     assert senv.store.get_settings_doc(P, "tag_sets:rfi")["value"] == [saved]
     assert _shared_names(senv) == []
+
+
+ROWS = f"{BASE}/views/inc-3/rows?q=&fields=title,status"
+
+
+def test_view_rows_request_records_view_build(cenv):
+    from backend import obs
+    obs.reset()
+    assert cenv.http.get(ROWS, headers=AUTH).status_code == 200
+    assert obs.metrics()["views"]["full"]["n"] == 1
+    assert cenv.http.get(ROWS, headers=AUTH).status_code == 200
+    views = obs.metrics()["views"]
+    assert views["full"]["n"] == 1 and views["hit"]["n"] == 1
+
+
+def test_view_build_line_debug_for_fast_hit_info_for_full_and_slow(cenv, caplog, monkeypatch):
+    import logging
+    from backend import views as views_mod
+
+    def build_lines():
+        return [r for r in caplog.records
+                if r.name == "backend.views" and " in scope, " in r.getMessage()]
+
+    with caplog.at_level(logging.DEBUG, logger="backend.views"):
+        cenv.http.get(ROWS, headers=AUTH)  # full
+        cenv.http.get(ROWS, headers=AUTH)  # hit
+    full, hit = build_lines()
+    assert "(full:" in full.getMessage() and full.levelno == logging.INFO
+    assert "(hit:" in hit.getMessage() and hit.levelno == logging.DEBUG
+    caplog.clear()
+    monkeypatch.setattr(views_mod, "SLOW_VIEW_BUILD_MS", 0.0)
+    with caplog.at_level(logging.DEBUG, logger="backend.views"):
+        cenv.http.get(ROWS, headers=AUTH)  # a slow hit
+    (slow,) = build_lines()
+    assert "(hit:" in slow.getMessage() and slow.levelno == logging.INFO
+
+
+def test_info_lines_per_request_at_most_two(cenv, caplog):
+    import logging
+    cenv.http.get(ROWS, headers=AUTH)  # warm: the ordinary request is a cache hit
+    for path in (ROWS, BASE):
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            assert cenv.http.get(path, headers=AUTH).status_code == 200
+        info = [r for r in caplog.records if r.levelno >= logging.INFO]
+        assert len(info) <= 2, (path, [r.getMessage() for r in info])
 
 
 def test_starter_tag_set_sync_running(senv, fast_lock):

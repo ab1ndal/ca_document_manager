@@ -79,4 +79,24 @@ describe("NYA cell edits", () => {
     expect(s.edits).toEqual({});
     expect(viewReducer(s, { type: "internal/settled", rfiId: "a", key: "nya:hot", viewGen: s0.viewGen, result: {} })).toBe(s);
   });
+
+  describe("attempt tags", () => {
+    const tagged = (s, value, attempt) =>
+      viewReducer(s, { type: "internal/optimistic", rfiId: "a", key: "nya:hot", value, attempt, base: { value: "x", version: 1 }, viewGen: s.viewGen });
+    it("an older attempt's success lands in the row but keeps the newer edit", () => {
+      const s0 = loaded();
+      const s1 = tagged(tagged(s0, "old", 1), "new", 2);
+      const s = viewReducer(s1, { type: "internal/settled", rfiId: "a", key: "nya:hot", attempt: 1, viewGen: s0.viewGen, result: { value: "old", version: 2 } });
+      expect(s.edits[K]).toMatchObject({ value: "new", status: "saving", attempt: 2 });
+      expect(s.data.items[0]._internal["nya:hot"]).toBe(2);
+    });
+    it("an older attempt's failure or conflict leaves the newer edit alone", () => {
+      const s0 = loaded();
+      const s1 = tagged(tagged(s0, "old", 1), "new", 2);
+      const f = viewReducer(s1, { type: "internal/failed", rfiId: "a", key: "nya:hot", attempt: 1, viewGen: s0.viewGen, reason: "failed" });
+      expect(f.edits[K]).toMatchObject({ value: "new", status: "saving" });
+      const c = viewReducer(s1, { type: "internal/conflict", rfiId: "a", key: "nya:hot", attempt: 1, viewGen: s0.viewGen, current: { value: "z", version: 9 } });
+      expect(c.edits[K]).toMatchObject({ value: "new", status: "saving" });
+    });
+  });
 });

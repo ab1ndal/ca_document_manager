@@ -50,7 +50,7 @@ export function unavailableText(err) {
 }
 
 /**
- * Report a browser-built export (kind "excel" | "inc3_log") for the project's audit log.
+ * Report a browser-built export (kind "excel" | "inc3_log" | "dashboard") for the project's audit log.
  * Fire and forget: never throws, never delays or blocks the export.
  */
 export function auditExport(api, { kind, view, group = null, rows = 0 }) {
@@ -128,12 +128,18 @@ export function createApi(getToken) {
       const headers = { ...(init.headers || {}), Authorization: `Bearer ${token}` };
       let res;
       try {
-        res = await fetch(`${API_BASE}${path}`, { ...init, headers, signal });
+        const extra = opts?.keepalive ? { keepalive: true } : {};
+        res = await fetch(`${API_BASE}${path}`, { ...init, ...extra, headers, signal });
       } catch (e) {
         if (e instanceof TypeError) throw new ApiError(0, null);
         throw e;
       }
       if (!res.ok) throw toError(res.status, await readBody(res));
+      try {
+        opts?.onResponse?.(res); // e.g. Server-Timing for telemetry; never fails the call
+      } catch {
+        // ignored
+      }
       return read(res);
     }, opts);
   }
@@ -145,9 +151,11 @@ export function createApi(getToken) {
   });
 
   const base = {
-    /** opts: {timeoutMs, signal} */
+    /** opts: {timeoutMs, signal, keepalive, onResponse(res) (before the body is read)} */
     get: (path, opts) => send(path, {}, opts, (res) => res.json()),
     post: (path, body, opts) => send(path, jsonInit(body), opts, (res) => res.json()),
+    // 204 No Content (e.g. /api/client-events): the body is never read
+    postNoContent: (path, body, opts) => send(path, jsonInit(body), opts, () => null),
     put: (path, body, opts) => send(path, jsonInit(body, "PUT"), opts, (res) => res.json()),
     patch: (path, body, opts) => send(path, jsonInit(body, "PATCH"), opts, (res) => res.json()),
     // 204 No Content (e.g. a deleted highlight rule) has no body to read
@@ -186,6 +194,15 @@ export function createApi(getToken) {
 }
 
 /** Project-relative: use with `api.forProject(id)`. */
+/** GET /dashboard path (project-relative): `view` left out for project scope. */
+export function dashboardUrl(viewId, weeks = 26, detail = false) {
+  const p = new URLSearchParams();
+  if (viewId) p.set("view", viewId);
+  p.set("weeks", String(weeks));
+  if (detail) p.set("detail", "1");
+  return `/dashboard?${p.toString()}`;
+}
+
 export const viewPath = (view) => `/views/${encodeURIComponent(view)}`;
 
 // ---------------------------------------------------------------- NYA columns

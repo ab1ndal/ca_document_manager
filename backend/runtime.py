@@ -16,12 +16,12 @@ from typing import Any, Callable
 
 from starlette.middleware.gzip import GZipMiddleware
 
-from backend import db
+from backend import db, obs
 from backend.acc import stats as acc_stats
 from backend.api_deps import DB_ERRORS, iso
 from backend.errors import AccAuthExpired
 from backend.store import RUNNING_HEARTBEAT_SECONDS, SYNC_KINDS, error_text
-from backend.sync import run_sync
+from backend.sync import record_run_extras, run_sync
 from backend.views import forget_generation
 
 logger = logging.getLogger(__name__)
@@ -51,12 +51,17 @@ def _utcnow() -> datetime:
 
 def _log_sync_done(pid: str, mode: str, res: dict, acc_calls: dict[str, int]) -> None:
     """One structured line per sync run: status, changes, step timings and ACC calls by path
-    template (no ids, no error text: that can carry ACC's response body)."""
+    template (no ids, no error text: that can carry ACC's response body), plus the run's
+    `sync_runs` id."""
     line = {"project": pid, "mode": res.get("mode") or mode, "status": res.get("status"),
             "changed": res.get("changed"), "durations_ms": res.get("durations_ms") or {},
-            "acc_calls": sum(acc_calls.values()), "acc": acc_calls}
-    logger.info("sync done %s", json.dumps(line, separators=(",", ":"), sort_keys=True,
-                                           default=str))
+            "acc_calls": sum(acc_calls.values()), "acc": acc_calls,
+            "run_id": res.get("runId")}
+    logger.info("sync done", extra={"data": line})
+
+
+# what started a sync run (`sync_runs.trigger`)
+TRIGGERS = ("scheduled", "on_open", "manual", "reconnect", "after_rules", "cli")
 
 
 # ====================================================================== sync coordination
@@ -69,6 +74,8 @@ class SyncJob:
         self.done = threading.Event()
         self.result: dict | None = None
         self.thread: threading.Thread | None = None
+        self.started_at: datetime | None = None  # set by `RefreshCoordinator._launch`
+        self.finished_at: datetime | None = None
 
 
 class RefreshCoordinator:
@@ -105,11 +112,28 @@ class RefreshCoordinator:
         self._mu = threading.Lock()
         self._job: SyncJob | None = None
         self.last_job: SyncJob | None = None  # most recently launched (diagnostics / tests)
+        self.last_finished: SyncJob | None = None  # most recently finished (admin snapshot)
         self._retrying: set[str] = set()  # modes with a `start_soon` retry thread waiting
 
     def is_running(self) -> bool:
         with self._mu:
             return self._job is not None
+
+    def snapshot(self) -> dict:
+        """The running job (mode, start) and the last finished one, with its raw error text
+        (the caller decides who sees it)."""
+        with self._mu:
+            job, last = self._job, self.last_finished
+        out: dict[str, Any] = {"running": job is not None,
+                               "mode": job.mode if job is not None else None,
+                               "since": iso(job.started_at) if job is not None else None,
+                               "last": None}
+        if last is not None:
+            res = last.result or {}
+            out["last"] = {"mode": res.get("mode") or last.mode, "status": res.get("status"),
+                           "changed": res.get("changed"), "error": res.get("error"),
+                           "finishedAt": iso(last.finished_at)}
+        return out
 
     def replace_client_if_idle(self, client, platform_id: Any) -> bool:
         """Swap the client (and the platform project it was built for) only when no job is
@@ -122,7 +146,8 @@ class RefreshCoordinator:
 
     # ------------------------------------------------------------ running syncs
 
-    def _launch(self, mode: str, allow_full_fallback: bool) -> SyncJob | None:
+    def _launch(self, mode: str, allow_full_fallback: bool,
+                trigger: str = "manual") -> SyncJob | None:
         """Caller holds `_mu`. Takes a sync slot and the sync lock here and hands them to a
         daemon thread, which releases them in `finally`. None when no slot is free, another
         process holds the lock, or the lock's connection is not available within
@@ -141,6 +166,7 @@ class RefreshCoordinator:
             self._release_slot()
             return None
         job = SyncJob(mode)
+        job.started_at = self.now()
         client, platform_id = self.client, self.platform_id  # one pair for the whole run
 
         def work():
@@ -149,20 +175,34 @@ class RefreshCoordinator:
                 job.result = run_sync(client, self.store, self.pid, mode, lock=lock,
                                       now=self.now, allow_full_fallback=allow_full_fallback,
                                       lookups=allow_full_fallback,
-                                      expect_platform=platform_id)
+                                      expect_platform=platform_id, trigger=trigger)
             except BaseException as e:  # noqa: BLE001 - e.g. DB down in start/finish_sync
                 logger.exception("sync %s crashed", mode)
                 job.result = {"status": "error", "mode": mode, "changed": 0,
                               "error": _error_text(e)}
             finally:
-                _log_sync_done(self.pid, mode, job.result or {},
-                               acc_stats.diff(acc_before, acc_stats.calls_by_project(self.pid)))
+                res = job.result or {}
+                calls = acc_stats.diff(acc_before, acc_stats.calls_by_project(self.pid))
+                # run_sync reset its run id on return: these lines join the row too
+                token = obs.sync_run.set(res.get("runId"))
+                try:
+                    _log_sync_done(self.pid, mode, res, calls)
+                    record_run_extras(self.store, self.pid, res, calls, self.now)
+                except Exception:  # noqa: BLE001
+                    logger.exception("sync %s: run record failed", mode)
+                finally:
+                    obs.sync_run.reset(token)
                 try:
                     cm.__exit__(None, None, None)
                 except Exception:  # noqa: BLE001
                     logger.exception("sync lock release failed")
                 self._release_slot()
                 with self._mu:
+                    try:
+                        job.finished_at = self.now()
+                    except Exception:  # noqa: BLE001 - diagnostics only
+                        job.finished_at = _utcnow()
+                    self.last_finished = job
                     if self._job is job:
                         self._job = None
                 if self.on_finished is not None:
@@ -181,13 +221,14 @@ class RefreshCoordinator:
         if self.slots is not None:
             self.slots.release()
 
-    def start(self, mode: str, *, allow_full_fallback: bool = True) -> SyncJob | None:
+    def start(self, mode: str, *, allow_full_fallback: bool = True,
+              trigger: str = "manual") -> SyncJob | None:
         """Start a sync in the background. None when one is already running (here or in
         another process)."""
         with self._mu:
             if self._job is not None:
                 return None
-            return self._launch(mode, allow_full_fallback)
+            return self._launch(mode, allow_full_fallback, trigger)
 
     def start_unless_recent(self) -> tuple[SyncJob | None, bool]:
         """An incremental start, debounced like `refresh`: `(None, True)` when one started
@@ -198,22 +239,24 @@ class RefreshCoordinator:
                 return None, False
             if self._debounced() is not None:
                 return None, True
-            return self._launch("incremental", True), False
+            return self._launch("incremental", True, "manual"), False
 
-    def run(self, mode: str, *, allow_full_fallback: bool = True) -> dict | None:
+    def run(self, mode: str, *, allow_full_fallback: bool = True,
+            trigger: str = "manual") -> dict | None:
         """Start a sync and wait for it. None when skipped because one is already running."""
-        job = self.start(mode, allow_full_fallback=allow_full_fallback)
+        job = self.start(mode, allow_full_fallback=allow_full_fallback, trigger=trigger)
         if job is None:
             return None
         job.done.wait()
         return job.result
 
     def start_soon(self, mode: str, *, attempts: int = RECONNECT_SYNC_ATTEMPTS,
-                   delay: float = RECONNECT_SYNC_DELAY) -> SyncJob | None:
+                   delay: float = RECONNECT_SYNC_DELAY,
+                   trigger: str = "reconnect") -> SyncJob | None:
         """Start now, or keep retrying in the background while another sync holds the lock
         (e.g. a sync fenced by the reconnect is still unwinding). A retry already waiting for
         `mode` is reused (it starts after this call, so its run sees what the caller saved)."""
-        job = self.start(mode)
+        job = self.start(mode, trigger=trigger)
         if job is not None:
             return job
         with self._mu:
@@ -230,7 +273,7 @@ class RefreshCoordinator:
                         self._retrying.discard(mode)
                         owned = False
                     try:
-                        if self.start(mode) is not None:
+                        if self.start(mode, trigger=trigger) is not None:
                             return
                     except Exception:  # noqa: BLE001
                         logger.exception("background %s sync could not start", mode)
@@ -282,7 +325,8 @@ class RefreshCoordinator:
                 cached = self._debounced()
                 if cached is not None:
                     return cached
-                job = self._launch("incremental", allow_full_fallback=False)
+                job = self._launch("incremental", allow_full_fallback=False,
+                                   trigger="on_open")
         if job is None:  # another process holds the lock
             return self._poll(deadline)
         if not job.done.wait(max(0.0, deadline - self.monotonic())):
@@ -361,6 +405,16 @@ _NO_PREWARM = re.compile(r"^(views/refresh|sync|views/[^/]+/seen(/undo)?|conditi
 _WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
+def _adds_to_view(raw: bytes) -> bool:
+    """A POST /internal-columns body with a non-empty `addTo` (it lists the new column in
+    views); an unreadable body counts as one (the kick is the safe side)."""
+    try:
+        data = json.loads(raw or b"{}")
+    except ValueError:
+        return True
+    return not isinstance(data, dict) or bool(data.get("addTo"))
+
+
 class PrewarmOnWrite:
     """ASGI middleware: after a successful (< 400) write to `/api/projects/{pid}/...` (a
     decision, a view or settings change, ...), `kick(pid)` - the registry's view pre-warm,
@@ -378,18 +432,31 @@ class PrewarmOnWrite:
         if m is None or _NO_PREWARM.match(m.group(2)):
             return await self.app(scope, receive, send)
         status: list[int] = []
+        # POST /internal-columns writes a view only with `addTo`: the body decides
+        body: list[bytes] | None = (
+            [] if m.group(2) == "internal-columns" and scope.get("method") == "POST" else None)
+        app_receive = receive
+        if body is not None:
+            async def app_receive():
+                message = await receive()
+                if message.get("type") == "http.request":
+                    body.append(message.get("body") or b"")
+                return message
+
+        def writes_views() -> bool:
+            return body is None or _adds_to_view(b"".join(body))
 
         async def capture(message):
             if message.get("type") == "http.response.start":
                 status.append(int(message.get("status") or 500))
-                if status[0] < 400:
+                if status[0] < 400 and writes_views():
                     # before the client sees the answer: its next view request must read
                     # the new generation (not one cached for GENERATION_TTL_SECONDS)
                     forget_generation(m.group(1))
             await send(message)
 
-        await self.app(scope, receive, capture)
-        if status and status[0] < 400:
+        await self.app(scope, app_receive, capture)
+        if status and status[0] < 400 and writes_views():
             try:
                 self.kick(m.group(1))
             except Exception:  # noqa: BLE001
