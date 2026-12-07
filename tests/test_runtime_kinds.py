@@ -411,6 +411,21 @@ def test_enable_requires_admin(clock):
     assert env.src.calls == 0
 
 
+@pytest.mark.parametrize("ball,known", [(("user", "U-OTHER"), True),
+                                         (("company", "C-9"), False)])
+def test_enable_company_unknown_only_matters_with_companies(clock, monkeypatch, ball, known):
+    """Task 0: the source can't tell NYA's company (Admin reads refused), yet at UCSF every
+    party is a person: no setup note then; a company on the first page keeps the note."""
+    src = FakeSource([rec("1", ball=[ball])], company_known=False)
+    env = enable_env(clock, src, enable=False)
+    run = GatedRun(_ok("full"))
+    monkeypatch.setattr(ss, "run_submittal_sync", run)
+    r = put_kinds(env, ["rfi", "submittal"])
+    assert r.status_code == 200, r.text
+    assert r.json()["companyKnown"] is known
+    run.release()
+
+
 def test_enable_submittals_checks_read(clock, monkeypatch):
     env = enable_env(clock, enable=False)
     env.src.list_error = SourceError("not_supported", status=404)

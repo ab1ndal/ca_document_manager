@@ -17,13 +17,30 @@ the failing threshold, name notes) end `warning`, which counts as a success
 (`last_success_at`); `submittals_unavailable`, `submittals_forbidden`, `detail_failing` and
 raised exceptions end `error`.
 
-Facts this module takes from the adapter's documented examples until Task 0 confirms them (plan
-Task 0 check 14 / A-list): no state filter is proved (`OPEN_STATE_FILTER_PROVED`), so the
-background open pass reads the whole list and filters locally and the on-open pass reads by id;
-no void-list filter is proved (`VOID_LIST_PROVED`); a private item answers 403 by id (A12; a
-404 would need the two-run delete rule); a response moves the item's `updatedAt` (check 12;
-else `files_sig` must add the latest task response time); the caps below are estimates until
-check 9 measures the calls per item.
+Task 0 (live read-only probe of UCSF, 2026-12-07) answers, S1-S8:
+
+- S1 wrong: `filter[stateId]=sbc-1,mgr-1,rev,mgr-2` answered 200 but a total of 1,324 while
+  the list held 1,331 open items, so the open-state filter is not trusted
+  (`OPEN_STATE_FILTER_PROVED = False`): the background open pass reads the whole list and
+  filters here, the on-open pass reads by id.
+- S2 holds: `filter[stateId]=void` lists the void items (total 239), so full runs page it
+  (`VOID_LIST_PROVED`, `_Run.void_list_step`) and read by id only stored items missing from
+  both lists.
+- S3 needs input: an unknown id answers 404; no private item was available (A12), so a None
+  by id still deletes at once.
+- S4 holds: 0/26 items had a response after their `updatedAt` (a response moves it);
+  `files_sig` stays `revision|updatedAt`.
+- S5 unclear: the `updatedAt` filter is honoured and times are UTC (`Z`); the one-day window
+  matched 32 of 41 expected rows, so the window keeps its one UTC day of overlap.
+- S6 measured: 3.0 calls per multi-revision item (2 detail + 1 files); a first crawl of
+  UCSF's 2,969 items is ~8,907 calls (~45 min at 200/min). Caps below recomputed.
+- S7 holds: no unknown state seen.
+- S8 unknown: no ball-in-court company at UCSF (every party is a user).
+
+Check 6: an unsorted items list repeats rows across pages (2,969 rows, 342 repeats). The
+adapter sorts by id; the run also dedupes by id and, when the distinct ids fall short of the
+total, lists again state by state (`_Run._recover_list`); still short = warning
+`search_count_mismatch` and an incremental run keeps its watermark.
 """
 from __future__ import annotations
 
@@ -57,16 +74,19 @@ MODES = ("incremental", "full")
 PROFILES = ("background", "on_open", "manual")
 PAGE_SIZE = 50  # the source's page limit (ACC: at most 50)
 
-# Caps per run (estimates until Task 0 check 9 measures the calls per item; Task 5 docstring).
-# Never-read items beyond an incremental cap are left to `first_detail_crawl` /
-# `--backfill-detail`.
+# Caps per run, from the measured cost (check 9: a detail read = 2 calls, a files read = 1).
+# The detail caps doubled for the same call budget as the 4-calls-per-item estimate: a full
+# run's crawls stay under ~3,000 calls (~9 min at the server's 350/min), a background /
+# manual run's under ~200. Never-read items beyond an incremental cap are left to
+# `first_detail_crawl` / `--backfill-detail`.
 SUBMITTAL_CAPS: dict[str, dict[str, int]] = {
-    "full": {"detail": 600, "files": 600, "slice": 40},
-    "background": {"detail": 24, "files": 24, "slice": 40},
-    "manual": {"detail": 24, "files": 24, "slice": 0},
+    "full": {"detail": 1200, "files": 600, "slice": 40},
+    "background": {"detail": 48, "files": 24, "slice": 40},
+    "manual": {"detail": 48, "files": 24, "slice": 0},
     "on_open": {"detail": 24, "files": 24, "slice": 0},
 }
-# Source calls that fit ~10 s at the server rate (350/min), under REFRESH_MAX_WAIT = 12 s.
+# Source calls that fit ~10 s at the server rate (350/min = ~58 in 10 s), under
+# REFRESH_MAX_WAIT = 12 s: unchanged by check 9 (about 25 detail reads or 50 by-id reads).
 ON_OPEN_CALL_BUDGET = 50
 # On-open open pass: at most this many by-id reads of items stored open with NYA (group 1/2).
 ON_OPEN_OPEN_PAGES = 20
@@ -78,9 +98,12 @@ DETAIL_FAIL_FRACTION = 0.75
 DETAIL_FAIL_MIN = 4  # ... and at least this many were tried
 BATCH_FAIL_MIN = 4  # a backfill batch fails when more than half (>= this many) fail
 
-# Task 0 check 2: no source filter is proved yet (see the module docstring).
+# Task 0 check 2 (see the module docstring): S1 wrong (1,324 vs 1,331 open items), S2 holds.
 OPEN_STATE_FILTER_PROVED = False
-VOID_LIST_PROVED = False
+VOID_LIST_PROVED = True
+# The recovery listing of a short list (`_Run._recover_list`): every state a plain list holds.
+LIST_RECOVERY_STATES = ("draft", "awaiting_submission", "submitted", "in_review", "reviewed",
+                        "closed")
 
 # backfill / first crawl
 BACKFILL_BATCH = 200
@@ -96,12 +119,16 @@ SUBMITTALS_UNAVAILABLE = "submittals_unavailable"
 SUBMITTALS_FORBIDDEN = "submittals_forbidden"
 DETAIL_FAILING = "detail_failing"
 SEARCH_COUNT_MISMATCH = "search_count_mismatch"
+VOID_COUNT_MISMATCH = "void_count_mismatch"
 OPEN_PASS_RATE_LIMITED = "open_pass_rate_limited"  # the on-open by-id pass hit ACC's 429
 LOOKUPS_INCOMPLETE = "lookups_incomplete"  # a lookup list read short of its total
 LIST_HEARTBEAT_PAGES = 10  # list pages between two run heartbeats
 FULL_SYNC_REQUIRED = "full_sync_required"
 PLATFORM_PICK_CHANGED = "platform_project_changed"
 NYA_COMPANY_UNKNOWN = "nya_company_unknown"
+# Account notes that are expected and never a warning (A11: a consultant account cannot read
+# ACC Admin); counted on the run.
+EXPECTED_ACCOUNT_NOTES = frozenset({"admin_users_forbidden"})
 
 # On-open open pass: where each project's rotation stopped (in-process; a restart starts over)
 _ON_OPEN_CURSOR: dict[str, str] = {}
@@ -491,6 +518,7 @@ class _Run:
         self.relisted_inaccessible: list[str] = []
         self.upserted_parties: dict[str, list[dict]] = {}
         self.list_complete = False
+        self.list_ok = True
         self.max_updated: datetime | None = None
         self.ctx: NyaContext | None = None
         self.account = None
@@ -545,8 +573,11 @@ class _Run:
         acct = self.source.account(refresh=self.profile != "on_open")
         self.account = acct
         self.guard()
+        # company_role_known False is settled after the list (`company_check`): it matters
+        # only when a company / role party shows up
+        known = {"company_role_known": True} if acct.company_role_known else {}
         self.store.set_kind_state(self.pid, KIND, account_parties=sorted(acct.parties),
-                                  company_role_known=acct.company_role_known)
+                                  **known)
         setup = submittal_parties.setup_parties(self.store, self.pid)
         nya = submittal_parties.stored_nya_parties(self.store, self.pid)
         self.ctx = NyaContext(nya, frozenset(acct.parties) & nya, setup,
@@ -559,9 +590,30 @@ class _Run:
             self.count("rederived", out.get("items", 0))
             self.store.set_kind_state(self.pid, KIND, involvement_hash=h)
         for note in acct.notes:
-            if note != NYA_COMPANY_UNKNOWN:
+            if note in EXPECTED_ACCOUNT_NOTES:
+                self.count(note)  # expected (A11): counted, never a warning
+            elif note != NYA_COMPANY_UNKNOWN:
                 self.warn(note)
-        if not acct.company_role_known and not any(k in ("company", "role") for k, _ in setup):
+
+    def company_check(self) -> None:
+        """When the source could not tell NYA's company / role: stored `company_role_known`
+        stays False (the views' informational "only the connected person is matched" notice,
+        plus the run warning `nya_company_unknown`) only while some company / role party
+        takes part in a stored or listed item and setup names none. When every such party is
+        a person (UCSF: 50/50 ball in court, 125/125 review tasks), matching the connected
+        account is enough: stored True, no notice, no warning."""
+        acct = self.account
+        if acct is None or acct.company_role_known:
+            return
+        setup = submittal_parties.setup_parties(self.store, self.pid)
+        parties = [p for _, d in self.stored.values() for p in d.get("parties") or []]
+        parties += [p for ps in self.upserted_parties.values() for p in ps]
+        needed = any(p.get("kind") in ("company", "role")
+                     and p.get("role") in submittal_rules.TOOK_PART_ROLES for p in parties)
+        unknown = needed and not any(k in ("company", "role") for k, _ in setup)
+        self.guard()
+        self.store.set_kind_state(self.pid, KIND, company_role_known=not unknown)
+        if unknown:
             self.warn(NYA_COMPANY_UNKNOWN)
 
     def lookups(self) -> dict[str, str]:
@@ -640,28 +692,66 @@ class _Run:
         for k in ("inserted", "updated", "unchanged"):
             self.count(k, out.get(k, 0))
 
-    def _paged(self, updated_from: date | None) -> tuple[list[SubmittalRecord], bool]:
+    def _paged(self, updated_from: date | None, state: str | None = None
+               ) -> tuple[list[SubmittalRecord], bool, int | None]:
+        """Every listed record once (deduplicated by id: an unsorted ACC list repeats rows
+        across pages, Task 0 check 6), whether the distinct ids match the source's total, and
+        that total. `state`: only that neutral state's items."""
         pages = [0]
+        totals: list[int | None] = [None]
+        kw = {} if state is None else {"state": state}
 
         def fetch(offset: int):
             self.spend()
             if pages[0] and pages[0] % LIST_HEARTBEAT_PAGES == 0:
                 self.record.heartbeat()  # a long list never reads as a stopped run
             pages[0] += 1
-            page = self.source.list_items(updated_from=updated_from, offset=offset)
+            page = self.source.list_items(updated_from=updated_from, offset=offset, **kw)
+            if page.total is not None:
+                totals[0] = int(page.total)
             return list(page.items), page.total
-        return page_verified(fetch, page_size=PAGE_SIZE)
+        rows, ok = page_verified(fetch, page_size=PAGE_SIZE)
+        unique = list({r.source_id: r for r in rows}.values())
+        if len(unique) < len(rows):
+            self.count("list_repeats", len(rows) - len(unique))
+        total = totals[0]
+        if total is not None:
+            ok = len(unique) == total
+        return unique, ok, total
+
+    def _recover_list(self, updated_from: date | None,
+                      records: list[SubmittalRecord]) -> list[SubmittalRecord]:
+        """The list came back short of its total (repeated rows hid others): list again
+        state by state (smaller lists) and add the items not seen yet (`list_recovered`)."""
+        seen = {r.source_id for r in records}
+        added: dict[str, SubmittalRecord] = {}
+        for state in LIST_RECOVERY_STATES:
+            rows, _, _ = self._paged(updated_from, state)
+            for r in rows:
+                if r.source_id not in seen:
+                    added.setdefault(r.source_id, r)
+        self.count("list_recovered", len(added))
+        return records + list(added.values())
 
     def list_and_upsert(self, watermark: datetime | None) -> bool:
         """Steps 3 / 4: list (full: everything; incremental: from the watermark's UTC date
-        minus one day) and upsert. Returns whether the count matched."""
+        minus one day) and upsert. A list short of its total is recovered state by state
+        (`_recover_list`); still short: `search_count_mismatch` and an incremental run keeps
+        its old watermark (an unseen change is listed again next time). Returns whether the
+        count matched."""
         updated_from = None
         if self.kind == "incremental" and watermark is not None:
             updated_from = (watermark.astimezone(UTC) - timedelta(days=1)).date()
         t0 = time.monotonic()
-        records, count_ok = self._paged(updated_from)
+        records, count_ok, total = self._paged(updated_from)
+        if not count_ok and total is not None and len(records) < total:
+            records = self._recover_list(updated_from, records)
+            # an item created mid-run can come back from recovery without the first
+            # total counting it: at least the total is complete
+            count_ok = len(records) >= total
         self.durations["list"] = int((time.monotonic() - t0) * 1000)
         self.count("listed", len(records))
+        self.list_ok = count_ok
         if not count_ok:
             self.warn(SEARCH_COUNT_MISMATCH)
         self.listed_ids = {r.source_id for r in records}
@@ -676,7 +766,7 @@ class _Run:
         `updatedAt` filter, so group 1 follows ball moves that never touch `updatedAt`."""
         if self.profile == "on_open":
             return self._open_pass_by_id()
-        records, _ = self._paged(None)  # no state filter proved: filter locally
+        records, _, _ = self._paged(None)  # no open-state filter proved (S1): filter here
         stored_state = {sid: row[0].state for sid, row in self.stored.items()}
         due = [r for r in records if r.source_id not in self.listed_ids and (
             r.state not in submittal_rules.TERMINAL_STATES
@@ -726,8 +816,28 @@ class _Run:
                 self.warn(f"open_read_failed:{skipped}")
             self.upsert(records)
 
+    def void_list_step(self) -> None:
+        """Step 4b (full runs, S2 proved): list the void items (`state="void"`; the plain
+        list leaves them out) and upsert the stored ones that are not void yet, so step 5
+        reads by id only items gone from both lists. A short void list is a warning
+        (`void_count_mismatch`); its items stay due for step 5."""
+        records, ok, _ = self._paged(None, "void")
+        if not ok:
+            self.warn(VOID_COUNT_MISMATCH)
+        due = []
+        for r in records:
+            item = self.stored.get(r.source_id, (None, {}))[0]
+            if item is None:
+                continue  # never stored live: a void item NYA never saw stays out
+            self.listed_ids.add(r.source_id)
+            if item.state != "void":
+                due.append(r)
+        self.count("void_listed", len(records))
+        self.count("void", sum(1 for r in due if r.state == "void"))
+        self.upsert(due)
+
     def missing_by_id(self) -> None:
-        """Step 5 (full, count matched): stored live items the list omitted, read by id
+        """Step 5 (full, also after a short list): stored live items the list omitted, read by id
         (stored void ones never; inaccessible ones at most every 6 h), up to `by_id_cap`:
         a record upserts (e.g. void), None marks deleted, 403 marks inaccessible; the rest
         stay pending (`missing_unread:<n>`)."""
@@ -866,10 +976,11 @@ def _files_call(source, sid: str):
         return False, error_text(e, limit=200)
 
 
-def _detail_call(source, sid: str, known):
-    """Worker: one item's revisions (source calls only, never the store)."""
+def _detail_call(source, sid: str, known, current: dict | None = None):
+    """Worker: one item's revisions (source calls only, never the store). `current`: the
+    stored record (the current revision's number / dates / response / manager)."""
     try:
-        return "ok", source.revisions(sid, known=known)
+        return "ok", source.revisions(sid, known=known, current=current)
     except AccAuthExpired:
         raise
     except SourceError as e:
@@ -942,7 +1053,7 @@ class DetailCrawl:
                     derived = self.store.get_submittal_derived(self.pid, sid) or {}
                     prepared.append((sid, item, derived, ex.submit(
                         _detail_call, self.source, sid,
-                        revisions_from_json(derived.get("revisions")))))
+                        revisions_from_json(derived.get("revisions")), item.data)))
                 results = [(sid, item, derived, *fut.result())
                            for sid, item, derived, fut in prepared]
                 if results:
@@ -1047,10 +1158,11 @@ def run_submittal_sync(source, store, project_id: str, mode: str, *, expect_plat
     without a watermark runs full (on open: `skipped` / `full_sync_required`).
 
     `profile` (incremental runs): `background` (scheduled: lookups, refreshed account, open
-    pass, detail 24 + open slice 40, files 24), `manual` (Sync now / reconnect / CLI: the
+    pass, detail 48 + open slice 40, files 24), `manual` (Sync now / reconnect / CLI: the
     same without the slice), `on_open` (no lookups, cached account, bounded open pass by id,
-    no slice, `call_budget` default ON_OPEN_CALL_BUDGET: past it the run stops with
-    `budget_stopped` and stays `ok`). Full runs: detail / files 600, slice 40. The source
+    detail / files 24, no slice, `call_budget` default ON_OPEN_CALL_BUDGET: past it the run
+    stops with `budget_stopped` and stays `ok`). Full runs: detail 1200, files 600, slice
+    40, plus the void list (`VOID_LIST_PROVED`). Caps: `SUBMITTAL_CAPS`. The source
     calls are recorded on the run row (`record_run_extras`) by the run itself."""
     if mode not in MODES:
         raise ValueError(f"invalid sync mode {mode!r}")
@@ -1107,11 +1219,15 @@ def _run_locked(source, store, project_id, mode, lock, now, trigger, profile, op
         if not (profile == "on_open" and kind == "incremental"):
             run.admin_names = run.lookups()
         run.load_stored()
-        count_ok = run.list_and_upsert(watermark)
+        run.list_and_upsert(watermark)
         if kind == "incremental" and open_pass:
             run.open_pass_step()
-        if kind == "full" and count_ok:
+        if kind == "full" and VOID_LIST_PROVED:
+            run.void_list_step()
+        if kind == "full":
+            # also when the list is still short: the items it missed are read by id
             run.missing_by_id()
+        run.company_check()
         if not (profile == "on_open" and kind == "incremental"):
             run.party_names()
         t1 = time.monotonic()
@@ -1150,6 +1266,10 @@ def _run_locked(source, store, project_id, mode, lock, now, trigger, profile, op
             new_watermark = run_start
         if kind == "incremental" and new_watermark is not None and watermark is not None:
             new_watermark = max(new_watermark, watermark)
+        if not run.list_ok:
+            # a short list: list the same window again next time (full: the incremental
+            # watermark stays where it was, so the items the list missed are seen later)
+            new_watermark = watermark if kind == "incremental" else None
     if not error and kind == "full" and finished:
         _maybe_detail_complete(store, project_id, now)
     run.counts["changed"] = sum(run.counts.get(k, 0) for k in (

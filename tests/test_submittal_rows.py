@@ -318,3 +318,21 @@ def test_build_row_superseded():
     assert cur["id"] == row_key("S1", 2) and cur["state"] == "In review"
     uuidish = [v for v in _walk(row) if isinstance(v, str) and v.startswith(("U-", "C-"))]
     assert uuidish == []
+
+
+def test_package_shown_by_name_never_key():
+    """ACC package titles repeat (Task 0 C2): the record stores the package key; the row shows
+    the stored lookup's distinct name, else the payload's title, never the key."""
+    from backend.catalog import _distinct_labels
+    from backend.submittal_rows import UNNAMED_PACKAGE, _package_word
+
+    raw = {"source": {"raw": {"packageId": "pk-9", "packageTitle": "Door Hardware"}}}
+    lookups = {"packages": {"pk-9": "Door Hardware (12)"}}
+    assert _package_word({"package": "pk-9", **raw}, lookups) == "Door Hardware (12)"
+    assert _package_word({"package": "pk-9", **raw}, {}) == "Door Hardware"
+    bare = {"package": "pk-9", "source": {"raw": {"packageId": "pk-9"}}}
+    assert _package_word(bare, {}) == UNNAMED_PACKAGE
+    assert _package_word({"package": "Steel"}, {}) == "Steel"  # a source keyed by name
+    assert _package_word({"package": None}, lookups) is None
+    assert _distinct_labels([("b", "Doors"), ("a", "doors"), ("c", "")]) == [
+        ("a", "doors"), ("b", "Doors (2)"), ("c", "")]

@@ -1,9 +1,506 @@
 {
   "id": "user-nya-1",
   "roles": [
-    "1",
     "2",
-    "4"
+    "1"
   ],
-  "permittedActions": []
+  "permittedActions": [
+    {
+      "id": "id-0001",
+      "fields": {},
+      "mandatoryFields": [],
+      "transitions": []
+    },
+    {
+      "id": "id-0002",
+      "fields": {},
+      "mandatoryFields": [],
+      "transitions": []
+    },
+    {
+      "id": "id-0003",
+      "fields": {
+        "title": [],
+        "identifier": []
+      },
+      "mandatoryFields": [
+        "title",
+        "identifier"
+      ],
+      "transitions": []
+    },
+    {
+      "id": "id-0004",
+      "fields": {
+        "title": [],
+        "identifier": []
+      },
+      "mandatoryFields": [],
+      "transitions": []
+    },
+    {
+      "id": "id-0005",
+      "fields": {},
+      "mandatoryFields": [],
+      "transitions": []
+    },
+    {
+      "id": "id-0006",
+      "fields": {},
+      "mandatoryFields": [],
+      "transitions": []
+    },
+    {
+      "id": "id-0007",
+      "fields": {
+        "subcontractor": [],
+        "subcontractorType": [],
+        "submitterDueDate": [],
+        "manager": [],
+        "managerType": [],
+        "managerDueDate": [],
+        "typeId": [],
+        "packageId": [],
+        "priority": [],
+        "requiredDate": [],
+        "requiredApprovalDate": [],
+        "requiredOnJobDate": [],
+        "specId": [],
+        "watchers": []
+      },
+      "mandatoryFields": [],
+      "transitions": []
+    },
+    {
+      "id": "id-0008",
+      "fields": {},
+      "mandatoryFields": [],
+      "transitions": []
+    },
+    {
+      "id": "id-0009",
+      "fields": {
+        "stateId": [],
+        "id": [],
+        "specId": [],
+        "subsection": [],
+        "title": [],
+        "description": [],
+        "packageId": [],
+        "typeId": [],
+        "priority": [],
+        "watchers": [],
+        "requiredOnJobDate": [],
+        "leadTime": [],
+        "requiredDate": [],
+        "requiredApprovalDate": [],
+        "customIdentifier": [],
+        "templateId": [],
+        "customAttributes": []
+      },
+      "mandatoryFields": [
+        "stateId",
+        "specId",
+        "title",
+        "typeId"
+      ],
+      "transitions": [
+        {
+          "id": "id-0010",
+          "name": "name-0001",
+          "stateFrom": {
+            "id": "id-0011",
+            "name": "name-0001"
+          },
+          "stateTo": {
+            "id": "id-0012",
+            "name": "name-0002"
+          },
+          "transitionFields": [
+            "subcontractor",
+            "subcontractorType",
+            "submitterDueDate"
+          ],
+          "mandatoryFields": [
+            "subcontractor",
+            "subcontractorType",
+            "submitterDueDate"
+          ],
+          "actionId": "ITEM_TRANSITION_CREATE_SBC1"
+        },
+        {
+          "id": "id-0013",
+          "name": "name-0001",
+          "stateFrom": {
+            "id": "id-0011",
+            "name": "name-0001"
+          },
+          "stateTo": {
+            "id": "id-0014",
+            "name": "name-0003"
+          },
+          "transitionFields": [
+            "manager",
+            "managerType",
+            "subcontractor",
+            "subcontractorType"
+          ],
+          "mandatoryFields": [
+            "manager",
+            "managerType",
+            "subcontractor",
+            "subcontractorType"
+          ],
+          "actionId": "ITEM_TRANSITION_CREATE_MGR1"
+        },
+        {
+          "id": "id-0015",
+          "name": "name-0004",
+          "stateFrom": {
+            "id": "id-0011",
+            "name": "name-0001"
+          },
+          "stateTo": {
+            "id": "id-0016",
+            "name": "name-0005"
+          },
+          "transitionFields": [
+            "subcontractor",
+            "subcontractorType",
+            "submitterDueDate",
+            "manager",
+            "managerType",
+            "sentToSubmitter",
+            "receivedFromSubmitter",
+            "managerDueDate",
+            "sentToReview",
+            "receivedFromReview",
+            "publishedDate"
+          ],
+          "mandatoryFields": null,
+          "actionId": null
+        }
+      ]
+    },
+    {
+      "id": "id-0017",
+      "fields": {},
+      "mandatoryFields": [],
+      "transitions": []
+    },
+    {
+      "id": "id-0018",
+      "fields": {},
+      "mandatoryFields": [],
+      "transitions": []
+    },
+    {
+      "id": "id-0019",
+      "fields": {},
+      "mandatoryFields": [],
+      "transitions": []
+    },
+    {
+      "id": "id-0020",
+      "fields": {},
+      "mandatoryFields": [],
+      "transitions": []
+    },
+    {
+      "id": "id-0021",
+      "fields": {},
+      "mandatoryFields": [],
+      "transitions": [
+        {
+          "id": "id-0022",
+          "name": "name-0006",
+          "stateFrom": {
+            "id": "id-0016",
+            "name": "name-0005"
+          },
+          "stateTo": {
+            "id": "id-0012",
+            "name": "name-0002"
+          },
+          "transitionFields": [
+            "subcontractor",
+            "subcontractorType",
+            "submitterDueDate"
+          ],
+          "mandatoryFields": [
+            "subcontractor",
+            "subcontractorType",
+            "submitterDueDate"
+          ],
+          "actionId": "ITEM_TRANSITION_DRAFT_SBC1"
+        },
+        {
+          "id": "id-0023",
+          "name": "name-0007",
+          "stateFrom": {
+            "id": "id-0012",
+            "name": "name-0002"
+          },
+          "stateTo": {
+            "id": "id-0014",
+            "name": "name-0003"
+          },
+          "transitionFields": [
+            "manager"
+          ],
+          "mandatoryFields": [
+            "manager",
+            "managerType"
+          ],
+          "actionId": "ITEM_TRANSITION_SBC1_MGR1"
+        },
+        {
+          "id": "id-0024",
+          "name": "name-0008",
+          "stateFrom": {
+            "id": "id-0012",
+            "name": "name-0002"
+          },
+          "stateTo": {
+            "id": "id-0025",
+            "name": "name-0009"
+          },
+          "transitionFields": null,
+          "mandatoryFields": null,
+          "actionId": "ITEM_TRANSITION_SBC1_VOID"
+        },
+        {
+          "id": "id-0026",
+          "name": "name-0010",
+          "stateFrom": {
+            "id": "id-0014",
+            "name": "name-0003"
+          },
+          "stateTo": {
+            "id": "id-0012",
+            "name": "name-0002"
+          },
+          "transitionFields": [
+            "subcontractor",
+            "subcontractorType",
+            "submitterDueDate"
+          ],
+          "mandatoryFields": [
+            "subcontractor",
+            "subcontractorType",
+            "submitterDueDate"
+          ],
+          "actionId": "ITEM_TRANSITION_MGR1_SBC1"
+        },
+        {
+          "id": "id-0027",
+          "name": "name-0011",
+          "stateFrom": {
+            "id": "id-0014",
+            "name": "name-0003"
+          },
+          "stateTo": {
+            "id": "id-0028",
+            "name": "name-0012"
+          },
+          "transitionFields": [
+            "watchers",
+            "stepDueDate",
+            "mailNote",
+            "saveAttachmentDrafts",
+            "duplicateAttachments",
+            "customIdentifier"
+          ],
+          "mandatoryFields": [
+            "customIdentifier"
+          ],
+          "actionId": "ITEM_TRANSITION_MGR1_REV"
+        },
+        {
+          "id": "id-0029",
+          "name": "name-0008",
+          "stateFrom": {
+            "id": "id-0014",
+            "name": "name-0003"
+          },
+          "stateTo": {
+            "id": "id-0025",
+            "name": "name-0009"
+          },
+          "transitionFields": null,
+          "mandatoryFields": null,
+          "actionId": "ITEM_TRANSITION_MGR1_VOID"
+        },
+        {
+          "id": "id-0030",
+          "name": "name-0008",
+          "stateFrom": {
+            "id": "id-0028",
+            "name": "name-0012"
+          },
+          "stateTo": {
+            "id": "id-0025",
+            "name": "name-0009"
+          },
+          "transitionFields": null,
+          "mandatoryFields": null,
+          "actionId": "ITEM_TRANSITION_REV_VOID"
+        },
+        {
+          "id": "id-0031",
+          "name": "name-0008",
+          "stateFrom": {
+            "id": "id-0032",
+            "name": "name-0013"
+          },
+          "stateTo": {
+            "id": "id-0025",
+            "name": "name-0009"
+          },
+          "transitionFields": null,
+          "mandatoryFields": null,
+          "actionId": "ITEM_TRANSITION_MGR2_VOID"
+        },
+        {
+          "id": "id-0033",
+          "name": "name-0014",
+          "stateFrom": {
+            "id": "id-0034",
+            "name": "name-0015"
+          },
+          "stateTo": {
+            "id": "id-0032",
+            "name": "name-0013"
+          },
+          "transitionFields": null,
+          "mandatoryFields": null,
+          "actionId": "ITEM_TRANSITION_SBC2_MGR2"
+        }
+      ]
+    },
+    {
+      "id": "id-0035",
+      "fields": {},
+      "mandatoryFields": [],
+      "transitions": []
+    },
+    {
+      "id": "id-0036",
+      "fields": {},
+      "mandatoryFields": [],
+      "transitions": []
+    },
+    {
+      "id": "id-0037",
+      "fields": {},
+      "mandatoryFields": [],
+      "transitions": []
+    },
+    {
+      "id": "id-0038",
+      "fields": {
+        "description": [],
+        "title": []
+      },
+      "mandatoryFields": [],
+      "transitions": []
+    },
+    {
+      "id": "id-0039",
+      "fields": {},
+      "mandatoryFields": [],
+      "transitions": []
+    },
+    {
+      "id": "id-0040",
+      "fields": {},
+      "mandatoryFields": [],
+      "transitions": []
+    },
+    {
+      "id": "id-0041",
+      "fields": {
+        "title": [],
+        "identifier": [],
+        "description": [],
+        "specId": []
+      },
+      "mandatoryFields": [
+        "specId",
+        "title"
+      ],
+      "transitions": []
+    },
+    {
+      "id": "id-0042",
+      "fields": {},
+      "mandatoryFields": [],
+      "transitions": []
+    },
+    {
+      "id": "id-0043",
+      "fields": {},
+      "mandatoryFields": [],
+      "transitions": []
+    },
+    {
+      "id": "id-0044",
+      "fields": {},
+      "mandatoryFields": [],
+      "transitions": []
+    },
+    {
+      "id": "id-0045",
+      "fields": {},
+      "mandatoryFields": [],
+      "transitions": []
+    },
+    {
+      "id": "id-0046",
+      "fields": {},
+      "mandatoryFields": [],
+      "transitions": []
+    },
+    {
+      "id": "id-0047",
+      "fields": {},
+      "mandatoryFields": [],
+      "transitions": []
+    },
+    {
+      "id": "id-0048",
+      "fields": {},
+      "mandatoryFields": [],
+      "transitions": []
+    },
+    {
+      "id": "id-0049",
+      "fields": {},
+      "mandatoryFields": [],
+      "transitions": []
+    },
+    {
+      "id": "id-0050",
+      "fields": {
+        "name": [],
+        "steps": [],
+        "watchers": []
+      },
+      "mandatoryFields": [
+        "name",
+        "steps"
+      ],
+      "transitions": []
+    },
+    {
+      "id": "id-0051",
+      "fields": {
+        "name": [],
+        "steps": [],
+        "watchers": []
+      },
+      "mandatoryFields": [],
+      "transitions": []
+    }
+  ]
 }

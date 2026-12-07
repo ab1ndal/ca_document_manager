@@ -91,7 +91,7 @@ class SubmittalRecord:
     revision: int | None
     spec_section: str | None
     spec_title: str | None
-    package: str | None
+    package: str | None  # the source's package key (named by `SubmittalLookups.packages`)
     type_key: str | None
     priority: str | None
     due_date: date | None
@@ -142,7 +142,7 @@ class SubmittalLookups:
     responses: tuple[ResponseOption, ...] = ()
     types: dict[str, str] = field(default_factory=dict)
     specs: dict[str, str] = field(default_factory=dict)
-    packages: dict[str, str] = field(default_factory=dict)
+    packages: dict[str, str] = field(default_factory=dict)      # package key -> distinct name
     state_labels: dict[str, str] = field(default_factory=dict)  # neutral state -> source word
     party_names: dict[str, str] = field(default_factory=dict)   # "kind:id" -> name
 
@@ -181,14 +181,20 @@ class SourceError(Exception):
 
 @runtime_checkable
 class SubmittalSource(Protocol):
+    """`list_items(state=...)`: only the items in that neutral state (`void` lists the void
+    items a plain list leaves out). `revisions(current=...)`: the stored record JSON of the
+    item (its current revision's number, dates, response and manager), so a source that lists
+    only past revisions needs no extra read."""
+
     name: str
 
-    def list_items(self, *, updated_from: date | None, offset: int) -> ItemPage: ...
+    def list_items(self, *, updated_from: date | None, offset: int,
+                   state: str | None = None) -> ItemPage: ...
 
     def item(self, source_id: str) -> SubmittalRecord | None: ...
 
-    def revisions(self, source_id: str, *,
-                  known: tuple[Revision, ...] = ()) -> tuple[Revision, ...]: ...
+    def revisions(self, source_id: str, *, known: tuple[Revision, ...] = (),
+                  current: dict | None = None) -> tuple[Revision, ...]: ...
 
     def files(self, source_id: str) -> tuple[SubmittalFile, ...]: ...
 

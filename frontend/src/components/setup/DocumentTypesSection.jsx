@@ -120,7 +120,7 @@ export function NyaPartiesPicker({ api, companyKnown: knownFromEnable = null, on
       description="Submittals assigned to these companies or roles count as NYA's, as well as those assigned to the connected person."
     >
       <div className="flex flex-col gap-3">
-        {!companyKnown ? <Note tone="warning">{DOCUMENT_TYPE_WORDS.companyUnknown}</Note> : null}
+        {!companyKnown ? <Note tone="info">{DOCUMENT_TYPE_WORDS.companyUnknown}</Note> : null}
         {loadError ? (
           <Note tone="error">
             {loadError}{" "}

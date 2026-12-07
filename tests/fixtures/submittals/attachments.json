@@ -2,34 +2,349 @@
   "pagination": {
     "limit": 50,
     "offset": 0,
-    "totalResults": 2
+    "totalResults": 11
   },
   "results": [
     {
-      "id": "att-1",
-      "itemId": "item-0001",
-      "taskId": null,
-      "name": "ceiling-grid.pdf",
-      "isFileUploaded": "true",
-      "uploadUrn": "upload-stripped",
+      "id": "att-0001",
+      "revisionFolderUrn": "urn-stripped",
+      "permittedActions": [
+        {
+          "id": "id-0250",
+          "fields": {},
+          "mandatoryFields": [],
+          "transitions": []
+        }
+      ],
+      "isFileUploaded": true,
+      "url": null,
+      "asyncState": "3",
+      "createdBy": "user-0005",
+      "createdAt": "2024-07-09T23:27:48.951820Z",
+      "updatedBy": "user-0005",
+      "updatedAt": "2024-07-09T23:28:04.186523Z",
+      "name": "file-0001.pdf",
+      "uploadUrn": "urn-stripped",
       "urn": "urn-stripped",
+      "urnPage": null,
+      "resourceUrns": null,
+      "urnTypeId": "urn-stripped",
+      "urnVersion": null,
       "revision": 1,
-      "categoryId": "1",
-      "createdAt": "2026-11-04T16:00:00Z",
-      "updatedAt": "2026-11-04T16:00:00Z"
+      "itemId": "item-0001",
+      "categoryId": "4",
+      "taskId": null,
+      "duplicatedFrom": "00000000-0000-0000-0000-000000000001"
     },
     {
-      "id": "att-2",
-      "itemId": "item-0001",
-      "taskId": "task-01",
-      "name": "review-comments.pdf",
+      "id": "att-0002",
+      "revisionFolderUrn": "urn-stripped",
+      "permittedActions": [
+        {
+          "id": "id-0250",
+          "fields": {},
+          "mandatoryFields": [],
+          "transitions": []
+        }
+      ],
       "isFileUploaded": true,
-      "uploadUrn": "upload-stripped",
+      "url": null,
+      "asyncState": "3",
+      "createdBy": "user-0005",
+      "createdAt": "2024-06-24T20:37:40.243816Z",
+      "updatedBy": "user-0005",
+      "updatedAt": "2024-07-09T23:28:04.186523Z",
+      "name": "file-0002.pdf",
+      "uploadUrn": "urn-stripped",
       "urn": "urn-stripped",
+      "urnPage": null,
+      "resourceUrns": null,
+      "urnTypeId": "urn-stripped",
+      "urnVersion": null,
       "revision": 0,
+      "itemId": "item-0001",
+      "categoryId": "8",
+      "taskId": null,
+      "duplicatedFrom": "00000000-0000-0000-0000-000000000002"
+    },
+    {
+      "id": "att-0003",
+      "revisionFolderUrn": "urn-stripped",
+      "permittedActions": [
+        {
+          "id": "id-0250",
+          "fields": {},
+          "mandatoryFields": [],
+          "transitions": []
+        }
+      ],
+      "isFileUploaded": true,
+      "url": null,
+      "asyncState": "3",
+      "createdBy": "user-0005",
+      "createdAt": "2024-06-20T15:00:54.759969Z",
+      "updatedBy": "user-0005",
+      "updatedAt": "2024-07-09T23:28:04.186523Z",
+      "name": "file-0003.pdf",
+      "uploadUrn": "urn-stripped",
+      "urn": "urn-stripped",
+      "urnPage": null,
+      "resourceUrns": null,
+      "urnTypeId": "urn-stripped",
+      "urnVersion": null,
+      "revision": 0,
+      "itemId": "item-0001",
+      "categoryId": "6",
+      "taskId": null,
+      "duplicatedFrom": "00000000-0000-0000-0000-000000000003"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000003",
+      "revisionFolderUrn": "urn-stripped",
+      "permittedActions": [
+        {
+          "id": "id-0250",
+          "fields": {},
+          "mandatoryFields": [],
+          "transitions": []
+        }
+      ],
+      "isFileUploaded": true,
+      "url": null,
+      "asyncState": "3",
+      "createdBy": "user-0005",
+      "createdAt": "2024-06-20T14:59:57.194492Z",
+      "updatedBy": "user-0005",
+      "updatedAt": "2024-07-09T23:28:04.186523Z",
+      "name": "file-0003.pdf",
+      "uploadUrn": "urn-stripped",
+      "urn": "urn-stripped",
+      "urnPage": null,
+      "resourceUrns": null,
+      "urnTypeId": "urn-stripped",
+      "urnVersion": null,
+      "revision": 0,
+      "itemId": "item-0001",
+      "categoryId": "5",
+      "taskId": null,
+      "duplicatedFrom": null
+    },
+    {
+      "id": "att-0004",
+      "revisionFolderUrn": "urn-stripped",
+      "permittedActions": [
+        {
+          "id": "id-0250",
+          "fields": {},
+          "mandatoryFields": [],
+          "transitions": []
+        }
+      ],
+      "isFileUploaded": true,
+      "url": null,
+      "asyncState": "3",
+      "createdBy": "user-nya-1",
+      "createdAt": "2024-06-20T17:20:18.502791Z",
+      "updatedBy": "user-0005",
+      "updatedAt": "2024-07-09T23:28:04.186523Z",
+      "name": "file-0003.pdf",
+      "uploadUrn": "urn-stripped",
+      "urn": "urn-stripped",
+      "urnPage": null,
+      "resourceUrns": null,
+      "urnTypeId": "urn-stripped",
+      "urnVersion": null,
+      "revision": 0,
+      "itemId": "item-0001",
       "categoryId": "7",
-      "createdAt": "2026-10-24T20:00:00Z",
-      "updatedAt": "2026-10-24T20:00:00Z"
+      "taskId": "task-0001",
+      "duplicatedFrom": null
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000001",
+      "revisionFolderUrn": "urn-stripped",
+      "permittedActions": [
+        {
+          "id": "id-0250",
+          "fields": {},
+          "mandatoryFields": [],
+          "transitions": []
+        }
+      ],
+      "isFileUploaded": true,
+      "url": null,
+      "asyncState": "3",
+      "createdBy": "user-0010",
+      "createdAt": "2024-07-09T22:37:45.759746Z",
+      "updatedBy": "user-0010",
+      "updatedAt": "2024-07-09T23:28:04.186523Z",
+      "name": "file-0001.pdf",
+      "uploadUrn": "urn-stripped",
+      "urn": "urn-stripped",
+      "urnPage": null,
+      "resourceUrns": null,
+      "urnTypeId": "urn-stripped",
+      "urnVersion": null,
+      "revision": 1,
+      "itemId": "item-0001",
+      "categoryId": "3",
+      "taskId": "task-0007",
+      "duplicatedFrom": null
+    },
+    {
+      "id": "att-0005",
+      "revisionFolderUrn": "urn-stripped",
+      "permittedActions": [
+        {
+          "id": "id-0250",
+          "fields": {},
+          "mandatoryFields": [],
+          "transitions": []
+        }
+      ],
+      "isFileUploaded": true,
+      "url": null,
+      "asyncState": "3",
+      "createdBy": "user-0005",
+      "createdAt": "2024-07-01T20:05:54.980031Z",
+      "updatedBy": "user-0005",
+      "updatedAt": "2024-07-09T23:28:04.186523Z",
+      "name": "file-0004.pdf",
+      "uploadUrn": "urn-stripped",
+      "urn": "urn-stripped",
+      "urnPage": null,
+      "resourceUrns": null,
+      "urnTypeId": "urn-stripped",
+      "urnVersion": null,
+      "revision": 1,
+      "itemId": "item-0001",
+      "categoryId": "2",
+      "taskId": null,
+      "duplicatedFrom": null
+    },
+    {
+      "id": "att-0006",
+      "revisionFolderUrn": "urn-stripped",
+      "permittedActions": [
+        {
+          "id": "id-0250",
+          "fields": {},
+          "mandatoryFields": [],
+          "transitions": []
+        }
+      ],
+      "isFileUploaded": true,
+      "url": null,
+      "asyncState": "3",
+      "createdBy": "user-nya-1",
+      "createdAt": "2024-07-02T00:12:51.208484Z",
+      "updatedBy": "user-nya-1",
+      "updatedAt": "2024-07-09T23:28:04.186523Z",
+      "name": "file-0005.pdf",
+      "uploadUrn": "urn-stripped",
+      "urn": "urn-stripped",
+      "urnPage": null,
+      "resourceUrns": null,
+      "urnTypeId": "urn-stripped",
+      "urnVersion": null,
+      "revision": 1,
+      "itemId": "item-0001",
+      "categoryId": "3",
+      "taskId": "task-0001",
+      "duplicatedFrom": null
+    },
+    {
+      "id": "att-0007",
+      "revisionFolderUrn": "urn-stripped",
+      "permittedActions": [
+        {
+          "id": "id-0250",
+          "fields": {},
+          "mandatoryFields": [],
+          "transitions": []
+        }
+      ],
+      "isFileUploaded": true,
+      "url": null,
+      "asyncState": "3",
+      "createdBy": "user-0025",
+      "createdAt": "2024-06-21T18:50:04.437689Z",
+      "updatedBy": "user-0005",
+      "updatedAt": "2024-07-09T23:28:04.186523Z",
+      "name": "file-0002.pdf",
+      "uploadUrn": "urn-stripped",
+      "urn": "urn-stripped",
+      "urnPage": null,
+      "resourceUrns": null,
+      "urnTypeId": "urn-stripped",
+      "urnVersion": null,
+      "revision": 0,
+      "itemId": "item-0001",
+      "categoryId": "8",
+      "taskId": null,
+      "duplicatedFrom": "00000000-0000-0000-0000-000000000002"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000002",
+      "revisionFolderUrn": "urn-stripped",
+      "permittedActions": [
+        {
+          "id": "id-0250",
+          "fields": {},
+          "mandatoryFields": [],
+          "transitions": []
+        }
+      ],
+      "isFileUploaded": true,
+      "url": null,
+      "asyncState": "3",
+      "createdBy": "user-0010",
+      "createdAt": "2024-06-20T18:46:36.639610Z",
+      "updatedBy": "user-0005",
+      "updatedAt": "2024-07-09T23:28:04.186523Z",
+      "name": "file-0002.pdf",
+      "uploadUrn": "urn-stripped",
+      "urn": "urn-stripped",
+      "urnPage": null,
+      "resourceUrns": null,
+      "urnTypeId": "urn-stripped",
+      "urnVersion": null,
+      "revision": 0,
+      "itemId": "item-0001",
+      "categoryId": "7",
+      "taskId": "task-0003",
+      "duplicatedFrom": null
+    },
+    {
+      "id": "att-0008",
+      "revisionFolderUrn": "urn-stripped",
+      "permittedActions": [
+        {
+          "id": "id-0250",
+          "fields": {},
+          "mandatoryFields": [],
+          "transitions": []
+        }
+      ],
+      "isFileUploaded": true,
+      "url": null,
+      "asyncState": "3",
+      "createdBy": "user-0005",
+      "createdAt": "2024-06-24T20:38:32.163097Z",
+      "updatedBy": "user-0005",
+      "updatedAt": "2024-07-09T23:28:04.186523Z",
+      "name": "file-0004.pdf",
+      "uploadUrn": "urn-stripped",
+      "urn": "urn-stripped",
+      "urnPage": null,
+      "resourceUrns": null,
+      "urnTypeId": "urn-stripped",
+      "urnVersion": null,
+      "revision": 1,
+      "itemId": "item-0001",
+      "categoryId": "1",
+      "taskId": null,
+      "duplicatedFrom": null
     }
   ]
 }

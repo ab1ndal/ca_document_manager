@@ -318,7 +318,26 @@ def engine_data(row: SubmittalRow, names: SubmittalNames) -> dict:
     data["nyaDueDate"] = nya_due_date(row.revisions, current, names.nya)
     data["nyaReviewDue"] = nya_review_due(row.received_at, names.review_days)
     data["attachmentsCount"] = int(row.files_count or 0)
+    data[PACKAGE_ALIASES_KEY] = _package_aliases(item.data or {})
     return data
+
+
+# the other values a "Package" condition matches besides the stored one: the payload's package
+# key and title, so a condition written with a package name (before packages were keyed by
+# id) and a record stored with the name (before the same change) still match id conditions
+PACKAGE_ALIASES_KEY = "_packageAliases"
+
+
+def _package_aliases(rec: Mapping) -> list[str]:
+    if rec.get("package") in (None, ""):
+        return []  # no package: "is empty" holds whatever the payload carries
+    raw = ((rec.get("source") or {}).get("raw") or {})
+    out: list[str] = []
+    for v in (rec.get("package"), raw.get("packageId"), raw.get("packageTitle")):
+        v = str(v).strip() if v is not None else ""
+        if v and v not in out:
+            out.append(v)
+    return out
 
 
 # ---------------------------------------------------------------- table rows (Task 9)
@@ -331,6 +350,7 @@ ROW_META = ("id", "number", "title", "state", "matchedBy", "reason", "signature"
 BLANK_META = "_blank"
 _PARTYLIST_KEYS = ("ballInCourt", "watchers")
 UNNAMED_TYPE = "Unnamed type"
+UNNAMED_PACKAGE = "Unnamed package"
 UNNAMED_RESPONSE = "Unnamed response"
 _FILE_WORDS = {
     "submission": "Submission", "for_review": "For review",
@@ -403,6 +423,24 @@ def _type_word(key, lookups: Mapping) -> str | None:
         return None
     got = (lookups.get("types") or {}).get(key)
     return got.strip() if isinstance(got, str) and got.strip() else UNNAMED_TYPE
+
+
+def _package_word(rec: Mapping, lookups: Mapping) -> str | None:
+    """The shown package name: the stored lookup's label of the record's package key (ACC
+    package titles are not unique, so the record keeps the key), else the title the source
+    payload carried, else "Unnamed package" (never the key). A source whose payload holds no
+    package key (`packageId`) stores the name itself: shown as it is."""
+    key = rec.get("package")
+    if key in (None, ""):
+        return None
+    got = (lookups.get("packages") or {}).get(key)
+    if isinstance(got, str) and got.strip():
+        return got.strip()
+    raw = ((rec.get("source") or {}).get("raw") or {})
+    if raw.get("packageId") != key:
+        return key
+    title = raw.get("packageTitle")
+    return title.strip() if isinstance(title, str) and title.strip() else UNNAMED_PACKAGE
 
 
 def _party_list(values, names: SubmittalNames) -> list[dict]:
@@ -490,6 +528,7 @@ def build_row(row: SubmittalRow, ctx: Mapping, fields="*", *, data: dict | None 
     out["isCurrentRevision"] = not past
     out["currentRevision"] = current_revision_of(row)
     out["type"] = _type_word(rec.get("type"), lookups)
+    out["package"] = _package_word(rec, lookups)
     out["response"] = _response_word(data.get("response"), lookups)
     out["responseComment"] = data.get("responseComment")
     for key in _PARTYLIST_KEYS:

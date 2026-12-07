@@ -6,58 +6,52 @@ in this module and in the stored raw payload (`data.source.raw`).
 
 Task 0 (live read-only probe) answers
 -------------------------------------
-NOT RUN YET (the probe needs the user). This adapter is built on the APS reference pages
-(read 2026-12-06: items GET / item GET / attachments GET / responses GET / users/me GET) and
-on the documented-example fixtures in `tests/fixtures/submittals/` (Task 0 replaces them with
-anonymized UCSF payloads). Every assumption below is listed in the plan's Task 0 check 14 and
-must be confirmed or corrected before submittals are switched on:
+Measured on the UCSF project on 2026-12-07 (164 read-only calls; anonymized payloads in
+`tests/fixtures/submittals/`). Each assumption with its verdict:
 
-- A1 `GET items`: `limit` 1-50, `offset`, `pagination.totalResults`; `filter[updatedAt]` takes a
-  `YYYY-MM-DD..YYYY-MM-DD` range (documented; whether it is honoured and in UTC is check 1).
-  Void items are excluded from the list by default; only managers see drafts (documented).
-- A2 `stateId` values `draft, sbc-1, mgr-1, rev, mgr-2, sbc-2, void` (documented); anything else
-  maps to `unknown`. Their ACC words (`ACC_STATE_WORDS`) are the documented ones.
-- A3 Party types `1` user, `2` company, `3` role (documented for `managerType` /
-  `subcontractorType` / `watchers[].userType`; assumed for `tasks[].assignedToType`).
-- A4 `ballInCourtUsers` hold Autodesk user ids (documented), the same id space as the RFI
-  `users/me` id stored in `acc_identity`; `ballInCourtCompanies` / `ballInCourtRoles` hold
-  "member group" ids; the ACC Admin `companyId` / role ids are ASSUMED to be the same ids.
-- A5 `GET users/me` (Submittals) returns the Autodesk user id at `id` (documented) and no
-  company id; its `roles` (e.g. "1","2","4") are ASSUMED to be Submittals permission levels,
-  not project role ids, so they are never used as parties. A `companyId` / `roleIds` there is
-  used when present.
-- A6 `GET items/{id}/steps` returns the current revision's steps (`id`, `stepNumber`, `status`
-  `not-started|in-progress|completed`, `startedAt`, `completedAt`, `dueDate`), each with its
-  tasks inline under `tasks` (`id`, `assignedTo`, `assignedToType`, `status`, `isRequired`,
-  `responseId`, `responseComment`, `startedAt`, `respondedAt`, `completedAt`, `dueDate`). A
-  step without a `tasks` key gets them from `items/{id}/steps/{stepId}/tasks`.
-- A7 `GET items/{id}/revisions` lists every revision (including the current one) with
-  `revision`, `receivedFromSubmitter`, `receivedFromReview`, `responseId`, `manager`,
-  `managerType`; a past revision's steps come inline (`steps`) or from
-  `items/{id}/steps?filter[revision]=N` (`PAST_STEPS_FILTER`). Check 9 decides.
-- A8 Attachments (`GET items/{id}/attachments`, documented): `id`, `name`, `categoryId` 1-8
-  (`FILE_CATEGORY`), `revision`, `isFileUploaded` ("true"/true), `taskId`, `uploadUrn`
-  (`urn:adsk.objects:os.object:<bucket>/<key>`), `updatedAt`.
-- A9 Responses (`GET responses`, documented): `id`, `value`, `categoryId` 1 approved, 2 revise
-  and resubmit, 3 rejected, `isActive`. Types `GET item-types` (`id`, `value`), specs
-  `GET specs` (`id`, `identifier`, `title`), packages `GET packages` (`id`, `identifier`,
-  `title`), `GET metadata` (state words, if it lists them).
-- A10 Signed downloads: `oss/v2/.../signeds3download` (data:read) answers an https URL on an
-  `*.amazonaws.com` or `*.autodesk.com` host (check 4).
-- A11 ACC Admin reads (`construction/admin/v1/projects/{id}/users/{userId}` with an Autodesk
-  id, `.../companies`) answer 403 to a non-admin consultant token (the expected case; noted,
-  never an error).
-- A12 Item `GET items/{id}` answers 404 for a deleted item and 403 for a private one (check 11).
-- A13 Fallback NYA company link: a task (inline `tasks` of an item or step payload) assigned to
-  a company / role and responded / completed / started by the NYA user, or a party object
-  carrying both the user id and a `companyId`, links that company / role to NYA. Never
-  co-occurrence alone.
+- A1 holds. `GET items`: `limit` 1-50, `offset`, `pagination.totalResults` (2,969 items);
+  `filter[updatedAt]` takes `YYYY-MM-DD..YYYY-MM-DD` and is honoured (UTC `Z` times). BUT
+  check 6: paging without a sort is NOT stable (limit 50 over 60 pages: 2,969 rows, 342 of
+  them repeats, so ~342 items never seen). The adapter sends `sort=id asc` (`LIST_SORT`, a
+  documented sort field, not yet proved live: a 400 answer drops it for the adapter's
+  lifetime) and the sync dedupes by id and recovers a short list per state
+  (`sync_submittals.Run.list_and_upsert`).
+- A2 holds. `stateId` values seen: `draft, sbc-1, mgr-1, rev, mgr-2, sbc-2` (+ `void` through
+  the void filter); `GET metadata` does not list state words, so `ACC_STATE_WORDS` stay ours.
+- A3 holds. Party types `1` user, `2` company, `3` role; every UCSF review task (125/125) and
+  ball-in-court party (50/50) is a user (`assignedToType` "1").
+- A4 partly. `users/me` id == the stored identity's id (checked by `_check_identity`). The
+  company / role id spaces stay unproved: Admin companies answer 404. UCSF needs none (user
+  decision: the connected NYA Team account represents NYA; matching it is enough).
+- A5 holds as assumed. Submittals `users/me` carries only `id`, `permittedActions`, `roles`
+  (["2", "1"]: permission levels, never parties); no `companyId` / `roleIds`.
+- A6 corrected. `GET items/{id}/steps` = the current revision's steps (`id`, `stepNumber`,
+  `status`, `dueDate`, ...), tasks inline in 72/72 steps (a step without the `tasks` key still
+  gets them from `items/{id}/steps/{stepId}/tasks`; an empty `tasks: []` is trusted). Tasks
+  carry NO `dueDate` (125/125 empty) but `stepDueDate`: a task's due date is its `dueDate`,
+  else `stepDueDate`, else its step's `dueDate` (blank when none).
+- A7 corrected. `GET items/{id}/revisions` lists only the PAST revisions (0/10 included the
+  current one), each with its steps inline (13/13: `steps[]` with `stepId`, tasks with
+  `taskId`, no `status` keys: derived from `completedAt` / `startedAt`). The current revision
+  is the item's `revision`, with the item's dates / response / manager and the steps of
+  `items/{id}/steps`. No `filter[revision]` read is used.
+- A8 holds. Attachments: `id`, `name`, `categoryId` 1-8, `revision`, `isFileUploaded` (bool;
+  120/121 true), `taskId`, `uploadUrn` (121/121), `updatedAt`.
+- A9 holds. `GET responses` (8: `value`, `categoryId`, `isActive`), `item-types` (162),
+  `specs` (300), `packages` (275, with 25 duplicate titles: package options are keyed by
+  id, a duplicate title gets its package number, `package_labels`).
+- A10 holds. `signeds3download` answers an https `*.amazonaws.com` URL.
+- A11 holds. Admin `users/{id}` and the users list answer 403, `companies` 404 (a note).
+- A12 needs input: an unknown id answers 404; no private item was available to the probe.
+- A13 unknown: no company / role link found (none needed at UCSF, A3).
+- Check 13: the filled item keys `ballInCourt` and `customAttributes` and the person-id keys
+  (`createdBy`, `updatedBy`, `submittedBy`, `sentToReviewBy`, `publishedBy`, `respondedBy`)
+  are stored in the raw payload, not mapped (`UNMAPPED_KEYS` says why).
 
-Cost (estimate until check 9 measures it): an item's first detail read = 1 revisions call +
-1 steps call per revision (+ 1 tasks call per step when steps do not carry tasks) + 1
-attachments call: about 4 calls for a 2-revision item, so a first crawl of UCSF's ~2,968 items
-is ~12,000 calls (~35 min at the server's 350/min, ~60 min at the CLI's 200/min). A re-read
-reuses the stored past revisions: 1 revisions + 1 steps (+ tasks) + 1 attachments call.
+Cost (check 9): an item's detail read = 1 revisions call (past revisions, steps inline) + 1
+steps call (current revision, tasks inline); with the 1 attachments call, 3.0 calls per
+multi-revision item. A first crawl of UCSF's 2,969 items is ~8,907 calls (~45 min at the
+CLI's 200/min, ~25 min at the server's 350/min).
 """
 from __future__ import annotations
 
@@ -155,11 +149,17 @@ ACC_STATE_WORDS = {"draft": "Draft", "sbc-1": "Waiting for Submission",
 PARTY_TYPES = {"1": "user", "2": "company", "3": "role"}
 TASK_STATUS = {"not-started": "not_started", "in-progress": "in_progress",
                "completed": "completed"}
-RESPONSE_CATEGORY = {"1": "approved", "2": "revise_resubmit", "3": "rejected"}
+# `GET metadata` responseCategories (Task 0): 1 Approved, 2 Rejected, 3 Revise and Resubmit
+# (the APS page had 2 and 3 the other way round).
+RESPONSE_CATEGORY = {"1": "approved", "2": "rejected", "3": "revise_resubmit"}
 FILE_CATEGORY = {"1": "submission", "2": "for_review", "3": "review_response",
                  "4": "final_response", "5": "previous_submission", "6": "previous_for_review",
                  "7": "previous_review_response", "8": "previous_final_response"}
-PAST_STEPS_FILTER = "filter[revision]"  # assumption A7 (Task 0 check 9)
+# The items list sort (check 6: unsorted paging repeats and skips rows). `id` is a documented
+# sort field of `GET items`; a 400 answer drops it (logged) and the sync's dedupe + per-state
+# recovery still finds every item.
+LIST_SORT = "id asc"
+ACC_STATE_OF = {neutral: acc for acc, neutral in STATE_MAP.items()}
 SIGNED_URL_HOST_SUFFIXES = (".amazonaws.com", ".autodesk.com")  # assumption A10
 
 # ------------------------------------------------------------ field coverage (Review Focus 21)
@@ -202,6 +202,12 @@ UNMAPPED_KEYS: dict[str, str] = {
     "sentToReviewBy": "person id; a name column needs the people lookup (follow-up), kept in raw",
     "publishedBy": "person id; a name column needs the people lookup (follow-up), kept in raw",
     "respondedBy": "person id; a name column needs the people lookup (follow-up), kept in raw",
+    "ballInCourt": "undocumented; filled on 3/50 UCSF items (closed ones) with an id that "
+                   "differs from ballInCourtUsers (an earlier holder); the current holders are "
+                   "ballInCourtUsers / Companies / Roles: never a party, kept in raw",
+    "customAttributes": "project custom fields ([{id, type, name, value: [{value, "
+                        "isRemoved}]}], e.g. an Increment field); submittal custom fields "
+                        "have no catalog yet (follow-up), kept in raw",
 }
 _KNOWN_KEYS = MAPPED_KEYS | _EXTRA_ACC_KEYS | frozenset(UNMAPPED_KEYS)
 
@@ -301,10 +307,11 @@ def _ids(value) -> list[str]:
 
 
 def record_from_acc(payload: dict, *, state_words: dict[str, str] | None = None,
-                    specs: dict[str, str] | None = None,
-                    packages: dict[str, str] | None = None) -> SubmittalRecord:
-    """One ACC item payload -> SubmittalRecord. `state_words` (ACC state id -> word),
-    `specs` / `packages` (ACC id -> name) resolve values the payload carries only as ids."""
+                    specs: dict[str, str] | None = None) -> SubmittalRecord:
+    """One ACC item payload -> SubmittalRecord. `state_words` (ACC state id -> word), `specs`
+    (ACC id -> name) resolve values the payload carries only as ids. The package is stored as
+    its id (`packageId`; titles are not unique, check C2): the views name it from the stored
+    `packages` lookup (`package_labels`), else the payload's `packageTitle` (raw)."""
     p = payload or {}
     state_id = _str(p.get("stateId"))
     number = item_number(p)
@@ -319,9 +326,7 @@ def record_from_acc(payload: dict, *, state_words: dict[str, str] | None = None,
     spec_section = _str(p.get("specIdentifier"))
     if spec_section is None and p.get("specId") and specs:
         spec_section = specs.get(str(p["specId"]))
-    package = _str(p.get("packageTitle")) or _str(p.get("packageIdentifier"))
-    if package is None and p.get("packageId") and packages:
-        package = packages.get(str(p["packageId"]))
+    package = _str(p.get("packageId"))
     extra = {}
     for key, (acc_key, kind, _) in MAPPED_EXTRA_KEYS.items():
         raw_value = p.get(acc_key)
@@ -378,25 +383,44 @@ def _task_status(value) -> str:
     return TASK_STATUS.get(str(value or "").strip().lower(), "unknown")
 
 
-def task_from_acc(t: dict) -> ReviewTask | None:
+def _status_of(row: dict) -> str:
+    """A step / task status: ACC's `status` when the payload carries it (current revision),
+    else (past revisions, inline in `revisions`: no `status` key) from its times."""
+    if "status" in row:
+        return _task_status(row.get("status"))
+    if _filled(row.get("completedAt")):
+        return "completed"
+    if _filled(row.get("startedAt")):
+        return "in_progress"
+    return "not_started"
+
+
+def task_from_acc(t: dict, step_due=None) -> ReviewTask | None:
+    """One task (`id`, or `taskId` inline in a past revision). Due date: the task's `dueDate`,
+    else its `stepDueDate`, else the step's (`step_due`); ACC sends no task `dueDate` (A6)."""
     party = _party(t.get("assignedTo"), t.get("assignedToType"))
     if party is None:
         return None
+    due = next((v for v in (t.get("dueDate"), t.get("stepDueDate"), step_due) if _filled(v)),
+               None)
     return ReviewTask(
-        source_id=str(t.get("id") or ""), party=party, status=_task_status(t.get("status")),
-        required=_bool(t.get("isRequired")), response_key=_str(t.get("responseId")),
+        source_id=str(t.get("id") or t.get("taskId") or ""), party=party,
+        status=_status_of(t), required=_bool(t.get("isRequired")),
+        response_key=_str(t.get("responseId")),
         response_comment=_str(t.get("responseComment")), started_at=_dt(t.get("startedAt")),
         responded_at=_dt(t.get("respondedAt")), completed_at=_dt(t.get("completedAt")),
-        due_date=_date(t.get("dueDate")))
+        due_date=_date(due))
 
 
 def step_from_acc(s: dict, tasks: list[dict]) -> ReviewStep:
+    """One step (`id`, or `stepId` inline in a past revision) with its tasks."""
     return ReviewStep(
-        source_id=str(s.get("id") or ""), number=_int(s.get("stepNumber")) or 0,
-        status=_task_status(s.get("status")), started_at=_dt(s.get("startedAt")),
+        source_id=str(s.get("id") or s.get("stepId") or ""),
+        number=_int(s.get("stepNumber")) or 0,
+        status=_status_of(s), started_at=_dt(s.get("startedAt")),
         completed_at=_dt(s.get("completedAt")), due_date=_date(s.get("dueDate")),
-        tasks=tuple(t for t in (task_from_acc(x) for x in tasks if isinstance(x, dict))
-                    if t is not None))
+        tasks=tuple(t for t in (task_from_acc(x, s.get("dueDate")) for x in tasks
+                                if isinstance(x, dict)) if t is not None))
 
 
 def linked_parties(payload: dict, user_id: str) -> set[tuple[str, str]]:
@@ -431,6 +455,35 @@ def linked_parties(payload: dict, user_id: str) -> set[tuple[str, str]]:
                 walk(v)
     walk(payload or {})
     return found
+
+
+def package_labels(rows: list[dict]) -> dict[str, str]:
+    """Package id -> shown name (check C2: 25 of UCSF's 275 package titles are shared). The
+    title (else the number); a title several packages share gets the package number
+    ("Door Hardware (12)"); if that still clashes, a running count ("(2)")."""
+    base: dict[str, tuple[str, str | None]] = {}
+    for r in rows or []:
+        pid = _str(r.get("id"))
+        if pid is None:
+            continue
+        ident = _str(r.get("identifier"))
+        base[pid] = (_str(r.get("title")) or ident or "", ident)
+    folds = Counter(title.casefold() for title, _ in base.values())
+    out: dict[str, str] = {}
+    taken: set[str] = set()
+    for pid in sorted(base, key=lambda k: (base[k][1] or "", k)):
+        title, ident = base[pid]
+        label = title
+        if title and folds[title.casefold()] > 1 and ident and ident != title:
+            label = f"{title} ({ident})"
+        n = 1
+        while label and label.casefold() in taken:
+            n += 1
+            label = f"{title} ({n})"
+        if label:
+            taken.add(label.casefold())
+        out[pid] = label
+    return out
 
 
 def parse_upload_urn(urn: str | None) -> tuple[str, str]:
@@ -474,6 +527,7 @@ class AccSubmittalSource:
         self._account: SourceAccount | None = None
         self._lookups: SubmittalLookups | None = None
         self._role_names: dict[str, str] = {}
+        self._sort: str | None = LIST_SORT
 
     # -------------------------------------------------------- transport
 
@@ -546,17 +600,37 @@ class AccSubmittalSource:
             words = {**ACC_STATE_WORDS,
                      **{inverse[n]: w for n, w in lk.state_labels.items() if n in inverse}}
         return record_from_acc(payload, state_words=words,
-                               specs=lk.specs if lk else None,
-                               packages=lk.packages if lk else None)
+                               specs=lk.specs if lk else None)
 
     # -------------------------------------------------------- SubmittalSource
 
-    def list_items(self, *, updated_from: date | None, offset: int) -> ItemPage:
+    def list_items(self, *, updated_from: date | None, offset: int,
+                   state: str | None = None) -> ItemPage:
+        """One page of the items list, sorted by id (`LIST_SORT`, check 6). `state` (a
+        neutral state) lists only that state's items (`filter[stateId]`; `void` lists the void
+        items the plain list leaves out, S2)."""
         params: dict = {"limit": PAGE_LIMIT, "offset": int(offset)}
         if updated_from is not None:
             today = self.client.now().astimezone(timezone.utc).date()
             params["filter[updatedAt]"] = f"{updated_from.isoformat()}..{today.isoformat()}"
-        page = self._get("items", params, missing="not_supported")
+        if state is not None:
+            acc_state = ACC_STATE_OF.get(state)
+            if acc_state is None:
+                raise SourceError("failed", body=f"no source state for {state!r}")
+            params["filter[stateId]"] = acc_state
+        sort = self._sort
+        if sort:
+            params["sort"] = sort
+        try:
+            page = self._get("items", params, missing="not_supported")
+        except SourceError as e:
+            if not sort or e.status != 400:
+                raise
+            logger.warning("submittals: items sort %r refused (400); listing unsorted", sort)
+            with self._lock:
+                self._sort = None
+            params = {k: v for k, v in params.items() if k != "sort"}
+            page = self._get("items", params, missing="not_supported")
         rows = [r for r in page.get("results") or [] if isinstance(r, dict)]
         total = (page.get("pagination") or {}).get("totalResults")
         total = int(total) if total is not None else None
@@ -584,49 +658,58 @@ class AccSubmittalSource:
             steps.append(step_from_acc(s, tasks))
         return tuple(sorted(steps, key=lambda s: s.number))
 
-    def revisions(self, source_id: str, *,
-                  known: tuple[Revision, ...] = ()) -> tuple[Revision, ...]:
-        """Every revision with its steps and tasks. The current (highest) revision is always
-        read live; a past one is taken from `known` when present, else read once."""
+    def revisions(self, source_id: str, *, known: tuple[Revision, ...] = (),
+                  current: dict | None = None) -> tuple[Revision, ...]:
+        """Every revision with its steps and tasks (A7, check 9): the past ones from
+        `items/{id}/revisions` (steps and tasks inline; a past revision without inline steps
+        falls back to `known`, else no steps, logged), the current one from the item (its
+        `revision`, dates, response and manager) and `items/{id}/steps`. `current`: the
+        stored record (`record_json` shape) of the item; when it is missing or behind the
+        revisions list the item is read by id (one more call). 2 calls per item otherwise."""
         base = f"items/{_seg(source_id)}"
-        rows = self._paged(f"{base}/revisions")
-        by_number: dict[int, dict] = {}
-        for r in rows:
+        past: dict[int, dict] = {}
+        for r in self._paged(f"{base}/revisions"):
             n = _int(r.get("revision"))
             if n is not None:
-                by_number[n] = r
-        if not by_number:
+                past[n] = r
+        cur = _current_fields(current)
+        after_past = max(past) + 1 if past else 0
+        if cur is None or cur["number"] < after_past:
             rec = self.item(source_id)
             if rec is None:
                 raise SourceError("not_found", status=404, body="item gone")
-            by_number[rec.revision or 0] = {"revision": rec.revision or 0,
-                                            "receivedFromSubmitter": rec.raw.get(
-                                                "receivedFromSubmitter"),
-                                            "receivedFromReview": rec.raw.get(
-                                                "receivedFromReview"),
-                                            "responseId": rec.response_key,
-                                            "manager": rec.raw.get("manager"),
-                                            "managerType": rec.raw.get("managerType")}
-        current = max(by_number)
+            cur = {"number": rec.revision, "received": rec.received_from_submitter,
+                   "returned": rec.returned_at, "response": rec.response_key,
+                   "manager": rec.manager}
+            if cur["number"] in past:  # the list holds the current one too: it wins
+                past.pop(cur["number"])
+                after_past = max(past) + 1 if past else 0
+        number = cur["number"] if cur["number"] is not None else after_past
+        if number < after_past:  # the item's revision is behind its own past ones
+            logger.warning("submittals: item revision behind its revisions list; using %d",
+                           after_past)
+            number = after_past
         known_by = {r.number: r for r in known or ()}
         out = []
-        for n in sorted(by_number):
-            r = by_number[n]
-            if n != current and n in known_by:
-                out.append(known_by[n])
-                continue
+        for n in sorted(past):
+            r = past[n]
             if isinstance(r.get("steps"), list):
-                step_rows = [s for s in r["steps"] if isinstance(s, dict)]
-            elif n == current:
-                step_rows = self._paged(f"{base}/steps")
+                steps = self._steps(source_id, [s for s in r["steps"] if isinstance(s, dict)])
+            elif n in known_by:
+                steps = known_by[n].steps
             else:
-                step_rows = self._paged(f"{base}/steps", {PAST_STEPS_FILTER: n})
+                logger.warning("submittals: a past revision came without its steps")
+                steps = ()
             out.append(Revision(
-                number=n, steps=self._steps(source_id, step_rows),
+                number=n, steps=steps,
                 received_from_submitter=_dt(r.get("receivedFromSubmitter")),
                 returned_at=_dt(r.get("receivedFromReview")),
                 response_key=_str(r.get("responseId")),
                 manager=_party(r.get("manager"), r.get("managerType"))))
+        out.append(Revision(
+            number=number, steps=self._steps(source_id, self._paged(f"{base}/steps")),
+            received_from_submitter=cur["received"], returned_at=cur["returned"],
+            response_key=cur["response"], manager=cur["manager"]))
         return tuple(out)
 
     def _attachment_rows(self, source_id: str) -> list[dict]:
@@ -660,8 +743,7 @@ class AccSubmittalSource:
             if r.get("id"):
                 ident, title = _str(r.get("identifier")), _str(r.get("title"))
                 specs[str(r["id"])] = " - ".join(x for x in (ident, title) if x)
-        packages = {str(r["id"]): _str(r.get("title")) or _str(r.get("identifier")) or ""
-                    for r in self._paged("packages", strict=False) if r.get("id")}
+        packages = package_labels(self._paged("packages", strict=False))
         state_labels = dict(_state_words(self._get("metadata")))
         party_names: dict[str, str] = {f"role:{k}": v for k, v in self._role_names.items()}
         try:
@@ -774,6 +856,20 @@ class AccSubmittalSource:
 
 def _seg(value) -> str:
     return quote(str(value or ""), safe="")
+
+
+def _current_fields(data: dict | None) -> dict | None:
+    """The current revision's fields from a stored record (`record_json` keys); None without
+    a record or a revision number."""
+    if not data or _int(data.get("revision")) is None:
+        return None
+    m = data.get("manager") if isinstance(data.get("manager"), dict) else {}
+    kind, pid = m.get("kind"), _str(m.get("id"))
+    return {"number": _int(data.get("revision")),
+            "received": _dt(data.get("receivedFromSubmitter")),
+            "returned": _dt(data.get("returnedAt")), "response": _str(data.get("response")),
+            "manager": Party(kind, pid, m.get("name")) if kind in ("user", "company", "role")
+            and pid else None}
 
 
 def _state_words(meta: dict):

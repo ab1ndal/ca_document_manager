@@ -222,7 +222,8 @@ def test_submittal_catalog_builtins_pure():
     assert kinds["dueDate"] == kinds["receivedByNyaAt"] == "date"
     opts = {f.key: [(o.id, o.name) for o in f.options] for f in cat.fields}
     assert ("05 12 00", "05 12 00 - Structural Steel") in opts["specSection"]
-    assert ("Steel package", "Steel package") in opts["package"]
+    # keyed by the package key the record stores (titles repeat at UCSF, Task 0 C2)
+    assert ("pk1", "Steel package") in opts["package"]
     assert ("ty1", "Shop drawings") in opts["type"]
     assert ("r1", "Approved") in opts["response"]
     assert ("in_review", "In review") in opts["state"]
@@ -332,3 +333,44 @@ def test_settings_wait_fits_client_deadline():
                   setup_js.read_text(encoding="utf-8"))
     assert m is not None
     assert int(m.group(1).replace("_", "")) >= 120000
+
+
+def _with_package_raw(row: SubmittalRow, raw: dict) -> SubmittalRow:
+    import dataclasses
+    data = {**row.item.data, "source": {"name": "fake", "raw": raw}}
+    return dataclasses.replace(row, item=dataclasses.replace(row.item, data=data))
+
+
+def test_package_condition_matches_id_and_legacy_name():
+    """Packages are keyed by id (titles repeat). A condition holding the id matches a record
+    stored with the id and one stored with the name before (its payload's `packageId`); a
+    condition saved with a name before still matches the record now stored with the id."""
+    nm = names()
+    new = _with_package_raw(srow("1", package="pk1"),
+                            {"packageId": "pk1", "packageTitle": "Steel package"})
+    legacy = _with_package_raw(srow("2", package="Steel package"),
+                               {"packageId": "pk1", "packageTitle": "Steel package"})
+    legacy_no_key = srow("3", package="Steel package")
+    other = _with_package_raw(srow("4", package="pk2"),
+                              {"packageId": "pk2", "packageTitle": "Concrete package"})
+    unset = _with_package_raw(srow("5"), {"packageTitle": "Steel package"})
+    rows = [engine_data(r, nm) for r in (new, legacy, legacy_no_key, other, unset)]
+
+    def ids(values):
+        got = compile_condition(scond({"field": "package", "op": "in", "values": values}),
+                                sctx())
+        assert not isinstance(got, CompileError), got
+        return [d["id"] for d in rows if got.matches(d)]
+    assert ids(["pk1"]) == ["1", "2", "3"]  # "3": by the option's name (no key stored)
+    assert ids(["Steel package"]) == ["1", "2", "3"]
+    assert ids(["pk2"]) == ["4"]
+    # duplicate titles: the second option reads "Doors (2)", a record stored with the name
+    # before still matches its id through the payload's key
+    dup = {**LOOKUPS, "packages": {"pd1": "Doors", "pd2": "Doors"}}
+    old_doors = engine_data(_with_package_raw(srow("6", package="Doors"),
+                                              {"packageId": "pd2", "packageTitle": "Doors"}),
+                            nm)
+    got = compile_condition(scond({"field": "package", "op": "in", "values": ["pd2"]}),
+                            sctx(dup))
+    assert not isinstance(got, CompileError), got
+    assert got.matches(old_doors)

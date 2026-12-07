@@ -89,6 +89,8 @@ class FakeSource:
         self.list_error = None
         self.account_error = None
         self.workers = 2
+        self.repeat_pages = 0  # k > 0: the plain list repeats its first row k times, hiding
+        # the k rows after it (the total stays right: ACC's unsorted paging, check 6)
 
     def _call(self, name, arg=None):
         with self.mu:
@@ -98,19 +100,27 @@ class FakeSource:
     def names(self, what):
         return [a for n, a in self.log if n == what]
 
-    def list_items(self, *, updated_from, offset):
-        self._call("list", updated_from)
+    def list_items(self, *, updated_from, offset, state=None):
+        if state is None:
+            self._call("list", updated_from)
+        else:
+            self._call("list_state", state)
         if self.list_hook:
             self.list_hook()
         if self.list_error:
             raise self.list_error
         rows = [r for sid, r in sorted(self.records.items())
-                if sid not in self.hidden and r.state != "void"
+                if sid not in self.hidden
+                and (r.state != "void" if state is None else r.state == state)
                 and (updated_from is None or (r.updated_at and r.updated_at.date()
                                               >= updated_from))]
+        total = len(rows)
+        if self.repeat_pages and state is None:  # an unsorted source: rows repeat, some hide
+            k = self.repeat_pages
+            rows = rows[:1] * (k + 1) + rows[k + 1:]
         page = rows[offset:offset + 50]
         nxt = offset + len(page)
-        return ItemPage(tuple(page), len(rows) + self.total_extra,
+        return ItemPage(tuple(page), total + self.total_extra,
                         nxt if nxt < len(rows) else None)
 
     def item(self, sid):
@@ -122,7 +132,7 @@ class FakeSource:
             return v
         return self.records.get(sid)
 
-    def revisions(self, sid, *, known=()):
+    def revisions(self, sid, *, known=(), current=None):
         self._call("revisions", sid)
         v = self.revs.get(sid, ())
         if isinstance(v, Exception):
@@ -289,8 +299,109 @@ def test_count_mismatch_no_deletes(memory_store, clock):
     res = sync(src, store, clock)
     assert res["status"] == "warning" and ss.SEARCH_COUNT_MISMATCH in res["warnings"]
     assert store.get_submittal(P, "B").deleted_at is None
-    assert src.names("item") == []
+    assert src.names("item") == ["B"]  # the item the short list missed is read by id
     assert sub_state(store)["last_success_at"] is not None
+
+
+def test_repeated_rows_deduped_and_recovered(memory_store, clock):
+    """Task 0 check 6: an unsorted list repeats rows across pages and so hides others. The run
+    keeps each id once and lists state by state for the hidden ones: nothing is dropped."""
+    store = memory_store
+    env(store)
+    src = FakeSource([rec(f"{i:04d}", state="in_review" if i % 2 else "closed")
+                      for i in range(120)])
+    src.repeat_pages = 5  # the first row 6 times, rows 1-5 never listed
+    res = sync(src, store, clock)
+    assert res["status"] == "ok", res
+    assert res["counts"]["list_repeats"] == 5 and res["counts"]["list_recovered"] == 5
+    assert res["counts"]["listed"] == 120
+    assert all(store.get_submittal(P, f"{i:04d}") is not None for i in range(120))
+    assert {"in_review", "closed"} <= set(src.names("list_state"))
+    assert src.names("item") == []  # nothing left to read by id
+
+
+def test_short_list_keeps_incremental_watermark(memory_store, clock):
+    """Still short after the recovery: a warning, and an incremental run keeps its watermark
+    so the window is listed again (never a silently skipped change)."""
+    store = memory_store
+    env(store)
+    wm = datetime(2026, 12, 4, 3, 0, tzinfo=UTC)
+    src = FakeSource([rec("1", updated=wm)])
+    assert sync(src, store, clock)["status"] == "ok"
+    src.records["2"] = rec("2", updated=wm + timedelta(hours=5))
+    src.total_extra = 1
+    res = sync(src, store, clock, mode="incremental", profile="manual")
+    assert res["status"] == "warning" and ss.SEARCH_COUNT_MISMATCH in res["warnings"]
+    assert store.get_submittal(P, "2") is not None  # what was listed is stored
+    assert sub_state(store, "incremental")["watermark"] == wm
+    src.total_extra = 0
+    assert sync(src, store, clock, mode="incremental", profile="manual")["status"] == "ok"
+    assert sub_state(store, "incremental")["watermark"] == wm + timedelta(hours=5)
+
+
+def test_short_full_list_holds_watermark_and_reads_missing(memory_store, clock):
+    """A full run still short after the recovery keeps the incremental watermark (no newer
+    stamp skips the items the list missed) and reads the missed stored items by id."""
+    store = memory_store
+    env(store)
+    wm = datetime(2026, 12, 4, 3, 0, tzinfo=UTC)
+    src = FakeSource([rec("A", updated=wm), rec("B", updated=wm)])
+    assert sync(src, store, clock)["status"] == "ok"
+    assert sub_state(store, "incremental")["watermark"] == wm
+    src.records["A"] = rec("A", updated=wm + timedelta(hours=5))
+    src.records["B"] = rec("B", updated=wm, title="Changed by id")
+    src.hidden = {"B"}
+    src.total_extra = 1
+    src.log.clear()
+    res = sync(src, store, clock)
+    assert res["status"] == "warning" and ss.SEARCH_COUNT_MISMATCH in res["warnings"]
+    assert src.names("item") == ["B"]
+    assert store.get_submittal(P, "B").title == "Changed by id"
+    assert sub_state(store, "incremental")["watermark"] == wm
+
+
+def test_recovery_with_item_created_mid_run_counts_as_complete(memory_store, clock):
+    """Recovery can add an item created after the first total was read: more than the total
+    is complete, so an incremental run moves its watermark on."""
+    store = memory_store
+    env(store)
+    wm = datetime(2026, 12, 4, 3, 0, tzinfo=UTC)
+    src = FakeSource([rec(f"{i:04d}", updated=wm) for i in range(120)])
+    assert sync(src, store, clock)["status"] == "ok"
+    newer = wm + timedelta(hours=2)
+    src.records = {sid: rec(sid, updated=newer) for sid in src.records}
+    src.repeat_pages = 5
+
+    def created_mid_run():
+        if src.names("list_state") and "9999" not in src.records:
+            src.records["9999"] = rec("9999", updated=newer)
+    src.list_hook = created_mid_run
+    src.log.clear()
+    res = sync(src, store, clock, mode="incremental", profile="manual")
+    assert res["status"] == "ok", res
+    assert ss.SEARCH_COUNT_MISMATCH not in res["warnings"]
+    assert res["counts"]["list_recovered"] == 6
+    assert store.get_submittal(P, "9999") is not None
+    assert sub_state(store, "incremental")["watermark"] == newer
+
+
+def test_full_run_lists_void_items(memory_store, clock):
+    """S2 holds (`filter[stateId]=void` lists void items): a full run pages the void list and
+    marks stored items void without reading them by id; never-stored void items stay out."""
+    store = memory_store
+    env(store)
+    src = FakeSource([rec("A"), rec("B")])
+    assert sync(src, store, clock)["status"] == "ok"
+    src.records["B"] = dataclasses.replace(src.records["B"], state="void")
+    src.records["Z"] = rec("Z", state="void")
+    src.log.clear()
+    res = sync(src, store, clock)
+    assert res["status"] == "ok", res
+    assert "void" in src.names("list_state")
+    assert store.get_submittal(P, "B").state == "void"
+    assert store.get_submittal(P, "Z") is None
+    assert src.names("item") == []
+    assert res["counts"]["void_listed"] == 2 and res["counts"]["void"] == 1
 
 
 def test_incremental_window_and_watermark(memory_store, clock):
@@ -453,17 +564,36 @@ def test_disabled_kind_or_changed_pick_skips(memory_store, clock):
 # ====================================================================== warnings + errors
 
 def test_company_unknown_warns(memory_store, clock):
+    """An unknown NYA company matters only when a company / role takes part in an item."""
     store = memory_store
     env(store)
-    src = FakeSource([rec("1")], company_known=False, notes=("nya_company_unknown",
-                                                             "admin_users_forbidden"))
+    src = FakeSource([rec("1", ball=[("company", "C9")])], company_known=False,
+                     notes=("nya_company_unknown", "admin_users_forbidden"))
     res = sync(src, store, clock)
     assert res["status"] == "warning"
     assert res["warnings"].count(ss.NYA_COMPANY_UNKNOWN) == 1
-    assert "admin_users_forbidden" in res["warnings"]
+    # A11: the Admin read is refused to a consultant account: counted, never a warning
+    assert "admin_users_forbidden" not in res["warnings"]
+    assert res["counts"]["admin_users_forbidden"] == 1
+    assert store.get_kind_state(P, "submittal")["company_role_known"] is False
     store.put_settings_doc(P, "nya_parties:submittal", [["company", "C1"]], 0, BY)
     res = sync(src, store, clock)
     assert ss.NYA_COMPANY_UNKNOWN not in res["warnings"]
+
+
+def test_company_unknown_silent_when_every_party_is_a_person(memory_store, clock):
+    """UCSF (Task 0 check 10): every ball-in-court party and review task is a person, so
+    matching the connected account is enough: no warning, no notice (stored known)."""
+    store = memory_store
+    env(store)
+    src = FakeSource([rec("1", ball=[("user", OTHER_U)]), rec("2", ball=[("user", NYA_U)])],
+                     revisions={"1": (rev(1, [task("user", OTHER_U)]),)},
+                     company_known=False, notes=("nya_company_unknown",
+                                                 "admin_users_forbidden"))
+    res = sync(src, store, clock)
+    assert res["status"] == "ok", res
+    assert store.get_kind_state(P, "submittal")["company_role_known"] is True
+    assert marked(store, "2") and not marked(store, "1")
 
 
 def test_unknown_state_warns(memory_store, clock):
@@ -537,7 +667,7 @@ def test_error_status_words(memory_store, clock):
 def test_first_full_warning_counts_as_success(memory_store, clock):
     store = memory_store
     env(store)
-    src = FakeSource([rec("A"), rec("B")], company_known=False)
+    src = FakeSource([rec("A"), rec("B", ball=[("company", "C9")])], company_known=False)
     src.total_extra = 3
     res = sync(src, store, clock)
     assert res["status"] == "warning"
@@ -619,9 +749,9 @@ def test_crawl_workers_never_touch_store(memory_store, clock):
     worker_threads = set()
     real_rev = src.revisions
 
-    def revisions(sid, *, known=()):
+    def revisions(sid, *, known=(), current=None):
         worker_threads.add(threading.get_ident())
-        return real_rev(sid, known=known)
+        return real_rev(sid, known=known, current=current)
     src.revisions = revisions
     res = ss.run_submittal_sync(src, Recorder(store), P, "full", expect_platform=PLAT,
                                 now=clock)
@@ -664,14 +794,13 @@ def test_incremental_caps_before_first_read(memory_store, clock):
     assert sync(src, store, clock, detail_cap=0, files_cap=0, open_slice=0)["status"] == "ok"
     assert src.names("revisions") == []
     assert store.get_sync_state(P, "full", item_kind="submittal")["detail_complete_at"] is None
-    for profile, most in (("background", 24 + 40), ("manual", 24), ("on_open", 24)):
+    for profile in ("background", "manual", "on_open"):
+        caps = ss.SUBMITTAL_CAPS[profile]
         src.log.clear()
         res = sync(src, store, clock, mode="incremental", profile=profile)
         assert res["status"] == "ok", (profile, res)
-        assert 0 < len(src.names("revisions")) <= most, profile
-        assert len(src.names("files")) <= 24
-        if profile != "background":
-            assert len(src.names("revisions")) <= 24
+        assert 0 < len(src.names("revisions")) <= caps["detail"] + caps["slice"], profile
+        assert len(src.names("files")) <= caps["files"]
 
 
 def test_manual_profile_no_budget(memory_store, clock):
@@ -723,9 +852,10 @@ def test_backfill_detail_batches_and_resumes(memory_store, clock):
     assert sub_state(store)["detail_complete_at"] is not None
 
 
-def test_first_full_sync_reads_all_detail(memory_store, clock):
+def test_first_full_sync_reads_all_detail(memory_store, clock, monkeypatch):
     store = memory_store
     env(store)
+    monkeypatch.setitem(ss.SUBMITTAL_CAPS, "full", {"detail": 600, "files": 600, "slice": 40})
     src = FakeSource(_many(700))
     res = sync(src, store, clock)
     assert res["status"] == "ok"
@@ -975,7 +1105,8 @@ def test_cli_exit_codes(memory_store, clock, monkeypatch):
         src.acct = dataclasses.replace(src.acct, company_role_known=False)
         assert ss.main(["--project", P, "--mode", "full"]) == 0  # warning
         src.records["2"] = rec("2")  # stored, its detail never read
-        assert sync(src, store, clock, detail_cap=0, open_slice=0)["status"] == "warning"
+        # every party a person: the unknown company is no warning
+        assert sync(src, store, clock, detail_cap=0, open_slice=0)["status"] == "ok"
         with store.try_sync_lock(P, kind="submittal"):
             assert ss.main(["--project", P, "--mode", "incremental"]) == 1  # skipped
             monkeypatch.setattr(ss, "BACKFILL_LOCK_WAIT_SECONDS", 0.0)
@@ -1023,7 +1154,7 @@ def test_long_list_heartbeats(memory_store, clock, monkeypatch):
     at_page: list[int] = []
     src.list_hook = lambda: at_page.append(len(beats))
     assert sync(src, store, clock, detail_cap=0, files_cap=0, open_slice=0)["status"] == "ok"
-    assert len(at_page) == 22
+    assert len(at_page) == 23  # 22 list pages + 1 void list page (full run)
     assert at_page[-1] - at_page[0] >= 2  # a heartbeat every 10 pages while listing
 
 
@@ -1070,9 +1201,9 @@ def test_backfill_fenced_when_lock_lost(memory_store, clock, monkeypatch):
     assert sync(src, store, clock, detail_cap=0, files_cap=0, open_slice=0)["status"] == "ok"
     real = src.revisions
 
-    def losing(sid, *, known=()):
+    def losing(sid, *, known=(), current=None):
         store.sync_locks_held[(P, "submittal")].lost = True
-        return real(sid, known=known)
+        return real(sid, known=known, current=current)
     monkeypatch.setattr(src, "revisions", losing)
     res = ss.backfill_submittal_details(src, store, P, expect_platform=PLAT, batch=5,
                                         yield_seconds=0, now=clock, sleep=lambda s: None)
