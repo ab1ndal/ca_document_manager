@@ -805,7 +805,7 @@ def test_rfi_view_never_lists_submittal_layout(subenv):
     sub = subenv.http.get(f"{BASE}/views/sub-inc-3/log-layouts", headers=AUTH).json()
     assert [x["id"] for x in rfi["layouts"]] == ["inc3-log"]
     assert [x["id"] for x in sub["layouts"]] == ["inc3-submittals"]
-    assert sub["layouts"][0]["reviewDays"] == 21
+    assert sub["layouts"][0]["reviewBusinessDays"] == 21
     assert "reviewDays" not in rfi["layouts"][0]
     subenv.store.set_config(P, "log_layouts", None)
     rfi = subenv.http.get(f"{BASE}/views/inc-3/log-layouts", headers=AUTH).json()
@@ -833,34 +833,34 @@ def test_submittal_preset_columns_kind(subenv):
 
 
 def test_review_days_setting(subenv):
-    gen = subenv.store.view_generation(P)
-    sgen = subenv.store.view_generation(P, "submittal")
+    """The old `log_review_days` is RFI-layout only: the submittal layout uses the project's
+    NYA review time (`/settings/review-days`) and is not listed here."""
     got = subenv.http.get(f"{BASE}/log-review-days?kind=submittal", headers=AUTH).json()
-    assert got == {"reviewDays": {"inc3-submittals": 21}}
-    assert subenv.http.put(f"{BASE}/log-review-days?kind=submittal", headers=AUTH,
-                           json={"inc3-submittals": 14}).status_code == 403
+    assert got == {"reviewDays": {}}
     r = subenv.http.put(f"{BASE}/log-review-days?kind=submittal", headers=PM_AUTH,
                         json={"inc3-submittals": 14})
-    assert r.status_code == 200 and r.json() == {"reviewDays": {"inc3-submittals": 14}}
-    assert subenv.store.get_config(P, "log_review_days") == {"inc3-submittals": 14}
-    (a,) = _audits(subenv, "log_review_days_set")
-    assert a["detail"] == {"before": {"inc3-submittals": 21}, "after": {"inc3-submittals": 14},
-                           "itemKind": "submittal"}
-    layouts = subenv.store.get_config(P, "log_layouts")
-    assert layouts is None or isinstance(layouts, list)
-    for bad in (0, 91, "x", None):
-        r = subenv.http.put(f"{BASE}/log-review-days?kind=submittal", headers=PM_AUTH,
-                            json={"inc3-submittals": bad})
-        assert r.status_code == 422, bad
-    r = subenv.http.put(f"{BASE}/log-review-days?kind=submittal", headers=PM_AUTH,
-                        json={"inc3-log": 7})
     assert r.status_code == 400 and r.json()["error"] == "unknown_layout"
-    assert subenv.store.view_generation(P) == gen
-    assert subenv.store.view_generation(P, "submittal") == sgen
-    # the view's layout answer carries the saved value
-    subenv.store.set_config(P, "log_layouts", ["inc3-submittals"])
+    assert subenv.store.get_config(P, "log_review_days") is None
+
+
+def test_old_log_review_days_not_listed_for_submittal_layout(subenv):
+    from backend.app_internal import _review_days_json
+    assert _review_days_json(subenv.store, P, "submittal") == {"reviewDays": {}}
+    assert _review_days_json(subenv.store, P, "rfi") == {"reviewDays": {}}
+
+
+def test_view_layouts_send_review_business_days(subenv):
+    subenv.store.set_config(P, "log_layouts", ["inc3-log", "inc3-submittals"])
     sub = subenv.http.get(f"{BASE}/views/sub-inc-3/log-layouts", headers=AUTH).json()
-    assert sub["layouts"][0]["reviewDays"] == 14
+    assert sub["layouts"][0]["reviewBusinessDays"] == 21
+    assert "reviewDays" not in sub["layouts"][0]
+    assert subenv.http.put(f"{BASE}/settings/review-days?kind=submittal", headers=PM_AUTH,
+                           json={"reviewBusinessDays": 15}).status_code == 200
+    sub = subenv.http.get(f"{BASE}/views/sub-inc-3/log-layouts", headers=AUTH).json()
+    assert sub["layouts"][0]["reviewBusinessDays"] == 15
+    rfi = subenv.http.get(f"{BASE}/views/inc-3/log-layouts", headers=AUTH).json()
+    assert "reviewBusinessDays" not in rfi["layouts"][0]
+    assert "reviewDays" not in rfi["layouts"][0]
 
 
 def test_review_days_kind_checks(env):

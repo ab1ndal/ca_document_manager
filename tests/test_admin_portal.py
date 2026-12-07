@@ -384,6 +384,7 @@ SAMPLES = {
     "item_kinds_set": {"before": ["rfi"], "after": ["rfi", "submittal"]},
     "log_review_days_set": {"before": {"inc3-submittals": 21}, "after": {"inc3-submittals": 14},
                             "itemKind": "submittal"},
+    "review_business_days_set": {"from": 21, "to": 15, "itemKind": "submittal"},
     "submittal_scope_updated": {"before": None,
                                 "after": {"v": 1, "kind": "submittal", "root": {"all": []}}},
     "nya_parties_updated": {"before": [["company", SENTINEL]],
@@ -760,3 +761,11 @@ def test_settings_overview_lists_firm_directory_settings():
     assert out["firmDirectorySource"] == "graph"
     assert out["firmDirectoryRefreshHourPt"] == 5
     assert out["firmEmailDomains"] == ["nyase.com"]
+
+
+def test_admin_portal_review_days_label():
+    text = ap.audit_summary(_e("review_business_days_set",
+                               SAMPLES["review_business_days_set"]), NAMES)
+    assert text == "NYA review time changed: 21 -> 15 business days"
+    assert ap.audit_summary(_e("review_business_days_set", {}), NAMES) == (
+        "Changed the NYA review time")

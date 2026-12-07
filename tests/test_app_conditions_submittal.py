@@ -650,3 +650,48 @@ def test_try_kind_counts_revision_rows(senv):
     assert set(keys) == {row_key("1", 1), row_key("1", 2), row_key("2", 1)}
     assert {e["revisionLabel"] for e in body["examples"]} == {
         "S-1 rev 1", "S-1 rev 2", "S-2 rev 1"}
+
+
+# ====================================================================== NYA review time
+
+def _review_days(env, headers=PM_AUTH, query=SUB):
+    return env.http.get(f"{BASE}/settings/review-days?{query}", headers=headers)
+
+
+def _put_review_days(env, value, headers=PM_AUTH, query=SUB):
+    return env.http.put(f"{BASE}/settings/review-days?{query}", headers=headers,
+                        json={"reviewBusinessDays": value})
+
+
+def test_review_days_get_default_21(senv):
+    r = _review_days(senv, headers=AUTH)
+    assert (r.status_code, r.json()) == (200, {"reviewBusinessDays": 21})
+    assert _review_days(senv, query="kind=rfi").status_code == 404
+    senv.store.set_item_kinds(P, ["rfi"], BY)
+    assert _review_days(senv).status_code == 404
+
+
+def test_review_days_put_validates(senv):
+    for bad in (0, 91, 2.5, "x", True, None):
+        r = _put_review_days(senv, bad)
+        assert (r.status_code, r.json()["error"]) == (422, "bad_review_days"), bad
+    assert _put_review_days(senv, 15, headers=AUTH).status_code == 403  # staff
+    r = _put_review_days(senv, 15)
+    assert (r.status_code, r.json()) == (200, {"reviewBusinessDays": 15})
+    assert senv.store.get_config(P, "review_business_days:submittal") == 15
+    [a] = [x for x in senv.store.list_audit(P, limit=100)
+           if x["action"] == "review_business_days_set"]
+    assert a["detail"] == {"from": 21, "to": 15, "itemKind": "submittal"}
+    assert _put_review_days(senv, 15).status_code == 200  # the same value: no second audit
+    assert len([x for x in senv.store.list_audit(P, limit=100)
+                if x["action"] == "review_business_days_set"]) == 1
+    assert _review_days(senv).json() == {"reviewBusinessDays": 15}
+    assert _put_review_days(senv, 15, query="kind=rfi").status_code == 404
+
+
+def test_review_days_put_keeps_rfi_generation(senv):
+    gen = senv.store.view_generation(P)
+    sgen = senv.store.view_generation(P, "submittal")
+    assert _put_review_days(senv, 10).status_code == 200
+    assert senv.store.view_generation(P) == gen
+    assert senv.store.view_generation(P, "submittal") != sgen

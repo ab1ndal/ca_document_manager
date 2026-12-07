@@ -26,7 +26,9 @@ plan Task 5). All routes under `/api/projects/{pid}`, `view` first (`project_acc
   column.
 - `GET|PUT /log-review-days?kind=`: the "Due (+N days)" days of the kind's layouts
   (`log_review_days`, `{layout id: 1..90}`; default 21), `edit_settings`, audited
-  `log_review_days_set`.
+  `log_review_days_set`. The submittal layout has none: its due date is the project's NYA
+  review time in business days (`/settings/review-days?kind=submittal`), which
+  `GET /views/{view}/log-layouts` answers as `reviewBusinessDays` on a submittal layout.
 
 Item kinds (submittals plan, Task 10): a column belongs to one kind (`itemKind`, default
 "rfi"; a kind the project has not switched on -> 404 `kind_not_enabled`, an unknown one ->
@@ -1083,6 +1085,10 @@ def add_internal_routes(app: FastAPI) -> None:
         days = (store.get_config(ctx.pid, LL.REVIEW_DAYS_KEY)
                 if any(lay.review_days_default is not None for lay in layouts) else None)
         live = store.list_internal_columns(ctx.pid, kind=kind)  # the view's kind only
+        business = None
+        if kind == "submittal":
+            from backend.submittal_revisions import REVIEW_DAYS_KEY, review_days
+            business = review_days(store.get_config(ctx.pid, REVIEW_DAYS_KEY))
         out = []
         for lay in layouts:
             match = LL.match_log_columns(lay, listed)
@@ -1097,5 +1103,7 @@ def add_internal_routes(app: FastAPI) -> None:
                         "presetColumns": preset,
                         # only a layout with a "Due (+N days)" column (the RFI answer as before)
                         **({"reviewDays": LL.review_days(days, lay.id)}
-                           if lay.review_days_default is not None else {})})
+                           if lay.review_days_default is not None else {}),
+                        # a submittal layout: the project's NYA review time (business days)
+                        **({"reviewBusinessDays": business} if business is not None else {})})
         return json_response({"layouts": out})

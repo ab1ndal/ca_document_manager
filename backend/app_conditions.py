@@ -30,7 +30,11 @@ data in the same lock (`conditions.project.apply_rules(kind="submittal")`, never
 `GET /settings/nya-parties?kind=submittal` lists the picker options computed from stored
 parties (names only; an opaque `ref` each); the PUT takes refs (`stale_options` 409 when the
 options changed, 422 for a bad ref) and `/settings/nya-parties/preview` counts what a set
-would mark / unmark without writing. A view's conditions must be of the view's kind (400
+would mark / unmark without writing. `GET|PUT /settings/review-days?kind=submittal`
+(`{"reviewBusinessDays": 1..90}`, default 21; PUT `edit_settings`, 422 `bad_review_days`,
+audited `review_business_days_set {from, to}`): the NYA review time the "NYA review due" date
+adds to Received by NYA (business days, computed on read: a plain config write, the RFI
+generation never moves). A view's conditions must be of the view's kind (400
 `condition_other_kind`); a submittal view's leaf must name a submittal field (400
 `unknown_field`).
 
@@ -1144,6 +1148,7 @@ def add_condition_routes(app: FastAPI) -> None:
     for name in SETTINGS_ROUTES:
         _add_settings_routes(app, name)
     _add_nya_parties_routes(app)
+    _add_review_days_routes(app)
 
 
 # ====================================================================== starter views
@@ -1694,6 +1699,49 @@ def _resolve_refs(store, pid: str, refs):
         if options[i]["key"] not in keys:
             keys.append(options[i]["key"])
     return keys, shown
+
+
+def _review_days_doc(store, pid: str) -> dict:
+    from backend.submittal_revisions import REVIEW_DAYS_KEY, review_days
+
+    return {"reviewBusinessDays": review_days(store.get_config(pid, REVIEW_DAYS_KEY))}
+
+
+def _add_review_days_routes(app: FastAPI) -> None:
+    """The NYA review time of a kind (submittals only): business days (Mon-Fri, no holidays)
+    after "Received by NYA" for the "NYA review due" date. Computed on read: a save is a plain
+    config write (nothing re-derived, no sync lock); the submittal view context moves with it,
+    the RFI generation never does."""
+    path = "/api/projects/{pid}/settings/review-days"
+
+    @app.get(path)
+    def get_review_days(request: Request, kind: str = KIND,
+                        ctx: ProjectCtx = Depends(project_access("view"))):
+        kind = _nya_parties_kind(kind, ctx.project)
+        if isinstance(kind, JSONResponse):
+            return kind
+        return _json(_review_days_doc(request.app.state.store, ctx.pid))
+
+    @app.put(path)
+    def put_review_days(request: Request, body: Any = Body(None), kind: str = KIND,
+                        ctx: ProjectCtx = Depends(project_access("edit_settings"))):
+        from backend.submittal_revisions import (REVIEW_DAYS_KEY, REVIEW_DAYS_MAX,
+                                                 REVIEW_DAYS_MIN)
+
+        kind = _nya_parties_kind(kind, ctx.project)
+        if isinstance(kind, JSONResponse):
+            return kind
+        value = body.get("reviewBusinessDays") if isinstance(body, dict) else None
+        if not _is_int(value) or not REVIEW_DAYS_MIN <= value <= REVIEW_DAYS_MAX:
+            return _err("bad_review_days", 422)
+        store = request.app.state.store
+        before = _review_days_doc(store, ctx.pid)["reviewBusinessDays"]
+        if store.get_config(ctx.pid, REVIEW_DAYS_KEY) != value:
+            store.set_config(ctx.pid, REVIEW_DAYS_KEY, value)
+            if before != value:
+                store.add_audit(ctx.pid, ctx.user.upn, "review_business_days_set",
+                                {"from": before, "to": value, "itemKind": kind})
+        return _json(_review_days_doc(store, ctx.pid))
 
 
 def _add_nya_parties_routes(app: FastAPI) -> None:
