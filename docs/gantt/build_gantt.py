@@ -54,6 +54,7 @@ FEATURES = [
     ("Next", "Submittals Task 14 switch-on", "Ops", "main", "", "Planned", "2026-12-08", "2026-12-08", "After PR #19; user gives base columns"),
     ("Next", "Graph User.Read.All consent (people sync)", "Ops", "", "", "Blocked", "2026-12-07", "2026-12-11", "Needs IT admin consent"),
     ("Next", "Flaky grid test fix", "Frontend", "fix/flaky-grid-tests", "", "In progress", "2026-12-07", "2026-12-07", ""),
+    ("Next", "Export: Needs review follows highlight", "Frontend", "PR #20", "", "Live", "2026-12-07", "2026-12-07", ""),
     ("Next", "User answers 2026-12-07 (co-reviewer group, old NYA accounts, export, pre-warm)", "Full stack", "", "", "Planned", "2026-12-08", "2026-12-10", "Prove group moves first"),
     ("Next", "Excel log import (one log at a time)", "Full stack", "", "", "Planned", "2026-12-14", "2026-12-18", "After people directory; needs UCSF column mapping"),
     ("Next", "Multi-source intake (Procore, email/PDF, Excel)", "Full stack", "", "", "Planned", "2026-12-21", "2027-01-08", "Own plan; dates are a placeholder"),
