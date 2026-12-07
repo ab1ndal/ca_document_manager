@@ -138,6 +138,8 @@ from backend.scheduler import (  # noqa: F401 - re-exported
 from backend.version import _BUILD_FILE, _SHA_RE, APP_VERSION, _app_version  # noqa: F401
 
 logger = logging.getLogger(__name__)
+STARTER_VIEW_FAILED = ("The \"All RFIs\" view couldn't be created. Create it in Project setup "
+                       "→ Views.")
 
 UTC = timezone.utc
 
@@ -694,6 +696,20 @@ def _add_routes(app: FastAPI) -> None:
             out["platformProjectLocked"] = _platform_project_locked(store, ctx.pid)
         return out
 
+    def _starter_all_view(store, pid: str, by: str) -> bool:
+        """A new project's one shared view, "All RFIs" (every RFI NYA took part in; no
+        increment views: an admin adds those in setup). False (logged) when it could not be
+        created: the project stands, setup offers the starter again."""
+        from backend.conditions import presets
+        view = {**presets.all_rfis_view(presets.starter_columns()), "owner_key": None}
+        try:
+            store.create_views_atomic(pid, "rfi", [view], by,
+                                      starter={"preset": "all", "count": 1, "tagSet": None})
+            return True
+        except Exception:  # noqa: BLE001 - loud in the log and the response, project kept
+            logger.exception("project %s: the All RFIs view could not be created", pid)
+            return False
+
     @app.post("/api/projects", status_code=201)
     def create_project(request: Request, body: CreateProjectBody,
                        user: User = Depends(require_admin)):  # create_project: Admin only
@@ -711,7 +727,10 @@ def _add_routes(app: FastAPI) -> None:
             if "already exists" in str(e):
                 return _error("project_exists")
             return _bad_request(str(e))
-        return _project_json(project)
+        out = _project_json(project)
+        if not _starter_all_view(store, pid, user.upn):
+            out["notices"] = [STARTER_VIEW_FAILED]
+        return out
 
     @app.patch("/api/projects/{pid}")
     def patch_project(request: Request, body: PatchProjectBody,

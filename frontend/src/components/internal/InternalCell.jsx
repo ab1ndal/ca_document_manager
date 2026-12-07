@@ -1,20 +1,28 @@
 import React, { useEffect } from "react";
 import { Loader2, Pencil } from "lucide-react";
 import { Badge } from "@/components/Badges";
-import { CONFLICT_MARK, CUT_MARK, NOT_SAVED, cellText, changeTime, earlierTip } from "@/lib/internalEditing";
+import { CONFLICT_MARK, CUT_MARK, CUT_MARK_EDIT, NOT_SAVED, cellText, changeTime, earlierTip } from "@/lib/internalEditing";
 import { formatDate } from "@/lib/dates";
 
 const CLAMP = { 2: "line-clamp-2", 3: "line-clamp-3" };
 
-/** Header of an NYA column: its name plus an "NYA" badge (sort / filter stay AG Grid's). */
-export function NyaHeader({ displayName }) {
+/**
+ * Header of an NYA column: its name plus an "NYA" badge (sort / filter stay AG Grid's); an
+ * editable one also carries a pencil, said as "editable" to screen readers.
+ */
+export function NyaHeader({ displayName, editable = false }) {
   return (
     <span className="inline-flex min-w-0 items-center gap-1.5">
+      {editable ? <Pencil className="h-3 w-3 shrink-0 text-sky-700" aria-hidden="true" /> : null}
       <span className="truncate">{displayName}</span>
       <Badge className="border-sky-200 bg-sky-50 text-sky-800">NYA</Badge>
+      {editable ? <span className="sr-only">editable</span> : null}
     </span>
   );
 }
+
+/** The header of an NYA column the user can edit (pencil). */
+export const NyaEditableHeader = (props) => <NyaHeader {...props} editable />;
 
 /**
  * An NYA cell: the shown value (labels, never ids), clamped for text / notes with the full text on
@@ -41,7 +49,7 @@ export default function InternalCell(props) {
   const shown = cut ? `${text}…` : text;
   const last = context?.lastChange?.[`${data?.id}|${key}`];
   const changed = last?.updatedBy ? `Changed by ${last.updatedBy}${last.updatedAt ? `, ${changeTime(last.updatedAt)}` : ""}` : "";
-  const title = [clamp && text !== "—" ? text : "", cut ? CUT_MARK : "", changed].filter(Boolean).join("\n") || undefined;
+  const title = [clamp && text !== "—" ? text : "", cut ? (editable ? CUT_MARK_EDIT : CUT_MARK) : "", changed].filter(Boolean).join("\n") || undefined;
 
   return (
     <div className="group/nya relative">

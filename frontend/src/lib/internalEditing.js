@@ -1,12 +1,16 @@
 // Inline editing of NYA cells: the words and the pure pieces the table, the hook and the page share.
 import { displayInternal, sameInternalValue } from "@/lib/internalColumns";
 
-export const EDIT_HELP = "Click a row to read the full RFI. Double-click or press Enter on an NYA cell to edit it.";
-export const HEADER_TIP_EDIT = "Your team's column. Double-click a cell to edit.";
+export const EDIT_HELP =
+  "Click a row (or press Enter) to read the full RFI. NYA columns (tinted, with a pencil) are your team's: click a cell, then type, press Enter or double-click to edit. A shortened note opens with Enter or F2 (typing doesn't edit it).";
+export const HEADER_TIP_EDIT =
+  "Your team's column. Click a cell, then type, press Enter or double-click to edit; a shortened note opens with Enter or F2.";
 export const HEADER_TIP_READ = "Your team's column (view only)";
 export const NOT_SAVED = "Not saved";
 export const CONFLICT_MARK = "Your change wasn't saved";
 export const CUT_MARK = "Shortened here; open the RFI to read the full text.";
+// a shortened note the user may edit: typing doesn't start the editor (the whole text is read first)
+export const CUT_MARK_EDIT = "Shortened here; press Enter or F2 (or double-click) to edit the full text. Typing doesn't edit it.";
 
 export const BACK_PILL = "Back with NYA";
 /** Tooltip of the "Back with NYA" pill on the RFI number cell. */

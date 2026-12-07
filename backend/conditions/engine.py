@@ -19,6 +19,7 @@ from backend.conditions import fields as F
 from backend.conditions.model import (_UNREADABLE, CompileError, ConditionContext, Leaf, Node,
                                       _describe_leaf, _field_name, kind_of, parse, validate)
 from backend.conditions.tags import Finding, find, find_labels, findings_key, normalize
+from backend.rfi_rules import is_terminal
 
 __all__ = ["SIGNATURE_VERSION", "Compiled", "CompiledBase", "compile", "compile_base",
            "search_hint"]
@@ -204,9 +205,8 @@ def _date_test(leaf: Leaf, ctx: ConditionContext) -> Predicate:
 
     if op == "is_empty":
         return lambda d: not dates(d)
-    if op == "overdue":
-        return lambda d: d.get("status") not in F.CLOSED_STATUSES and any(
-            x < today for x in dates(d))
+    if op == "overdue":  # never for an RFI that has ended (closed, void, rejected)
+        return lambda d: not is_terminal(d.get("status")) and any(x < today for x in dates(d))
     if op in ("before", "after"):
         day = date.fromisoformat(leaf.value)
         if op == "before":

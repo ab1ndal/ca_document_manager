@@ -17,6 +17,7 @@ from datetime import date, datetime, timedelta
 from typing import Literal
 
 from backend import inc3_log
+from backend.rfi_rules import is_terminal
 
 STAMP_TOLERANCE = timedelta(seconds=1)
 # the no-sync night (20:00-06:00 PT) plus margin: a new RFI stored by the next sync after it
@@ -87,9 +88,11 @@ def ball_state(data: dict, *, received_at: datetime | None, became_candidate_at:
     return "awaiting"
 
 
-def is_overdue(state: str, due_day: date | None, today: date) -> bool:
-    """Awaiting NYA and due before `today` (due today is not overdue)."""
-    return state == "awaiting" and due_day is not None and due_day < today
+def is_overdue(state: str, due_day: date | None, today: date, status: str | None = None) -> bool:
+    """Awaiting NYA and due before `today` (due today is not overdue); never for an RFI that
+    has ended (`status` closed / void / rejected)."""
+    return (state == "awaiting" and due_day is not None and due_day < today
+            and not is_terminal(status))
 
 
 def due_day(data: dict) -> date | None:

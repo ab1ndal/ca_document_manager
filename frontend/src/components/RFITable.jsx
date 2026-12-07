@@ -388,13 +388,9 @@ const RFITable = ({
 
   // Row click or Enter on a focused cell opens the RFI; Previous / Next follow the shown order.
   const openRow = (params) => onOpenRfi?.(params.data, displayedRows(params.api));
-  // A click on an editable NYA cell is for editing (double-click), not for opening the RFI.
-  const onEditableNyaCell = (params, target) => {
-    const cell = target?.closest?.('[col-id^="nya:"]');
-    if (!cell) return false;
-    const colDef = params.api.getColumnDef?.(cell.getAttribute("col-id"));
-    return !!colDef && (internalEditable({ ...params, colDef }) || cutEditable({ ...params, colDef }));
-  };
+  // Zones by column: a click on an NYA cell only selects it (typing, Enter or double-click
+  // edits it); the source columns open the RFI.
+  const onNyaCell = (target) => !!target?.closest?.('[col-id^="nya:"]');
   // A cut note: read its whole text first (the page opens the editor once it lands).
   const editCut = (params) => {
     if (!params.colDef?.context?.internal || !cutEditable(params)) return false;
@@ -403,7 +399,7 @@ const RFITable = ({
   };
   const handleRowClicked = (params) => {
     if (!params.data || isControlClick(params.event) || isSelectingText()) return;
-    if (onEditableNyaCell(params, params.event?.target)) return;
+    if (onNyaCell(params.event?.target)) return;
     openRow(params);
   };
   const handleCellKeyDown = (params) => {

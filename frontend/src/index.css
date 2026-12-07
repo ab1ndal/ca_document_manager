@@ -37,3 +37,16 @@ a {
 button {
   font-family: inherit;
 }
+
+/* RFI table zones by column: the team's NYA columns are tinted (header and cells) and a click
+   there selects the cell instead of opening the RFI, so they never show the "open" pointer. */
+.ag-header-cell.nya-header {
+  background-color: #eef6fd;
+}
+.ag-cell.nya-cell {
+  background-color: rgb(240 248 255 / 0.85);
+  cursor: default;
+}
+.ag-cell.nya-cell.nya-editable {
+  cursor: cell;
+}

@@ -31,6 +31,8 @@ def _clear():
     views_mod.ROW_SNAPSHOTS.clear()
     views_mod.LIVE_ROWS.clear()
     views_mod.HEALTH_CACHE.clear()
+    views_mod.UNLISTED_CACHE.clear()
+    views_mod.UNLISTED_MEMOS.clear()
     views_mod.GENERATIONS.clear()
     from backend import dashboard
 
@@ -53,7 +55,7 @@ def _fresh():
 
 
 def _stable(res: dict) -> dict:
-    return {k: v for k, v in res.items() if k not in ("generatedAt", "durationMs")}
+    return {k: v for k, v in res.items() if k not in ("generatedAt", "durationMs", "viewStamp")}
 
 
 def _rfi(rng: random.Random, n: int) -> dict:

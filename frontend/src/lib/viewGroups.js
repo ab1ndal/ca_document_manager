@@ -61,6 +61,10 @@ export const goneText = (n) => `${rfis(n)} NYA took part in ${one(n) ? "is" : "a
 export const detailWaitingText = (n) =>
   `${count(n)} closed ${one(n) ? "RFI" : "RFIs"} waiting for a refresh — the next syncs re-read them.`;
 
+// GET /coverage/unlisted failed: said quietly (the view itself is fine), never dropped
+export const UNLISTED_FAILED_TEXT = "Couldn't check RFIs outside views";
+export const unlistedText = (n) => `${rfis(n)} NYA took part in ${one(n) ? "isn't" : "aren't"} in any view`;
+
 export const ungroupedText = (n) => `${rfis(n)} not sorted into a group yet — missing from every group until the next full sync`;
 
 /**

@@ -176,3 +176,41 @@ def test_summary_counts_pacific_day(env, clock):
     assert body["since"].startswith("2026-11-25T00:00:00-08:00")
     clock.advance(days=2)
     assert env.http.get(f"{RUNS}/summary?days=1", headers=ADMIN_AUTH).json()["rows"] == []
+
+
+# ---------------------------------------------------------------- a project's own sync history
+
+PROJECT_RUNS = f"/api/projects/{P}/sync-runs"
+
+
+def test_project_sync_runs_for_pm_and_admin_not_staff(env, clock):
+    ids = []
+    for _ in range(3):
+        clock.advance(minutes=1)
+        ids.append(_run(env.store))
+    assert env.http.get(PROJECT_RUNS).status_code == 401
+    assert env.http.get(PROJECT_RUNS, headers=AUTH).status_code == 403  # Staff
+    r = env.http.get(f"{PROJECT_RUNS}?limit=2", headers=PM_AUTH)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert [x["id"] for x in body["runs"]] == [ids[2], ids[1]] and body["next"] == ids[1]
+    run = body["runs"][0]
+    assert set(run) == {"id", "kind", "trigger", "status", "startedAt", "finishedAt",
+                        "durationMs", "changed", "warningCount", "stopped", "error"}
+    assert env.http.get(PROJECT_RUNS, headers=ADMIN_AUTH).status_code == 200
+    assert env.http.get(f"{PROJECT_RUNS}?kind=bogus", headers=PM_AUTH).status_code == 400
+
+
+def test_project_sync_runs_raw_error_text_for_admins_only(env):
+    raw = "ACC 500 at https://developer.api.autodesk.com/x?project=b473ef72"
+    _run(env.store, status="error", error=raw)
+    (pm_run,) = env.http.get(PROJECT_RUNS, headers=PM_AUTH).json()["runs"]
+    assert pm_run["status"] == "error" and pm_run["error"] == "sync_failed"
+    (admin_run,) = env.http.get(PROJECT_RUNS, headers=ADMIN_AUTH).json()["runs"]
+    assert admin_run["error"] == raw
+
+
+def test_project_sync_runs_are_only_the_projects_own(env):
+    other = _second_project(env.store, "other-1", status="active")
+    _run(env.store, pid=other)
+    assert env.http.get(PROJECT_RUNS, headers=PM_AUTH).json() == {"runs": [], "next": None}

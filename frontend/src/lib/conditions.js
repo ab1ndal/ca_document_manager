@@ -7,6 +7,7 @@
 
 import { formatDate } from "./dates.js";
 import { isOpaqueId } from "./fieldCatalog.js";
+import { displayFieldName } from "./fieldNames.js";
 
 export const GROUP_WORDS = { all: "All of", any: "Any of", none: "None of" };
 const GROUP_OPS = Object.keys(GROUP_WORDS);
@@ -135,8 +136,8 @@ const schemaField = (key, schema) =>
   (Array.isArray(schema?.fields) ? schema.fields : []).find((f) => f?.key === key) ?? null;
 
 const fieldName = (key, schema) => {
-  const name = schemaField(key, schema)?.name;
-  return isName(name) ? name.trim() : UNNAMED_FIELD;
+  const field = schemaField(key, schema);
+  return isName(field?.name) ? displayFieldName(field.name.trim(), field.nameSource) : UNNAMED_FIELD;
 };
 
 const tagSet = (id, schema) =>
@@ -345,7 +346,7 @@ export function tagSetChoices(schema) {
 export function fieldChoices(schema, currentKey) {
   const list = (Array.isArray(schema?.fields) ? schema.fields : [])
     .filter((f) => f && typeof f.key === "string" && !f.hidden && isName(f.name) && operatorsFor(f.key, schema).length)
-    .map((f) => ({ key: f.key, name: f.name.trim() }));
+    .map((f) => ({ key: f.key, name: displayFieldName(f.name.trim(), f.nameSource) }));
   if (currentKey && !list.some((f) => f.key === currentKey)) {
     list.unshift({ key: currentKey, name: fieldName(currentKey, schema), unavailable: true });
   }
@@ -402,6 +403,9 @@ const tagValueName = (set, n) => `${set && isName(set.name) ? `${set.name.trim()
  * What the value picker offers for a rule: [{key, value, name, group?}]. Statuses by group,
  * people with the connected ACC account first, named non-hidden options, tag values.
  */
+/** Under a status whose RFIs are in no view (draft, void: the schema's `ignored`). */
+export const IGNORED_STATUS_HINT = "Not listed in views";
+
 export function valueChoices(leaf, schema) {
   if (leaf?.op === "has_tag") {
     const set = tagSet(leaf.tag, schema);
@@ -416,7 +420,13 @@ export function valueChoices(leaf, schema) {
     return (schema?.statusGroups ?? []).flatMap((g) =>
       (g?.statuses ?? [])
         .filter((s) => isName(s?.name))
-        .map((s) => ({ key: valueKey(s.id), value: s.id, name: s.name.trim(), group: isName(g?.name) ? g.name.trim() : undefined }))
+        .map((s) => ({
+          key: valueKey(s.id),
+          value: s.id,
+          name: s.name.trim(),
+          group: isName(g?.name) ? g.name.trim() : undefined,
+          ...(s.ignored ? { hint: IGNORED_STATUS_HINT } : {}),
+        }))
     );
   }
   if (field.valueKind === "people") {

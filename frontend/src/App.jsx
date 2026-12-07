@@ -314,7 +314,9 @@ function Workspace({ api, onLogout }) {
         // list unavailable: show it until the next reload; its detail brings the permissions
         return [...(list || []).filter((p) => p.id !== created.id), { ...created, permissions: [] }];
       });
-      setNotice(null);
+      // loud: the server could not create the starter "All RFIs" view (setup offers it again)
+      const failed = Array.isArray(created?.notices) ? created.notices.find((n) => typeof n === "string" && n) : null;
+      setNotice(failed ? { message: failed, kind: "warning" } : null);
       setProjectId(created.id);
       setPage(SETUP_PAGE);
     },

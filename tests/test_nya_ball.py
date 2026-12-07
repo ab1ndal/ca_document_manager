@@ -35,6 +35,9 @@ def test_is_overdue_only_awaiting_and_strictly_before_today():
     assert not is_overdue("awaiting", t, t)                     # due today
     assert not is_overdue("answered_waiting", date(2026, 12, 1), t)
     assert not is_overdue("awaiting", None, t)
+    assert is_overdue("awaiting", date(2026, 12, 9), t, "open")
+    for ended in ("closed", "void", "rejected"):              # an ended RFI is never overdue
+        assert not is_overdue("awaiting", date(2026, 12, 9), t, ended)
 
 
 def test_back_with_nya_since_shares_observed_entry():

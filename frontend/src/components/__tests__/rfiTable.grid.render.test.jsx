@@ -82,18 +82,45 @@ describe("RFITable on a mounted grid", () => {
     await waitFor(() => expect(onOpenRfi).toHaveBeenCalledWith(expect.objectContaining({ id: "b" }), expect.any(Array)));
   });
 
-  it("a click on an editable NYA cell does not open the RFI; read-only it does", async () => {
-    const onOpenRfi = vi.fn();
-    mount({ onOpenRfi, canEditInternal: true });
+  it("zones by column: a click on an NYA cell only selects it, editable or not", async () => {
+    for (const canEditInternal of [true, false]) {
+      const onOpenRfi = vi.fn();
+      mount({ onOpenRfi, canEditInternal });
+      fireEvent.click(await screen.findByText("In review"));
+      await new Promise((r) => setTimeout(r, 50));
+      expect(onOpenRfi).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByText("Alpha")); // a source column still opens the RFI
+      await waitFor(() => expect(onOpenRfi).toHaveBeenCalledTimes(1));
+      cleanup();
+    }
+  });
+
+  it("NYA columns are tinted; an editable one says so with a pencil and to screen readers", async () => {
+    mount({ onOpenRfi: vi.fn(), canEditInternal: true });
     await screen.findByText("In review");
-    fireEvent.click(screen.getByText("In review"));
-    await new Promise((r) => setTimeout(r, 50));
-    expect(onOpenRfi).not.toHaveBeenCalled();
+    const header = document.querySelector('.ag-header-cell[col-id="nya:status"]');
+    expect(header.classList.contains("nya-header")).toBe(true);
+    const cell = screen.getByText("In review").closest(".ag-cell");
+    expect(cell.classList.contains("nya-cell")).toBe(true);
+    expect(cell.classList.contains("nya-editable")).toBe(true);
+    expect(screen.getByText("Alpha").closest(".ag-cell").classList.contains("nya-cell")).toBe(false);
     cleanup();
-    const again = vi.fn();
-    mount({ onOpenRfi: again, canEditInternal: false });
-    fireEvent.click(await screen.findByText("In review"));
-    await waitFor(() => expect(again).toHaveBeenCalledTimes(1));
+    mount({ onOpenRfi: vi.fn(), canEditInternal: false });
+    await screen.findByText("In review");
+    expect(screen.getByText("In review").closest(".ag-cell").getAttribute("aria-readonly")).toBe("true");
+  });
+
+  it("Enter on an editable NYA cell edits it, never opens the RFI", async () => {
+    const REF = { id: "ref", key: "nya:ref", name: "Our ref", type: "text" };
+    const onOpenRfi = vi.fn();
+    const data = [{ id: "a", customIdentifier: "001", title: "Alpha", "nya:ref": "R-7" }];
+    const { grid } = mount({ onOpenRfi, canEditInternal: true, data, fields: [FIELDS[0], nya(REF, 1)] });
+    const cell = (await screen.findByText("R-7")).closest(".ag-cell");
+    act(() => grid().setFocusedCell(0, "nya:ref"));
+    fireEvent.keyDown(cell, { key: "Enter" });
+    await waitFor(() => expect(grid().getEditingCells()).toHaveLength(1));
+    expect(onOpenRfi).not.toHaveBeenCalled();
+    act(() => grid().stopEditing(true));
   });
 
   it("an RFI back with NYA shows the pill in words; the toolbar filter keeps only those rows", async () => {

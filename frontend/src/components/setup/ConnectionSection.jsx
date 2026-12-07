@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { LogIn, RefreshCw, Unplug } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { ConfirmDialog, CopyValue, Facts, Note, Section, StatusDot } from "@/components/setup/parts";
+import { Block, ConfirmDialog, CopyValue, Facts, Note, StatusDot } from "@/components/setup/parts";
 import { API_BASE } from "@/lib/api";
 import { formatDateTime } from "@/lib/dates";
 import { INTEGRATION_REMINDER, RECONNECT_WARNING, describeSetupError, describeSyncError } from "@/lib/setup";
@@ -120,9 +120,9 @@ export default function ConnectionSection({ api, project, canConnect: canConnect
   ) : null;
 
   return (
-    <Section
+    <Block
       id="connection"
-      title="ACC connection"
+      title="Connection"
       description="The Autodesk account this project syncs through. Sign-in happens on Autodesk's site; we never ask for ACC passwords."
       actions={actions}
     >
@@ -220,6 +220,6 @@ export default function ConnectionSection({ api, project, canConnect: canConnect
       >
         <p>Syncing for this project stops until an Admin connects again. RFIs already synced stay visible.</p>
       </ConfirmDialog>
-    </Section>
+    </Block>
   );
 }

@@ -32,7 +32,7 @@ import UnsavedChip from "@/components/internal/UnsavedChip";
 import InternalFields from "@/components/internal/InternalFields";
 import { EMPTY_LOOKUPS, normalizeLookups, readCachedLookups, saveCachedLookups } from "@/lib/lookups";
 import { formatDateTime } from "@/lib/dates";
-import { activeFlagDefs, filterByFlags, flagChip, flagCounts, toggleFlag } from "@/lib/flags";
+import { activeFlagDefs, filterByFlags, flagChip, flagCounts, flagName, toggleFlag } from "@/lib/flags";
 import { NotFoundError, TimeoutError, viewPath } from "@/lib/api";
 import { projectKey } from "@/lib/viewCache";
 import { can, isProjectGoneError } from "@/lib/projects";
@@ -77,6 +77,8 @@ const SaveViewDialog = lazy(() => import("@/components/SaveViewDialog"));
 const ColumnsPanel = lazy(() => import("@/components/ColumnsPanel"));
 
 const CONFIG_TIMEOUT_MS = 8000;
+// "RFIs in no view" runs every shared view over every listed RFI on its first read per change.
+const UNLISTED_TIMEOUT_MS = 30000;
 const PAGE_CANVAS_COLOR = "#f7f9fc"; // document background behind the page (overscroll areas)
 
 const SCHEMA_FAILED = "Couldn't load the fields — please try again.";
@@ -723,6 +725,14 @@ export default function MainPage({
     () => selectedFlags.filter((k) => activeFlags.some((d) => d.key === k)),
     [selectedFlags, activeFlags]
   );
+  // The Excel export follows the highlight filter: only the highlighted rows, named in the file.
+  const exportHighlightFilter = useMemo(
+    () =>
+      shownFlags.length
+        ? { keys: shownFlags, names: activeFlags.filter((d) => shownFlags.includes(d.key)).map(flagName) }
+        : null,
+    [shownFlags, activeFlags]
+  );
   // Pending NYA edits shown in their rows; only edited row objects change (one row re-renders).
   const tableRows = useMemo(
     () => rowsWithEdits(filterByFlags(data?.items || [], shownFlags), v.edits),
@@ -778,9 +788,30 @@ export default function MainPage({
   // ACC disconnected: one red banner with what to do (the server's warning says the same).
   const showAccBanner = project.connection?.connected === false || warnings.some(isDisconnectedWarning);
   // Every other notice on one quiet line, duplicates dropped.
+  // Managers (the response carries `notices`): RFIs NYA took part in that no shared view lists,
+  // read after the rows (never in their way) and again only when the server's view stamp moved
+  // (a sync, a decision, a rule change: `viewStamp`), never on every rows response.
+  const [unlisted, setUnlisted] = useState(null);
+  const managerNotices = !!data?.notices && !v.fromCache;
+  const rowsStamp = data?.viewStamp ?? null;
+  useEffect(() => {
+    if (!managerNotices) return undefined;
+    let alive = true;
+    api.get("/coverage/unlisted", { timeoutMs: UNLISTED_TIMEOUT_MS }).then(
+      (res) => alive && setUnlisted(res && typeof res === "object" ? res : null),
+      (err) => {
+        // a coverage hint: the view itself is fine without it, but a failed check is said
+        console.warn("RFIs outside views: check failed", err);
+        if (alive) setUnlisted({ failed: true });
+      }
+    );
+    return () => {
+      alive = false;
+    };
+  }, [api, managerNotices, rowsStamp]);
   const notices = useMemo(
-    () => buildNotices({ warnings, historyUnread, goneFromAcc, ungrouped, detailWaiting }),
-    [warnings, historyUnread, goneFromAcc, ungrouped, detailWaiting]
+    () => buildNotices({ warnings, historyUnread, goneFromAcc, ungrouped, detailWaiting, unlisted: managerNotices ? unlisted : null }),
+    [warnings, historyUnread, goneFromAcc, ungrouped, detailWaiting, unlisted, managerNotices]
   );
 
   const header = (
@@ -1048,7 +1079,7 @@ export default function MainPage({
                 {catalogMissingText(catalogMissing)}
               </Banner>
             ) : null}
-            <NoticeLine notices={notices} />
+            <NoticeLine notices={notices} onOpenRfi={openFound} />
 
             <Card className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
               {/* Thin progress bar: later loads keep the rows visible. */}
@@ -1105,6 +1136,7 @@ export default function MainPage({
                         fieldsWarning={catalogMissing ? catalogMissingExportText(catalogMissing) : ""}
                         onBeforeExport={beforeExport}
                         nyaColumns={viewNyaColumns}
+                        highlightFilter={exportHighlightFilter}
                       />
                     ) : null}
                   </div>
