@@ -7727,7 +7727,8 @@ def test_item_rows_versioned_submittal_one_read(store, clock, monkeypatch):
     got = store.item_rows_versioned(P, "submittal", keys)
     if pg:
         monkeypatch.undo()
-        assert len([q for q in executed if "submittal" in q]) == 1
+        # one item read and one flat revision-row read, never one per item
+        assert len([q for q in executed if "submittal" in q]) == 2
     assert sorted(got) == keys
     assert store.item_rows_versioned(P, "submittal", ids) == {}  # bare ids match nothing
     versions = store.item_versions(P, "submittal")

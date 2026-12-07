@@ -1006,37 +1006,42 @@ assert ("r.nya_first_seen_at" in _SUB_VIEW_WHERE_REV and "r.view_group" in _SUB_
         and "s.project_id = %(pid)s" in _SUB_VIEW_WHERE_REV)
 
 
-# The bulk table-row read: one row per item (its JSON fetched and decoded once) with its
-# revision rows aggregated into arrays, expanded in Python into one `SubmittalRow` per revision
-# sharing the item's decoded values (a 3,000-item project has ~1.6 revision rows per item)
-_SUB_REV_AGG = (
-    " JOIN LATERAL (SELECT array_agg(x.row_key ORDER BY x.revision) AS keys,"
-    " array_agg(x.revision ORDER BY x.revision) AS revs,"
-    " array_agg(x.is_current ORDER BY x.revision) AS cur,"
-    " array_agg(x.received_at ORDER BY x.revision) AS rec,"
-    " array_agg(x.responded_at ORDER BY x.revision) AS resp,"
-    " array_agg(x.nya_first_seen_at ORDER BY x.revision) AS mark,"
-    " array_agg(x.view_group ORDER BY x.revision) AS grp,"
-    " array_agg(x.first_seen_at ORDER BY x.revision) AS first,"
-    " array_agg(x.xmin::text ORDER BY x.revision) AS xm"
-    " FROM submittal_revisions x WHERE x.project_id = s.project_id AND x.id = s.id) r"
-    " ON r.keys IS NOT NULL")
-_SUB_REV_AGG_COLS = "r.keys, r.revs, r.cur, r.rec, r.resp, r.mark, r.grp, r.first, r.xm"
+# The bulk table-row read: one row per item (its JSON fetched and decoded once) plus the
+# project's revision rows as flat scalar columns (a second statement of the same transaction:
+# one scan, no per-item aggregate subquery or array parsing), joined in Python into one
+# `SubmittalRow` per revision sharing the item's decoded values (a 3,000-item project has ~1.6
+# revision rows per item). An item without a revision row has no table row. The statements
+# see separate snapshots (read committed): a row written between them carries a version that
+# differs from the next `item_versions`, so the next build re-reads it.
+_SUB_REV_FLAT = ("SELECT x.id, x.row_key, x.revision, x.is_current, x.received_at,"
+                 " x.responded_at, x.nya_first_seen_at, x.view_group, x.first_seen_at,"
+                 " x.xmin::text FROM submittal_revisions x WHERE x.project_id = %s")
 
 
-def _sub_rows_rev_agg(row) -> list[tuple[str, SubmittalRow]]:
-    """`(row version, SubmittalRow)` per revision of one `_SUB_REV_AGG` item row (item
-    version, the item columns of `_SUB_ROW_COLS`, then the aggregated revision arrays)."""
+def _sub_rows_rev_flat(item_rows, rev_rows) -> list[tuple[str, SubmittalRow, bool]]:
+    """`(row version, SubmittalRow, in_scope)` per revision row: `item_rows` = `(in_scope,
+    item version, *_SUB_ROW_COLS)`, `rev_rows` = `_SUB_REV_FLAT` rows (any order; each item's
+    rows come out in revision order)."""
+    by_item: dict[str, list] = {}
+    for r in rev_rows:
+        by_item.setdefault(r[0], []).append(r)
     n = len(_SUB_COL_NAMES)
-    item_version = row[0]
-    item = _submittal(row[1:1 + n])
-    parties, revisions, _received, _responded, count, names = row[1 + n:1 + n + 6]
-    keys, revs, cur, rec, resp, mark, grp, first, xm = row[1 + n + 6:]
-    parties, names, count = list(parties or []), tuple(names or ()), int(count)
-    return [(f"{item_version}:{xm[i]}",
-             SubmittalRow(item, parties, revisions, rec[i], resp[i], count, names, keys[i],
-                          int(revs[i]), bool(cur[i]), mark[i], grp[i], first[i]))
-            for i in range(len(keys))]
+    out = []
+    for row in item_rows:
+        revs = by_item.get(row[2])  # the item id (first of `_SUB_COL_NAMES`)
+        if not revs:
+            continue
+        if len(revs) > 1:
+            revs.sort(key=lambda x: x[2])
+        in_scope, item_version = bool(row[0]), row[1]
+        item = _submittal(row[2:2 + n])
+        parties, revisions, _received, _responded, count, names = row[2 + n:]
+        parties, names, count = list(parties or []), tuple(names or ()), int(count)
+        for (_, key, rev, cur, rec, resp, mark, grp, first, xm) in revs:
+            out.append((f"{item_version}:{xm}",
+                        SubmittalRow(item, parties, revisions, rec, resp, count, names, key,
+                                     int(rev), bool(cur), mark, grp, first), in_scope))
+    return out
 
 
 def _sub_row_rev(row) -> SubmittalRow:
@@ -4680,9 +4685,9 @@ class PostgresStore:
         check_view_kind(kind)
         if kind == item_kinds.RFI:
             return self.rfi_rows_versioned(project_id, ids)
-        sql = (f"SELECT s.in_scope, {_SUB_ROW_VERSION}, {_SUB_ROW_COLS}, {_SUB_REV_AGG_COLS}"
-               f" FROM {_SUB_FROM}{_SUB_REV_AGG}"
+        sql = (f"SELECT s.in_scope, {_SUB_ROW_VERSION}, {_SUB_ROW_COLS} FROM {_SUB_FROM}"
                " WHERE s.project_id = %s AND s.deleted_at IS NULL")
+        rev_sql = _SUB_REV_FLAT
         params: tuple = (project_id,)
         want = None
         if ids is not None:
@@ -4698,15 +4703,15 @@ class PostgresStore:
             if not sids:
                 return {}
             sql += " AND s.id = ANY(%s)"
+            rev_sql += " AND x.id = ANY(%s)"
             params = (project_id, sorted(sids))
         with self._tx() as conn:
             rows = conn.execute(sql, params).fetchall()
+            revs = conn.execute(rev_sql, params).fetchall() if rows else []
         out = {}
-        for r in rows:
-            in_scope = bool(r[0])
-            for version, row in _sub_rows_rev_agg(r[1:]):
-                if want is None or row.row_key in want:
-                    out[row.row_key] = (version, row, in_scope)
+        for version, row, in_scope in _sub_rows_rev_flat(rows, revs):
+            if want is None or row.row_key in want:
+                out[row.row_key] = (version, row, in_scope)
         return out
 
     def item_rows_live(self, project_id, kind) -> list:

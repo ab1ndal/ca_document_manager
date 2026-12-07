@@ -23,6 +23,7 @@ import gc
 import hashlib
 import logging
 import math
+import operator
 import re
 import threading
 import time
@@ -211,6 +212,39 @@ class _Snapshot:
         self.rows = {rid: r for rid, (_, r, _) in got.items()}
         self.in_scope = frozenset(rid for rid, (_, _, sc) in got.items() if sc)
         self.order = sorted(got, key=lambda rid: rid.encode("utf-8"))
+        self._fresh()
+
+    def _fresh(self) -> None:
+        """A subclass's per-snapshot derived state, reset on every new snapshot."""
+
+    @classmethod
+    def patched(cls, old: "_Snapshot", versions: dict[str, str],
+                fetched: dict[str, tuple[str, Any, bool]], changed: list[str]) -> "_Snapshot":
+        """The snapshot `cls(got)` of `RowSnapshotCache._refresh` builds from `old`, the
+        current `versions` (no id `old` lacks), the re-read `changed` rows (`fetched`; a
+        changed id not fetched is gone), without walking the unchanged rows: `old`'s maps
+        are copied and patched, its order kept (filtered when rows are gone)."""
+        vers, rows, scope = dict(old.versions), dict(old.rows), set(old.in_scope)
+        gone = [rid for rid in old.versions if rid not in versions]
+        for rid in changed:
+            got = fetched.get(rid)
+            if got is None:
+                gone.append(rid)
+                continue
+            vers[rid], rows[rid], in_scope = got
+            if in_scope:
+                scope.add(rid)
+            else:
+                scope.discard(rid)
+        for rid in gone:
+            vers.pop(rid, None)
+            rows.pop(rid, None)
+            scope.discard(rid)
+        snap = cls.__new__(cls)
+        snap.versions, snap.rows, snap.in_scope = vers, rows, frozenset(scope)
+        snap.order = [rid for rid in old.order if rid in rows] if gone else old.order
+        snap._fresh()
+        return snap
 
     def live_data(self) -> list[dict]:
         """`Store.list_rfis`: the data of every live row, id order."""
@@ -247,7 +281,10 @@ class _ItemSnapshot(_Snapshot):
     decides (the item's stored `in_scope`, the revision row's own mark, group and ignore
     rule)."""
 
-    __slots__ = ()
+    __slots__ = ("_listing",)
+
+    def _fresh(self) -> None:
+        self._listing: list[tuple[SubmittalRow, int]] | None = None
 
     def live_data(self) -> list[dict]:
         return [self.rows[rid].item.data for rid in self.order]
@@ -256,20 +293,26 @@ class _ItemSnapshot(_Snapshot):
         return (rid in self.in_scope and r.rev_nya_first_seen_at is not None
                 and r.rev_view_group is not None and not r.rev_ignored)
 
+    def _listed_rows(self) -> list[tuple[SubmittalRow, int]]:
+        """`(row, group)` of every listed row in order: one pass per snapshot, shared by
+        `view_rows` and `group_counts` (the snapshot never changes; two threads computing it
+        at once store equal lists)."""
+        listing = self._listing
+        if listing is None:
+            rows, listed = self.rows, self._listed
+            listing = [(r, r.rev_view_group) for rid in self.order
+                       for r in (rows[rid],) if listed(r, rid)]
+            self._listing = listing
+        return listing
+
     def view_rows(self, group: int | None) -> list[SubmittalRow]:
-        out = []
-        for rid in self.order:
-            r = self.rows[rid]
-            if self._listed(r, rid) and (group is None or r.rev_view_group == group):
-                out.append(r)
-        return out
+        return [r for r, g in self._listed_rows() if group is None or g == group]
 
     def group_counts(self) -> dict[int, int]:
         out = dict.fromkeys(VIEW_GROUPS.values(), 0)
-        for rid in self.order:
-            r = self.rows[rid]
-            if self._listed(r, rid) and r.rev_view_group in out:
-                out[r.rev_view_group] += 1
+        for _, g in self._listed_rows():
+            if g in out:
+                out[g] += 1
         return out
 
 
@@ -418,11 +461,14 @@ class RowSnapshotCache:
             return snapshot(_rows_versioned(store, project_id, kind, None))
         self.reads["partial"] += 1
         fetched = _rows_versioned(store, project_id, kind, changed) if changed else {}
+        if versions.keys() <= old.versions.keys():  # no row added: patch the old one
+            return snapshot.patched(old, versions, fetched, changed)
+        changed_set = set(changed)
         got: dict[str, tuple[str, StoredRfi, bool]] = {}
         for rid in versions:
             if rid in fetched:
                 got[rid] = fetched[rid]
-            elif rid in old.rows and rid not in changed:
+            elif rid in old.rows and rid not in changed_set:
                 got[rid] = (old.versions[rid], old.rows[rid], rid in old.in_scope)
             # else: changed and gone (deleted) since the listing: dropped
         return snapshot(got)
@@ -766,6 +812,9 @@ class _Placed:
     order: Any = None  # another kind's sort key (RFIs sort on the row's RFI number)
 
 
+_PLACED_ORDER = operator.attrgetter("order")
+
+
 @dataclass(frozen=True, slots=True)
 class GroupItems:
     """`ViewService.group_items`: the group's listed RFIs (`people_tally.TallyItem`), how the
@@ -915,7 +964,8 @@ class _ForegroundBuilds:
 
 
 class _GcPause:
-    """Cyclic GC off while any group build runs (process-wide, nesting/thread safe), back
+    """Cyclic GC off while any group build (or the request context build before it, which
+    reads the row snapshot) runs (process-wide, nesting/thread safe), back
     on (if it was on) when the last ends. A build decodes thousands of stored RFI payloads
     that live only for the build: with the collector on they survive young collections,
     count toward a full collection and set one off over the whole heap (~0.1 s on a big
@@ -1736,6 +1786,9 @@ class ViewService:
         self._conditions_catalog: tuple | None = None
         # request contexts per kind: (key with the view generation, context) - `_cached_ctx`
         self._ctx_cache: dict[Any, tuple] = {}
+        # another kind: the context reads of `_kind_conditions_ctx` (key: the generation's
+        # context part and the Pacific date, value) - reused when only the rows part moved
+        self._kind_ctx_reads: tuple | None = None
         # `listed_in_view`: (view id, version, context key) -> (plan, scope test)
         self._listed_plans: OrderedDict = OrderedDict()
 
@@ -1828,9 +1881,19 @@ class ViewService:
                       last: datetime | None) -> str | None:
         """`_new_state` from the RFI's created / became-candidate / first-seen / ACC-updated
         times."""
+        return self._new_state_since(created, joined, first_seen, updated,
+                                     self._new_state_cutoff(last))
+
+    def _new_state_cutoff(self, last: datetime | None) -> datetime:
+        """What is newer than this is new / updated: the last visit, at most `NEW_WINDOW` ago
+        (one clock read per request, not per row)."""
         cutoff = self.now() - NEW_WINDOW
-        if last is not None and last > cutoff:
-            cutoff = last
+        return last if last is not None and last > cutoff else cutoff
+
+    @staticmethod
+    def _new_state_since(created: datetime | None, joined: datetime | None,
+                         first_seen: datetime, updated: datetime | None,
+                         cutoff: datetime) -> str | None:
         if created is not None and created > cutoff:
             return "new"
         if joined is not None and joined > cutoff and joined > first_seen:
@@ -2182,27 +2245,16 @@ class ViewService:
         every live item's parties for the stable "Unnamed ..." numbering, NYA's stored parties
         `submittal_parties.stored_nya_parties`), the lookups (type / response words), the
         kind's highlights and whether only the connected person can be matched. Read once per
-        generation (`_cached_ctx`); never a source."""
-        store, pid = self.store, self.project_id
-        catalog = load_catalog(store, pid, self.kind)
-        cctx = cproject.context(store, pid, catalog=catalog, now=self.now().astimezone(PT),
-                                kind=self.kind)
-        lookups = store.get_submittal_lookups(pid)
-        # one read each of the kind state and the setup parties (NYA's parties = the stored
-        # account parties | setup, as `submittal_parties.stored_nya_parties`)
-        state = store.get_kind_state(pid, self.kind)
-        setup = submittal_parties.setup_parties(store, pid)
-        raw_days = store.get_config(pid, submittal_revisions.REVIEW_DAYS_KEY)
-        review_days = submittal_revisions.review_days(raw_days)
-        if raw_days is not None and review_days != raw_days:
-            log.warning("project %s: NYA review time %r out of range, using %d", pid, raw_days,
-                        review_days)
+        generation (`_cached_ctx`); never a source. Everything but the party names comes from
+        the generation's context part (`_kind_ctx_parts`): read again only when that part or
+        the Pacific date moved, not on every row change."""
+        catalog, cctx, lookups, state, setup, review_days, identity, highlights_ = (
+            self._kind_ctx_parts(gen, project))
         names = submittal_rows.SubmittalNames.from_facts(
             people=cctx.people_names, lookups=lookups,
             facts=frozenset().union(*self._live_facts(gen)),
             nya=submittal_parties.parties_from_state(state) | setup,
             today=cctx.now_pt.astimezone(PT).date(), review_days=review_days)
-        identity = store.get_acc_identity(pid)
         ctx = {
             "identity": identity,
             "user_id": identity.get("user_id") if identity else None,
@@ -2217,9 +2269,42 @@ class ViewService:
             "company_unknown": (
                 state.get("company_role_known") is False
                 and not any(k in ("company", "role") for k, _ in setup)),
+            "highlights": highlights_,
         }
-        ctx["highlights"] = self._highlights(catalog, cctx, project=project)
         return ctx, cctx
+
+    def _kind_ctx_parts(self, gen: str | None, project: dict | None) -> tuple:
+        """The store reads of `_kind_conditions_ctx` other than the rows (catalog, condition
+        context, lookups, kind state, setup parties, NYA review time, ACC identity,
+        highlights). Every one is an input of the generation's context part
+        (`Store.view_generation`) and the condition context reads only the Pacific date of
+        its `now_pt`, so with `gen` they are reused while that part and the date are
+        unchanged (a sync moves only the rows part); `gen` None = always read."""
+        key = ((split_generation(gen)[1], self.now().astimezone(PT).date())
+               if gen is not None else None)
+        hit = self._kind_ctx_reads
+        if key is not None and hit is not None and hit[0] == key:
+            return hit[1]
+        store, pid = self.store, self.project_id
+        catalog = load_catalog(store, pid, self.kind)
+        cctx = cproject.context(store, pid, catalog=catalog, now=self.now().astimezone(PT),
+                                kind=self.kind)
+        lookups = store.get_submittal_lookups(pid)
+        # one read each of the kind state and the setup parties (NYA's parties = the stored
+        # account parties | setup, as `submittal_parties.stored_nya_parties`)
+        state = store.get_kind_state(pid, self.kind)
+        setup = submittal_parties.setup_parties(store, pid)
+        raw_days = store.get_config(pid, submittal_revisions.REVIEW_DAYS_KEY)
+        review_days = submittal_revisions.review_days(raw_days)
+        if raw_days is not None and review_days != raw_days:
+            log.warning("project %s: NYA review time %r out of range, using %d", pid, raw_days,
+                        review_days)
+        identity = store.get_acc_identity(pid)
+        parts = (catalog, cctx, lookups, state, setup, review_days, identity,
+                 self._highlights(catalog, cctx, project=project))
+        if key is not None:
+            self._kind_ctx_reads = (key, parts)
+        return parts
 
     def _own_view(self, view_id, user) -> dict:
         """A saved view of this service's kind the user may see (shared, or their own
@@ -2702,9 +2787,10 @@ class ViewService:
         if versions is None or terms:
             memo = None  # rows without versions (stale scope fallback): evaluated afresh
         acc = ITEM_ACCESS[self.kind]
-        if self.kind != RFI:  # the shared path reads engine data (`_SubmittalItem`)
-            names = ctx["names"]
-            rfis = [_SubmittalItem(r, names) for r in rfis]
+        sub = self.kind != RFI
+        # another kind: a row is wrapped (`_SubmittalItem`: the shared path reads engine data)
+        # only when evaluated; a memo hit reads its row key and detail flag off the row
+        names = ctx["names"] if sub else None
         warnings += scope_warnings
         decisions = (self.store.get_view_decisions(self.project_id, view["id"])
                      if plan.base is not None else {})
@@ -2715,34 +2801,39 @@ class ViewService:
         results: list = []  # per row: _Placed, None (not listed) or _MISS (evaluate)
         keys: dict[int, tuple] = {}  # position -> (rfi id, row key) to remember
         todo: list[int] = []
+        memo_get = memo.get if memo is not None else None
+        vget = versions.get if memo is not None else None
+        dget, acc_id = decisions.get, acc.id
         for i, rfi in enumerate(rfis):
-            if not rfi.has_detail:
-                if self.kind == RFI:
+            if sub:
+                item = rfi.item
+                if not item.has_detail:
+                    pending_items.add(item.id)
+                rid = rfi.row_key or _SubmittalItem(rfi, names).id  # no row key: raises
+            else:
+                if not rfi.has_detail:
                     pending += 1
-                else:
-                    pending_items.add(rfi.item.id)
-            rid = acc.id(rfi)
+                rid = acc_id(rfi)
             got = _MISS
-            if memo is not None and rid and versions.get(rid) is not None:
-                d = decisions.get(rid)
-                rkey = (versions[rid],
-                        None if d is None else (d.decision, d.version, d.signature))
-                got = memo.get(rid, rkey)
+            if memo_get is not None and rid and (version := vget(rid)) is not None:
+                d = dget(rid)
+                rkey = (version, None if d is None else (d.decision, d.version, d.signature))
+                got = memo_get(rid, rkey)
                 if got is _MISS:
                     keys[i] = (rid, rkey)
             results.append(got)
             if got is _MISS:
                 todo.append(i)
-        shown: list[tuple[int, str, dict]] = []
+        shown: list[tuple[int, Any, str, dict]] = []
         for i in todo:
             results[i] = None
-            got = self._select(rfis[i], plan, decisions, saved, terms)
+            rfi = _SubmittalItem(rfis[i], names) if sub else rfis[i]
+            got = self._select(rfi, plan, decisions, saved, terms)
             if got is not None:
-                shown.append((i, *got))
+                shown.append((i, rfi, *got))
         pending += len(pending_items)
-        derived = self._derived([rfis[i] for i, _, _ in shown], fields)
-        for i, bucket, meta in shown:
-            rfi = rfis[i]
+        derived = self._derived([rfi for _, rfi, _, _ in shown], fields)
+        for i, rfi, bucket, meta in shown:
             results[i] = _Placed(acc.hay(rfi), acc.when(rfi), bucket,
                                  self._row(rfi, meta, None, fields, ctx, derived),
                                  acc.order(rfi))
@@ -2755,7 +2846,7 @@ class ViewService:
         if self.kind == RFI:
             placed.sort(key=lambda p: str(p.row.get("customIdentifier") or ""), reverse=True)
         else:  # numbered first, newest number first; unnumbered last
-            placed.sort(key=lambda p: p.order, reverse=True)
+            placed.sort(key=_PLACED_ORDER, reverse=True)
         return _GroupResult(placed, pending, warnings, counts_by_group, len(rfis), ctx,
                             evaluated=len(todo), reused=len(rfis) - len(todo))
 
@@ -2884,8 +2975,11 @@ class ViewService:
             return built, False, True
         if not foreground and key is not None and GROUP_CACHE.building(key):
             return None, False, True  # someone builds it: nothing to pre-warm
-        ctx, cctx = self._cached_ctx(gen, "conditions", lambda: (
-            self._conditions_ctx(project=project, gen=gen)))
+        # the context build reads the changed rows into the row snapshot (another kind: every
+        # row on a cold start): decoded payloads too, so the collector pauses as for the build
+        with GC_PAUSE:
+            ctx, cctx = self._cached_ctx(gen, "conditions", lambda: (
+                self._conditions_ctx(project=project, gen=gen)))
         cache = key is not None and not terms
         # a cacheable build reuses the per-RFI results of the view's earlier builds
         memo = self._row_memo(view, fields, saved_query, gen, ctx, cctx) if cache else None
@@ -3000,13 +3094,15 @@ class ViewService:
         out: dict[str, list[dict]] = {b: [] for b in BUCKETS}
         new = updated = 0
         lowered = [t.lower() for t in terms]
-        for p in built.placed:
-            if lowered and not any(t in p.hay for t in lowered):
-                continue
-            state = self._new_state_at(*p.when, last)
-            new += state == "new"
-            updated += state == "updated"
-            out[p.bucket].append({**p.row, "newState": state})
+        cutoff, state_since = self._new_state_cutoff(last), self._new_state_since
+        with GC_PAUSE:  # thousands of row copies: no full collection over the whole heap
+            for p in built.placed:
+                if lowered and not any(t in p.hay for t in lowered):
+                    continue
+                state = state_since(*p.when, cutoff)
+                new += state == "new"
+                updated += state == "updated"
+                out[p.bucket].append({**p.row, "newState": state})
         internal: dict = {}
         overlay_ms = 0.0
         if nya_keys:
