@@ -14,8 +14,11 @@ Runbooks: [`docs/runbooks/`](docs/runbooks/). Personal data: [`docs/privacy.md`]
 
 - Python 3.12 (CI and Azure run 3.12) and Poetry
 - Node 22 and npm
-- Access to the Postgres server (an Entra account with a role there), `az login` done
+- PostgreSQL 18 (local; tests and local sessions never use the live database)
+- Git, GitHub CLI (`gh`), Azure CLI (`az`)
 - APS app credentials and the Entra app registrations (ask an Admin)
+
+New computer? Follow [Set up on another computer](#set-up-on-another-computer) first.
 
 ### 2. Backend `.env.local` (repo root, never committed)
 
@@ -78,6 +81,54 @@ cd frontend && npm test && npm run lint && npm run build
 
 Postgres contract tests run only with `PG_TEST_DB=cadocmgr_test` (a test database they wipe;
 never `cadocmgr`) and never with `-n`.
+
+## Set up on another computer
+
+Everything needed is in git **except** the files below; nothing else has to be copied.
+
+| File (git-ignored) | What it holds | How to get it on the new computer |
+|---|---|---|
+| `.env.production` | live (Azure) settings: APS secret, Entra ids, `TOKEN_ENC_KEYS`, `FIRM_*` | copy securely (never email or a shared link), or rebuild from Key Vault `nya-cadocmgr-kv` and the App Service settings. Needed only to refresh the local copy from live or for deliberate live access |
+| `.env.local` | local database settings (+ the other keys) | **do not copy**: `scripts/local_db_setup.py` writes it (step 4) |
+| `frontend/.env.local` | Vite: API URL, Entra tenant / SPA client id / API scope | copy, or rewrite from [section 3](#3-frontend-frontendenvlocal) (ids only, no secrets) |
+| `backups/` | database dumps, NYA logs, people / employment files | copy only what a task needs; it holds personal data (see `docs/privacy.md`) |
+
+Steps (Git Bash on Windows; run from the repo root unless noted):
+
+1. Install Python 3.12, Poetry, Node 22, PostgreSQL 18 (note the port and the `postgres`
+   password), Git, `gh`, `az`. Then `gh auth login` and `az login` (your NYA account).
+2. Clone and install:
+
+   ```bash
+   gh repo clone ab1ndal/ca_document_manager CA_document_manager
+   cd CA_document_manager
+   poetry install
+   (cd frontend && npm ci)
+   ```
+
+3. Put `.env.production` and `frontend/.env.local` in place (table above).
+4. Create the local database and `.env.local` (asks for the local `postgres` password):
+
+   ```bash
+   poetry run python scripts/local_db_setup.py --port 5433 --dry-run   # look first
+   poetry run python scripts/local_db_setup.py --port 5433
+   ```
+
+5. Copy live data in (read-only dump; the copied ACC tokens are deleted):
+   `poetry run python scripts/local_db_refresh.py`. The Azure Postgres firewall must allow the
+   new computer's public IP; if the dump cannot connect, ask an Admin to add it (Azure portal ->
+   `nya-codesearch-cus` -> Networking). Skip this step to start on an empty database.
+6. Check it works: `poetry run pytest -n auto` (fast suite, no database), then run the app
+   ([section 4](#4-install-and-run)) and sign in. `localhost:5173` and `localhost:8000/callback`
+   are already registered with Entra and APS, so nothing changes there.
+
+Rules that matter on any computer: `SYNC_EVERY_SECONDS=0` locally (setup sets it; never two
+schedulers on the live data); never run a branch with new migrations against `.env.production`;
+read "Working rules" in [`CLAUDE.md`](CLAUDE.md).
+
+Claude Code: `CLAUDE.md` and `docs/` come with the clone. Its memory notes are per computer
+(`~/.claude/projects/<folder-path>/memory/`); copy that folder over to keep them (the folder name
+follows the repo's path, so rename it if the path differs).
 
 ## Supported browsers
 
