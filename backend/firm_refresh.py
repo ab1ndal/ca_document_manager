@@ -219,7 +219,7 @@ class FirmDirectoryRefresher:
     def _preview(self, csv, plan) -> dict:
         names = {r.id: _row_name(r) for r in self.store.firm_refresh_rows()} \
             if plan.disabled else {}
-        return {"counts": plan_counts(plan),
+        return {"counts": plan_counts(plan), "users": len(csv.users),
                 "warnings": sorted(set(plan.warnings) | set(csv.warnings)),
                 "adds": sorted(_user_name(u) for u in plan.adds)[:SAMPLE_MAX],
                 "disabled": sorted(names.get(rid, "(no name)") for rid in plan.disabled)

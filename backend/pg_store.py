@@ -2295,6 +2295,16 @@ class PostgresStore:
             rows = self._firm_rows(conn, "f.id = %s", (person_id,))
             return self._firm_views(conn, rows, domains)[0] if rows else None
 
+    def firm_labels(self, ids) -> dict[str, str]:
+        wanted = sorted({str(i) for i in ids or () if i})
+        if not wanted:
+            return {}
+        cols = ("id", "name_override", "display_name", "given_name", "surname", "initials")
+        with self._tx() as conn:
+            rows = conn.execute("SELECT " + ", ".join(cols) + " FROM firm_people"
+                                " WHERE id = ANY(%s)", (wanted,)).fetchall()
+        return {r[0]: fr.firm_label(dict(zip(cols, r))) for r in rows}
+
     def firm_candidates(self, project_id: str) -> list[dict]:
         with self._tx() as conn:
             rows = conn.execute(_FIRM_CANDIDATES_SQL, {"p": project_id}).fetchall()
@@ -2806,6 +2816,9 @@ class PostgresStore:
         if q.max_id is not None:
             where.append("id <= %(max_id)s")
             args["max_id"] = int(q.max_id)
+        if q.person is not None:
+            where.append("detail->>'person' = %(person)s")
+            args["person"] = q.person
         return (" WHERE " + " AND ".join(where)) if where else "", args
 
     def search_audit(self, q, limit) -> list[dict]:

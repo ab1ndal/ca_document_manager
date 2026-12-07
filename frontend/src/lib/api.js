@@ -203,6 +203,12 @@ export function createApi(getToken) {
       const { body, ...rest } = opts;
       return send(path, body === undefined ? {} : jsonInit(body), rest, (res) => res.blob());
     },
+    /**
+     * POST a raw body (a File / Blob / string) with its own Content-Type, never multipart: the
+     * NYA list's users-file import reads the bytes as they are (people-directory R2.7 S5).
+     */
+    postRaw: (path, body, contentType, opts) =>
+      send(path, { method: "POST", headers: { "Content-Type": contentType }, body }, opts, (res) => res.json()),
     /** POST a FormData (file upload). No Content-Type: the browser sets the multipart boundary. */
     postForm: (path, formData, opts) =>
       send(path, { method: "POST", body: formData }, opts, (res) => res.json()),
@@ -429,6 +435,35 @@ export const listFirmPeople = (api, opts) => api.get("/api/firm/people", opts);
 /** A firm person's NYA status ("active" | "inactive" | "left"), compare-and-set (root api). */
 export const setFirmStatus = (api, id, status, version, opts) =>
   api.post(`/api/firm/people/${encodeURIComponent(id)}/status`, { status, version: version ?? null }, opts);
+
+const firmPath = (id) => `/api/firm/people/${encodeURIComponent(id)}`;
+
+/** Keep / Not NYA staff / Back to review for many people at once: {changes: [{id, state, version}]} -> {people}. */
+export const reviewFirmPeople = (api, changes, opts) => api.post("/api/firm/people/review", { changes }, opts);
+
+/** "Add a person" (someone not in Entra yet): {email, name, initials?} -> the person. */
+export const addFirmPerson = (api, body, opts) => api.post("/api/firm/people", body, opts);
+
+/** Name shown in the app ("" clears the override) and NYA-wide initials: {version, name?, initials?}. */
+export const updateFirmPerson = (api, id, body, opts) => api.patch(firmPath(id), body, opts);
+
+/** "Same person" / "New person" for a possible Entra link: decision "same" | "new". */
+export const linkFirmPerson = (api, id, decision, version, opts) =>
+  api.post(`${firmPath(id)}/link`, { decision, version: version ?? null }, opts);
+
+/** Start an Entra refresh (202 {started}); 409 refresh_running / graph_off. */
+export const startFirmRefresh = (api, opts) => api.post("/api/firm/people/refresh", {}, opts);
+
+/** The refresh state (polled while one runs). */
+export const firmRefreshState = (api, opts) => api.get("/api/firm/people/refresh", opts);
+
+/** The Entra users file as the raw body: confirm false = preview (writes nothing), true = import. */
+export const importFirmCsv = (api, file, confirm, opts) =>
+  api.postRaw(`/api/firm/people/import-csv?confirm=${confirm ? 1 : 0}`, file, "text/csv", { timeoutMs: 60000, ...opts });
+
+/** One NYA-list person's recent firm-wide activity (the admin audit route, newest first). */
+export const firmPersonAudit = (api, id, opts) =>
+  api.get(`/api/admin/audit?project=firm&person=${encodeURIComponent(id)}&limit=20`, opts);
 
 /**
  * A 404 from a route an older API does not have (FastAPI's own `{detail}` answer), not the app's

@@ -1551,6 +1551,7 @@ class AuditQuery:
     until: datetime | None = None      # exclusive
     before: tuple[datetime, int] | None = None   # keyset cursor (at, id): rows strictly older
     max_id: int | None = None          # export: only rows with id <= max_id
+    person: str | None = None          # detail `person` equals this id (the NYA people tab)
 
 
 def audit_limit(limit: int) -> int:
@@ -2954,6 +2955,12 @@ class Store(Protocol):
 
     def firm_person(self, person_id: str, *,
                     domains: frozenset[str] = frozenset()) -> dict | None: ...
+
+    def firm_labels(self, ids: Iterable[str]) -> dict[str, str]:
+        """`{firm person id: current label}` ("Name (INI)", the override first) for the listed
+        ids (unknown ones absent); one query. The admin portal names people in audit rows by
+        it at read time (R2.7 S4)."""
+        ...
 
     def firm_candidates(self, project_id: str) -> list[dict]:
         """The firm people a PM may assign to the project, one statement (the picker reads

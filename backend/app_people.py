@@ -338,7 +338,8 @@ def _add_firm_routes(app: FastAPI) -> None:
         domains = _domains(request)
         return json_response({"people": store.list_firm_people(domains=domains),
                               "refresh": store.firm_refresh_state(),
-                              "source": _source(request), "domainsSet": bool(domains)},
+                              "source": _source(request), "domainsSet": bool(domains),
+                              "domains": sorted(domains)},
                              headers=NO_STORE)
 
     @app.get("/api/firm/people/refresh")

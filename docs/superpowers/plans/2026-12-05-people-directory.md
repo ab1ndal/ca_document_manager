@@ -2977,7 +2977,7 @@ status, which is what that tab was for.
   "Refreshing…" with `aria-busy` and is disabled while running (another instance running -> "A refresh is
   running"); focus returns to the row after the sheet closes.
 
-- [ ] **Step 1: Failing tests:** tab visible to Admins only (Principals keep only the Projects
+- [x] **Step 1: Failing tests:** tab visible to Admins only (Principals keep only the Projects
   overview); source line and banners per state and error code; review banner switches the filter;
   filters and counts; bulk keep / leave out sends one `review` call with versions and updates rows; a
   `stale_person` answer reloads and says "Someone changed these people meanwhile; check and try again";
@@ -2985,10 +2985,10 @@ status, which is what that tab was for.
   (name override, initials with the confirm, status with the project list; self -> the server's
   `cannot_mark_self` worded); CSV preview then import; old API 404 -> "being updated" note; no object
   id or firm id in the rendered text (fixture ids planted and scanned for).
-- [ ] **Step 2: Run** `npx vitest run src/components/admin src/pages src/lib` -> FAIL; `poetry run pytest tests/test_admin_portal.py -q` -> FAIL.
-- [ ] **Step 3: Implement.**
-- [ ] **Step 4: Run** `npx vitest run && npm run lint && npm run build`; fast suite green.
-- [ ] **Step 5: Commit** `feat(admin): NYA people tab (Entra import, review, statuses)`.
+- [x] **Step 2: Run** `npx vitest run src/components/admin src/pages src/lib` -> FAIL; `poetry run pytest tests/test_admin_portal.py -q` -> FAIL.
+- [x] **Step 3: Implement.**
+- [x] **Step 4: Run** `npx vitest run && npm run lint && npm run build`; fast suite green.
+- [x] **Step 5: Commit** `feat(admin): NYA people tab (Entra import, review, statuses)`.
 
 **What can go wrong**
 - *Admin leaves out a real person by a mis-click in bulk:* reversible ("Left out" -> "Bring back to
@@ -2999,6 +2999,44 @@ status, which is what that tab was for.
   plain rows, no virtualisation (revision 2, R2.9 U2).
 - *A Principal opening `?page=admin&tab=people` by URL:* the tab is not rendered and the routes 403;
   the page falls back to the Projects overview.
+
+**As built (2026-12-06; binding for Tasks 9, 10):**
+- Frontend: `components/admin/FirmPeople.jsx` (header "NYA people", source line + "Refresh now"
+  (`aria-disabled` / `aria-busy`, polite "Reading Microsoft Entra…", 2 s poll capped at 2 min ->
+  "Still refreshing…" + "Check again"), refresh / stale / review banners, segmented filters with
+  counts (To review · NYA staff (kept, any status) · Left NYA · Not NYA staff · All; opens on To
+  review when anyone is new, else NYA staff), search, chips (Check: same person? · Entra account
+  disabled · Not in Entra any more · Initials needed · Possible duplicates; shown when non-empty),
+  bulk bar (Select suggested (n), Keep in the NYA list (n), Not NYA staff (n) = eligible rows only
+  with the "can't be marked" note, Bring back to review (n), Clear selection), plain table with a
+  tri-state "Select all shown" header checkbox and "Open <name>" link buttons; focus returns to the
+  row's button after the sheet, or moves to the next row / the heading after a bulk move (U11)),
+  `FirmPersonSheet.jsx` (Check: same person? -> Same person / New person; review; name shown in the
+  app; NYA-wide initials with the confirm; status radios that only stage + "Save status" (Left NYA
+  confirm lists the projects lost, the S8/R3.1 sentence for never-signed-in rows and "Also remove
+  them from FIRM_ADMINS / FIRM_PRINCIPALS" from `/api/admin/settings`); own row: Inactive / Left
+  disabled with the reason; projects (links to each project's setup page); Entra facts; "Recent
+  changes"; messages via `Toaster inline`), `FirmImportDialog.jsx` (Check the file -> preview
+  sentences + sample names -> Import, raw `text/csv` body both times via the new
+  `api.postRaw`), `FirmAddDialog.jsx` ("Add a person"). Words and rules in `lib/firmPeople.js`
+  (tests `lib/__tests__/firmPeople.test.js`); API helpers in `lib/api.js` (`reviewFirmPeople`,
+  `addFirmPerson`, `updateFirmPerson`, `linkFirmPerson`, `startFirmRefresh`, `firmRefreshState`,
+  `importFirmCsv`, `firmPersonAudit`). `lib/admin.js` `ADMIN_TABS` and `AdminPage.jsx` gain
+  "people"; `?tab=people&who=<name>` pre-fills the search once (`writePeopleLink`); App's
+  `onOpenFirmList` (Admins, Project setup "Open in the NYA list" / "Add someone to the NYA list")
+  opens the People tab searching for the person (the add dialog is opened from there, not in
+  place). `SettingsOverview` lists "NYA list": source, daily refresh hour, email domains.
+- Backend: `admin_portal` words every firm action and `firm_directory_refreshed` (counts), and
+  names people by their **current** label resolved at read time (`AuditNames.people`;
+  `AUDIT_REF_KEYS` += `person`, `project`; firm ids via the new `Store.firm_labels(ids)` (both
+  stores + contract `test_firm_labels`), directory ids via `directory_labels`; unknown -> "a
+  person no longer listed"); `AuditQuery.person` + `GET /api/admin/audit?project=firm&person=<id>`
+  (the sheet's "Recent changes"; contract `test_search_audit_person_filter`);
+  `GET /api/firm/people` adds `domains` (the suggestion words); the CSV preview adds `users` (people
+  in the file); `settings_overview` adds `firmDirectorySource`, `firmDirectoryRefreshHourPt`,
+  `firmEmailDomains`.
+- Not built: a `firmRole` on project directory rows (Task 8's env-role confirm line stays off); the
+  sheet's "Not in Entra any more since <date>" shows the state only (the view has no change time).
 
 #### Revision deltas for Task 9 (binding over the Task 9 text below)
 

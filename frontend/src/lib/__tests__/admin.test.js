@@ -3,7 +3,7 @@ import { describe, it, expect, vi } from "vitest";
 import { ConflictError, TimeoutError } from "../api.js";
 import {
   AUDIT_EXPORT_TIMEOUT_MS, HEALTH_STATES, auditQuery, describeBackoff, describeHealth, describeWarm,
-  describeClear, describeAcc, downloadAuditCsv, healthSummary, ptDayBounds, readAdminLocation,
+  describeClear, describeAcc, downloadAuditCsv, healthSummary, ptDayBounds, readAdminLocation, writePeopleLink,
   sortProblemsFirst, writeAdminLocation, epochText,
 } from "../admin.js";
 
@@ -91,10 +91,21 @@ describe("admin data layer", () => {
     window.history.replaceState({}, "", "/?page=admin&project=p1");
     const filters = { project: "firm", actions: ["member_added", "view_updated"], by: "a@b.com", from: "2026-12-01", to: "2026-12-05" };
     writeAdminLocation("activity", filters);
-    expect(readAdminLocation()).toEqual({ tab: "activity", filters });
+    expect(readAdminLocation()).toEqual({ tab: "activity", filters, who: "" });
     expect(new URLSearchParams(window.location.search).get("project")).toBe("p1");
     writeAdminLocation("projects", {});
     expect(window.location.search).toBe("?page=admin&project=p1");
+  });
+
+  it("readAdminLocation keeps tab=people for an Admin, with a one-shot search", () => {
+    window.history.replaceState({}, "", "/?page=admin&project=p1");
+    writePeopleLink("Eleanor Siow");
+    expect(readAdminLocation()).toMatchObject({ tab: "people", who: "Eleanor Siow" });
+    writeAdminLocation("people", {});
+    expect(window.location.search).toBe("?page=admin&project=p1&tab=people");
+    expect(readAdminLocation().who).toBe("");
+    window.history.replaceState({}, "", "/?page=admin&tab=activity&who=x");
+    expect(readAdminLocation().who).toBe("");
   });
 
   it("downloadAuditCsv passes a timeout longer than the server budget and names the file", async () => {

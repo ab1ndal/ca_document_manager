@@ -634,3 +634,129 @@ def test_internal_column_converted_summary():
                                SAMPLES["internal_column_converted"]), NAMES)
     assert text == 'Converted 2 Text columns "Engr" into a Person column (212 teams)'
     assert ap.audit_label("internal_column_converted") == "NYA Text columns converted to Person"
+
+
+# ------------------------------------------------------------------ the NYA list (people-directory Task 8b)
+
+FIRM_ID = "fp-ZZ-ID-ZZ"
+DIR_ID = "dir-ZZ-ID-ZZ"
+PEOPLE_NAMES = ap.AuditNames(projects={"p1": "UCSF"},
+                             people={FIRM_ID: "Eleanor Siow (ES)", DIR_ID: "Arup (ARUP)"})
+FIRM_SAMPLES = {
+    "firm_person_imported": ({"person": FIRM_ID},
+                             "Added Eleanor Siow (ES) to the NYA list from Microsoft Entra"),
+    "firm_person_added": ({"person": FIRM_ID, "via": "member"},
+                          "Added Eleanor Siow (ES) to the NYA list from a project's members"),
+    "firm_person_linked": ({"person": FIRM_ID},
+                           "Linked Eleanor Siow (ES) to their Microsoft Entra account"),
+    "firm_person_relinked": ({"person": FIRM_ID},
+                             "Re-linked Eleanor Siow (ES) to their Microsoft Entra account"),
+    "firm_person_link_refused": (
+        {"person": FIRM_ID}, "Kept Eleanor Siow (ES) apart from a new Microsoft Entra account"),
+    "firm_person_entra_updated": (
+        {"person": FIRM_ID, "fields": ["job_title", "display_name"]},
+        "Updated Eleanor Siow (ES) from Microsoft Entra (job title, name)"),
+    "firm_person_entra_disabled": ({"person": FIRM_ID},
+                                   "The Entra account of Eleanor Siow (ES) was disabled"),
+    "firm_person_entra_enabled": ({"person": FIRM_ID},
+                                  "The Entra account of Eleanor Siow (ES) was enabled again"),
+    "firm_person_missing_in_entra": ({"person": FIRM_ID},
+                                     "Eleanor Siow (ES) is not in Microsoft Entra any more"),
+    "firm_person_back_in_entra": ({"person": FIRM_ID},
+                                  "Eleanor Siow (ES) is back in Microsoft Entra"),
+    "firm_person_kept": ({"person": FIRM_ID, "via": "bulk"},
+                         "Confirmed Eleanor Siow (ES) as NYA staff"),
+    "firm_person_left_out": ({"person": FIRM_ID}, "Marked Eleanor Siow (ES) as not NYA staff"),
+    "firm_person_back_to_review": ({"person": FIRM_ID},
+                                   "Moved Eleanor Siow (ES) back to review"),
+    "firm_person_status_set": (
+        {"person": FIRM_ID, "from": "active", "to": "left", "projects": 2},
+        "Changed Eleanor Siow (ES) from Active to Left NYA (on 2 projects)"),
+    "firm_person_renamed": ({"person": FIRM_ID},
+                            "Changed the name shown for Eleanor Siow (ES)"),
+    "firm_person_initials_set": (
+        {"person": FIRM_ID, "from": "ES", "to": "ESI"},
+        "Changed the NYA initials of Eleanor Siow (ES) from ES to ESI"),
+    "firm_person_assigned_unreviewed": (
+        {"person": FIRM_ID, "project": "p1"},
+        "Assigned Eleanor Siow (ES) to UCSF before review on the NYA list"),
+    "firm_directory_refreshed": (
+        {"source": "entra", "counts": {"adds": 3, "updates": 2, "missing": 0}, "warnings": []},
+        "Refreshed the NYA list from Microsoft Entra: 3 new, 2 updated"),
+}
+
+
+@pytest.mark.parametrize("action", sorted(FIRM_SAMPLES))
+def test_firm_audit_summaries_name_the_current_label(action):
+    detail, want = FIRM_SAMPLES[action]
+    text = ap.audit_summary(_e(action, detail, project=None), PEOPLE_NAMES)
+    assert text == want
+    assert "ZZ-ID-ZZ" not in text
+
+
+def test_every_firm_action_has_a_summary():
+    from backend import firm_rules
+
+    assert set(firm_rules.AUDIT_ACTIONS) <= set(FIRM_SAMPLES)
+
+
+def test_firm_audit_unknown_person_is_worded_never_the_id():
+    text = ap.audit_summary(_e("firm_person_kept", {"person": "gone-id"}, project=None),
+                            PEOPLE_NAMES)
+    assert text == "Confirmed a person no longer listed as NYA staff"
+    csv = ap.audit_summary(_e("firm_directory_refreshed",
+                              {"source": "csv", "counts": {}}, project=None), PEOPLE_NAMES)
+    assert csv == "Imported the Entra users file into the NYA list: no changes"
+
+
+def test_project_person_rows_name_the_person():
+    names = PEOPLE_NAMES
+    assert ap.audit_summary(_e("person_inactivated", {"person": DIR_ID, "kind": "company",
+                                                      "initials": "ARUP"}), names) \
+        == "Marked Arup (ARUP) inactive"
+    assert ap.audit_summary(_e("member_added", {"person": DIR_ID, "role": "pm"}), names) \
+        == "Added Arup (ARUP) as PM"
+    # unresolved: the kind, never the id
+    text = ap.audit_summary(_e("person_added", {"person": "x", "kind": "company",
+                                                "initials": "HDR"}), ap.AuditNames())
+    assert text == "Added a company (HDR)"
+    assigned = ap.audit_summary(_e("inactive_person_assigned", {
+        "columnName": "Engr", "rfi": "r-uuid", "rfiNumber": "05221", "person": DIR_ID,
+        "status": "former"}), names)
+    assert assigned == 'Assigned Arup (ARUP), who left NYA, in NYA column "Engr" on RFI 05221'
+
+
+def test_admin_portal_resolves_person_label_at_read_time():
+    """R2.7 S4: rows hold ids only; the route resolves the current labels when it reads (firm
+    ids firm-wide, directory ids per project), so an override also changes the log."""
+    from backend import app_admin
+
+    calls = []
+
+    class Store:
+        def firm_labels(self, ids):
+            calls.append(("firm", frozenset(ids)))
+            return {"f1": "Former employee 12 (ES)"}
+
+        def directory_labels(self, pid, ids):
+            calls.append((pid, frozenset(ids)))
+            return {"d1": {"label": "Ana Zhou (AZ)", "initials": "AZ", "status": "active"}}
+
+    entries = [_e("firm_person_status_set", {"person": "f1", "from": "active", "to": "left",
+                                             "projects": 1}, project=None),
+               _e("person_reactivated", {"person": "d1", "kind": "staff"}, project="p1")]
+    ids = ap.audit_ids(entries)
+    assert ids[None]["people"] == {"f1"} and ids["p1"]["people"] == {"d1"}
+    names = app_admin.resolve_names(Store(), ids, {"p1": {"name": "UCSF"}})
+    out = [ap.audit_summary(e, names) for e in entries]
+    assert out == ["Changed Former employee 12 (ES) from Active to Left NYA (on 1 project)",
+                   "Made Ana Zhou (AZ) active again"]
+    assert set(calls) == {("firm", frozenset({"f1"})), ("p1", frozenset({"d1"}))}
+
+
+def test_settings_overview_lists_firm_directory_settings():
+    out = _overview(_settings(firm_directory_source="graph", firm_directory_refresh_hour=5,
+                              firm_email_domains=frozenset({"nyase.com"})))
+    assert out["firmDirectorySource"] == "graph"
+    assert out["firmDirectoryRefreshHourPt"] == 5
+    assert out["firmEmailDomains"] == ["nyase.com"]

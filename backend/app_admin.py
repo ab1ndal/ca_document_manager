@@ -400,9 +400,13 @@ def _audit_query(request: Request) -> tuple[AuditQuery, dict]:
     by = qp.get("by") or None
     since, until = _parse_dt(qp.get("since"), "since"), _parse_dt(qp.get("until"), "until")
     cursor = qp.get("cursor")
+    # `person`: one NYA-list person's firm-wide rows (the People tab's "Recent changes");
+    # only with project=firm (a directory id is project-scoped)
+    person = (qp.get("person") or None) if project == "firm" else None
     q = AuditQuery(project_id=None if project in (None, "firm") else project,
                    firm_only=project == "firm", actions=actions, by=by, since=since,
-                   until=until, before=decode_cursor(cursor) if cursor else None)
+                   until=until, before=decode_cursor(cursor) if cursor else None,
+                   person=person)
     filters = {"project": project, "actions": list(actions), "by": by,
                "since": qp.get("since") or None, "until": qp.get("until") or None}
     return q, filters
@@ -456,9 +460,16 @@ def resolve_names(store, ids: dict, projects: dict[str, dict]) -> ap.AuditNames:
     kept apart (`AuditNames.per_project`), resolved per entry's project."""
     project_names = {p: v.get("name") for p, v in projects.items()}
     per_project = {}
+    firm_people: dict[str, str] = {}
     for pid, want in ids.items():
         if pid is None:
+            if want.get("people"):  # firm-wide rows name NYA-list people (R2.7 S4)
+                firm_people = dict(store.firm_labels(want["people"]))
             continue
+        people = {}
+        if want.get("people"):
+            people = {k: v["label"] for k, v in store.directory_labels(pid, want["people"]).items()
+                      if v.get("label")}
         rfis, views, fields, options, field_options, subs = {}, {}, {}, {}, {}, {}
         if want.get("submittals"):  # decisions on submittal views (itemKind "submittal")
             subs = {k: v for k, v in store.submittal_numbers(pid, want["submittals"]).items()
@@ -482,7 +493,10 @@ def resolve_names(store, ids: dict, projects: dict[str, dict]) -> ap.AuditNames:
                 del options[oid]
         per_project[pid] = ap.AuditNames(projects=project_names, rfis=rfis, views=views,
                                          fields=fields, options=options,
-                                         field_options=field_options, submittal_numbers=subs)
+                                         field_options=field_options, submittal_numbers=subs,
+                                         people=people)
+    if firm_people:
+        per_project[None] = ap.AuditNames(projects=project_names, people=firm_people)
     return ap.AuditNames(projects=project_names, per_project=per_project)
 
 

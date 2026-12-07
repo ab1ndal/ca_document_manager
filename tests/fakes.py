@@ -1526,6 +1526,11 @@ class InMemoryStore:
         with self._lock:
             return self._firm_out(person_id, domains) if person_id in self._firm else None
 
+    def firm_labels(self, ids) -> dict[str, str]:
+        with self._lock:
+            return {i: fr.firm_label(self._firm[i]) for i in {str(x) for x in ids or () if x}
+                    if i in self._firm}
+
     def firm_candidates(self, project_id) -> list[dict]:
         with self._lock:
             out = []
@@ -2073,6 +2078,9 @@ class InMemoryStore:
         if q.actions and a["action"] not in q.actions:
             return False
         if q.by is not None and a["by"] != q.by:
+            return False
+        if q.person is not None and (not isinstance(a["detail"], dict)
+                                     or a["detail"].get("person") != q.person):
             return False
         if q.since is not None and a["at"] < q.since:
             return False

@@ -6438,6 +6438,19 @@ def test_search_audit_by_is_exact_match(store, clock):
     assert store.search_audit(_aq(by="Ann.Lee"), 100) == []
 
 
+def test_search_audit_person_filter(store, clock):
+    """One NYA-list person's firm-wide rows (people-directory Task 8b "Recent changes")."""
+    _audit_rows(store, clock)
+    store.add_audit(None, "admin@firm.com", "firm_person_kept", {"person": "f1"})
+    store.add_audit(None, "admin@firm.com", "firm_person_kept", {"person": "f2"})
+    store.add_audit(None, "system", "firm_directory_refreshed", {"counts": {}})
+    rows = store.search_audit(_aq(firm_only=True, person="f1"), 100)
+    assert [(r["action"], r["detail"]) for r in rows] == [
+        ("firm_person_kept", {"person": "f1"})]
+    assert store.search_audit(_aq(firm_only=True, person="nope"), 100) == []
+    assert store.count_audit(_aq(firm_only=True, person="f2"), 100)[0] == 1
+
+
 def test_search_audit_firm_only_rows(store, clock):
     ids = _audit_rows(store, clock)
     assert [r["id"] for r in store.search_audit(_aq(firm_only=True), 100)] == [ids[3]]
@@ -10824,6 +10837,22 @@ def test_member_access_under_3ms_p95(pg_store, clock):
     samples.sort()
     p95 = samples[int(len(samples) * 0.95)]
     assert p95 < 0.003, p95
+
+
+def test_firm_labels(store, clock):
+    """The admin portal's read-time names for audit rows (people-directory Task 8b): the
+    current label (override first), unknown ids absent, one call for many ids."""
+    a = store.add_firm_person_manual(email="ann@nyase.com", name="Ann Lee", initials="AL",
+                                     by="admin@nyase.com")
+    b = store.add_firm_person_manual(email="bo@nyase.com", name="Bo Ray", by="admin@nyase.com")
+    assert store.firm_labels([]) == {}
+    got = store.firm_labels([a["id"], b["id"], "nope", ""])
+    assert got[a["id"]] == "Ann Lee (AL)"
+    assert got[b["id"]].startswith("Bo Ray")
+    assert "nope" not in got and "" not in got
+    store.set_firm_person(a["id"], expected_version=a["version"], by="admin@nyase.com",
+                          name_override="Former employee 12")
+    assert store.firm_labels([a["id"]]) == {a["id"]: "Former employee 12 (AL)"}
 
 
 def test_firm_candidates(store, clock):

@@ -11,9 +11,11 @@ import FirmResponses from "@/components/admin/FirmResponses";
 import ActivityLog from "@/components/admin/ActivityLog";
 import SettingsOverview from "@/components/admin/SettingsOverview";
 import ServerStats from "@/components/admin/ServerStats";
+import FirmPeople from "@/components/admin/FirmPeople";
 
 const ADMIN_TABS = [
   ["projects", "Projects"],
+  ["people", "People"],
   ["activity", "Activity log"],
   ["settings", "Settings"],
   ["server", "Server"],
@@ -23,7 +25,8 @@ const ADMIN_TABS = [
 const adminTitle = (me) => (me?.isAdmin ? "Admin" : "Projects overview");
 
 /**
- * Firm page (`?page=admin`): Admins get Projects, Activity log, Settings and Server tabs;
+ * Firm page (`?page=admin`): Admins get Projects, People (the NYA list), Activity log, Settings
+ * and Server tabs;
  * Principals only the read-only Projects overview (no tab bar). The tab and the activity
  * filters live in the URL so a link reproduces the view.
  */
@@ -99,6 +102,9 @@ export default function AdminPage({ api, me, onBack, backLabel = "Back", onLogou
               </div>
               <TabsContent value="projects" className="mt-0">
                 <AdminProjects api={api} toast={toast} onOpenSetup={onOpenProjectSetup} />
+              </TabsContent>
+              <TabsContent value="people" className="mt-0">
+                <FirmPeople api={api} me={me} toast={toast} initialQuery={loc.who} onOpenProjectSetup={onOpenProjectSetup} />
               </TabsContent>
               <TabsContent value="activity" className="mt-0">
                 <ActivityLog api={api} filters={filters} onFiltersChange={setFilters} toast={toast} />

@@ -577,8 +577,9 @@ def test_firm_people_list_shape_has_no_object_id(env):
     r = env.http.get("/api/firm/people", headers=ADMIN_AUTH)
     assert r.status_code == 200
     body = r.json()
-    assert set(body) == {"people", "refresh", "source", "domainsSet"}
+    assert set(body) == {"people", "refresh", "source", "domainsSet", "domains"}
     assert body["source"] == "off" and body["domainsSet"] is False
+    assert body["domains"] == []
     user = next(p for p in body["people"] if "user@nya.com" in (p["upn"], p["email"]))
     assert user["linked"] is True and "oid-user" not in r.text
     assert {pr["projectId"] for pr in user["projects"]} == {P}
@@ -743,6 +744,7 @@ def test_firm_import_csv_preview_then_confirm(env):
     body = r.json()
     assert body["status"] == "preview"
     assert sorted(body["preview"]["adds"]) == ["Cara Csv", "Dan Csv"]
+    assert body["preview"]["users"] == 2  # people in the file (the preview sentence)
     assert env.store.list_firm_people() == before  # the preview writes nothing
     assert GUID.format(1) not in r.text
     r = env.http.post(f"{url}?confirm=1", headers=headers, content=data)

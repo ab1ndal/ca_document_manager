@@ -123,6 +123,7 @@ export default function ProjectSetupPage({
   onEditViews,
   onNewProject,
   onOpenAdmin,
+  onOpenFirmList,
   onProjectChanged,
   onLogout,
   initialNotice,
@@ -329,6 +330,7 @@ export default function ProjectSetupPage({
             onChanged={onProjectChanged}
             onToast={toast}
             onMembers={reportMembers}
+            onOpenFirmList={onOpenFirmList}
           />
           {can(project, "manage_members") ? (
             <FieldsSection

@@ -58,11 +58,22 @@ const DASHBOARD_PAGE = "dashboard"; // every project member (view)
 const PAGES = [SETUP_PAGE, HIGHLIGHTS_PAGE, ADMIN_PAGE, DASHBOARD_PAGE];
 
 // The admin page's own URL params (tab, activity filters): dropped once the page is left.
-const ADMIN_PARAMS = ["tab", "logProject", "action", "by", "from", "to", "view"];
+const ADMIN_PARAMS = ["tab", "logProject", "action", "by", "from", "to", "view", "who"];
 function clearAdminLocation() {
   const url = new URL(window.location.href);
   if (!ADMIN_PARAMS.some((k) => url.searchParams.has(k))) return;
   for (const k of ADMIN_PARAMS) url.searchParams.delete(k);
+  window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
+}
+
+// "Open in the NYA list" (project setup, Admins): the admin page's People tab, searching for the
+// person (`who` = their name; read once by the page, never an id). Mirrors lib/admin's
+// writePeopleLink without pulling the admin chunk into this bundle.
+function writePeopleLink(who = "") {
+  const url = new URL(window.location.href);
+  for (const k of ADMIN_PARAMS) url.searchParams.delete(k);
+  url.searchParams.set("tab", "people");
+  if (who) url.searchParams.set("who", who.slice(0, 100));
   window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
 }
 
@@ -495,6 +506,7 @@ function Workspace({ api, onLogout }) {
             onEditViews={editViews}
             onNewProject={openNewProject}
             onOpenAdmin={openAdmin}
+            onOpenFirmList={me?.isAdmin ? (person) => { writePeopleLink(person?.name || ""); showPage(ADMIN_PAGE); } : undefined}
             onProjectChanged={refreshProject}
             detailState={detailState}
             onRetryDetail={retryDetail}
