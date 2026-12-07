@@ -133,7 +133,8 @@ PROJECT_DATA_TABLES = ("app_config", "review_decisions", "rfis", "sync_state", "
 # `register_existing` reports today's table set (submittals only exist after a project row
 # does, so registering never finds any), and unregister keeps them like `rfis`.
 SUBMITTAL_DATA_TABLES = ("submittals", "submittal_derived", "submittal_crawl",
-                         "submittal_lookups", "submittal_sync_state", "item_kind_state")
+                         "submittal_lookups", "submittal_sync_state", "item_kind_state",
+                         "submittal_revisions")
 # The connection row (`acc_credentials`/`acc_identity`) of the single pre-projects install,
 # until `register_existing` relabels it to the project's id.
 LEGACY_CONNECTION_ID = "global"
@@ -499,6 +500,8 @@ class SubmittalUpsert:
     took_part: bool
     view_group: int | None
     seen_by: list[str] = field(default_factory=list)
+    # the item's revision rows (`submittal_revisions.derive_revisions`); empty: none written
+    revisions: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -514,6 +517,8 @@ class SubmittalDerivation:
     received_at: datetime | None
     responded_at: datetime | None
     unmark: bool = False
+    # the item's revision rows (`submittal_revisions.derive_revisions`); empty: none written
+    revisions: tuple = ()
 
 
 # `submittal_lookups` lists (no "parties" list: the NYA-parties picker reads stored parties)
@@ -641,7 +646,7 @@ def submittal_file_names(files) -> tuple[int, tuple[str, ...]]:
 
 # `item_health(project_id, "submittal")` keys (counts)
 SUBMITTAL_HEALTH_KEYS = ("detail_unread", "detail_failing", "files_failing", "gone",
-                         "inaccessible")
+                         "inaccessible", "revision_rows_missing")
 # app_config keys without a `:submittal` suffix that are submittal view inputs too (moved
 # into the submittal context part of `view_generation`; none in this release)
 SUBMITTAL_SHARED_CONFIG_KEYS: tuple[str, ...] = ()
@@ -2384,17 +2389,29 @@ class Store(Protocol):
                              parties: list[dict], received_at: datetime | None,
                              responded_at: datetime | None, took_part: bool,
                              view_group: int | None, sig: str, now: datetime,  # noqa: F811
-                             seen_by: list[str] | None = None) -> bool:
+                             seen_by: list[str] | None = None,
+                             revision_rows: tuple = ()) -> bool:
         """A detail read: view inputs (revisions, parties, dates, mark with source "detail",
         group, 403 mark cleared, `has_detail`) written only when they differ; True then. The
         bookkeeping (`detail_sig`, read + attempt stamps, error cleared) goes to
-        `submittal_crawl`. Unknown item -> KeyError."""
+        `submittal_crawl`. `revision_rows` (`RevisionDerivation`s) are written in the same
+        transaction (migration 26: the mark COALESCEd, keys unioned, a planned undo applied
+        only by compare-and-set on the stored keys). Unknown item -> KeyError."""
         ...
 
     def set_submittal_detail_error(self, project_id: str, sid: str, error: str, *,
-                                   inaccessible: bool, now: datetime) -> None:
+                                   inaccessible: bool, now: datetime,
+                                   revision_rows: tuple = ()) -> None:
         """Stamp the attempt and the error (`submittal_crawl`); `inaccessible` (403) also
-        marks the item ignored (`inaccessible_at`, group None), once."""
+        marks the item ignored (`inaccessible_at`, group None), once. `revision_rows` are
+        written in the same transaction (a stored item only)."""
+        ...
+
+    def submittal_revision_marks(self, project_id: str, ids
+                                 ) -> dict[str, dict[int, dict]]:
+        """`{id: {revision: {"nya_first_seen_at", "nya_seen_by", "is_current",
+        "view_group"}}}` of the stored revision rows of `ids` (one read; an item without rows
+        is absent). Plans revision writes; never decides a clear."""
         ...
 
     def submittal_detail_unattempted(self, project_id: str, *, limit: int) -> list[str]:

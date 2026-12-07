@@ -3961,7 +3961,7 @@ def test_migration_11_attachment_files_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[10] == (11, db._MIGRATION_ATTACHMENT_FILES)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26]
     sql = db._MIGRATION_ATTACHMENT_FILES
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "NOT NULL"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -3989,7 +3989,7 @@ def test_migration_14_history_inaccessible_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[13] == (14, db._MIGRATION_HISTORY_INACCESSIBLE)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26]
     sql = db._MIGRATION_HISTORY_INACCESSIBLE
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -4002,7 +4002,7 @@ def test_migration_16_history_attempts_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[15] == (16, db._MIGRATION_HISTORY_ATTEMPTS)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26]
     sql = db._MIGRATION_HISTORY_ATTEMPTS
     # older code still running during a deploy keeps writing rfi_derived.history_attempted_at
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER"):
@@ -4021,7 +4021,7 @@ def test_migration_17_audit_append_only_shape():
 
     sql = db._MIGRATION_AUDIT_APPEND_ONLY
     assert db.MIGRATIONS[16] == (17, sql)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26]
     assert problems(sql) == []
     for part in ("BEFORE UPDATE OR DELETE ON audit_log", "FOR EACH ROW",
                  "BEFORE TRUNCATE ON audit_log", "FOR EACH STATEMENT",
@@ -4045,7 +4045,7 @@ def test_migration_12_closed_rfis_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[11] == (12, db._MIGRATION_CLOSED_RFIS)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26]
     sql = db._MIGRATION_CLOSED_RFIS
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -6355,7 +6355,7 @@ def test_migrations_list_includes_sync_runs():
     from backend import db
     from tests.test_migrations_lint import problems
     assert db.MIGRATIONS[18] == (19, db._MIGRATION_SYNC_RUNS)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26]
     assert problems(db._MIGRATION_SYNC_RUNS) == []
     from backend.pg_store import _VIEW_GENERATION_SQL
     assert "sync_runs" not in _VIEW_GENERATION_SQL
@@ -6621,7 +6621,7 @@ def test_migration_20_audit_search_shape():
 
     sql = db._MIGRATION_AUDIT_SEARCH
     assert dict(db.MIGRATIONS)[20] == sql
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26]
     assert problems(sql) == []
     for name in AUDIT_SEARCH_INDEXES:
         assert f"CREATE INDEX {name} ON audit_log" in sql
@@ -6657,7 +6657,7 @@ def test_migration_20_lock_timeout_fails_fast_and_retries():
             assert holder.execute(
                 "SELECT max(version) FROM schema_migrations").fetchone()[0] == 19
             holder.rollback()
-        assert db.migrate(pool) == [20, 22, 23, 24, 25]
+        assert db.migrate(pool) == [20, 22, 23, 24, 25, 26]
         with pool.connection() as conn:
             assert _audit_indexes(conn) == set(AUDIT_SEARCH_INDEXES)
 
@@ -6839,7 +6839,7 @@ def test_migration_22_shape():
     sql = dict(db.MIGRATIONS)[22]
     assert sql is db._MIGRATION_SUBMITTALS
     assert sql.startswith("SET LOCAL lock_timeout")
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26]
     assert problems(sql) == []
     assert "REFERENCES" not in sql  # no foreign keys on the new tables
     for t in ("submittals", "submittal_derived", "submittal_crawl", "submittal_lookups",
@@ -7573,7 +7573,7 @@ def test_detail_unread_counts_unmarked(store, clock):
                                 _sub("v", state="void", group=None)], now=clock())
     h = store.item_health(P, "submittal")
     assert h == {"detail_unread": 3, "detail_failing": 0, "files_failing": 0, "gone": 0,
-                 "inaccessible": 0}
+                 "inaccessible": 0, "revision_rows_missing": 3}  # written without revision rows
     store.set_submittal_detail(P, "a", revisions=[], parties=[], received_at=None,
                                responded_at=None, took_part=False, view_group=2,
                                sig=store.submittal_current_sigs(P)["a"], now=clock())
@@ -8733,8 +8733,8 @@ def test_migration_25_is_additive():
     from tests.test_migrations_lint import problems
 
     sql = db._MIGRATION_PEOPLE_DIRECTORY
-    assert db.MIGRATIONS[-1] == (25, sql)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25]
+    assert dict(db.MIGRATIONS)[25] is sql
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26]
     assert problems(sql) == []
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE FROM", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"\b{word}\b", sql, re.I) is None, word
@@ -8747,7 +8747,7 @@ def test_migration_25_is_additive():
     assert "ADD COLUMN firm_person_id text REFERENCES firm_people (id)" in sql
     tables = ("firm_people", "firm_initials", "firm_directory_sync", "directory_people",
               "directory_initials")
-    assert db.DATA_TABLES[-5:] == tables
+    assert db.DATA_TABLES[-6:-1] == tables  # migration 26 appended submittal_revisions
     assert "directory_people" in PROJECT_DATA_TABLES
     assert "directory_initials" in PROJECT_DATA_TABLES
     assert "firm_people" not in PROJECT_DATA_TABLES  # firm tables have no project_id
@@ -11438,3 +11438,269 @@ def test_convert_6500_values_under_3s(pg_store, clock):
     assert out["plan"]["counts"]["matched"] == len(ids)
     assert store.count_internal_values(P)[out["column"]["id"]] == len(ids)
     assert elapsed < 3.0, elapsed
+
+
+# ====================================================================== submittal revisions (migration 26)
+
+def _rv(rev, *, cur=True, mark=None, keys=(), group=2, unmark=False, expected=None,
+        rec=None, resp=None, took=None):
+    from backend.submittal_revisions import RevisionDerivation
+
+    return RevisionDerivation(
+        revision=rev, is_current=cur, took_part=bool(mark) if took is None else took,
+        nya_first_seen_at=mark, seen_by=list(keys), unmark=unmark,
+        expected_seen_by=None if expected is None else list(expected), view_group=group,
+        received_at=rec, responded_at=resp)
+
+
+def _rev_rows(store, sid):
+    """Every stored revision row of `sid`: `submittal_revision_marks` + first_seen_at and the
+    dates from a raw read (the table-row reads switch only in Task 4)."""
+    marks = store.submittal_revision_marks(P, [sid]).get(sid, {})
+    if hasattr(store, "_sub_revs"):
+        extra = {k[2]: (r["first_seen_at"], r["received_at"], r["responded_at"])
+                 for k, r in store._sub_revs.items() if k[0] == P and k[1] == sid}
+    else:
+        with store._pool.connection() as conn:
+            extra = {r[0]: r[1:] for r in conn.execute(
+                "SELECT revision, first_seen_at, received_at, responded_at"
+                " FROM submittal_revisions WHERE project_id = %s AND id = %s",
+                (P, sid)).fetchall()}
+    return {n: {**m, "first_seen_at": extra[n][0], "received_at": extra[n][1],
+                "responded_at": extra[n][2]} for n, m in marks.items()}
+
+
+def _with_revs(row, *revs):
+    return dataclasses.replace(row, revisions=tuple(revs))
+
+
+ACCOUNT_KEY = f"account:user:{ME}"
+
+
+def test_migration_26_listed():
+    from backend import db
+
+    assert [v for v, _ in db.MIGRATIONS][-1] == 26
+
+
+def test_migration_26_shape():
+    from backend import db, store as store_mod
+    from backend.pg_store import _SUB_GENERATION_SQL
+    from tests.test_migrations_lint import problems
+
+    sql = dict(db.MIGRATIONS)[26]
+    assert sql is db._MIGRATION_SUBMITTAL_REVISIONS
+    assert sql.startswith("SET LOCAL lock_timeout = '5s';")
+    assert "REFERENCES" not in sql
+    assert problems(sql) == []
+    assert "submittal_revisions" in db.DATA_TABLES
+    assert "submittal_revisions" in store_mod.SUBMITTAL_DATA_TABLES
+    assert "submittal_revisions" in _SUB_GENERATION_SQL
+
+
+@pytest.mark.db
+def test_migration_26_objects_exist(pg_store):
+    with pg_store._pool.connection() as conn:
+        assert conn.execute("SELECT to_regclass('submittal_revisions')").fetchone()[0]
+        gen = conn.execute(
+            "SELECT is_generated FROM information_schema.columns"
+            " WHERE table_name = 'submittal_revisions' AND column_name = 'row_key'"
+        ).fetchone()[0]
+        assert gen == "ALWAYS"
+
+
+def test_upsert_writes_current_revision_row(store, clock):
+    _sub_store(store)
+    now = clock()
+    row = _sub("s1", number="001", parties=[BALL_NYA], took_part=True, group=1,
+               seen_by=[ACCOUNT_KEY])
+    store.upsert_submittals(P, [_with_revs(row, _rv(0, mark=now, keys=[ACCOUNT_KEY],
+                                                    group=1))], now=now)
+    rows = _rev_rows(store, "s1")
+    assert list(rows) == [0]
+    r0 = rows[0]
+    assert r0["is_current"] and r0["view_group"] == 1 and r0["nya_first_seen_at"] == now
+    assert r0["first_seen_at"] == now and r0["nya_seen_by"] == [ACCOUNT_KEY]
+
+
+def test_new_revision_adds_row_keeps_old(store, clock):
+    _sub_store(store)
+    t0 = clock()
+    store.upsert_submittals(P, [_with_revs(_sub("s1"), _rv(0, mark=t0, keys=[ACCOUNT_KEY],
+                                                           group=1))], now=t0)
+    t1 = clock.advance(hours=1)
+    store.upsert_submittals(P, [_with_revs(
+        _sub("s1", revision=1), _rv(0, cur=False, mark=t0, keys=[ACCOUNT_KEY], group=3),
+        _rv(1, mark=t1, keys=[ACCOUNT_KEY], group=1))], now=t1)
+    rows = _rev_rows(store, "s1")
+    assert sorted(rows) == [0, 1]
+    assert rows[0]["is_current"] is False and rows[0]["view_group"] == 3
+    assert rows[0]["nya_first_seen_at"] == t0 and rows[0]["first_seen_at"] == t0
+    assert rows[1]["is_current"] is True and rows[1]["first_seen_at"] == t1
+
+
+def test_detail_writes_past_revisions(store, clock):
+    _sub_store(store)
+    t0 = clock()
+    store.upsert_submittals(P, [_sub("s1", revision=2)], now=t0)
+    t1 = clock.advance(minutes=3)
+    store.set_submittal_detail(
+        P, "s1", revisions=[{"number": n} for n in (0, 1, 2)], parties=[], received_at=None,
+        responded_at=None, took_part=True, view_group=1, sig="x", now=t1,
+        revision_rows=(_rv(0, cur=False, mark=t1, keys=[ACCOUNT_KEY], group=3),
+                       _rv(1, cur=False, group=3),
+                       _rv(2, mark=t1, keys=[ACCOUNT_KEY], group=1)))
+    rows = _rev_rows(store, "s1")
+    assert sorted(rows) == [0, 1, 2]
+    assert rows[0]["nya_first_seen_at"] == t1 and rows[2]["nya_first_seen_at"] == t1
+    assert rows[1]["nya_first_seen_at"] is None
+    assert {r["first_seen_at"] for r in rows.values()} == {t1}
+
+
+def test_exactly_one_current_row(store, clock):
+    from backend.store import SubmittalDerivation
+
+    _sub_store(store)
+    t0 = clock()
+
+    def current():
+        return [n for n, r in _rev_rows(store, "s1").items() if r["is_current"]]
+
+    store.upsert_submittals(P, [_with_revs(_sub("s1", revision=1), _rv(0, cur=False, group=3),
+                                           _rv(1))], now=t0)
+    assert current() == [1]
+    store.set_submittal_detail(
+        P, "s1", revisions=[{"number": n} for n in (0, 1, 2)], parties=[], received_at=None,
+        responded_at=None, took_part=False, view_group=2, sig="x", now=t0,
+        revision_rows=(_rv(0, cur=False, group=3), _rv(1, cur=False, group=3), _rv(2)))
+    assert current() == [2]
+    store.apply_submittal_derivations(P, [SubmittalDerivation(
+        id="s1", took_part=False, seen_by=[], view_group=2, in_scope=True, received_at=None,
+        responded_at=None, revisions=(_rv(0, cur=False, group=3), _rv(1, cur=False, group=3),
+                                      _rv(2)))], now=t0)
+    assert current() == [2]
+
+
+def test_revision_mark_survives_stale_plan(store, clock):
+    _sub_store(store)
+    t0 = clock()
+    store.upsert_submittals(P, [_with_revs(_sub("s1"), _rv(0, mark=t0, keys=[ACCOUNT_KEY],
+                                                           group=1, rec=t0))], now=t0)
+    t1 = clock.advance(hours=1)
+    # planned from an empty snapshot: no mark, no keys, no undo
+    store.upsert_submittals(P, [_with_revs(_sub("s1"), _rv(0, group=1))], now=t1)
+    r0 = _rev_rows(store, "s1")[0]
+    assert r0["nya_first_seen_at"] == t0 and r0["nya_seen_by"] == [ACCOUNT_KEY]
+    assert r0["received_at"] == t0
+    # an undo planned from stale keys: the compare-and-set fails
+    store.upsert_submittals(P, [_with_revs(_sub("s1"), _rv(
+        0, group=1, unmark=True, expected=["setup:user:S9"]))], now=t1)
+    r0 = _rev_rows(store, "s1")[0]
+    assert r0["nya_first_seen_at"] == t0 and r0["nya_seen_by"] == [ACCOUNT_KEY]
+    # new keys from a stale snapshot: unioned, mark unchanged
+    store.upsert_submittals(P, [_with_revs(_sub("s1"), _rv(0, group=1,
+                                                           keys=["setup:user:S1"]))], now=t1)
+    r0 = _rev_rows(store, "s1")[0]
+    assert r0["nya_first_seen_at"] == t0
+    assert r0["nya_seen_by"] == [ACCOUNT_KEY, "setup:user:S1"]
+    # only an undo with the stored keys clears the mark and replaces the keys
+    store.upsert_submittals(P, [_with_revs(_sub("s1"), _rv(
+        0, group=1, unmark=True, expected=[ACCOUNT_KEY, "setup:user:S1"]))], now=t1)
+    r0 = _rev_rows(store, "s1")[0]
+    assert r0["nya_first_seen_at"] is None and r0["nya_seen_by"] == []
+
+
+def test_revision_mark_sticky(store, clock):
+    from backend.store import SubmittalDerivation
+
+    _sub_store(store)
+    t0 = clock()
+    s1, s2 = "setup:user:S1", "setup:user:S2"
+    store.upsert_submittals(P, [_with_revs(
+        _sub("s1", revision=1), _rv(0, cur=False, mark=t0, keys=[s1], group=3),
+        _rv(1, mark=t0, keys=[s2], group=1))], now=t0)
+
+    def derive(*revs):
+        return SubmittalDerivation(id="s1", took_part=False, seen_by=[], view_group=2,
+                                   in_scope=True, received_at=None, responded_at=None,
+                                   revisions=revs)
+
+    # a rederive with no matching party keeps every mark
+    store.apply_submittal_derivations(P, [derive(
+        _rv(0, cur=False, mark=t0, keys=[], group=3), _rv(1, mark=t0, keys=[], group=2))],
+        now=t0)
+    rows = _rev_rows(store, "s1")
+    assert rows[0]["nya_seen_by"] == [s1] and rows[1]["nya_seen_by"] == [s2]
+    assert rows[0]["nya_first_seen_at"] == t0 and rows[1]["nya_first_seen_at"] == t0
+    # undo of S1: row 0 cleared, keys replaced by the new (empty) ones; row 1 untouched
+    store.apply_submittal_derivations(P, [derive(
+        _rv(0, cur=False, group=3, unmark=True, expected=[s1]),
+        _rv(1, mark=t0, keys=[], group=2))], now=t0)
+    rows = _rev_rows(store, "s1")
+    assert rows[0]["nya_first_seen_at"] is None and rows[0]["nya_seen_by"] == []
+    assert rows[1]["nya_first_seen_at"] == t0 and rows[1]["nya_seen_by"] == [s2]
+    # a second undo check on row 0 finds nothing to clear
+    store.apply_submittal_derivations(P, [derive(
+        _rv(0, cur=False, group=3, unmark=True, expected=[s1]),
+        _rv(1, mark=t0, keys=[], group=2))], now=t0)
+    assert _rev_rows(store, "s1")[0]["nya_first_seen_at"] is None
+
+
+def test_void_and_inaccessible_regroup_revision_rows(store, clock):
+    _sub_store(store)
+    t0 = clock()
+    for sid in ("s1", "s2"):
+        store.upsert_submittals(P, [_with_revs(
+            _sub(sid, revision=1), _rv(0, cur=False, mark=t0, keys=[ACCOUNT_KEY], group=3),
+            _rv(1, mark=t0, keys=[ACCOUNT_KEY], group=1))], now=t0)
+    store.upsert_submittals(P, [_with_revs(
+        _sub("s1", revision=1, state="void", group=None),
+        _rv(0, cur=False, mark=t0, group=None), _rv(1, mark=t0, group=None))], now=t0)
+    store.set_submittal_detail_error(
+        P, "s2", "forbidden", inaccessible=True, now=t0,
+        revision_rows=(_rv(0, cur=False, mark=t0, group=None), _rv(1, mark=t0, group=None)))
+    for sid in ("s1", "s2"):
+        rows = _rev_rows(store, sid)
+        assert [r["view_group"] for r in rows.values()] == [None, None]
+        assert all(r["nya_first_seen_at"] == t0 for r in rows.values())
+
+
+def test_revision_writes_move_submittal_generation_only(store, clock):
+    _sub_store(store)
+    t0 = clock()
+    store.upsert_submittals(P, [_with_revs(_sub("s1"), _rv(0, group=2))], now=t0)
+    rfi, sub = store.view_generation(P), store.view_generation(P, "submittal")
+    store.upsert_submittals(P, [_with_revs(_sub("s1"), _rv(0, group=2, mark=t0,
+                                                           keys=[ACCOUNT_KEY]))], now=t0)
+    assert store.view_generation(P, "submittal") != sub
+    assert store.view_generation(P) == rfi
+
+
+def test_unchanged_revision_rows_write_nothing(store, clock):
+    _sub_store(store)
+    t0 = clock()
+    row = _with_revs(_sub("s1", revision=1), _rv(0, cur=False, mark=t0, keys=[ACCOUNT_KEY],
+                                                 group=3, rec=t0),
+                     _rv(1, group=2))
+    store.upsert_submittals(P, [row], now=t0)
+    sub = store.view_generation(P, "submittal")
+    assert store.upsert_submittals(P, [row], now=clock.advance(minutes=5)) == {
+        "inserted": 0, "updated": 0, "unchanged": 1}
+    assert store.view_generation(P, "submittal") == sub
+
+
+def test_health_counts_items_without_revision_rows(store, clock):
+    _sub_store(store)
+    t0 = clock()
+    store.upsert_submittals(P, [_sub("s1"), _sub("s2", state="void", group=None)], now=t0)
+    assert store.item_health(P, "submittal")["revision_rows_missing"] == 1
+    store.upsert_submittals(P, [_with_revs(_sub("s1"), _rv(0))], now=t0)
+    assert store.item_health(P, "submittal")["revision_rows_missing"] == 0
+
+
+def test_review_days_setting_is_submittal_context(store, clock):
+    _sub_store(store)
+    rfi, sub = store.view_generation(P), store.view_generation(P, "submittal")
+    store.set_config(P, "review_business_days:submittal", 15)
+    assert store.view_generation(P, "submittal") != sub
+    assert store.view_generation(P) == rfi

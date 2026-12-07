@@ -296,6 +296,8 @@ class InMemoryStore:
         self._subs: dict[tuple[str, str], dict] = {}
         self._sub_derived: dict[tuple[str, str], dict] = {}
         self._sub_crawl: dict[tuple[str, str], dict] = {}
+        # migration 26: (project_id, id, revision) -> revision row
+        self._sub_revs: dict[tuple[str, str, int], dict] = {}
         self._sub_lookups: dict[tuple[str, str], tuple] = {}
         self._sub_sync: dict[tuple[str, str], dict] = {}
         self._kind_state: dict[tuple[str, str], dict] = {}
@@ -3738,6 +3740,50 @@ class InMemoryStore:
         return [k for k in sorted(self._subs) if k[0] == project_id
                 and self._subs[k]["deleted_at"] is None]
 
+    def _sub_write_revisions(self, project_id, sid, revisions, now) -> bool:
+        """Caller holds _lock. As `pg_store._write_revisions`: the mark COALESCEd, keys
+        unioned; a planned undo clears / replaces only by compare-and-set on the stored keys;
+        a plan that saw no mark on a marked row keeps the stored dates. True if a row changed."""
+        changed = False
+        for rv in sorted(revisions, key=lambda r: r.revision):
+            key = (project_id, sid, int(rv.revision))
+            old = self._sub_revs.get(key)
+            new_keys = union_seen_by((), rv.seen_by)
+            if old is None:
+                self._sub_revs[key] = {
+                    "is_current": bool(rv.is_current), "received_at": rv.received_at,
+                    "responded_at": rv.responded_at, "nya_first_seen_at": rv.nya_first_seen_at,
+                    "nya_seen_by": new_keys, "view_group": rv.view_group, "first_seen_at": now}
+                changed = True
+                continue
+            row = dict(old)
+            if (rv.unmark and row["nya_first_seen_at"] is not None
+                    and row["nya_seen_by"] == union_seen_by((), rv.expected_seen_by)):
+                row["nya_first_seen_at"], row["nya_seen_by"] = None, new_keys
+            stale = rv.nya_first_seen_at is None and row["nya_first_seen_at"] is not None
+            row.update(is_current=bool(rv.is_current), view_group=rv.view_group)
+            if not stale:
+                row.update(received_at=rv.received_at, responded_at=rv.responded_at)
+            if row["nya_first_seen_at"] is None:
+                row["nya_first_seen_at"] = rv.nya_first_seen_at
+            row["nya_seen_by"] = union_seen_by(row["nya_seen_by"], rv.seen_by)
+            if row != old:
+                self._sub_revs[key] = row
+                changed = True
+        return changed
+
+    def submittal_revision_marks(self, project_id, ids) -> dict[str, dict[int, dict]]:
+        want = {str(i) for i in ids or ()}
+        out: dict[str, dict[int, dict]] = {}
+        with self._lock:
+            for (p, sid, rev), row in sorted(self._sub_revs.items()):
+                if p == project_id and sid in want:
+                    out.setdefault(sid, {})[rev] = {
+                        "nya_first_seen_at": row["nya_first_seen_at"],
+                        "nya_seen_by": list(row["nya_seen_by"] or []),
+                        "is_current": row["is_current"], "view_group": row["view_group"]}
+        return out
+
     def upsert_submittals(self, project_id, rows, *, now) -> dict[str, int]:
         folded = {str(r.id): r for r in rows}
         inserted = updated = 0
@@ -3773,6 +3819,7 @@ class InMemoryStore:
                          d["nya_seen_by"])
                 if r.took_part:
                     self._sub_last_seen(key, now)
+                wrote |= self._sub_write_revisions(project_id, sid, r.revisions, now)
                 if old is not None and (wrote or before != after):
                     updated += 1
         return {"inserted": inserted, "updated": updated,
@@ -3823,11 +3870,12 @@ class InMemoryStore:
                     written = True
                 if not written:
                     out["unchanged"] += 1
+                self._sub_write_revisions(project_id, str(r.id), r.revisions, now)
         return out
 
     def set_submittal_detail(self, project_id, sid, *, revisions, parties, received_at,
                              responded_at, took_part, view_group, sig, now,
-                             seen_by=None) -> bool:
+                             seen_by=None, revision_rows=()) -> bool:
         key = (project_id, sid)
         with self._lock:
             if key not in self._subs:
@@ -3850,15 +3898,19 @@ class InMemoryStore:
                      d["view_group"], d["inaccessible_at"], d["nya_first_seen_at"] is None,
                      d["nya_seen_by"])
             changed |= before != after
+            changed |= self._sub_write_revisions(project_id, sid, revision_rows, now)
             self._sub_crawl_row(key).update(detail_sig=sig, detail_read_at=now,
                                             detail_attempted_at=now, detail_error=None)
             if took_part:
                 self._sub_last_seen(key, now)
             return changed
 
-    def set_submittal_detail_error(self, project_id, sid, error, *, inaccessible, now) -> None:
+    def set_submittal_detail_error(self, project_id, sid, error, *, inaccessible, now,
+                                   revision_rows=()) -> None:
         key = (project_id, sid)
         with self._lock:
+            if revision_rows and key in self._subs:
+                self._sub_write_revisions(project_id, sid, revision_rows, now)
             self._sub_crawl_row(key).update(detail_attempted_at=now, detail_error=str(error))
             if inaccessible:
                 d = self._sub_derived_row(key)
@@ -4050,6 +4102,8 @@ class InMemoryStore:
                     out["detail_failing"] += 1
                 if marked and c.get("files_error") is not None:
                     out["files_failing"] += 1
+                if not any(p == k[0] and i == k[1] for p, i, _ in self._sub_revs):
+                    out["revision_rows_missing"] += 1
         return out
 
     def get_submittal_derived(self, project_id, sid) -> dict | None:
@@ -4596,6 +4650,7 @@ class InMemoryStore:
         rows = (
             [(k, self._subs[k], self._sub_derived.get(k))
              for k in sorted(set(self._subs) | set(self._sub_derived)) if k[0] == project_id],
+            sorted((k, r) for k, r in self._sub_revs.items() if k[0] == project_id),
             sorted(((v, r), d) for (p, v, r), d in self._view_decisions.items()
                    if p == project_id and v in views))
         conn = self._conns.get(project_id) or {}
