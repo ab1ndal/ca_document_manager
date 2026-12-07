@@ -710,7 +710,9 @@ const RFITable = ({
     });
   };
   const handleEditingStopped = (e) => {
-    if (resortAfterEdit.current && !e.api.isDestroyed()) {
+    // Tab / Enter navigation opens the next editor before this (async) event arrives: re-sort
+    // only once no editor is open, else the pending sort waits for that editor's stop.
+    if (resortAfterEdit.current && !e.api.isDestroyed() && e.api.getEditingCells().length === 0) {
       resortAfterEdit.current = false;
       e.api.onSortChanged(); // names that arrived while the editor was open
     }

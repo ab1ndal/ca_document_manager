@@ -150,6 +150,34 @@ describe("RFITable on a mounted grid", () => {
     await waitFor(() => expect(sorts).toHaveBeenCalledTimes(1));
   });
 
+  it("Tab to the next NYA cell after names arrived keeps the new editor open; the re-sort waits", async () => {
+    const REF = { id: "ref", key: "nya:ref", name: "Our ref", type: "text" };
+    const NOTE = { id: "note", key: "nya:note", name: "Our note", type: "text" };
+    const data = [{ id: "a", customIdentifier: "001", title: "Alpha", "nya:ref": "R-7", "nya:note": "N-1" }];
+    const props = { canEditInternal: true, data, fields: [FIELDS[0], nya(REF, 1), nya(NOTE, 2)] };
+    const { grid, rerender } = mount(props);
+    await screen.findByText("R-7");
+    const sorts = vi.fn();
+    grid().addEventListener("sortChanged", sorts);
+    act(() => grid().startEditingCell({ rowIndex: 0, colKey: "nya:ref" }));
+    await waitFor(() => expect(document.querySelector(".ag-cell-inline-editing input")).toBeTruthy());
+    rerender(
+      <div style={{ height: 600, width: 1200 }}>
+        <RFITable {...props} lookups={{ users: { u1: "Maria Lopez" } }} onGridReadyApi={() => {}} />
+      </div>
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    act(() => { // what Tab does: stop this editor, open the next, before the stop event lands
+      grid().stopEditing(false);
+      grid().startEditingCell({ rowIndex: 0, colKey: "nya:note" });
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(grid().getEditingCells().map((c) => c.column.getColId())).toEqual(["nya:note"]);
+    expect(sorts).not.toHaveBeenCalled();
+    act(() => grid().stopEditing(true));
+    await waitFor(() => expect(sorts).toHaveBeenCalledTimes(1));
+  });
+
   it("an RFI back with NYA shows the pill in words; the toolbar filter keeps only those rows", async () => {
     const { grid, rerender } = mount();
     const pill = await screen.findByText(BACK_PILL);
