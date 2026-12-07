@@ -318,7 +318,26 @@ def engine_data(row: SubmittalRow, names: SubmittalNames) -> dict:
     data["nyaDueDate"] = nya_due_date(row.revisions, current, names.nya)
     data["nyaReviewDue"] = nya_review_due(row.received_at, names.review_days)
     data["attachmentsCount"] = int(row.files_count or 0)
+    data[PACKAGE_ALIASES_KEY] = _package_aliases(item.data or {})
     return data
+
+
+# the other values a "Package" condition matches besides the stored one: the payload's package
+# key and title, so a condition written with a package name (before packages were keyed by
+# id) and a record stored with the name (before the same change) still match id conditions
+PACKAGE_ALIASES_KEY = "_packageAliases"
+
+
+def _package_aliases(rec: Mapping) -> list[str]:
+    if rec.get("package") in (None, ""):
+        return []  # no package: "is empty" holds whatever the payload carries
+    raw = ((rec.get("source") or {}).get("raw") or {})
+    out: list[str] = []
+    for v in (rec.get("package"), raw.get("packageId"), raw.get("packageTitle")):
+        v = str(v).strip() if v is not None else ""
+        if v and v not in out:
+            out.append(v)
+    return out
 
 
 # ---------------------------------------------------------------- table rows (Task 9)

@@ -91,7 +91,7 @@ def test_record_from_fixture():
     assert not {"stateId", "statusId", "folderUrn", "permittedActions"} & (set(data) - {"source"})
     assert "permittedActions" not in data["source"]["raw"]
     assert data["source"]["raw"]["stateId"] == "sbc-2"  # raw kept
-    assert data["source"]["raw"]["packageTitle"] == "WCG Concrete Reinforcing"
+    assert data["source"]["raw"]["packageTitle"] == "title-0004"
 
 
 def test_every_source_key_is_stored():
@@ -488,6 +488,27 @@ def test_revisions_reads_item_when_record_missing_or_behind():
         assert [r.number for r in revs] == [0, 1]
         assert revs[1].response_key == "id-0219"
         assert sum(1 for c in http.calls if c["url"].endswith("items/item-0001")) == 1
+
+
+def test_revisions_list_holding_the_current_one_keeps_its_number():
+    """Should ACC list the current revision among the past ones, the current one wins: no
+    phantom revision N+1, its tasks stay on N."""
+    data = fx("revisions.json")
+    past = [r for r in data["results"] if r.get("revision") == 0][0]
+    listed = {**data, "results": [*data["results"], {**past, "revision": 1}],
+              "pagination": {**data["pagination"], "totalResults": 2}}
+    for current in (None, record_json(accs.record_from_acc(fx("item.json")))):
+        http = FakeHttp()
+        http.route("GET", SUB + "items/item-0001/revisions", ok(listed))
+        http.route("GET", SUB + "items/item-0001/steps", ok(fx("steps.json")))
+        http.route("GET", SUB + "items/item-0001", ok(fx("item.json")))
+        src, _ = make_source(http)
+        revs = src.revisions("item-0001", current=current)
+        assert [r.number for r in revs] == [0, 1]
+        assert revs[1].response_key == "id-0219"  # the item's, not the listed copy's
+        assert revs[1].steps[0].tasks[0].due_date == date(2024, 7, 16)  # the steps call's
+        item_reads = sum(1 for c in http.calls if c["url"].endswith("items/item-0001"))
+        assert item_reads == 1  # the listed N makes the stored record look behind
 
 
 def test_steps_without_inline_tasks_read_tasks():

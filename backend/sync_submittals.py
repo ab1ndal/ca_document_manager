@@ -746,7 +746,9 @@ class _Run:
         records, count_ok, total = self._paged(updated_from)
         if not count_ok and total is not None and len(records) < total:
             records = self._recover_list(updated_from, records)
-            count_ok = len(records) == total
+            # an item created mid-run can come back from recovery without the first
+            # total counting it: at least the total is complete
+            count_ok = len(records) >= total
         self.durations["list"] = int((time.monotonic() - t0) * 1000)
         self.count("listed", len(records))
         self.list_ok = count_ok
@@ -835,7 +837,7 @@ class _Run:
         self.upsert(due)
 
     def missing_by_id(self) -> None:
-        """Step 5 (full, count matched): stored live items the list omitted, read by id
+        """Step 5 (full, also after a short list): stored live items the list omitted, read by id
         (stored void ones never; inaccessible ones at most every 6 h), up to `by_id_cap`:
         a record upserts (e.g. void), None marks deleted, 403 marks inaccessible; the rest
         stay pending (`missing_unread:<n>`)."""
@@ -1217,12 +1219,13 @@ def _run_locked(source, store, project_id, mode, lock, now, trigger, profile, op
         if not (profile == "on_open" and kind == "incremental"):
             run.admin_names = run.lookups()
         run.load_stored()
-        count_ok = run.list_and_upsert(watermark)
+        run.list_and_upsert(watermark)
         if kind == "incremental" and open_pass:
             run.open_pass_step()
         if kind == "full" and VOID_LIST_PROVED:
             run.void_list_step()
-        if kind == "full" and count_ok:
+        if kind == "full":
+            # also when the list is still short: the items it missed are read by id
             run.missing_by_id()
         run.company_check()
         if not (profile == "on_open" and kind == "incremental"):
@@ -1263,8 +1266,10 @@ def _run_locked(source, store, project_id, mode, lock, now, trigger, profile, op
             new_watermark = run_start
         if kind == "incremental" and new_watermark is not None and watermark is not None:
             new_watermark = max(new_watermark, watermark)
-        if kind == "incremental" and not run.list_ok:
-            new_watermark = watermark  # a short list: list the same window again next time
+        if not run.list_ok:
+            # a short list: list the same window again next time (full: the incremental
+            # watermark stays where it was, so the items the list missed are seen later)
+            new_watermark = watermark if kind == "incremental" else None
     if not error and kind == "full" and finished:
         _maybe_detail_complete(store, project_id, now)
     run.counts["changed"] = sum(run.counts.get(k, 0) for k in (

@@ -89,7 +89,9 @@ class GetOnlySession:
         if m == "POST" and url == self.token_url and \
                 (kwargs.get("data") or {}).get("grant_type") == "refresh_token":
             self.token_refreshes += 1
-            return self.inner.request(method, url, **kwargs)
+            # never followed: a 307/308 would send the POST on to another URL through the
+            # inner session, past this GET-only guard
+            return self.inner.request(method, url, **{**kwargs, "allow_redirects": False})
         assert_get(m)
         return self.inner.request(method, url, **kwargs)
 
@@ -242,6 +244,10 @@ NAME_KEYS = frozenset({"name", "displayName", "firstName", "lastName", "fullName
 EMAIL_KEYS = frozenset({"email", "emailAddress"})
 TEXT_KEYS = frozenset({"description", "responseComment", "comment", "comments", "notes",
                        "note", "body", "question", "answer"})
+# Free-text names (item, package and spec titles carry trade-partner / vendor names):
+# -> `title-NNNN`, a leading INC tag kept as it is written, other INC tags after it.
+TITLE_KEYS = frozenset({"title", "packageTitle", "specTitle", "packageSpecTitle",
+                        "packageName", "specName", "itemTitle", "subject"})
 CHILD_HINT = {"tasks": "task", "steps": "step", "results": None, "revisions": "revision",
               "attachments": "att", "roles": "role", "companies": "company",
               "users": "user", "statuses": "status", "states": "state",
@@ -254,7 +260,8 @@ class Anonymizer:
     company -> `company-nya`, as the documented-example fixtures name them); UUIDs inside text
     -> `00000000-0000-0000-0000-NNNNNNNNNNNN`; emails -> `email-NNNN`; URLs, `urn:` values and
     `x-amz` query strings stripped; known names (project, companies, people) -> `name-NNNN`;
-    free text (descriptions, comments) -> `text-NNNN`, keeping its INC tags."""
+    free text (descriptions, comments) -> `text-NNNN`, keeping its INC tags; titles (item,
+    package, spec) -> `title-NNNN`, keeping a leading INC tag."""
 
     def __init__(self, *, known: dict[str, str] | None = None,
                  names: list[str] | tuple[str, ...] = ()):
@@ -317,6 +324,14 @@ class Anonymizer:
     def _text(self, value: str) -> str:
         tags = sorted({re.sub(r"\s+", " ", m.group(0)).strip() for m in INC_RE.finditer(value)})
         out = self._new("text")
+        return f"{out} [{'; '.join(tags)}]" if tags else out
+
+    def _title(self, value: str) -> str:
+        lead = INC_RE.match(value.strip())
+        fake = self.fake("title:" + value.strip().casefold(), "title")
+        rest = value.strip()[lead.end():] if lead else value
+        tags = sorted({re.sub(r"\s+", " ", m.group(0)).strip() for m in INC_RE.finditer(rest)})
+        out = f"{lead.group(0)} - {fake}" if lead else fake
         return f"{out} [{'; '.join(tags)}]" if tags else out
 
     def _id_value(self, value, kind: str | None):
@@ -382,6 +397,8 @@ class Anonymizer:
             return self.fake("name:" + v.strip().casefold(), "name")
         if k in TEXT_KEYS and isinstance(v, str):
             return self._text(v) if v.strip() else v
+        if k in TITLE_KEYS and isinstance(v, str):
+            return self._title(v) if v.strip() else v
         if isinstance(v, list):
             child = CHILD_HINT.get(k, "id")
             return self.anonymize(v, hint if child is None else child)

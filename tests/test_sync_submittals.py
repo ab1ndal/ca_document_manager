@@ -299,7 +299,7 @@ def test_count_mismatch_no_deletes(memory_store, clock):
     res = sync(src, store, clock)
     assert res["status"] == "warning" and ss.SEARCH_COUNT_MISMATCH in res["warnings"]
     assert store.get_submittal(P, "B").deleted_at is None
-    assert src.names("item") == []
+    assert src.names("item") == ["B"]  # the item the short list missed is read by id
     assert sub_state(store)["last_success_at"] is not None
 
 
@@ -337,6 +337,52 @@ def test_short_list_keeps_incremental_watermark(memory_store, clock):
     src.total_extra = 0
     assert sync(src, store, clock, mode="incremental", profile="manual")["status"] == "ok"
     assert sub_state(store, "incremental")["watermark"] == wm + timedelta(hours=5)
+
+
+def test_short_full_list_holds_watermark_and_reads_missing(memory_store, clock):
+    """A full run still short after the recovery keeps the incremental watermark (no newer
+    stamp skips the items the list missed) and reads the missed stored items by id."""
+    store = memory_store
+    env(store)
+    wm = datetime(2026, 12, 4, 3, 0, tzinfo=UTC)
+    src = FakeSource([rec("A", updated=wm), rec("B", updated=wm)])
+    assert sync(src, store, clock)["status"] == "ok"
+    assert sub_state(store, "incremental")["watermark"] == wm
+    src.records["A"] = rec("A", updated=wm + timedelta(hours=5))
+    src.records["B"] = rec("B", updated=wm, title="Changed by id")
+    src.hidden = {"B"}
+    src.total_extra = 1
+    src.log.clear()
+    res = sync(src, store, clock)
+    assert res["status"] == "warning" and ss.SEARCH_COUNT_MISMATCH in res["warnings"]
+    assert src.names("item") == ["B"]
+    assert store.get_submittal(P, "B").title == "Changed by id"
+    assert sub_state(store, "incremental")["watermark"] == wm
+
+
+def test_recovery_with_item_created_mid_run_counts_as_complete(memory_store, clock):
+    """Recovery can add an item created after the first total was read: more than the total
+    is complete, so an incremental run moves its watermark on."""
+    store = memory_store
+    env(store)
+    wm = datetime(2026, 12, 4, 3, 0, tzinfo=UTC)
+    src = FakeSource([rec(f"{i:04d}", updated=wm) for i in range(120)])
+    assert sync(src, store, clock)["status"] == "ok"
+    newer = wm + timedelta(hours=2)
+    src.records = {sid: rec(sid, updated=newer) for sid in src.records}
+    src.repeat_pages = 5
+
+    def created_mid_run():
+        if src.names("list_state") and "9999" not in src.records:
+            src.records["9999"] = rec("9999", updated=newer)
+    src.list_hook = created_mid_run
+    src.log.clear()
+    res = sync(src, store, clock, mode="incremental", profile="manual")
+    assert res["status"] == "ok", res
+    assert ss.SEARCH_COUNT_MISMATCH not in res["warnings"]
+    assert res["counts"]["list_recovered"] == 6
+    assert store.get_submittal(P, "9999") is not None
+    assert sub_state(store, "incremental")["watermark"] == newer
 
 
 def test_full_run_lists_void_items(memory_store, clock):

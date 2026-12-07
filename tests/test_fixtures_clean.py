@@ -10,6 +10,12 @@ FIX = Path(__file__).parent / "fixtures" / "submittals"
 FILES = sorted(p for p in FIX.iterdir() if p.is_file())
 
 
+# names the first probe run let through in titles (trade partners, vendors, the project):
+# never again in a fixture, whatever the scanner above allows
+DENY = ("malcolm", "wcg", "dayton", "bar lock", "ansul", "nelson stud", "hrc-670",
+        "idea machine", "ucsf")
+
+
 def test_fixture_dir_present():
     assert any(p.suffix == ".json" for p in FILES)
 
@@ -28,6 +34,12 @@ def test_fixture_is_clean(path):
 ])
 def test_scanner_catches(text, reason):
     assert reason in fixture_leaks(text)
+
+
+@pytest.mark.parametrize("path", FILES, ids=lambda p: p.name)
+def test_fixture_holds_no_known_real_names(path):
+    text = path.read_text(encoding="utf-8").casefold()
+    assert [n for n in DENY if n in text] == []
 
 
 def test_scanner_allows_stable_fakes():

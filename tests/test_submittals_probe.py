@@ -176,6 +176,7 @@ class _Session:
 
     def request(self, method, url, **kw):
         self.sent.append((method, url))
+        self.kw = kw
         return "resp"
 
 
@@ -185,6 +186,7 @@ def test_get_only_session():
     assert s.request("GET", "https://x/items") == "resp"
     assert s.request("POST", "https://token", data={"grant_type": "refresh_token"}) == "resp"
     assert s.token_refreshes == 1
+    assert inner.kw["allow_redirects"] is False  # a redirected refresh never re-POSTs
     for method, url, data in (("POST", "https://x/search", {}),
                               ("POST", "https://token", {"grant_type": "authorization_code"}),
                               ("PATCH", "https://x/items/1", None),
@@ -237,6 +239,8 @@ def test_anonymizer_strips_urls_urns_emails_names_text():
         "note2": "url https://bucket.s3.amazonaws.com/f?X-Amz-Signature=abc&X-Amz-Date=1",
         "ref": "4b1c2d3e-0000-4111-8222-123456789abc",
         "results": [{"id": "att-real-1", "name": "Shop Drawing Rev 2.PDF"}],
+        "packageTitle": "Zenith Rebar Supply", "specTitle": "Zenith Steel Erectors",
+        "items": [{"title": "INC5 - Zenith Hoods Shop Drawings - L6"}],
     }
     out = an.anonymize(payload, "att")
     text = json.dumps(out)
@@ -244,6 +248,9 @@ def test_anonymizer_strips_urls_urns_emails_names_text():
     for real in ("UCSF", "Acme", "jane", "Jane", "amazonaws", "bucket"):
         assert real not in text
     assert "INC 3" in out["title"]
+    assert "Zenith" not in text  # item / package / spec titles carry vendor names
+    assert out["packageTitle"].startswith("title-") and out["specTitle"].startswith("title-")
+    assert out["items"][0]["title"].startswith("INC5 - title-")  # the leading tag kept
     assert out["description"].startswith("text-") and "INC 4" in out["description"]
     assert out["uploadUrn"] == "urn-stripped"
     assert out["email"].startswith("email-")

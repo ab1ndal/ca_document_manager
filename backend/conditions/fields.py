@@ -62,6 +62,10 @@ def _submittal_values(data: dict, key: str) -> list:
     if key not in SUBMITTAL_KEYS:
         return []
     value = data.get(key)
+    if key == "package" and data.get("_packageAliases"):
+        # id and name both match (`submittal_rows.PACKAGE_ALIASES_KEY`): conditions and
+        # records written before packages were keyed by id keep matching
+        value = data["_packageAliases"]
     out = []
     for item in value if isinstance(value, list) else [value]:
         if isinstance(item, dict) and "name" in item:  # a party: its name only

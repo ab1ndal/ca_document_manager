@@ -672,8 +672,8 @@ class AccSubmittalSource:
             n = _int(r.get("revision"))
             if n is not None:
                 past[n] = r
-        after_past = max(past) + 1 if past else 0
         cur = _current_fields(current)
+        after_past = max(past) + 1 if past else 0
         if cur is None or cur["number"] < after_past:
             rec = self.item(source_id)
             if rec is None:
@@ -681,6 +681,9 @@ class AccSubmittalSource:
             cur = {"number": rec.revision, "received": rec.received_from_submitter,
                    "returned": rec.returned_at, "response": rec.response_key,
                    "manager": rec.manager}
+            if cur["number"] in past:  # the list holds the current one too: it wins
+                past.pop(cur["number"])
+                after_past = max(past) + 1 if past else 0
         number = cur["number"] if cur["number"] is not None else after_past
         if number < after_past:  # the item's revision is behind its own past ones
             logger.warning("submittals: item revision behind its revisions list; using %d",
