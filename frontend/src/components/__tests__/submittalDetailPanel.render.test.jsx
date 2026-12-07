@@ -77,23 +77,24 @@ function panel(props = {}) {
 }
 
 describe("SubmittalDetailPanel", () => {
-  it("reads the stored submittal and shows its header: number, title, state, Revision", async () => {
+  it("reads the stored submittal and shows its header: number rev N, title, state", async () => {
     const { api } = panel();
     await flush();
     expect(api.get.mock.calls[0][0]).toBe(`/submittals/${ROW.id}`);
     const dialog = screen.getByRole("dialog");
-    expect(within(dialog).getByText("Submittal 033100-01")).toBeTruthy();
+    expect(within(dialog).getByText("Submittal 033100-01 rev 1")).toBeTruthy();
     expect(screen.getByRole("heading", { level: 2, name: "Concrete mix design" })).toBeTruthy();
     const header = dialog.querySelector("header");
     expect(within(header).getByText("In review")).toBeTruthy();
-    expect(within(header).getByText("Revision 1")).toBeTruthy();
+    // the revision is in the label; no second "Revision 1" badge
+    expect(within(header).queryByText("Revision 1")).toBeNull();
     expect(within(dialog).getByText("Open - In Review")).toBeTruthy();
   });
 
   it("an unnumbered submittal says No number", async () => {
     panel({ row: { ...ROW, number: null }, api: apiWith({ detail: { ...DETAIL, submittal: { ...DETAIL.submittal, number: null } } }) });
     await flush();
-    expect(screen.getByText("Submittal No number")).toBeTruthy();
+    expect(screen.getByText("Submittal No number rev 1")).toBeTruthy();
   });
 
   it("lists review rounds newest first and marks the NYA reviewer in words", async () => {
@@ -125,7 +126,7 @@ describe("SubmittalDetailPanel", () => {
     await flush();
     const headings = screen.getAllByRole("heading").map((h) => h.textContent);
     expect(headings).toEqual(expect.arrayContaining([
-      "Submission · Revision 1", "Review response · Revision 1", "Previous submission · Revision 0",
+      "Submission · rev 1", "Review response · rev 1", "Previous submission · rev 0",
     ]));
     expect(screen.getByText("mix.pdf")).toBeTruthy();
   });
@@ -161,7 +162,7 @@ describe("SubmittalDetailPanel", () => {
     const placement = { bucket: "review", row: { ...ROW, reason: "Tag only in the description" } };
     panel({ placement, onDecide, canDecide: true, allowDecide: true });
     await flush();
-    fireEvent.click(screen.getByRole("button", { name: "Accept Submittal 033100-01 into this view" }));
+    fireEvent.click(screen.getByRole("button", { name: "Accept Submittal 033100-01 rev 1 into this view" }));
     expect(onDecide).toHaveBeenCalledWith(placement.row, "accepted");
   });
 
@@ -219,5 +220,142 @@ describe("SubmittalDetailPanel", () => {
     expect(screen.queryByRole("button", { name: "Download pending.pdf" })).toBeNull();
     expect(screen.getByRole("button", { name: "Download mix.pdf" })).toBeTruthy();
     expect(screen.getByRole("button", { name: /Download all 2 \(\.zip\)/ })).toBeTruthy();
+  });
+});
+
+// One row per revision (plan 2026-12-06-submittals-per-revision.md, Task 7): the panel opens on
+// the row's revision, marks "current" and "This row", explains the earlier revision's ball in
+// court, and offers "Copy empty NYA fields from rev N" with Undo.
+const KEY0 = "rk-0"; // opaque row ids (never shown)
+const KEY1 = "rk-1";
+const KEY2 = "rk-2";
+const REV_ROWS = [
+  { id: KEY0, revision: 0, listed: true },
+  { id: KEY1, revision: 1, listed: false },
+  { id: KEY2, revision: 2, listed: true },
+];
+const EARLY = { ...ROW, id: KEY0, revision: 0, state: "Superseded", isCurrentRevision: false, currentRevision: 2, ballInCourt: [] };
+const THREE = [
+  ...DETAIL.revisions,
+  { number: 2, response: null, receivedFromSubmitter: "2026-11-20T17:00:00Z", returnedAt: null, steps: [] },
+];
+const earlyDetail = (over = {}) => ({
+  ...DETAIL,
+  submittal: { ...DETAIL.submittal, ...EARLY },
+  statusLabel: null,
+  revisions: THREE,
+  files: DETAIL.files.map((f) => ({ ...f, thisRevision: f.revision === 0 })),
+  focusRevision: 0,
+  currentRevision: 2,
+  revisionRows: REV_ROWS,
+  ...over,
+});
+
+describe("SubmittalDetailPanel per revision", () => {
+  it("opened from the rev 0 row with current 2: 'current' on Revision 2, 'This row' on Revision 0", async () => {
+    panel({ itemId: KEY0, row: EARLY, list: [EARLY], api: apiWith({ detail: earlyDetail() }) });
+    await flush();
+    const dialog = screen.getByRole("dialog");
+    expect(within(dialog).getByText("Submittal 033100-01 rev 0")).toBeTruthy();
+    expect(within(dialog.querySelector("header")).getByText("Superseded")).toBeTruthy();
+    const rounds = screen.getByRole("list", { name: "Review rounds" });
+    const items = within(rounds).getAllByRole("listitem").filter((li) => li.parentElement === rounds);
+    expect(items[0].textContent).toContain("Revision 2");
+    expect(items[0].textContent).toContain("current");
+    expect(items[0].textContent).not.toContain("This row");
+    expect(items[2].textContent).toContain("Revision 0");
+    expect(items[2].textContent).toContain("This row");
+    expect(items[2].getAttribute("aria-current")).toBe("true");
+    // the focused revision's files say so
+    expect(screen.getByText("· This row").closest("h4").textContent).toBe("Previous submission · rev 0· This row");
+  });
+
+  it("an earlier revision's ball in court points at the current one, with Open rev 2", async () => {
+    const onOpenRevision = vi.fn();
+    panel({ itemId: KEY0, row: EARLY, list: [EARLY], api: apiWith({ detail: earlyDetail() }), bodyProps: { onOpenRevision } });
+    await flush();
+    expect(screen.getByText("Earlier revision: the ball in court is on rev 2.")).toBeTruthy();
+    expect(screen.queryByText("Nobody right now.")).toBeNull();
+    const open = screen.getAllByRole("button", { name: "Open rev 2" });
+    fireEvent.click(open[0]);
+    expect(onOpenRevision).toHaveBeenCalledWith(REV_ROWS[2]);
+    // rev 1 is not listed: no button for it
+    expect(screen.queryByRole("button", { name: "Open rev 1" })).toBeNull();
+  });
+
+  it("a link asking for rev 2 switches to that row once the rows are known", async () => {
+    const onOpenRevision = vi.fn();
+    panel({ itemId: KEY0, row: EARLY, list: [EARLY], api: apiWith({ detail: earlyDetail() }), bodyProps: { onOpenRevision, wantRevision: 2 } });
+    await flush();
+    expect(onOpenRevision).toHaveBeenCalledTimes(1);
+    expect(onOpenRevision).toHaveBeenCalledWith(REV_ROWS[2]);
+  });
+
+  it("shows NYA review due (business days) and NYA due (ACC)", async () => {
+    const row = { ...ROW, nyaReviewDue: "2026-12-02" };
+    panel({ row, api: apiWith({ detail: { ...DETAIL, submittal: { ...DETAIL.submittal, nyaReviewDue: "2026-12-02" } } }), bodyProps: { reviewDays: 21 } });
+    await flush();
+    expect(screen.getByText("NYA review due")).toBeTruthy();
+    expect(screen.getByText("NYA due (ACC)")).toBeTruthy();
+    expect(screen.getByTitle("Received by NYA + 21 business days (Mon-Fri, no holidays)")).toBeTruthy();
+  });
+
+  const nyaFields = <p>NYA cells</p>;
+  const CARRY = (api, over = {}) => ({ api, viewId: "sub-inc-3", canEdit: true, onToast: vi.fn(), onCarried: vi.fn(), ...over });
+  const REV2 = { ...ROW, id: KEY2, revision: 2, isCurrentRevision: true, currentRevision: 2 };
+  const rev2Detail = earlyDetail({ submittal: { ...DETAIL.submittal, ...REV2 }, focusRevision: 2, files: DETAIL.files });
+
+  it("carry-forward: hidden without a previous listed row or without the right", async () => {
+    const api = apiWith({ detail: earlyDetail() });
+    panel({ itemId: KEY0, row: EARLY, list: [EARLY], api, nyaFields, bodyProps: { carry: CARRY(api) } });
+    await flush();
+    expect(screen.queryByRole("button", { name: /Copy empty NYA fields/ })).toBeNull();
+    cleanup();
+    const api2 = apiWith({ detail: rev2Detail });
+    panel({ itemId: KEY2, row: REV2, list: [REV2], api: api2, nyaFields, bodyProps: { carry: CARRY(api2, { canEdit: false }) } });
+    await flush();
+    expect(screen.queryByRole("button", { name: /Copy empty NYA fields/ })).toBeNull();
+  });
+
+  it("carry-forward copies from the previous listed revision, says what it did, and Undo calls the undo route", async () => {
+    const api = apiWith({ detail: rev2Detail });
+    const cells = [{ column: "c1", version: 3 }, { column: "c2", version: 1 }];
+    api.post = vi.fn(async (path) =>
+      path.endsWith("/undo")
+        ? { cleared: cells, skippedChanged: 0, skippedLocked: 0 }
+        : { copied: cells, skippedFilled: 1, skippedLocked: 0, fromRevision: 0 }
+    );
+    const carry = CARRY(api);
+    panel({ itemId: KEY2, row: REV2, list: [REV2], api, nyaFields, bodyProps: { carry } });
+    await flush();
+    // the previous listed revision is rev 0 (rev 1 is not listed)
+    fireEvent.click(screen.getByRole("button", { name: "Copy empty NYA fields from rev 0" }));
+    await flush();
+    expect(api.post).toHaveBeenCalledWith("/views/sub-inc-3/internal-values/carry-forward", { itemId: KEY2 }, undefined);
+    expect(carry.onCarried).toHaveBeenCalledTimes(1);
+    const [text, tone, opts] = carry.onToast.mock.calls[0];
+    expect(text).toBe("Copied 2 NYA values from rev 0 (1 already filled).");
+    expect(tone).toBe("success");
+    await act(async () => opts.action.onClick());
+    expect(api.post).toHaveBeenLastCalledWith("/views/sub-inc-3/internal-values/carry-forward/undo", { itemId: KEY2, cells }, undefined);
+    expect(carry.onToast).toHaveBeenLastCalledWith("Copy undone: 2 NYA values cleared.", "info");
+    expect(UUID.test(document.body.textContent)).toBe(false);
+    expect(document.body.textContent).not.toMatch(/rk-\d/);
+  });
+
+  it("a refused carry-forward says why in words", async () => {
+    const api = apiWith({ detail: rev2Detail });
+    api.post = vi.fn(async () => {
+      throw new ApiError(409, { error: "no_previous_revision" });
+    });
+    const carry = CARRY(api);
+    panel({ itemId: KEY2, row: REV2, list: [REV2], api, nyaFields, bodyProps: { carry } });
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: "Copy empty NYA fields from rev 0" }));
+    await flush();
+    expect(carry.onToast).toHaveBeenCalledWith(
+      "No earlier revision of this submittal is listed in this view, so there is nothing to copy.",
+      "error"
+    );
   });
 });

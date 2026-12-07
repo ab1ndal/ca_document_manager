@@ -1260,3 +1260,38 @@ def test_memostore_lets_item_reads_through(memory_store):
     with pytest.raises(RuntimeError, match="read-only snapshot store"):
         memo.set_item_kinds(P, ["rfi"], "admin@nya.com")
     assert svc is not None
+
+
+# ====================================================================== reconcile-log --kind
+
+def test_reconcile_log_kind_submittal_exit_codes(memory_store, clock, tmp_path, monkeypatch,
+                                                 capsys):
+    from tests import submittal_log_sample as sample
+    from tests.test_sync_submittals import P as SP, env as sub_env, sync
+    sub_env(memory_store)
+    sample.sync_sample(memory_store, sync, clock)
+    monkeypatch.setattr(snapshot_cli, "_store_from_env", lambda: (memory_store, None))
+
+    def run(*args):
+        return snapshot_cli.main(["reconcile-log", "--project", SP, "--kind", "submittal",
+                                  *args])
+
+    ok = tmp_path / "ok.xlsx"
+    ok.write_bytes(sample.workbook())
+    assert run("--xlsx", str(ok)) == 0  # no --sheet: reads "Submittals"
+    out = capsys.readouterr().out
+    assert out.startswith("log pairs: 11\n")
+    import backend.log_reconcile as lr
+    for cls in lr.SUB_CLASSES:
+        assert f"{lr.SUB_WORDS[cls]}: " in out
+    missing_rev = tmp_path / "missing.xlsx"
+    missing_rev.write_bytes(sample.workbook((("03 30 00-12", "x"),)))
+    assert run("--xlsx", str(missing_rev)) == 1
+    assert "03 30 00-12 (version unreadable)" in capsys.readouterr().out
+    assert run("--xlsx", str(tmp_path / "none.xlsx")) == 2
+    assert run("--xlsx", str(ok), "--sheet", "Nope") == 2
+    noheader = tmp_path / "nh.xlsx"
+    noheader.write_bytes(sample.workbook(headers=("Number", "x", "version", "d")))
+    assert run("--xlsx", str(noheader)) == 2
+    assert snapshot_cli.main(["reconcile-log", "--project", "nope", "--kind", "submittal",
+                              "--xlsx", str(ok)]) == 2

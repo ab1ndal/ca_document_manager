@@ -677,7 +677,7 @@ def add_portal_routes(app: FastAPI) -> None:  # noqa: C901 - one route table
             pid = p["id"]
             ident = store.get_acc_identity(pid)
             health = store.sync_health(pid)
-            coord = _part("coordinator", lambda: _coord_snapshot(registry, pid))
+            coord = _part("coordinator", lambda pid=pid: _coord_snapshot(registry, pid))
             entry = (sched.get("projects") or {}).get(pid) if _ok(sched) else None
             badge = ap.classify_health(p, ident, health, entry, bool(coord.get("running")),
                                        now=now, incremental_hours=hours)
@@ -700,7 +700,7 @@ def add_portal_routes(app: FastAPI) -> None:  # noqa: C901 - one route table
                     "scheduler": entry if _ok(sched) else sched,
                     "coordinator": coord,
                     "prewarm": passes.get(pid) if passes is not None else prewarm})
-                kinds = _part("kinds", lambda: _kind_rows(store, p, coord, entry))
+                kinds = _part("kinds", lambda p=p, coord=coord, entry=entry: _kind_rows(store, p, coord, entry))
                 if kinds:
                     row["kinds"] = kinds
             rows.append(row)
@@ -863,7 +863,7 @@ def add_portal_routes(app: FastAPI) -> None:  # noqa: C901 - one route table
         state = {"rows": 0, "complete": False, "done": False}
 
         async def body():
-            yield "﻿".encode("utf-8") + _csv_bytes([ap.CSV_HEADER])
+            yield "﻿".encode() + _csv_bytes([ap.CSV_HEADER])
             before = None
             while True:
                 page = await run(store.search_audit, replace(q, before=before),

@@ -69,3 +69,23 @@ describe("?rfi= deep link", () => {
     expect(searchWithRfi("?rfi=1", null)).toBe("");
   });
 });
+
+describe("the submittal link and Find carry a revision", () => {
+  it("?submittal=&rev= round-trips; RFIs never get a rev", async () => {
+    const { readItemParam, searchWithItem, findQuery, resultStatus } = await import("../findItem.js");
+    const search = searchWithItem("?project=p", "03 30 00-12", "submittal", 2);
+    expect(new URLSearchParams(search).get("submittal")).toBe("03 30 00-12");
+    expect(new URLSearchParams(search).get("rev")).toBe("2");
+    expect(readItemParam(search, "submittal")).toBe("03 30 00-12 rev 2");
+    expect(findQuery(readItemParam(search, "submittal"), "submittal")).toEqual({ number: "03 30 00-12", revision: 2 });
+    // clearing the number clears the rev
+    expect(searchWithItem(search, "", "submittal")).toBe("?project=p");
+    // a bad rev is ignored
+    expect(readItemParam("?submittal=033100-01&rev=x", "submittal")).toBe("033100-01");
+    // RFIs: unchanged
+    expect(searchWithItem("", "05887", "rfi", 3)).toBe("?rfi=05887");
+    expect(readItemParam("?rfi=05887&rev=2", "rfi")).toBe("05887");
+    expect(findQuery("05887 rev 2", "rfi")).toEqual({ number: "05887 rev 2", revision: null });
+    expect(resultStatus({ state: "superseded" })).toBe("Superseded");
+  });
+});

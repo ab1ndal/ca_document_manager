@@ -124,8 +124,9 @@ end of stage 6. The People tab (Task 9's `PeopleAcrossProjects.jsx`, `GET /api/a
 built in stage 7 with people-directory (Q4 default "wait"; until then the tab is not shown, no
 plain-members fallback). Because legacy mode is retired first, do not build the "Increment rules"
 column, `admin_portal.classify`'s mode input, any `notAvailable: "legacy_mode"` answer or its tests
-(`test_coverage_skips_legacy_archived_unsyncable` and `test_responses_legacy_and_unsyncable_not_available`
-keep only their archived / not-syncable halves), and drop `conditions_cli migrate-legacy / mode /
+(`test_coverage_skips_legacy_archived_unsyncable` keeps only its archived / not-syncable halves;
+`test_responses_legacy_and_unsyncable_not_available` becomes `test_responses_archived_or_never_connected_not_available`,
+converge r4.2: a disconnected project keeps its numbers, see §2.2a / Task 4b), and drop `conditions_cli migrate-legacy / mode /
 inc-rule` and `catalog_cli seed-legacy` from the CLI-only list (deleted by retire B2 / C2). Q12 is
 superseded by the build order.
 
@@ -248,8 +249,15 @@ Task 4b), never by building through the request caches:
 "Answered so far" (`window.answeredRate`) is not a column (a cohort rate with moved-on / too-recent
 exclusions, still an open dashboard question): it stays on the project dashboard. Rows sort by Overdue,
 then Awaiting NYA, then Oldest waiting, then name; each project name links to
-`?project=<id>&page=dashboard`. Legacy-mode, archived or not-syncable projects read "Not available" with
-the reason (never blank, never 0); one project that fails reads "Couldn't read" in its row with Retry
+`?project=<id>&page=dashboard`. **converge r4.2 (firm-headline eligibility, overrides "syncable" below):**
+a project gets a numbers row when it is non-archived, has a platform project and an ACC identity with a
+`user_id` (connected **or not**; `admin_portal.firm_headline_eligible(project, identity)`, Task 1 / 4b), not
+`is_syncable`. A project whose refresh token died (`pg_store.py:441-447` deletes the credentials, sets
+`connected = false`, keeps `user_id`) keeps its row with the same numbers as its project dashboard, the
+`WARN_DISCONNECTED` warning ("ACC is disconnected; numbers are as of the last sync.") and the §2.2
+`disconnected` badge with "as of" the last success; it stays in the Overdue-first sort. Only archived
+projects and projects that never connected (no identity / no `user_id`) or have no platform project
+read "Not available" with the reason (never blank, never 0); one project that fails reads "Couldn't read" in its row with Retry
 (loud), the others still show. A project whose headline is not built yet reads "Preparing: open the
 project's dashboard or Retry in a minute" (never dropped); a headline from an older generation or an
 earlier Pacific day is shown with "as of <PT time>" and a muted "Updating" mark while the background
@@ -322,8 +330,9 @@ sync on line 2, "Details" opens the sheet); coverage and trend live in the sheet
   20,000)") when the result line is over the cap; the route still answers 409
   `audit_export_too_large {count, cap}` (rows added meanwhile). A second limit is on size, not rows
   (`internal_value_set` rows carry up to ~10 kB of detail, so 20,000 rows can be ~200 MB on one B1
-  core): when the matching rows' `detail` exceeds 50 MB (`sum(pg_column_size(detail))`, read once at
-  count time) the route answers 409 `audit_export_too_large {count, cap, bytes, byteCap}`, worded "These
+  core): when the matching rows' `detail` exceeds 50 MB (`sum(octet_length(detail::text))`, the decoded
+  bytes the CSV carries, read once at count time; never `pg_column_size`, which reports the TOAST-compressed
+  size and undercounts compressible notes several times over) the route answers 409 `audit_export_too_large {count, cap, bytes, byteCap}`, worded "These
   entries are too large to export at once (about 180 MB; limit 50 MB); narrow the dates or filters". The
   export pins its upper bound at count
   time (`until = min(until, now)` and `max_id`), streams only rows with `id <= max_id`, so the file has
@@ -499,8 +508,13 @@ def firm_headline(summary: dict) -> dict
     # hundred bytes): awaitingNya, answeredWaitingOnOthers (count only), withNyaNow, overdue, dueToday,
     # oldestAgeDays, onTime {onTime, late, noDueDate, rate}, medianDays, responses, received
     # (window.received, 26 weeks), warnings (codes; Round 3: only codes in FIRM_WARNINGS_ALLOWED, an
-    # allow-list that excludes the admin-only WARN_SCOPE_BROKEN / WARN_GROUPS_BROKEN, views.py:1718,1760),
+    # allow-list that excludes the admin-only WARN_SCOPE_BROKEN / WARN_GROUPS_BROKEN, views.py:1718,1760,
+    # and includes WARN_DISCONNECTED (converge r4.2; test_firm_headline_keeps_disconnected_warning)),
     # generatedAt, today
+def firm_headline_eligible(project: dict, identity: dict | None) -> str | None
+    # converge r4.2: None = eligible (non-archived, platform project set, identity with user_id;
+    # `connected` NOT required, so a disconnected project keeps its numbers); else the reason:
+    # "archived" | "no_platform_project" | "never_connected"
 def firm_response_row(project: dict, headline: dict | None, *, error: str | None,
                       fresh: bool) -> dict
     # one §2.2a row: the headline keys + {"asOf", "updating": not fresh}
@@ -545,6 +559,10 @@ def audit_csv_rows(entries, names) -> Iterator[list[str]]
   `AUDIT_REF_KEYS`), `test_firm_headline_keys` (from a dashboard summary fixture: `awaitingNya`,
   `answeredWaitingOnOthers` count only (no RFI numbers), `withNyaNow`, `onTime` dict, no `answeredRate`,
   no `byInitials`; `received` present; `len(json.dumps(h)) < 1024`),
+  `test_firm_headline_eligible_disconnected_kept` (converge r4.2: `firm_headline_eligible` None (eligible) for
+  `connected=False` with `user_id` and a platform project; the reason `archived` / `no_platform_project`
+  / `never_connected` (no identity or no `user_id`) otherwise), `test_firm_headline_keeps_disconnected_warning` (a summary carrying
+  `WARN_DISCONNECTED` keeps it in the headline),
   `test_firm_headline_drops_admin_only_warnings` (a summary carrying `WARN_SCOPE_BROKEN` and
   `WARN_GROUPS_BROKEN` plus `WARN_GROUPS_UPDATING` -> only the last kept; an unknown code is dropped,
   allow-list not deny-list),
@@ -715,7 +733,8 @@ def count_audit(self, q: AuditQuery, cap: int) -> tuple[int, bool, int | None]
     # (count up to cap, over_cap, max id of the matching rows); count runs as
     # SELECT count(*) FROM (SELECT 1 ... LIMIT cap + 1): never a whole-table count
 def audit_detail_bytes(self, q: AuditQuery) -> int
-    # sum(pg_column_size(detail)) over the matching rows with id <= q.max_id (export byte budget);
+    # sum(octet_length(detail::text)) over the matching rows with id <= q.max_id (export byte budget:
+    # the uncompressed text size; never pg_column_size, which is the compressed on-disk size);
     # called only after count_audit said "not over cap", so it scans at most 20,000 rows
 def audit_export_refs(self, q: AuditQuery, limit: int) -> list[dict]
     # narrow keyset page for the export's name pass: [{"id", "at", "projectId", "action", "refs"}] where
@@ -777,8 +796,10 @@ spellings of one address that differ only by case are both listed (each matches 
   tie; paging returns each once; also with a project filter), `test_search_audit_max_id_bound`,
   `test_count_audit_matches_search_and_caps` (cap 3 over 5 rows -> `(3, True, max_id)`),
   `test_audit_detail_bytes_sums_matching_rows_only` (filters and `max_id` respected; fake uses
-  `len(json.dumps(detail).encode())`, Postgres `pg_column_size`: the contract asserts monotonic and > 0,
-  not equal values), `test_audit_export_refs_narrow` (returns the ref keys only: a row whose detail has a
+  `len(json.dumps(detail).encode())`, Postgres `octet_length(detail::text)`: the contract asserts both
+  agree within 10% on the same rows (jsonb text adds spaces after `:`/`,`), monotonic and > 0;
+  Postgres only: a row whose detail is 10 kB of `repeat('a', 10000)` measures >= 10,000 bytes although
+  its `pg_column_size(detail)` is under 1,000), `test_audit_export_refs_narrow` (returns the ref keys only: a row whose detail has a
   10 kB `before` text comes back without it; same ids and order as `search_audit`),
   `test_audit_by_values_distinct_sorted`, `test_rfi_numbers_missing_ids_absent`,
   `test_view_names_returns_visibility` (private views come back with `visibility != "shared"`),
@@ -798,7 +819,10 @@ spellings of one address that differ only by case are both listed (each matches 
   first page all projects, first page one project, a page with `by` + `action`, a page and
   `count_audit(cap=20000)` with a **rare** `by` (10 rows in the whole table) and with a rare action,
   `count_audit(cap=20000)` unfiltered, `audit_by_values()` and `audit_actions_seen()`, and
-  `audit_detail_bytes` over 20,000 rows each under 200 ms (the bytes sum under 500 ms; every one far
+  `audit_detail_bytes` over 20,000 rows each under 200 ms (the bytes sum under 1 s: it detoasts every
+  matching row; if it misses that, add a nullable `detail_bytes integer` column to `audit_log` in the same
+  migration, written by `add_audit`, and sum `coalesce(detail_bytes, octet_length(detail::text))`; log the
+  choice in the commit; every one far
   below the 5 s `REQUEST_STATEMENT_TIMEOUT_MS`); `EXPLAIN` of the project page shows no Sort node and
   `EXPLAIN` of the facets shows no Seq Scan on `audit_log`; `audit_export_refs` over 20,000 rows of 10 kB detail
   in pages of 200 fetches under 5 MB in total (sum of returned row sizes).
@@ -967,8 +991,12 @@ routes are proven to work for Admins, not only refused for others.
 - [ ] **Step 4:** fast suite green; Postgres variants of touched test files with any (none: fake store).
   Export perf once (new `tests/test_audit_export_perf.py`, Postgres only, `-m timing`, no `-n`, run with
   the §3 `ENV_FILE=... PG_TEST_DB=cadocmgr_test_admin ... -rs` prefix; 0 skipped or the step fails): 20,000
-  rows of 2.5 kB detail (50 MB, exactly at the byte budget) and, separately, 20,000 rows of 10 kB (must
-  409 on the byte budget without reading any row's detail): the at-budget export completes under 60 s,
+  rows of 2.5 kB detail (50 MB uncompressed, exactly at the byte budget) and, separately, 20,000 rows of
+  10 kB (must 409 on the byte budget without reading any row's detail); the fixture text is hard to
+  compress (concatenated `md5(random()::text)`, never `repeat()`), and the test first asserts that
+  `sum(pg_column_size(detail))` and `audit_detail_bytes` disagree on a compressible control set (10 kB
+  `repeat()` rows: compressed size under a fifth of the measure), so the 409 proves the limit acts on the
+  decoded size: the at-budget export completes under 60 s,
   peak Python allocation growth under 60 MB, measured with `tracemalloc` (stdlib; works on the Windows
   dev machine, where `psutil` is not installed and `backend/obs.py` `rss_mb()` returns None):
   `tracemalloc.start()` before the request, `tracemalloc.get_traced_memory()[1]` (peak) read per
@@ -1026,12 +1054,17 @@ projects every click and every Retry would rebuild every project. So the firm ro
   called after every sync run to kick the pre-warm) also calls `FIRM_BUILDER.daily(pid)`: when that run
   succeeded (`coordinator.last_job.result` status ok, `runtime.py:64-71`; skipped / error runs do not count; any trigger) and the project has not been queued yet this
   Pacific day (in-memory `{pid: pt_day}`, under the builder's lock; reset on restart, so the first sync
-  after a deploy queues it), the project is queued (conditions-mode, syncable, non-archived only). Cost ≈
+  after a deploy queues it), the project is queued (non-archived, firm-headline eligible: platform project
+  + identity with `user_id`, connected or not; converge r4.2. A sync run cannot succeed while disconnected,
+  so a disconnected project is built by `request` on a tab open, not daily). Cost ≈
   one background build per project per day (one at a time, yields to foreground builds, `snapshot=False`),
   so the Monday-morning view is current at first look without anyone opening each dashboard. Never raises
   into the hook (logged).
-- `GET /api/admin/responses` (request thread, cheap): projects = non-archived, conditions-mode, syncable,
-  visible to the viewer (Principal: non-archived). Per project one `GENERATIONS.get` (cached ~1 s; a
+- `GET /api/admin/responses` (request thread, cheap): projects = non-archived, firm-headline eligible
+  (converge r4.2: `admin_portal.firm_headline_eligible(project, identity)` = platform project set and
+  `identity.user_id` present, `connected` not required; replaces "conditions-mode, syncable"),
+  visible to the viewer (Principal: non-archived). Ineligible rows: `{"notAvailable": "archived" |
+  "no_platform_project" | "never_connected"}`, no builder request. Per project one `GENERATIONS.get` (cached ~1 s; a
   `view_generation` read otherwise; no row read) and a `FIRM_HEADLINES` lookup: same gen and same PT day
   -> fresh row; older -> the row with `updating: true` and its `asOf`; missing -> `{"pending": true}`.
   If any row is missing or stale: `FIRM_BUILDER.request(pids)`, and the route returns at once (no
@@ -1048,8 +1081,10 @@ projects every click and every Retry would rebuild every project. So the firm ro
 - `FIRM_BUILDER` (one daemon thread per process, started lazily; **one build at a time process-wide**): a
   `request` while it runs only adds pids to its queue (deduplicated), so a double click or two viewers
   never start a second loop. Per project: `FOREGROUND_BUILDS.wait_idle(10)` (`views.py:599`) so it never
-  competes with a request build; `rt = registry.get(pid)` (syncable, non-archived only: the same runtimes
-  `prewarm_all` registers at startup); `(rt.dashboard or DashboardService(rt.views))` (`ProjectRuntime.dashboard`
+  competes with a request build; `rt = registry.get(pid)` (firm-headline eligible, non-archived only; converge r4.2: a disconnected
+  project too: `registry.get` does not require syncability (`projects.py:52-72`, the client is built
+  but never called), and the summary is DB only, so it is built once per generation with no ACC call,
+  then reused from `FIRM_HEADLINES` while its generation is unchanged, which a frozen project's is); `(rt.dashboard or DashboardService(rt.views))` (`ProjectRuntime.dashboard`
   is optional, default None: the dashboard route's own fallback) `.summary(None, FIRM_VIEWER, weeks=26,
   snapshot=False)`. New keyword `snapshot=False` on `summary`: rows read with `_group_rows(..., gen=None)`
   (the direct `store.view_rows` path, `views.py:1755-1756`: no `ROW_SNAPSHOTS` get or put,
@@ -1069,8 +1104,17 @@ projects every click and every Retry would rebuild every project. So the firm ro
   `test_responses_rows_match_project_dashboard` (after the builder ran: each row's `awaitingNya`,
   `answeredWaitingOnOthers` count, `withNyaNow`, `overdue`, `dueToday`, `oldestAgeDays`, `onTime`
   (`rate`, `onTime`, `late`, `noDueDate`), `medianDays`, `responses` equal
-  `GET /api/projects/{pid}/dashboard` for the same project, as Admin and as Principal: one source),
-  `test_responses_legacy_and_unsyncable_not_available` (worded reason, no builder request),
+  `GET /api/projects/{pid}/dashboard` for the same project, as Admin and as Principal: one source;
+  converge r4.2: plus one project with `connected=False` and `user_id` kept, whose row equals its
+  dashboard too and carries `WARN_DISCONNECTED`),
+  `test_responses_archived_or_never_connected_not_available` (converge r4.2, replaces
+  `test_responses_legacy_and_unsyncable_not_available`: archived, no platform project, no identity /
+  no `user_id` -> worded reason, no builder request),
+  `test_responses_disconnected_project_keeps_numbers` (converge r4.2: a synced project, then its refresh
+  token dies (credentials deleted, `connected=False`, `user_id` kept) -> the row has the same numbers as
+  `GET /api/projects/{pid}/dashboard`, warnings include `WARN_DISCONNECTED`, never `notAvailable`; cold
+  cache -> `pending` and the builder builds it with no ACC call (the fake client raises on any call);
+  a second click at the same generation -> no builder request; it sorts by its Overdue among the others),
   `test_responses_one_project_failure_is_loud` (the builder's summary raises for one project -> that row
   `{"error": "unavailable"}`, others present, 200),
   `test_responses_missing_rows_pending_and_builder_requested` (cold: every row `pending`; the route returns
@@ -1083,7 +1127,7 @@ projects every click and every Retry would rebuild every project. So the firm ro
   project dashboard (gets `WARN_SCOPE_BROKEN`), then the builder runs, then a Principal's
   `/api/admin/responses` row carries no `WARN_SCOPE_BROKEN` / `WARN_GROUPS_BROKEN`),
   `test_firm_builder_daily_after_first_successful_sync` (two successful sync runs the same PT day -> one
-  queue; an error / skipped run -> none; next PT day -> queued again; archived / not syncable -> never; a
+  queue; an error / skipped run -> none; next PT day -> queued again; archived / never connected -> never; a
   raising builder does not break `on_finished`'s pre-warm kick),
   `test_responses_lists_active_pm_names` (stage 6: a PM member and a Staff member -> only the PM's name,
   e-mail when no display name; no oids; a project without a PM -> "No PM listed"; the members read is
@@ -1497,7 +1541,7 @@ Round 1 (2026-12-05), verified against the code and the sibling plans:
     pass, 1,000-row pages) -> **applied** (verified: internal-columns plan :475 "Notes up to 10 kB",
     `REQUEST_STATEMENT_TIMEOUT_MS = 5000` at `app.py:158`): narrow `audit_export_refs` name pass (ref keys
     only, `AUDIT_REF_KEYS`), 200-row stream pages, 50 MB byte budget via `audit_detail_bytes`
-    (`sum(pg_column_size(detail))`) -> 409 with `bytes`/`byteCap`, export perf test with RSS + timing
+    (`sum(pg_column_size(detail))` [superseded by converge r4.1: `sum(octet_length(detail::text))`]) -> 409 with `bytes`/`byteCap`, export perf test with RSS + timing
     (§2.5, Tasks 1, 3, 4, 5; Q10).
 24. [major] no cross-project response numbers for Principals -> **applied** (verified: dashboard payload
     has `now.withNyaNow/overdue/oldestAgeDays`, `responseTime.medianDays`, `window.answeredRate`;
@@ -1623,3 +1667,5 @@ Consistency pass (2026-12-05):
 - converge r2: export perf test needs `psutil` (not installed; `obs.rss_mb()` None on Windows) -> applied (Task 4 Step 4 measures peak growth with stdlib `tracemalloc`, < 60 MB, no new dependency).
 - converge r3: migration 20's four `CREATE INDEX` on `audit_log` had no `lock_timeout` under `statement_timeout = 0` (verified `db.py:664`), and the risk entry assumed migrations run before traffic (false in the deploy overlap) -> applied (`SET LOCAL lock_timeout = '5s'` first, as migration 17; risk entry rewritten; tests `test_migration_20_sets_lock_timeout`, `test_migration_20_lock_timeout_fails_fast_and_retries`).
 - converge r3: CSV export audited in the `finally` of a sync generator, which Starlette 1.10's `iterate_in_threadpool` never closes (verified in the installed starlette; uvicorn sends spec 2.3, so disconnect cancels the task group) -> applied (route-owned async generator, pages via `anyio.to_thread.run_sync`, audit row in a shielded `CancelScope` via `to_thread`; test `test_audit_export_disconnect_audits_once_off_loop` drives ASGI directly).
+- converge r4.1: export byte budget measured with `sum(pg_column_size(detail))`, the TOAST-compressed size, so compressible 10 kB `internal_value_set` notes pass the 50 MB limit while decoding several times that; perf fixture would compress and not 409 -> applied (measure `sum(octet_length(detail::text))` in §2.5, Task 3 interface and contract test (fake `json.dumps` within 10%, Postgres repeat() row >= 10,000 bytes); perf bound 1 s with a `detail_bytes` column fallback; Task 4 perf fixture uses `md5(random()::text)` text and asserts compressed vs decoded sizes disagree on a `repeat()` control; #23 annotated).
+- converge r4.2: firm numbers table (§2.2a / Task 4b) selected only syncable projects, so a project whose refresh token died (`pg_store.py:441-447`: credentials deleted, `connected = false`, `user_id` kept; `store.py:178-183` `is_syncable` needs `connected`) read "Not available" and dropped out of the Overdue sort while its dashboard still showed every number + `WARN_DISCONNECTED` -> applied (eligibility = non-archived + platform project + identity `user_id`, connected or not, in §2.2a, the route, the builder and the daily queue; `registry.get` does not need syncability, summary is DB only; `WARN_DISCONNECTED` in `FIRM_WARNINGS_ALLOWED`; row shows the §2.2 `disconnected` badge; "Not available" only for archived / no platform project / never connected; tests `test_responses_disconnected_project_keeps_numbers`, `test_responses_archived_or_never_connected_not_available` (replaces the legacy/unsyncable test), disconnected case in `test_responses_rows_match_project_dashboard`, `test_firm_headline_keeps_disconnected_warning`).

@@ -361,6 +361,18 @@ export function setInternalValue(api, viewId, { rfiId, columnId, value, expected
   return api.put(`${viewPath(viewId)}/internal-values`, body, opts);
 }
 
+/**
+ * Copy the previous listed revision row's NYA values into this submittal revision row's empty
+ * cells (never over a value; locked cells skipped) -> {copied: [{column, version}],
+ * skippedFilled, skippedLocked, skippedInvalid?, fromRevision}.
+ */
+export const carryForward = (api, viewId, itemId, opts) =>
+  api.post(`${viewPath(viewId)}/internal-values/carry-forward`, { itemId }, opts);
+
+/** Undo a carry-forward: clear exactly `cells` ([{column, version}] it returned) -> {cleared, skippedChanged, skippedLocked}. */
+export const undoCarryForward = (api, viewId, itemId, cells, opts) =>
+  api.post(`${viewPath(viewId)}/internal-values/carry-forward/undo`, { itemId, cells }, opts);
+
 // ---------------------------------------------------------------- cell edit locks + live
 // Project-relative (`api` = api.forProject(id)). Bodies speak of items and columns, never of
 // RFIs: every document kind uses the same calls.

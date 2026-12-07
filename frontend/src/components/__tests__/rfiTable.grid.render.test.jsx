@@ -170,3 +170,56 @@ describe("RFITable on a mounted grid", () => {
     expect(grid().getEditingCells()).toHaveLength(0);
   });
 });
+
+// Submittals one row per revision (plan 2026-12-06-submittals-per-revision.md, Task 7).
+describe("RFITable with submittal revision rows", () => {
+  const REASON = "earlier revision: ACC keeps this only for the current review round";
+  const ENGR = { id: "engr", key: "nya:engr", name: "Engr", type: "text" };
+  const SUB_FIELDS = [
+    { key: "number", label: "Number", type: "string", enabled: true, order: 0 },
+    { key: "title", label: "Title", type: "string", enabled: true, order: 1 },
+    { key: "statusLabel", label: "Source status", type: "string", enabled: true, order: 2 },
+    nya(ENGR, 3),
+  ];
+  const SUB_ROWS = [
+    { id: "k1", number: "03 30 00-12", revision: 1, isCurrentRevision: true, currentRevision: 1, state: "In review", title: "Rebar now", statusLabel: "Open", "nya:engr": "CD" },
+    { id: "k0", number: "03 30 00-12", revision: 0, isCurrentRevision: false, currentRevision: 1, state: "Superseded", title: "Rebar then", statusLabel: null, _blank: { statusLabel: REASON }, "nya:engr": "AB" },
+  ];
+
+  // jsdom has no layout, so AG Grid keeps only the first row drawn: each case mounts one row
+  async function mountSub(rows) {
+    const { ItemKindProvider } = await import("@/hooks/useItemKind");
+    return render(
+      <ItemKindProvider kind="submittal">
+        <div style={{ height: 600, width: 1200 }}>
+          <RFITable data={rows} fields={SUB_FIELDS} lookups={{}} canEditInternal />
+        </div>
+      </ItemKindProvider>
+    );
+  }
+
+  it("an earlier revision row: row-superseded class, rev suffix and 'Superseded by' line; NYA cells not muted", async () => {
+    await mountSub([SUB_ROWS[1]]);
+    await screen.findByText("Superseded by rev 1");
+    const number = screen.getByText("Superseded by rev 1").closest(".ag-cell");
+    expect(number.textContent).toBe("03 30 00-12 rev 0Superseded by rev 1");
+    expect(number.closest(".ag-row").classList.contains("row-superseded")).toBe(true);
+    expect((await screen.findByText("Rebar then")).closest(".ag-row").classList.contains("row-superseded")).toBe(true);
+    // the NYA cell keeps its own class (the muting rule skips .nya-cell)
+    expect(screen.getByText("AB").closest(".ag-cell").classList.contains("nya-cell")).toBe(true);
+    expect(document.body.textContent).not.toMatch(/\bk[01]\b/);
+  });
+
+  it("the current revision row: no superseded class, no second line", async () => {
+    await mountSub([SUB_ROWS[0]]);
+    const title = await screen.findByText("Rebar now");
+    expect(title.closest(".ag-row").classList.contains("row-superseded")).toBe(false);
+    expect(screen.queryByText(/Superseded by/)).toBeNull();
+  });
+
+  it("a blank Source status on an earlier revision shows a dash that says why", async () => {
+    await mountSub([SUB_ROWS[1]]);
+    const dash = await screen.findByTitle(`Blank: ${REASON}`);
+    expect(dash.textContent).toContain("—");
+  });
+});

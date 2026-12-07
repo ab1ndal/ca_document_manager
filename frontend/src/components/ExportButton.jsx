@@ -138,7 +138,7 @@ const ExportButton = ({
       const filtered = filterKeys.length > 0;
       const rows = filtered ? highlightedOnly(full, filterKeys) : full;
       const exportedAt = new Date();
-      const sheetMeta = { ...meta, group, ...(filtered ? { highlights: highlightFilter.names || [] } : {}) };
+      const sheetMeta = { ...meta, group, kind: ui.kind, ...(filtered ? { highlights: highlightFilter.names || [] } : {}) };
       const wb = buildViewWorkbook(ExcelJS, rows, fields, lookups, sheetMeta, exportedAt);
       const fileName = exportFileName(ui.filePrefix, meta?.view, group, formatFileStamp(exportedAt), { highlighted: filtered });
       download(await wb.xlsx.writeBuffer(), fileName);

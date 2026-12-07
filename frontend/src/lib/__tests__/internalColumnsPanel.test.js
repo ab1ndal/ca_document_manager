@@ -152,3 +152,26 @@ describe("Save as", () => {
     ]);
   });
 });
+
+describe("carry-forward words", () => {
+  it("names the source revision and drops zero clauses", async () => {
+    const { carryButtonText, carriedText, carryUndoneText, carryErrorText } = await import("../internalColumnsPanel.js");
+    expect(carryButtonText(1)).toBe("Copy empty NYA fields from rev 1");
+    expect(carriedText({ copied: [{}, {}], skippedFilled: 1, skippedLocked: 0, fromRevision: 1 })).toBe(
+      "Copied 2 NYA values from rev 1 (1 already filled)."
+    );
+    expect(carriedText({ copied: [{}], skippedFilled: 0, skippedLocked: 0, fromRevision: 0 })).toBe("Copied 1 NYA value from rev 0.");
+    expect(carriedText({ copied: [], skippedFilled: 2, skippedLocked: 1, fromRevision: 3 })).toBe(
+      "Nothing copied from rev 3 (2 already filled, 1 being edited by someone)."
+    );
+    expect(carriedText({ copied: [], skippedFilled: 0, skippedLocked: 0, fromRevision: 0 })).toBe("Rev 0 has no NYA values to copy.");
+    expect(carriedText({ copied: [{}], skippedInvalid: 1, fromRevision: 2 })).toBe("Copied 1 NYA value from rev 2 (1 no longer fit the column).");
+    expect(carryUndoneText({ cleared: [{}, {}], skippedChanged: 0, skippedLocked: 0 })).toBe("Copy undone: 2 NYA values cleared.");
+    expect(carryUndoneText({ cleared: [{}], skippedChanged: 1, skippedLocked: 0 })).toBe("Copy undone: 1 NYA value cleared (1 changed since, kept).");
+    expect(carryUndoneText({ cleared: [], skippedChanged: 2 })).toBe("Nothing cleared (2 changed since, kept).");
+    expect(carryErrorText({ body: { error: "no_previous_revision" } })).toMatch(/^No earlier revision/);
+    expect(carryErrorText({ body: { error: "not_in_view" } })).toBe("This submittal revision is no longer in this view.");
+    expect(carryErrorText({ status: 500 })).toBe("Couldn't copy the NYA fields. Try again.");
+    expect(carryErrorText({ status: 500 }, { undo: true })).toBe("Couldn't undo the copy. Try again.");
+  });
+});

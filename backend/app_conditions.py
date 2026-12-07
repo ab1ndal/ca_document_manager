@@ -30,7 +30,11 @@ data in the same lock (`conditions.project.apply_rules(kind="submittal")`, never
 `GET /settings/nya-parties?kind=submittal` lists the picker options computed from stored
 parties (names only; an opaque `ref` each); the PUT takes refs (`stale_options` 409 when the
 options changed, 422 for a bad ref) and `/settings/nya-parties/preview` counts what a set
-would mark / unmark without writing. A view's conditions must be of the view's kind (400
+would mark / unmark without writing. `GET|PUT /settings/review-days?kind=submittal`
+(`{"reviewBusinessDays": 1..90}`, default 21; PUT `edit_settings`, 422 `bad_review_days`,
+audited `review_business_days_set {from, to}`): the NYA review time the "NYA review due" date
+adds to Received by NYA (business days, computed on read: a plain config write, the RFI
+generation never moves). A view's conditions must be of the view's kind (400
 `condition_other_kind`); a submittal view's leaf must name a submittal field (400
 `unknown_field`).
 
@@ -44,6 +48,7 @@ never contain ids; ids travel in JSON only.
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 import logging
 import re
@@ -119,7 +124,10 @@ SUBMITTAL_SETTINGS_LOCK_WAIT = 60.0
 SUBMITTAL_SETTINGS_LOCK_RETRY = 0.5
 REDERIVE_BUDGET_SECONDS = 30.0
 NYA_PARTIES_KEY = submittal_parties.CONFIG_KEY
-REDERIVE_KEYS = ("marked", "unmarked", "regrouped", "rescoped")
+# marked / unmarked count submittals; revisionsMarked / revisionsUnmarked the table's
+# revision rows (what the NYA-parties confirm and saved texts name)
+REDERIVE_KEYS = ("marked", "unmarked", "regrouped", "rescoped", "revisionRows",
+                 "revisionsMarked", "revisionsUnmarked")
 
 
 def _settings_sleep(seconds: float) -> None:
@@ -1143,6 +1151,7 @@ def add_condition_routes(app: FastAPI) -> None:
     for name in SETTINGS_ROUTES:
         _add_settings_routes(app, name)
     _add_nya_parties_routes(app)
+    _add_review_days_routes(app)
 
 
 # ====================================================================== starter views
@@ -1505,27 +1514,49 @@ def _add_settings_routes(app: FastAPI, name: str) -> None:
 KIND_TRY_TARGETS = ("filter", "scope", "base")
 
 
+# the table row a Try it example names (engine data keeps the record's submittal id)
+_ROW_KEY, _ROW_LABEL = "_rowKey", "_revisionLabel"
+
+
 def _kind_example(data: dict, why: str) -> dict:
-    return {"id": data.get("id"), "number": data.get("number"), "title": data.get("title"),
-            "why": why}
+    out = {"id": data.get(_ROW_KEY) or data.get("id"), "number": data.get("number"),
+           "title": data.get("title"), "why": why}
+    if data.get(_ROW_LABEL):
+        out["revisionLabel"] = data[_ROW_LABEL]
+    return out
 
 
 def _kind_examples(rows: list[dict], why: Callable[[dict], str]) -> list[dict]:
-    """At most MAX_EXAMPLES rows, highest item number first."""
-    top = sorted(rows, key=lambda d: str(d.get("number") or ""), reverse=True)[:MAX_EXAMPLES]
+    """At most MAX_EXAMPLES rows, highest item number first (then newest revision)."""
+    top = sorted(rows, key=lambda d: (str(d.get("number") or ""), d.get("revision") or 0),
+                 reverse=True)[:MAX_EXAMPLES]
     return [_kind_example(d, why(d)) for d in top]
 
 
-def _kind_rows(store, pid: str, cctx: ConditionContext) -> list[tuple[Any, dict]]:
+def _kind_rows(store, pid: str, cctx: ConditionContext, *, table: bool = False
+               ) -> list[tuple[Any, dict]]:
     """Every stored, live, not-ignored submittal with its engine data (ages such as "days
-    held" counted to the condition context's Pacific date, as a view request does)."""
+    held" counted to the condition context's Pacific date, as a view request does).
+    `table`: one row per revision row (its own values, the row key and label in the data
+    under `_rowKey` / `_revisionLabel`), else one per submittal (item-level)."""
+    from backend.submittal_revisions import REVIEW_DAYS_KEY, review_days, submittal_revision_label
     from backend.submittal_rows import SubmittalNames, engine_data
 
-    ids = list(store.item_versions(pid, SUBMITTAL))
-    rows = [r for _, r, _ in store.item_rows_versioned(pid, SUBMITTAL, ids).values()]
-    rows = [r for r in rows if r.item.deleted_at is None and not r.item.ignored]
     names = SubmittalNames.from_store(store, pid, today=cctx.now_pt.astimezone(PT).date())
-    return [(r, engine_data(r, names)) for r in rows]
+    names = dataclasses.replace(names, review_days=review_days(
+        store.get_config(pid, REVIEW_DAYS_KEY)))
+    if not table:
+        rows = [r for r in store.item_rows_live(pid, SUBMITTAL) if not r.item.ignored]
+        return [(r, engine_data(r, names)) for r in rows]
+    rows = [r for _, r, _ in store.item_rows_versioned(pid, SUBMITTAL, None).values()]
+    rows = [r for r in rows if r.item.deleted_at is None and not r.rev_ignored]
+    out = []
+    for r in rows:
+        data = engine_data(r, names)
+        data[_ROW_KEY] = r.row_key
+        data[_ROW_LABEL] = submittal_revision_label(r.item.number, r.revision_no)
+        out.append((r, data))
+    return out
 
 
 def _try_kind(store, ctx: ProjectCtx, body: dict, kind: str, t0: float) -> JSONResponse:
@@ -1541,10 +1572,12 @@ def _try_kind(store, ctx: ProjectCtx, body: dict, kind: str, t0: float) -> JSONR
         out = _failed([TOO_DEEP])
     else:
         cctx = _cctx(ctx, store, kind)
-        rows = _kind_rows(store, ctx.pid, cctx)
+        # scope: one per submittal (current data); filter / base: the revision rows NYA took
+        # part in (each row's own mark), in the saved scope
+        rows = _kind_rows(store, ctx.pid, cctx, table=target != "scope")
         if target != "scope":
             rows = [(r, d) for r, d in rows
-                    if r.item.in_scope and r.item.nya_first_seen_at is not None]
+                    if r.item.in_scope and r.rev_nya_first_seen_at is not None]
         data = [d for _, d in rows]
         if target == "base":
             out = _try_kind_base(body, kind, cctx, data)
@@ -1588,15 +1621,18 @@ def _try_kind_base(body: dict, kind: str, cctx: ConditionContext, data: list[dic
     base = compile_base(base_def, cctx)
     if isinstance(base, CompileError):
         return _failed(base.messages)
-    where = {d["id"]: base.bucket(d) for d in data}
-    matched = [d for d in data if where[d["id"]] is not None]
+    def key(d: dict):
+        return d.get(_ROW_KEY) or d["id"]
+
+    where = {key(d): base.bucket(d) for d in data}
+    matched = [d for d in data if where[key(d)] is not None]
 
     def why(d: dict) -> str:
-        if where[d["id"]] == "include":
+        if where[key(d)] == "include":
             return f"Included: {_reason(base.include, d, ALL_IN_SCOPE)}"
         return f"To review: {_reason(base.review, d, ALL_IN_SCOPE)}"
 
-    items = sum(1 for d in matched if where[d["id"]] == "include")
+    items = sum(1 for d in matched if where[key(d)] == "include")
     return {"count": len(matched), "counts": {"items": items, "review": len(matched) - items},
             "examples": _kind_examples(matched, why), "errors": []}
 
@@ -1666,6 +1702,49 @@ def _resolve_refs(store, pid: str, refs):
         if options[i]["key"] not in keys:
             keys.append(options[i]["key"])
     return keys, shown
+
+
+def _review_days_doc(store, pid: str) -> dict:
+    from backend.submittal_revisions import REVIEW_DAYS_KEY, review_days
+
+    return {"reviewBusinessDays": review_days(store.get_config(pid, REVIEW_DAYS_KEY))}
+
+
+def _add_review_days_routes(app: FastAPI) -> None:
+    """The NYA review time of a kind (submittals only): business days (Mon-Fri, no holidays)
+    after "Received by NYA" for the "NYA review due" date. Computed on read: a save is a plain
+    config write (nothing re-derived, no sync lock); the submittal view context moves with it,
+    the RFI generation never does."""
+    path = "/api/projects/{pid}/settings/review-days"
+
+    @app.get(path)
+    def get_review_days(request: Request, kind: str = KIND,
+                        ctx: ProjectCtx = Depends(project_access("view"))):
+        kind = _nya_parties_kind(kind, ctx.project)
+        if isinstance(kind, JSONResponse):
+            return kind
+        return _json(_review_days_doc(request.app.state.store, ctx.pid))
+
+    @app.put(path)
+    def put_review_days(request: Request, body: Any = Body(None), kind: str = KIND,
+                        ctx: ProjectCtx = Depends(project_access("edit_settings"))):
+        from backend.submittal_revisions import (REVIEW_DAYS_KEY, REVIEW_DAYS_MAX,
+                                                 REVIEW_DAYS_MIN)
+
+        kind = _nya_parties_kind(kind, ctx.project)
+        if isinstance(kind, JSONResponse):
+            return kind
+        value = body.get("reviewBusinessDays") if isinstance(body, dict) else None
+        if not _is_int(value) or not REVIEW_DAYS_MIN <= value <= REVIEW_DAYS_MAX:
+            return _err("bad_review_days", 422)
+        store = request.app.state.store
+        before = _review_days_doc(store, ctx.pid)["reviewBusinessDays"]
+        if store.get_config(ctx.pid, REVIEW_DAYS_KEY) != value:
+            store.set_config(ctx.pid, REVIEW_DAYS_KEY, value)
+            if before != value:
+                store.add_audit(ctx.pid, ctx.user.upn, "review_business_days_set",
+                                {"from": before, "to": value, "itemKind": kind})
+        return _json(_review_days_doc(store, ctx.pid))
 
 
 def _add_nya_parties_routes(app: FastAPI) -> None:

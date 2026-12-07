@@ -2,7 +2,7 @@
 // open or closed) and the `?rfi=` / `?submittal=` deep link. Results carry the item id only to
 // open the detail panel; it is never shown. Every word comes from the kind (`KIND_UI`).
 import { AuthError } from "./api.js";
-import { DEFAULT_KIND, kindUi, normalizeKind } from "./itemKinds.js";
+import { DEFAULT_KIND, kindUi, normalizeKind, splitRevision } from "./itemKinds.js";
 import { describeSetupError } from "./setup.js";
 
 export const findPath = (text, kind = DEFAULT_KIND) =>
@@ -22,6 +22,7 @@ const STATE_WORDS = {
   in_review: "In review",
   reviewed: "Reviewed",
   closed: "Closed",
+  superseded: "Superseded",
   void: "Void",
   unknown: "Other",
 };
@@ -54,23 +55,55 @@ export function findErrorText(err, kind = DEFAULT_KIND) {
   return describeSetupError(err, "Couldn't search right now — try again.");
 }
 
-/** The kind's deep-link number (`?rfi=` / `?submittal=`), "" when absent. */
-export const readItemParam = (search, kind = DEFAULT_KIND) =>
-  (new URLSearchParams(search || "").get(kindUi(kind).urlParam) || "").trim();
+// the submittal deep link's revision (`?submittal=03 30 00-12&rev=2`); RFIs have none
+const REV_PARAM = "rev";
+const revParamOf = (params) => {
+  const raw = (params.get(REV_PARAM) || "").trim();
+  return /^\d{1,4}$/.test(raw) ? Number(raw) : null;
+};
 
-/** `search` with the kind's deep-link number set (or removed when empty), other params kept. */
-export function searchWithItem(search, number, kind = DEFAULT_KIND) {
+/**
+ * The kind's deep-link number (`?rfi=` / `?submittal=`), "" when absent. A submittal link's
+ * `rev` comes back as the typed form "<number> rev <r>" (what Find accepts).
+ */
+export function readItemParam(search, kind = DEFAULT_KIND) {
+  const params = new URLSearchParams(search || "");
+  const number = (params.get(kindUi(kind).urlParam) || "").trim();
+  if (!number || normalizeKind(kind) === DEFAULT_KIND) return number;
+  const rev = revParamOf(params);
+  return rev === null ? number : `${number} rev ${rev}`;
+}
+
+/**
+ * `search` with the kind's deep-link number set (or removed when empty), other params kept; a
+ * submittal's `revision` (an integer) as `rev`, removed with the number or when not given.
+ */
+export function searchWithItem(search, number, kind = DEFAULT_KIND, revision = null) {
   const params = new URLSearchParams(search || "");
   const value = String(number ?? "").trim();
   const name = kindUi(kind).urlParam;
   if (value) params.set(name, value);
   else params.delete(name);
+  if (normalizeKind(kind) !== DEFAULT_KIND) {
+    if (value && Number.isInteger(revision) && revision >= 0) params.set(REV_PARAM, String(revision));
+    else params.delete(REV_PARAM);
+  }
   const out = params.toString();
   return out ? `?${out}` : "";
 }
 
 /** Set (or with "" remove) the kind's deep-link number in the address bar, without a history entry. */
-export function writeItemParam(number, kind = DEFAULT_KIND) {
+export function writeItemParam(number, kind = DEFAULT_KIND, revision = null) {
   const { pathname, search, hash } = window.location;
-  window.history.replaceState({}, "", `${pathname}${searchWithItem(search, number, kind)}${hash}`);
+  window.history.replaceState({}, "", `${pathname}${searchWithItem(search, number, kind, revision)}${hash}`);
+}
+
+/**
+ * What Find sends and the revision it asks for: a submittal's "03 30 00-12 rev 2" searches
+ * "03 30 00-12" and asks for rev 2; RFIs (and text without "rev N") are searched as typed.
+ */
+export function findQuery(text, kind = DEFAULT_KIND) {
+  const q = String(text ?? "").trim();
+  if (normalizeKind(kind) === DEFAULT_KIND) return { number: q, revision: null };
+  return splitRevision(q);
 }

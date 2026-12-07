@@ -81,3 +81,22 @@ describe("ReviewPanel icons", () => {
     for (const svg of svgs) expect(svg).toContain('aria-hidden="true"');
   });
 });
+
+describe("ReviewPanel with submittal revision rows", () => {
+  it("lists two revision rows of one submittal as rev 0 and rev 1, never by id", async () => {
+    const { ItemKindProvider } = await import("@/hooks/useItemKind");
+    const rows = [
+      { id: "s1~1", number: "03 30 00-12", revision: 1, title: "Rebar" },
+      { id: "s1~0", number: "03 30 00-12", revision: 0, title: "Rebar", state: "Superseded" },
+    ];
+    const html = renderToStaticMarkup(
+      <ItemKindProvider kind="submittal">
+        <ReviewPanel review={rows} open onOpenChange={() => {}} onDecide={() => {}} />
+      </ItemKindProvider>
+    );
+    expect(html).toContain(">03 30 00-12 rev 1<");
+    expect(html).toContain(">03 30 00-12 rev 0<");
+    expect(html).toContain("Accept Submittal 03 30 00-12 rev 0 into this increment");
+    expect(html).not.toContain("s1~");
+  });
+});

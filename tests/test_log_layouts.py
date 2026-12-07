@@ -94,7 +94,7 @@ def test_merge_team_value_cases(case):
 
 SUBMITTAL_HEADERS = (
     "Submittal No.", "Spec No.", "version", "Priority", "Description", "Rec'd",
-    "Due (+21 days)", "Due (ACC)", "Returned", "Days Held", "Approval Response", "Addl Notes",
+    "Due (+21 business days)", "Due (ACC)", "Returned", "Days Held", "Approval Response", "Addl Notes",
     "Bluebeam Studio", "Engr", "Drawing/ Spec Impact", "INFO/NMA/ ACD",
 )
 
@@ -113,7 +113,8 @@ def test_submittal_log_headers_and_kind():
     assert sub.headers == SUBMITTAL_HEADERS and len(sub.headers) == 16
     assert (sub.item_kind, INC3.item_kind) == ("submittal", "rfi")
     assert sub.name == "Submittals log"
-    assert sub.review_days_default == 21 and INC3.review_days_default is None
+    # neither uses `log_review_days`: the submittal due date is the NYA review time
+    assert sub.review_days_default is None and INC3.review_days_default is None
     # the NYA columns are the team's, matched by name
     assert set(sub.team) == {"Addl Notes", "Bluebeam Studio", "Engr", "Drawing/ Spec Impact",
                              "INFO/NMA/ ACD"}
@@ -157,3 +158,12 @@ def test_both_kinds_stored_list_still_reads_in_the_previous_release():
     stored = LL.replace_kind_ids(["inc3-log"], "submittal", ["inc3-submittals"])
     assert isinstance(stored, list)
     assert _previous_release_project_layouts(stored) == ["inc3-log"]
+
+
+def test_submittal_log_header():
+    """The due column counts business days: "Due (+N business days)" (N = the project's NYA
+    review time; the export writes the rows' `meta.reviewBusinessDays`)."""
+    headers = LL.LAYOUTS["inc3-submittals"].headers
+    assert "Due (+21 business days)" in headers
+    assert not any(h.startswith("Due (+") and h.endswith(" days)")
+                   and "business" not in h for h in headers)

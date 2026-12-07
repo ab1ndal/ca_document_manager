@@ -51,6 +51,12 @@ button {
   cursor: cell;
 }
 
+/* An earlier submittal revision row (tinted slate-100 by its state): record cells in slate-600
+   (6.9:1 on the tint, AA); the team's NYA cells keep their own colour and full contrast. */
+.ag-row.row-superseded .ag-cell:not(.nya-cell) {
+  color: #475569;
+}
+
 /* A teammate's value just arrived (live updates): a 2px inset ring for 1.5 s, then it fades.
    The tint of NYA cells hides a sky mark, so it is amber. Reduced motion keeps the ring and
    drops only the fade. */

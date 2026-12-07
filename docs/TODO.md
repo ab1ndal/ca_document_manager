@@ -11,6 +11,139 @@ IC = `.../2026-12-04-internal-columns.md`, IN = `.../2026-12-05-instrumentation.
 AP = `.../2026-12-05-admin-portal.md`, RD = `.../2026-12-05-response-dashboard.md`,
 PD = `.../2026-12-05-people-directory.md`.
 
+**Answers (user, 2026-12-05; override the defaults below):**
+- 1 PRs in build order. 2 Yes, read-only live re-check OK. 3 Yes, connect NYA's ACC once locally for C3.
+  4 Stubs removed next release. 5 Ship NYA columns before people directory. 6 Excel import after directory,
+  one log at a time. 7 One row per RFI. 8 **Merge** ACC connection + ACC project panels (build). 9 Client id
+  to PMs + Admins. 10 **Sentence case** for field names (build). 11 **Add** Draft/Void hint (build).
+  12 **Rejected not overdue** (build; prove which rows change). 13 **Export only highlighted rows** when a
+  highlight filter is on (build). 14 No separate DB role now. 15 default (with small-batch).
+  16 **New project auto-creates "All RFIs"** (change RL). 17 default. 18 **Offer "Add increment views" on
+  projects with views** (follows from 16). 19 **INC is UCSF-only: starter has no default tags; admin names
+  the project's phases/tags; no 6-increment cap** (change RL). 20 default (delete prove). 21 **Build** the
+  "N RFIs aren't in any view" notice. 21a OK, INC 8 shown by name.
+- New facts: RFIs come from ACC, Procore, contractor email/PDF and Excel logs (ACC is one source; new
+  multi-source intake = own plan). People: firm NYA employee list from **Microsoft Entra** (pruned once by
+  the user at start; then the app list is master, active/inactive per firm) -> projects assign people,
+  active/inactive per project. **Revise PD plan to firm-list-first before building.** Monday: Graph
+  `User.Read.All` admin consent from IT.
+
+- 22 **Zones by column:** source columns open the RFI panel on click; NYA log columns tinted with a pencil in
+  the header, click = select, type / Enter / double-click = edit (change IC UI). 23 + 26 Offer empty copy, on
+  by default. 24 Full before/after audit. 25 **New feature: per-cell edit lock** (others see "X is
+  editing", can't type; released on save / leaving the cell / ~30 s idle) **+ live push of saved values to
+  every open table** (SSE); the version check stays as a backstop. Own plan. 27 **User lists UCSF's NYA
+  columns; then a one-time Excel log <-> app log mapping** (reused by import). 28 covered by 27. 29 yes,
+  per project. 30 Mark only.
+- 31 **Own Log Analytics workspace** for this app (e.g. `nya-cadocmgr-logs`, 0.2 GB/day cap unless told
+  otherwise; don't mix with projectfinder); Azure change Monday with OK. 32 keep HTTP logs (new
+  workspace). 33 **PMs see their project's sync history** too; future: PM dashboard + narrower Staff
+  dashboard, components approved by PM. 34-37 defaults. 38 Yes, flag disconnects.
+- 39 Principals: Projects tab, read-only. **40-64 still open** (defaults stand until answered).
+- Merge agent done: `release/next2` has `fix/final-backend` (1b1b8d5) + `design/pass` (ef7bca9); fast 3136
+  passed, vitest 1053, lint/build clean, PG files 919 passed. Next: build the "(build)" / "(change)" answers
+  above on a branch from `release/next2`, revise PD plan (firm list from Entra), plan cell lock + live push.
+- **Release run (2026-12-05 night, user OK "Checks + merge PRs"; weekend = quiet, weekday window waived):**
+  live checks done read-only: migration 16, 1 project (UCSF, conditions/rules), audit_log 106 rows
+  (migration 20 lock trivial), owner `cadocmgr_owner` (API role member: migration 17 OK),
+  `FIELD_CATALOG_SOURCE` unset. Live backup `backups/cadocmgr-pre-release-2026-12-05.dump` (36.6 MB).
+  Local copy refreshed; G-B1 same (INC 8 note), G-B2 covered, inc-rule nothing to change; retire proof
+  before/after **identical, no moves**. PR chain next: 1 small-batch -> 2 A -> 3 B0+B1 -> 4 C1+C2 ->
+  5 C3 (needs ACC connect) -> 6 B2+D1 -> 7 internal columns -> 8 ops/admin/dashboard.
+  - Release 1/8 merged (GitHub PR #4) and deployed healthy; live at migration 17 (triggers present).
+    Releases 2/8 (PR #5), 3/8 (#6), 4/8 (#7, C1+C2) merged and deployed healthy (2026-12-05 ~23:30 PT).
+    **Next: 5/8 C3** = `738773c` (needs the user's ACC login for the real-sync check), then 6/8 B2+D1 =
+    `433039a`, 7/8 internal columns = `2620b95` (incl. stage 1-2 review fixes merge 1c3f1a5), 8/8 ops +
+    admin + dashboard = `ef7bca9` + TODO docs. Flaky: `fieldsSection.render.test.jsx:119` failed once in CI
+    (passed on rerun) -> fix.
+  - Azure: own workspace `nya-cadocmgr-logs` (centralus, 0.2 GB/day, 30 d); API diagnostics
+    `cadocmgr-to-la` repointed there (was `projectfinder-logs`).
+  - `feat/user-answers` built (c60fc4e..6fd1d12, 10 commits: sentence case, Draft/Void hint, terminal not
+    overdue, export highlighted only, one ACC section, auto "All RFIs" + Add increment views anywhere with
+    admin-named phases, unlisted-RFIs notice, PM sync history, table zones, flaky test). Fast 3157, vitest
+    1100, PG touched files 884. Reviewed (Codex + Claude), one fix round (d5432a0..a6e0f5a), merged into
+    `release/next2` (f5c8211; fast 3168). Ships in the last release PR. Export: highlight filter narrows only
+    the Included sheet (matches the screen; overrides answer 13 detail). **Monday Qs:** (a) >6 phases with the
+    Increment field needs a new engine operator — build? (b) unlisted check 5.8 s cold (UCSF copy: 1 RFI,
+    03665) — default: add to pre-warm; (c) Needs review sheet also follows the highlight filter — default yes.
+  - Submittals view plan drafted + hardened (research, 5 angles, 4 council rounds, 73 findings applied; 1072
+    lines, migration 22, Tasks 0-14); final convergence pass running. Task 0 = live read-only ACC probe of
+    the Submittals API: needs ACC tokens (live ones are the server's; using them could race its token
+    refresh) -> do with the user's ACC login together with the C3 check.
+  - Plans done (hardened, council applied; build after the user answers their open questions):
+    cell lock + live updates (`2026-12-06-cell-lock-live-updates.md`, migration 23, SSE + LISTEN/NOTIFY;
+    Q9: stream filters by view columns, not listed items — default columns), people directory revised to
+    firm list from Entra (`2026-12-05-people-directory.md`, Q13-Q20: Graph via managed identity +
+    `User.Read.All`, CSV until IT grants; NYA-wide initials; disabled in Entra = flag only).
+  - Submittals plan converged enough (7 council rounds, survivors 9->7->3, last ones implementer details; commit
+    db03120). **Building** on `feat/submittals` (worktree `.claude/worktrees/submittals`, test DB
+    `cadocmgr_test_subm`): Tasks 1-13 serial, then Codex + Claude review + one fix round. Built on the API doc
+    examples, switched off (`item_kinds`). **Needs the user:** Task 0 live probe (ACC login, with C3), then
+    Task 14 rollout. Plan Q2-Q10 have defaults (one row per submittal; UCSF INC grouping by title tag; NYA
+    took part = ball in court / manager / reviewer in any revision; 21-day review due, per project).
+    **Built** (2026-12-06): 21 commits on `feat/submittals` (f5c8211..1cb0334), switched off. Reviewed
+    (Codex + Claude), one fix round. Fast 3593, vitest 1205, PG touched files 1105, timing 1. Migrations
+    **22 + 23** (23 = submittal files attempt time; 22 had run on test DBs). People directory then takes
+    the next free number (24) rather than filling 21 (plan note says "insert 21": decide at PD build).
+    RFI golden-response test proves RFI routes byte-identical. Full PG suite running. Task 0 live probe
+    checklist grew to 20 checks (in the plan). Switch-on only after the deploy swap completes.
+    Full PG suite: 4063 passed, 1 flaky (`test_obs` 50 us timing; passes alone; one earlier run hit the
+    60 s hang guard once, not reproduced). **Merged into `release/next2`** (6902198; fast 3593, vitest 1205).
+  - **Cell lock + live updates building** on `feat/cell-lock` (worktree `.claude/worktrees/cell-lock`, test
+    DB `cadocmgr_test_lock`; migration **24**, plan said 23): **built** (Tasks 1-8), reviewed (Codex + Claude,
+    20 findings all fixed: take-over race, cross-project lock cap via advisory lock, listener outage = end
+    streams + client reconnect instead of hub catch-up, save base version, ordered lock calls). Fast 3798,
+    vitest 1399, PG touched 1742. **Merged into `release/next2`** (307a97c). `LIVE_UPDATES` default on (0 =
+    off). People directory: next free migration is 25.
+  - **Release branch state (`release/next2` b6e44d3):** full PG suite 4314 passed (2 timing tests failed only
+    inside the whole suite); fixed: 3,000-submittals test gets a 240 s hang guard, `test_obs` micro-benchmark
+    = best of 5 batches, own handler, 80 us budget (36 us alone, ~56 us after the big test: process-wide
+    slowdown, no leaked threads). Timing set alone: **23 passed**. Fast 3798, vitest 1399.
+  - **Release PRs still to do (user present for C3 + Task 0):** 5/8 C3 `738773c` (ACC login, real-sync
+    check) -> 6/8 B2+D1 `433039a` -> 7/8 internal columns `2620b95` -> 8/8 ops/admin/dashboard + user
+    answers + submittals (off) + cell lock + TODO docs = `release/next2` HEAD (consider splitting 8 into:
+    ops/dashboard `ef7bca9`; answers `f5c8211`; submittals `6902198`; cell lock HEAD). Submittals switch-on
+    after Task 0 probe + Task 14.
+  - **People directory building** on defaults (Q13-Q20) on `feat/people-directory` (worktree
+    `.claude/worktrees/people`, test DB `cadocmgr_test_people`, migration **25**): Tasks 0-10, then Codex +
+    Claude review + one fix round. No real Graph calls; CSV path until IT grants `User.Read.All`.
+    Built Tasks 0-9 + 10 docs (19 commits), reviewed (Codex + Claude), 13 findings fixed (firm status under
+    firm lock, lock order deadlock, viewer privacy of firm status, Graph lease through Retry-After, picker
+    keyboard). Fast 4407, vitest 1618, PG touched files ~500. **9b/9c (Engr tally, dashboard per-engineer)
+    were left uncommitted by a builder that stopped early** -> finisher running (+ #49 visibility change),
+    then a separate review of that part. Timing `test_people_list_300_people_under_50ms` 72-75 ms under load
+    (re-measure quiet).
+    **Done:** finisher committed 9b/9c + #49 visibility (Staff see per-engineer numbers and `byInitials`;
+    payloads carry no emails/ids) + directory query fix (EXPLAIN 66 -> 3.9 ms); 9b/9c reviewed (Codex 4 + Claude
+    8 minors) and fixed (tally uses response-local keys, filter covers review lists, typed status keys, scope-
+    bound strip). View JSON gained `createdAt` (RFI golden regenerated: additive only). **Merged into
+    `release/next2`** (1837659): fast 4451, vitest 1625, lint/build OK (new deps: radix dropdown-menu,
+    popover, radio-group; run `npm ci` in worktrees). npm audit: 7 moderate (glob, uuid via existing deps)
+    -> look at later. Flaky timing: `test_member_access_under_3ms_p95` (3.1-3.4 ms solo).
+  - **Submittals per revision building** on `feat/submittals-rev` (worktree `.claude/worktrees/subrev`, test DB
+    `cadocmgr_test_subrev`): **built** (no new migration), reviewed (Codex + Claude, 16 fixed), perf regression
+    found and fixed (b82766b: flat revision read, cached context parts, patched snapshot, GC pause; 3,000-item
+    test full ~0.9-1.2 s / incremental ~0.12-0.13 s alone; headroom ~10-15%, flaky under load). **Merged into
+    `release/next2`** (5865db6): fast 4610, vitest 1660, build OK.
+  - **RESUME (new session):** `release/next2` = 5865db6, all features merged, nothing pushed past release 4/8.
+    Next with the user: ACC login -> C3 real-sync check + submittals Task 0 probe (20 checks) -> PRs 5/8..8/8
+    (split 8: ops/dashboard, answers, submittals, cell lock, people, per-revision) -> submittals Task 14 switch-on
+    after the deploy swap. Run the full PG suite (non-timing) + timing set alone on 5865db6 before PR 6.
+    Open: npm audit 7 moderate; flaky timing `test_member_access_under_3ms_p95`; `byInitials` now visible to
+    Staff (confirm). Remaining user questions: #40-#64 rest, plan Qs (people Q13/Q14/Q18-20, lock Q9,
+    submittals Q5-Q10, per-revision Q1-Q10).
+    (`docs/superpowers/plans/2026-12-06-submittals-view.md`; user: plan + implement by Monday, mirror the RFI view).
+- **Answers (user, 2026-12-06):** People Q17 initials **firm-wide**; Q15 **PM may add** not-yet-reviewed people;
+  Q16 Entra-disabled = **flag only** (all = defaults, as built). Submittals Q3 NYA took part = **any NYA role**
+  in any revision (default); Q2 **UCSF INC views** for submittals (default); **Q4 one row per REVISION**
+  (change: rows, NYA values, decisions per revision -> replan + rework after the people build); **Q8 review
+  due = received + 21 BUSINESS days** (change; per-project setting). #47 business days **Mon-Fri, no
+  holidays** (default). **#49 per-engineer numbers (dashboard + Engr tally) visible to everyone on the
+  project** (change; apply after the people build). #40 Admins see full audit of every project (default).
+  Per-revision change plan done (`2026-12-06-submittals-per-revision.md`, 750 lines, hardened + 2 convergence
+  rounds: 6 then 4 applied); build after the people build. Its Q1-Q10 defaults: rows only for revisions NYA
+  took part in; manual "Copy empty NYA fields from rev N"; Days Held in calendar days; past rows show
+  current title/spec; one row per revision number (reopen shown in panel).
 **Release and live access**
 1. How do stages 1-6 go to `main`? **Default:** PRs in build order from each stage's merge commit on
    `release/next2`: small-batch; retire-legacy A, B, C1+C2, C3 (weekday 06-18 PT), D1; internal-columns;
@@ -55,6 +188,9 @@ PD = `.../2026-12-05-people-directory.md`.
 20. Delete `snapshot_cli prove` once it has no axes? **Default:** delete. RL Q6.
 21. Coverage notice "N RFIs NYA took part in aren't in any view"? **Default:** small follow-up after A, not
     built. RL Q11.
+21a. UCSF's Increment field has "INC 8" in ACC but not in `fieldList.json`: after retire-legacy B it shows as a
+    named option (no RFI changes bucket). OK, or fail the G-B1 gate until you review? **Default:** a note, gate
+    passes. RL Q14.
 
 **Internal columns (IC)**
 22. Single click selects an editable NYA cell (double-click / Enter edits) instead of opening the panel?
@@ -173,6 +309,56 @@ Deploy branch: `main` (PR -> merge = deploy); `v2` is history; v1 only at tag `v
 
 Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs the user
 
+## Unattended build progress (2026-12-05, branch `release/next2`, worktree `.claude/worktrees/release-next2`)
+Not pushed, not merged; nothing touched live. Plans hardened by research + 5-angle review + council +
+adversarial convergence (see each plan's Hardening log).
+- [x] Deps phase 2: fastapi 0.165.2, starlette 1.10.0, pygments 2.21.0 (6 Python advisories cleared).
+- [x] Backend "Later" fixes: full sync anchored to 01-05 PT (no drift), single-file download deadline
+  (100 s), migrate-legacy decision copies audited.
+- [x] Refactors: 3 unused Store methods removed, ACC paging helpers, `useToast` hook.
+- [x] Small batch (TODO #2, #3, UX): one status-group list; migration 17 audit_log append-only
+  (UPDATE/DELETE/TRUNCATE refused; tests bypass via `SET LOCAL`, test DB names must end `_test`);
+  "Mark all seen" Undo; busy-download message with retry time; copyable ACC client id + "Sync problems"
+  row; collapsed filter bar label + count. Not built (need you): For Monday items from SB.
+- [~] Retire legacy mode A-D (gates on local copy of live; live re-check = For Monday #2).
+  A1-A4, B0, B1 done (new projects start in conditions mode; setup "Views" section with starter views;
+  frontend reads only `/fields`). Gates on the local copy: G-B1 same (note: "INC 8" only in catalog),
+  G-B2 covered. **Monday:** starter views capped at 6 increments (each review rule = 9 + 6 x increments
+  conditions, engine max 50); raise the engine cap or keep 6?
+  C1, C2, C3, B2 done: legacy/shadow modes, increments config, classifier, `conditions_legacy`,
+  `catalog_legacy`, `fieldList.json`, `FIELD_CATALOG_SOURCE` removed (now a startup warning);
+  `projects_cli set-conditions-mode` added; `/config/increments` kept as stubs one release. Proofs on the
+  local copy: snapshot compare identical, no RFI moves. D1 (legacy highlights) in progress.
+  **Monday:** C3 real-ACC sync check (connect ACC locally) before C3 ships.
+  D1 done (legacy highlights, `flags.py`, `flags.json` removed; proof identical). Stage 1-2 review: Codex +
+  Claude, no blocker; 2 major (increment-rules needed `edit_settings`; download deadline must cover
+  listing/retries) + minors -> one fix round on `fix/stage12-review`.
+  **Monday:** before deploy, read-only check that the live API's Entra role owns `audit_log` (or is in
+  `cadocmgr_owner`) and may CREATE in the schema — migration 17 creates a function + triggers at
+  startup; if not, it rolls back and retries (API keeps running without it).
+- [x] Internal columns phase 1 (Tasks 1-10) on `release/next2`: migration 18, overlay, API, Table columns
+  NYA section, inline editing (pending edits, conflict, Retry), detail panel NYA fields, Back with NYA,
+  INC 3 log export with team columns, archived columns + log formats in setup, CLAUDE.md. Not done:
+  impeccable/taste on the log-formats section; browser check (you).
+- [x] Instrumentation (backend + frontend telemetry + ops panels + runbook `docs/runbooks/observability.md`),
+  admin portal (`?page=admin`, API + UI, RFI numbers), response dashboard (`?page=dashboard`, API + UI,
+  validated palette) — all on `release/next2`. Final review (Codex + Claude) done; one fix round done on
+  `fix/final-backend` + frontend fixes on `release/next2`; design pass on `design/pass`.
+- **RESUME (new session, 2026-12-06):** check the merge agent finished: `release/next2` should contain
+  `fix/final-backend` and `design/pass` merges with green fast suite + vitest. If not, merge them (expect
+  conflicts in dashboard files; keep frontend fixes, layer design on top). Full PG suite on 2b0cef4:
+  3487 passed, 1 flaky (`test_bypass_refused_on_a_non_test_database`, passes alone). Nothing pushed.
+  Next: user answers For Monday list -> PR split to `main` (item 1).
+  **Monday (new):** check live `audit_log` row count before deploy — migration 20 builds 4 indexes under
+  an ACCESS EXCLUSIVE lock (fine if small; if large, restructure as CONCURRENTLY in a new migration).
+  Backend gap: dashboard detail rows lack per-RFI codes for earlyResponse / waitingSinceEstimated /
+  earlierAccount and a `receivedReasonCode` ("Show all" falls back to first 50 with a note).
+  Ops panels: no route for recent browser errors; per-project numbers carry ids (not rendered).
+- Orchestration resume: merge order `feat/instrumentation` -> `feat/admin-portal` into `release/next2`;
+  builders use own test DBs (`cadocmgr_test_<x>`); never `cadocmgr_test`/`cadocmgr_dev`.
+- Note: once migration 17 is in the shared `cadocmgr_test`, older branches' Postgres tests fail
+  (runbook `docs/runbooks/local-db.md`); builders use their own `cadocmgr_test_<x>` DBs.
+
 ## RESUME HERE (2026-12-04 ~23:30 UTC)
 **Live:** `main` = `4d92ff4` (PR #3 `release/next` merged 23:07 UTC: sync pool trim, "Received by NYA"
 + "Responded by NYA" required columns, `conditions_cli add-columns`, local DB, `.env.local` /
@@ -266,6 +452,12 @@ columns (e.g. responsible engineer) -> response written, reviewed, uploaded to A
 - [ ] **(you)** Try the setup page "Fields" section on calog (rename/hide/import preview).
 
 ## Goal 3 — Submittals
+- [ ] **One row per revision** (plan `docs/superpowers/plans/2026-12-06-submittals-per-revision.md`, migration 26,
+  branch `feat/submittals-rev`, built 2026-12-06, not merged): revision rows, per-revision NYA values /
+  decisions / dates, NYA review time in business days (setup, default 21), carry-forward, log export per
+  revision, `reconcile-log --kind submittal`. Runbook `docs/runbooks/submittals-per-revision.md`.
+  Blocked on the live probe: UCSF local-DB checks (Task 3 Step 6), the RFI snapshot rerun with submittals and
+  the reconcile against NYA's log (Task 8 Steps 4-5), which state ACC gives a new revision.
 - [ ] Not started. Grouped by increment like RFIs, same filters; ACC Submittals API readable (UCSF:
   2,968 items, 275 packages, 437 specs); columns from the INC 3 log's Submittals sheet.
 

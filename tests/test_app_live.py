@@ -29,7 +29,7 @@ from tests.test_app_conditions import EMPTY, new_view
 from tests.test_app_internal import col, list_on, rows
 from tests.test_app_internal import VOID, conditions
 from tests.test_app_conditions_submittal import _env as submittal_env
-from tests.test_app_submittals import SID, SID3, boot
+from tests.test_app_submittals import KEY as SID, KEY3 as SID3, boot  # table row keys
 from tests.test_app_submittals import _fresh_caches  # noqa: F401 - autouse fixture
 from tests.test_app_submittals import create as create_sub
 from tests.test_app_submittals import list_on as list_on_sub
@@ -1037,3 +1037,26 @@ def test_injected_store_lifespan_uses_memory_listener(env):
 
 def test_user_exp_field_default():
     assert User("o", "u", "n").exp is None
+
+
+def test_lock_item_id_max_96(env):
+    key = "s" * 88 + "~12"
+    assert acquire(env, item=key).status_code != 422
+    assert acquire(env, item="s" * 97).status_code == 422
+    assert renew(env.http, "lease-x", item="s" * 97).status_code == 422
+
+
+
+def test_cell_lock_per_revision_row(clock):
+    """Two revision rows of one submittal are two cells: each can be locked at once."""
+    from backend.submittal_revisions import row_key
+    from tests.test_app_submittals import SID as SUB_ID, _two_revisions
+    e = _two_revisions(clock)
+    _sub_column(e)
+    a = acquire(e, view="sub-inc-3", item=row_key(SUB_ID, 1), column="engr", session=S1)
+    b = acquire(e, view="sub-inc-3", item=row_key(SUB_ID, 2), column="engr", session=S3,
+                headers=PM_AUTH)
+    assert (a.status_code, b.status_code) == (200, 200), (a.text, b.text)
+    c = acquire(e, view="sub-inc-3", item=row_key(SUB_ID, 1), column="engr", session=S4,
+                headers=PM_AUTH)
+    assert c.status_code == 423, c.text

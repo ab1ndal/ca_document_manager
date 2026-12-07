@@ -44,15 +44,7 @@ def _pt_day_of(at: datetime) -> date:
     return at.astimezone(PT).date()
 
 
-@lru_cache(maxsize=1 << 16)
-def business_days(start: date, end: date) -> int:
-    """Mon-Fri days in (`start`, `end`] (same day = 0; Fri -> Mon = 1; never negative).
-    No holidays (phase 1)."""
-    if end <= start:
-        return 0
-    weeks, rest = divmod((end - start).days, 7)
-    wd = start.weekday()
-    return weeks * 5 + sum(1 for i in range(1, rest + 1) if (wd + i) % 7 < 5)
+from backend.business_days import add_business_days, business_days  # noqa: F401,E402 (re-exported)
 
 
 def assignee_labels(assigned, people: dict[str, str], *,
@@ -246,15 +238,6 @@ ACC_ASSIGNEE = Dimension("acc_assignee", "Who holds it in ACC",
 RESPONDER_INITIALS = Dimension("responder_initials", "Response initials",
                                lambda f: (f.responder_initials or NO_INITIALS,),
                                payload_key="byInitials", kind="responses", people=True)
-
-
-def add_business_days(d: date, n: int) -> date:
-    """The `n`-th Mon-Fri day after `d`."""
-    while n > 0:
-        d += timedelta(days=1)
-        if d.weekday() < 5:
-            n -= 1
-    return d
 
 
 def week_start(d: date) -> date:

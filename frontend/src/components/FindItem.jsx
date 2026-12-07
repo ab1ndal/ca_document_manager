@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Loader2, Search } from "lucide-react";
 import { Input } from "@/components/ui/input";
-import { directPick, findErrorText, findPath, foundItems, noMatchText, resultStatus, stepActive } from "@/lib/findItem";
+import { directPick, findErrorText, findPath, findQuery, foundItems, noMatchText, resultStatus, stepActive } from "@/lib/findItem";
 import { useItemKind } from "@/hooks/useItemKind";
 import { kindUi } from "@/lib/itemKinds";
 import { isProjectGoneError } from "@/lib/projects";
@@ -46,7 +46,7 @@ export function FindItemResults({ listId, query, results, active, message, idFor
               i === active ? "bg-sky-50 text-slate-900" : "text-slate-700"
             }`}
           >
-            <span className="font-semibold tabular-nums text-slate-900">{r.number || ui.noNumber}</span>
+            <span className="font-semibold tabular-nums text-slate-900">{r.revisionLabel || r.number || ui.noNumber}</span>
             <span className="min-w-0">
               <span className="block truncate">{r.title || `Untitled ${ui.countOne}`}</span>
               <span className="block text-xs text-slate-500">{resultStatus(r)}</span>
@@ -108,13 +108,16 @@ export default function FindItem({ api, onOpen, initialNumber = "", onInitialDon
     (value) => {
       const q = String(value ?? "").trim();
       if (!q) return Promise.resolve(false);
+      // a submittal typed with its revision ("03 30 00-12 rev 2"): search the number, then open
+      // that revision's row (the page switches to it once the detail names its rows)
+      const { number, revision } = findQuery(q, kind);
       const req = ++reqRef.current;
       setLoading(true);
-      return api.get(findPath(q, kind), { timeoutMs: FIND_TIMEOUT_MS }).then(
+      return api.get(findPath(number || q, kind), { timeoutMs: FIND_TIMEOUT_MS }).then(
         (res) => {
           if (req !== reqRef.current) return null;
           setLoading(false);
-          const found = foundItems(res);
+          const found = foundItems(res).map((r) => (revision === null ? r : { ...r, wantRevision: revision }));
           const one = directPick(found);
           setQuery(q);
           if (one) {

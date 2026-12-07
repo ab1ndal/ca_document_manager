@@ -78,14 +78,15 @@ INC3_LOG = LogLayout(
 )
 
 # UCSF's INC 3 log, sheet "Submittals" (header row 7). The NYA columns are the team's own, matched
-# by name; "Due (+21 days)" is Rec'd + the project's review days (`log_review_days`).
+# by name; "Due (+N business days)" is "Received by NYA" + the project's NYA review time
+# (`submittal_revisions.REVIEW_DAYS_KEY`, business days), the rows' `nyaReviewDue`.
 SUBMITTAL_LOG = LogLayout(
     id="inc3-submittals",
     name="Submittals log",
     description="UCSF's INC 3 Submittals log format",
     headers=(
         "Submittal No.", "Spec No.", "version", "Priority", "Description", "Rec'd",
-        "Due (+21 days)", "Due (ACC)", "Returned", "Days Held", "Approval Response",
+        "Due (+21 business days)", "Due (ACC)", "Returned", "Days Held", "Approval Response",
         "Addl Notes", "Bluebeam Studio", "Engr", "Drawing/ Spec Impact", "INFO/NMA/ ACD",
     ),
     team={
@@ -98,7 +99,7 @@ SUBMITTAL_LOG = LogLayout(
     overridable={},
     extra=(),
     item_kind="submittal",
-    review_days_default=21,
+    review_days_default=None,  # the project's NYA review time, not `log_review_days`
 )
 
 LAYOUTS: dict[str, LogLayout] = {INC3_LOG.id: INC3_LOG, SUBMITTAL_LOG.id: SUBMITTAL_LOG}

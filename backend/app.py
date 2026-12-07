@@ -60,7 +60,6 @@ from backend import attachments, db, item_kinds, live
 from backend.access import allowed, permissions, resolve_access
 from backend import firm_refresh, obs
 from backend.entra_directory import GraphDirectory
-from backend.acc import stats as acc_stats
 from backend.acc.client import authorize_url, safe_filename
 from backend.app_conditions import VIEW_DECISION_ERRORS, add_condition_routes, stored_view
 from backend.app_dashboard import add_dashboard_routes

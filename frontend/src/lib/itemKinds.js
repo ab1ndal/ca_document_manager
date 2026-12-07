@@ -43,6 +43,8 @@ export const KIND_UI = freeze({
     ]),
     // the row key that tells whether there are files to download
     downloadKey: "virtualFolderUrn",
+    // the title of the group switch: what its counts count
+    countsTitle: "Counts are RFIs NYA took part in",
   }),
   submittal: freeze({
     kind: SUBMITTAL,
@@ -62,16 +64,21 @@ export const KIND_UI = freeze({
     // rows carry the state in words ("In review"): its tint key is the neutral state
     statusKey: "state",
     // neutral states (backend submittal_rules.STATES): in review = the live round (as an open
-    // RFI), reviewed = back from review, waiting on the manager (as a revision requested)
+    // RFI), reviewed = back from review, waiting on the manager (as a revision requested),
+    // superseded = an earlier revision row (slate-100; its record cells read slate-600, AA on it)
     statusTint: freeze({
       in_review: freeze({ background: "#ecfdf5" }),
       reviewed: freeze({ background: "#fffbeb" }),
+      superseded: freeze({ background: "#f1f5f9" }),
     }),
     legend: freeze([
       freeze({ label: "In review", swatch: "border-emerald-300 bg-emerald-50" }),
       freeze({ label: "Reviewed, waiting on the manager", swatch: "border-amber-300 bg-amber-50" }),
+      freeze({ label: "Superseded: an earlier revision of a submittal; its newer revision is its own row", swatch: "border-slate-300 bg-slate-100" }),
     ]),
     downloadKey: "attachmentsCount",
+    // one table row per revision NYA took part in
+    countsTitle: "Counts are submittal revisions NYA took part in; each revision is its own row",
   }),
 });
 
@@ -107,4 +114,35 @@ export function rowTint(kind, row) {
   const ui = kindUi(kind);
   const key = String(row?.[ui.statusKey] ?? "").toLowerCase().replace(/\s+/g, "_");
   return ui.statusTint[key];
+}
+
+/**
+ * How a row is named anywhere in the UI (cells, lists, toasts, errors, file names). RFIs: the
+ * number as today ("" without one). A submittal revision row: the number + "rev" + its
+ * revision ("03 30 00-12 rev 2", "No number rev 0"), so two rows of one submittal never read
+ * alike; a row without a revision (an older answer) reads as its number. Never the row id.
+ */
+export function numberLabel(row, ui = KIND_UI[DEFAULT_KIND]) {
+  const number = row?.[ui.numberKey];
+  if (ui.kind === DEFAULT_KIND) return number || "";
+  const rev = row?.revision;
+  if (!Number.isInteger(rev) || rev < 0) return number || "";
+  return `${number || ui.noNumber} rev ${rev}`;
+}
+
+/** An earlier revision row (the server's `isCurrentRevision: false`); never an RFI. */
+export const isSuperseded = (row) => row?.isCurrentRevision === false;
+
+// "rev" must follow a space: "033100-REV2" is a number, never number "033100-" + rev 2
+const REV_TAIL = /^(.*?)\s+rev(?:ision)?\.?\s*(\d{1,4})$/i;
+
+/**
+ * Typed text with a trailing revision ("03 30 00-12 rev 2", "033100-01 Rev2") ->
+ * {number, revision}; anything else -> {number: text (trimmed), revision: null}.
+ */
+export function splitRevision(text) {
+  const s = String(text ?? "").trim();
+  const m = REV_TAIL.exec(s);
+  if (!m || !m[1].trim()) return { number: s, revision: null };
+  return { number: m[1].trim(), revision: Number(m[2]) };
 }

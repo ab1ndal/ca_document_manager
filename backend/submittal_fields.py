@@ -72,7 +72,10 @@ DERIVED_FIELDS: tuple[dict, ...] = (
     _f("receivedByNyaAt", "Received by NYA", "datetime", "nya"),
     _f("respondedByNyaAt", "Responded by NYA", "datetime", "nya"),
     _f("daysHeld", "Days held", "int", "nya"),
-    _f("nyaDueDate", "NYA due date", "date", "nya"),
+    _f("nyaDueDate", "NYA due (ACC)", "date", "nya"),
+    # Received by NYA + the project's NYA review time in business days (Mon-Fri, no
+    # holidays; `submittal_revisions.REVIEW_DAYS_KEY`), computed on read
+    _f("nyaReviewDue", "NYA review due (business days)", "date", "nya"),
     _f("attachmentsCount", "Files", "int", "nya"),
 )
 
@@ -93,8 +96,8 @@ def field(key: str) -> dict | None:
 
 # The columns a new submittal view shows, in order (the rest are listed, hidden).
 DEFAULT_SHOWN: tuple[str, ...] = ("number", "title", "specSection", "state", "ballInCourt",
-                                  "receivedByNyaAt", "respondedByNyaAt", "daysHeld",
-                                  "nyaDueDate")
+                                  "receivedByNyaAt", "respondedByNyaAt", "nyaReviewDue",
+                                  "daysHeld", "nyaDueDate")
 
 
 def default_columns() -> list[dict]:

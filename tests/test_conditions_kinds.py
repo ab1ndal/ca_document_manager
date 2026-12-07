@@ -63,7 +63,7 @@ def srow(sid, *, title="Item", description=None, spec="05 12 00", spec_title=Non
         revision=revision, first_seen_at=T0, source_updated_at=T0, deleted_at=None,
         has_detail=True, in_scope=True, view_group=2, nya_first_seen_at=T0,
         inaccessible_at=None)
-    return SubmittalRow(item, list(parties), revisions, received, responded, files, ())
+    return SubmittalRow.item_level(item, list(parties), revisions, received, responded, files, ())
 
 
 def names(**kw) -> SubmittalNames:
