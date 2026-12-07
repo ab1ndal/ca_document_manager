@@ -145,7 +145,6 @@ from backend.store import (
     SubmittalRow,
     check_view_kind,
 )
-from backend import item_kinds
 from backend.submittal_rules import IGNORED_STATES as SUBMITTAL_IGNORED_STATES
 from backend.submittal_rules import OPEN_STATES as SUBMITTAL_OPEN_STATES
 

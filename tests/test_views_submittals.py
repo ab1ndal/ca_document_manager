@@ -1263,7 +1263,6 @@ _ITEM_LEVEL_ALLOWED = ("find_items", "item_health", "_kind_group_payload", "cove
 
 def _functions(source: str) -> dict[str, str]:
     """name -> source of every top-level def / class and method (indentation-based)."""
-    import re as _re
 
     return {name: bodies[0] for name, bodies in _all_functions(source).items()}
 

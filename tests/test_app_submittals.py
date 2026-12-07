@@ -673,7 +673,7 @@ def test_attachments_route_accepts_row_key(clock):
 
 def test_malformed_row_key_404(clock):
     env = _two_revisions(clock)
-    for key in (f"{SID}~x", f"~1", f"{SID}~", f"{SID}~-1", row_key(SID, 7)):
+    for key in (f"{SID}~x", "~1", f"{SID}~", f"{SID}~-1", row_key(SID, 7)):
         for path in (f"/submittals/{key}", f"/submittals/{key}/attachments"):
             r = env.http.get(f"{BASE}{path}", headers=AUTH)
             assert r.status_code == 404, (key, path, r.text)
