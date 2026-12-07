@@ -66,8 +66,8 @@ from backend.store import (
     decision_audit_detail,
     clean_people,
     default_scope,
-    legacy_in_scope,
-    legacy_involved,
+    fallback_in_scope,
+    fallback_involved,
     view_group,
     VIEW_GROUPS,
     IGNORED_STATUSES,
@@ -2065,11 +2065,11 @@ class PostgresStore:
                               for rid in batch}
                 user_id = self._identity_user(conn, project_id)
                 if scope is None:  # today's rule with the project's identity user
-                    sc = [legacy_in_scope(merged[rid], user_id) for rid in batch]
+                    sc = [fallback_in_scope(merged[rid], user_id) for rid in batch]
                 else:
                     sc = [bool(scope(merged[rid])) for rid in batch]
                 inv = [bool(involved(merged[rid])) if involved is not None
-                       else legacy_involved(merged[rid], user_id) for rid in batch]
+                       else fallback_involved(merged[rid], user_id) for rid in batch]
                 cols = [extract_columns(merged[rid]) for rid in batch]
                 grp = [view_group(c["status"], i) for c, i in zip(cols, inv)]
                 bn, ds = [], []

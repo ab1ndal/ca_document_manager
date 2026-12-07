@@ -63,8 +63,8 @@ from backend.store import (
     clean_people,
     is_candidate,
     rank_number_matches,
-    legacy_in_scope,
-    legacy_involved,
+    fallback_in_scope,
+    fallback_involved,
     is_terminal,
     view_group,
     GROUP_CLOSED,
@@ -982,8 +982,8 @@ class InMemoryStore:
             else:
                 data = {**(copy.deepcopy(old.data) if old else {}), **copy.deepcopy(rfi)}
             cols = extract_columns(data)
-            sc = bool(scope(data)) if scope is not None else legacy_in_scope(data, user)
-            inv = bool(involved(data)) if involved is not None else legacy_involved(data, user)
+            sc = bool(scope(data)) if scope is not None else fallback_in_scope(data, user)
+            inv = bool(involved(data)) if involved is not None else fallback_involved(data, user)
             grp = view_group(cols["status"], inv)
             if old is None:
                 became = now if (sc if scope is None else enters_with_nya(
@@ -1052,7 +1052,7 @@ class InMemoryStore:
         their project's identity user become in scope (nothing is set out of scope)."""
         with self._lock:
             for (pid, _), r in self._rfis.items():
-                if legacy_in_scope(r.data, self._identity_user(pid)):
+                if fallback_in_scope(r.data, self._identity_user(pid)):
                     r.in_scope = True
 
     def _frozen(self, project_id, rfi_id, row: _Row) -> StoredRfi:
@@ -1079,7 +1079,7 @@ class InMemoryStore:
                     e["nya_first_seen_at"] = e["nya_last_seen_at"] = e["received_v2"]
                     e["nya_seen_source"] = "history"
                 user = self._identity_user(pid)
-                inv = legacy_involved(r.data, user)
+                inv = fallback_involved(r.data, user)
                 self._write_involvement(self._derived[pid], rid, inv,
                                         view_group(r.columns["status"], inv), user, now,
                                         stale=None, observed=False)

@@ -33,8 +33,8 @@ from backend.rfi_rules import (  # noqa: F401 - re-exported: backend.store.X kee
     view_group,
     enters_with_nya,
     detail_stale_after,
-    legacy_involved,
-    legacy_in_scope,
+    fallback_involved,
+    fallback_in_scope,
     FIND_LIMIT,
     FIND_CANDIDATES,
     RFI_NUMBER_MAX,
@@ -1381,10 +1381,10 @@ class Store(Protocol):
         ...
 
     # rfis
-    # Upserts set `in_scope = scope(merged data)` (None: `legacy_in_scope` with the project's
-    # identity user, today's rule). Rows whose data did not change are not written.
+    # Upserts set `in_scope = scope(merged data)` (None: `fallback_in_scope` with the project's
+    # identity user: the fallback when the scope can't be used). Rows whose data did not change are not written.
     # Per written row, same transaction (rfi_derived, closed RFIs in the views):
-    #  - `inv = involved(merged)` (None: `legacy_involved` with the identity user). inv ->
+    #  - `inv = involved(merged)` (None: `fallback_involved` with the identity user). inv ->
     #    sticky mark: nya_first_seen_at / nya_seen_source ('current') / nya_seen_account
     #    (identity user) kept when set, else now; nya_last_seen_at = now. Not inv -> mark
     #    columns unchanged (nothing ever clears a mark).
@@ -1394,7 +1394,7 @@ class Store(Protocol):
     #  - `detail_stale` -> true when the stored and the new status differ in TERMINAL_STATUSES
     #    membership (search rows; else unchanged). `upsert_detail_rows` clears it for every
     #    id it gets, payload-identical (unwritten) rows included.
-    #  - `became_candidate_at`: scope None (legacy/shadow) -> an insert: now when in scope; an
+    #  - `became_candidate_at`: scope None (fallback) -> an insert: now when in scope; an
     #    update: now only when newly in scope (stored row deleted or out of scope). scope
     #    given (conditions) -> tracks group 1 entry, not `in_scope`: an insert: now when
     #    group 1; an update: now when the new group is 1 and the stored group was not 1 or
@@ -1540,6 +1540,9 @@ class Store(Protocol):
         ...
 
     def open_without_detail(self, project_id: str) -> list[str]: ...
+    # stored rows matching the candidate rule (open + assigned to the identity user,
+    # `is_candidate`, = `fallback_in_scope`): the sync's narrow reconcile (R4) and its pre-run
+    # detail state; never the view scope
     def candidate_ids(self, project_id: str, user_id: str) -> set[str]: ...
     def open_candidates(self, project_id: str, user_id: str) -> list[StoredRfi]: ...
     def get_rfi(self, project_id: str, rfi_id: str) -> StoredRfi | None: ...
