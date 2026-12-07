@@ -66,15 +66,36 @@ describe("PersonCellEditor keyboard", () => {
     expect(api.stopEditing).toHaveBeenCalledWith(false);
   });
 
-  it("Tab saves and moves to the next cell (Shift+Tab: the previous one)", () => {
-    const { api } = editor();
-    type("es");
-    key("Enter");
+  it("Tab never saves: it moves through the picker and wraps inside it", () => {
+    const { api } = editor({ value: [ES, AZ] });
     key("Tab");
-    expect(api.stopEditing).toHaveBeenCalledWith(false);
-    expect(api.tabToNextCell).toHaveBeenCalled();
     key("Tab", { shiftKey: true });
-    expect(api.tabToPreviousCell).toHaveBeenCalled();
+    expect(api.stopEditing).not.toHaveBeenCalled();
+    // every control is a Tab stop: Make lead, Remove, Cancel, Done
+    const makeLead = screen.getByRole("button", { name: "Make Ana Zhou the lead" });
+    expect(makeLead.getAttribute("tabindex")).not.toBe("-1");
+    const done = screen.getByRole("button", { name: "Done" });
+    done.focus();
+    fireEvent.keyDown(done, { key: "Tab" });
+    const first = screen.getAllByRole("button")[0];
+    expect(document.activeElement).toBe(first);
+    fireEvent.keyDown(first, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(done);
+    expect(api.stopEditing).not.toHaveBeenCalled();
+  });
+
+  it("from a chip button: Enter makes the lead, Ctrl+Enter saves, Escape cancels", () => {
+    const { onValueChange, api } = editor({ value: [ES, AZ] });
+    const makeLead = screen.getByRole("button", { name: "Make Ana Zhou the lead" });
+    makeLead.focus();
+    fireEvent.click(makeLead); // what Enter on a focused button does
+    expect(lastValue(onValueChange)).toEqual({ team: [AZ, ES], allowInactive: false });
+    const remove = screen.getByRole("button", { name: "Remove Eleanor Siow from the team" });
+    fireEvent.keyDown(remove, { key: "Enter", ctrlKey: true });
+    expect(api.stopEditing).toHaveBeenCalledWith(false);
+    expect(api.tabToNextCell).not.toHaveBeenCalled();
+    fireEvent.keyDown(remove, { key: "Escape" });
+    expect(api.stopEditing).toHaveBeenCalledWith(true);
   });
 
   it("Escape cancels and sends nothing", () => {
@@ -151,7 +172,7 @@ describe("PersonCellEditor mouse and chips", () => {
     expect(list.getAttribute("role")).toBe("listbox");
     expect(list.getAttribute("aria-multiselectable")).toBe("true");
     expect(box.getAttribute("aria-activedescendant")).toBeTruthy();
-    expect(screen.getByText("Enter adds or removes · Ctrl+Enter or Tab saves · Esc cancels")).toBeTruthy();
+    expect(screen.getByText("Enter adds or removes · Tab reaches the team and buttons · Ctrl+Enter saves · Esc cancels")).toBeTruthy();
   });
 
   it("a team holds up to 8 people", () => {

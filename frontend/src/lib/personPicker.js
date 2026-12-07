@@ -3,7 +3,7 @@
 // only (staff on this project, outside people, companies); never the NYA list.
 import { MAX_TEAM, assignable, isInactive, peopleMap, personEntry, pickerOptions, teamIds } from "./people.js";
 
-export const PICKER_HINT = "Enter adds or removes · Ctrl+Enter or Tab saves · Esc cancels";
+export const PICKER_HINT = "Enter adds or removes · Tab reaches the team and buttons · Ctrl+Enter saves · Esc cancels";
 export const PANEL_HINT = "Enter adds or removes · Ctrl+Enter saves · Esc cancels";
 export const TEAM_FULL = `A team holds up to ${MAX_TEAM} people`;
 export const SHOW_INACTIVE = "Show inactive / former";

@@ -542,6 +542,12 @@ firm-wide rule is **Q25** for the user.
 - **Tab saves (U4; reverses revision 1's call):** Tab saves (as Done) and moves to the next cell, like
   AG Grid's built-in editors; only Escape cancels. A visible hint under the list: "Enter adds or removes
   · Ctrl+Enter or Tab saves · Esc cancels".
+  **Superseded by the review fix (2026-12-06, WCAG 2.1.1):** Tab saving made "Make lead", "Remove", the
+  "Show inactive / former" switch and Cancel / Done unreachable from the keyboard. Tab / Shift+Tab now
+  move through the picker's controls (focus wraps inside the grid editor; the grid keeps Tab while
+  editing through `PERSON_KEYS`); Ctrl+Enter saves from anywhere in the picker, Escape cancels; the
+  team is still never discarded (every change goes to the grid as it happens). Hint: "Enter adds or
+  removes · Tab reaches the team and buttons · Ctrl+Enter saves · Esc cancels".
 - **Keep Retry-from-keyboard (U5):** the Person colDef uses `suppressKeyboardEvent: (p) => retryKey(p)
   || (p.editing && PERSON_KEYS.has(p.event.key))` (`retryKey` from `internalColumnDef.js`, exported).
   Test `enter on a failed person cell retries, not opens the editor`.
@@ -3635,7 +3641,7 @@ how to un-mark a left Admin with `psql` if no other Admin exists), `docs/runbook
 | Initials clash on add | - | "ES is used on this project by Eric Snow (outside). Give Eleanor project-only initials:" |
 | Not in the list | - | "Not in the list? Ask an Admin to add them to the NYA list." |
 | Picker switch | - | "Show inactive / former" (PM/Admin only); group "Inactive & former - assigning is recorded" |
-| Picker (team) | - | chips in order, first shows "Lead", inline "Make lead" / remove buttons per chip, Backspace removes last, Done / Ctrl+Enter / Tab saves, Escape cancels, hint "Enter adds or removes · Ctrl+Enter or Tab saves · Esc cancels", "Clear team" |
+| Picker (team) | - | chips in order, first shows "Lead", inline "Make lead" / remove buttons per chip, Backspace removes last, Done / Ctrl+Enter saves, Tab moves through the picker, Escape cancels, hint "Enter adds or removes · Tab reaches the team and buttons · Ctrl+Enter saves · Esc cancels", "Clear team" |
 | Table cell | - | initials chips in order + lead's name when wide, "+2" overflow; the full team in sr-only text; inactive / left muted (`text-slate-600` or darker) with "(inactive)" / "(left NYA)" |
 | Export cell | - | "Eleanor Siow (ES); Ana Zhou (AZ)"; company "HDR" |
 | Text column menu (Task 5b) | - | "Convert to Person column…" (unchanged; unmatched parts also offer "Find in the NYA list…") |

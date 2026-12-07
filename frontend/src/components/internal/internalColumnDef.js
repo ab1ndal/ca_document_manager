@@ -117,7 +117,7 @@ export function internalColumn(field, canEditInternal, getPeople = undefined) {
   }
   if (t === "date") return { ...col, cellEditor: "agDateStringCellEditor", flex: 0, width: 150 };
   // a team is edited with the person picker (a popup in the grid's own popup layer, no portal);
-  // while it is open the grid leaves its keys to it (Enter toggles, Tab saves, Escape cancels)
+  // while it is open the grid leaves its keys to it (Enter toggles, Tab moves inside the picker, Escape cancels)
   if (t === "person") {
     return {
       ...col,

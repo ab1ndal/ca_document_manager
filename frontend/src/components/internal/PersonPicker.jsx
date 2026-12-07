@@ -71,12 +71,17 @@ export function TeamCell({ value, map }) {
 
 const printable = (key) => (typeof key === "string" && key.length === 1 ? key : "");
 
+// what Tab reaches inside the picker (the listbox options are reached with the arrow keys)
+const FOCUSABLE = 'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
 /**
  * The team picker body (no portal: it works inside AG Grid's popup editor and inside a popover).
  * The chosen team shows above the search as chips in order, the first marked "Lead", each with
- * "Make lead" and remove buttons; the list below toggles people (Enter or a click). Done /
- * Ctrl+Enter saves (and Tab, with `tabSaves`: the grid editor); Escape cancels; Backspace on an
- * empty search removes the last chip. Lists the project's people only.
+ * "Make lead" and remove buttons; the list below toggles people (Enter or a click). Tab and
+ * Shift+Tab move through the chips' buttons, the switch and Cancel / Done (with `trapFocus`, the
+ * grid editor, focus wraps inside the picker); Done / Ctrl+Enter saves from anywhere in it;
+ * Escape cancels; Backspace on an empty search removes the last chip. Lists the project's
+ * people only.
  *
  * `value` = the stored team; `people` = the project's people list (null while loading);
  * `labels` = the view's `internalPeople` (chips for ids the list lacks). `onChange(team,
@@ -96,7 +101,7 @@ export function TeamPicker({
   onChange,
   onDone,
   onCancel,
-  tabSaves = false,
+  trapFocus = false,
   initialQuery = "",
   autoFocus = true,
   busy = false,
@@ -108,6 +113,7 @@ export function TeamPicker({
   const [showInactive, setShowInactive] = useState(false);
   const [announce, setAnnounce] = useState("");
   const inputRef = useRef(null);
+  const rootRef = useRef(null);
   const hintId = useId();
   const map = useMemo(() => chipLabels(people, labels), [people, labels]);
   const items = useMemo(
@@ -144,6 +150,7 @@ export function TeamPicker({
   };
   const done = (how = {}) => onDone?.(team, { ...extra(team), ...how, changed: !sameTeam(team, original) });
 
+  // the search box: before the list picks (Ctrl+Enter must not toggle the highlighted person)
   const onKeyDown = (e) => {
     if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
       e.preventDefault();
@@ -152,12 +159,33 @@ export function TeamPicker({
       e.preventDefault();
       e.stopPropagation();
       onCancel?.();
-    } else if (e.key === "Tab" && tabSaves) {
-      e.preventDefault();
-      done({ tab: true, shift: e.shiftKey });
     } else if (e.key === "Backspace" && !query && team.length) {
       e.preventDefault();
       remove(team[team.length - 1]);
+    }
+  };
+  // the rest of the picker (chip buttons, switch, links, Cancel / Done)
+  const onGroupKeyDown = (e) => {
+    if (e.defaultPrevented) return;
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      done();
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      onCancel?.();
+    } else if (e.key === "Tab" && trapFocus) {
+      const all = [...(rootRef.current?.querySelectorAll(FOCUSABLE) || [])];
+      if (!all.length) return;
+      const first = all[0];
+      const last = all[all.length - 1];
+      if (!e.shiftKey && e.target === last) {
+        e.preventDefault();
+        first.focus();
+      } else if (e.shiftKey && e.target === first) {
+        e.preventDefault();
+        last.focus();
+      }
     }
   };
 
@@ -166,9 +194,11 @@ export function TeamPicker({
 
   return (
     <div
+      ref={rootRef}
       role="group"
       aria-label={`Team for ${columnName || "this column"}`}
       className={cn("flex w-[22rem] max-w-[calc(100vw-2rem)] flex-col gap-2 text-sm", className)}
+      onKeyDown={onGroupKeyDown}
     >
       <span role="status" className="sr-only">
         {announce}
@@ -283,7 +313,7 @@ export function TeamPicker({
       ) : null}
 
       <p id={hintId} className="text-xs text-slate-500">
-        {tabSaves ? PICKER_HINT : PANEL_HINT}
+        {trapFocus ? PICKER_HINT : PANEL_HINT}
       </p>
       <div className="flex items-center justify-between gap-2 border-t border-slate-100 pt-2">
         {team.length ? (
@@ -311,9 +341,9 @@ export function TeamPicker({
  * The AG Grid popup editor of a Person cell (`cellEditorPopup: true`, no portal: picks land in
  * the grid's popup element and never end editing first). Every change goes to the grid as
  * `{team, allowInactive}` (so a click elsewhere or an idle save keeps it, like the built-in
- * editors); Done / Ctrl+Enter / Tab end editing (Tab then moves to the next cell), Escape
- * cancels. People come from the grid context's `personPicker` ({people, canSeeInactive,
- * canManage, loading, error, reload, onOpenSetup}).
+ * editors); Done / Ctrl+Enter end editing, Escape cancels; Tab moves inside the picker (the
+ * grid keeps Tab while editing: `PERSON_KEYS`). People come from the grid context's
+ * `personPicker` ({people, canSeeInactive, canManage, loading, error, reload, onOpenSetup}).
  */
 export function PersonCellEditor(props) {
   const { value, onValueChange, api, context, colDef, eventKey } = props;
@@ -334,15 +364,9 @@ export function PersonCellEditor(props) {
         onRetry={pp.reload}
         onOpenSetup={pp.onOpenSetup}
         initialQuery={initialQuery}
-        tabSaves
+        trapFocus
         onChange={(team, extra) => onValueChange?.({ team: teamValue(team), allowInactive: !!extra.allowInactive })}
-        onDone={(team, how) => {
-          stop(false);
-          if (how.tab) {
-            if (how.shift) api?.tabToPreviousCell?.();
-            else api?.tabToNextCell?.();
-          }
-        }}
+        onDone={() => stop(false)}
         onCancel={() => stop(true)}
       />
     </div>
