@@ -381,8 +381,11 @@ def test_check_team_judges_added_people_only():
 def test_team_person_status_and_staff_names():
     d = {"id": ES, "kind": "staff", "name": None, "initials": None, "inactive_at": None}
     firm = {"firm_status": "active", "display_name": "Eleanor Siow", "initials": "ES"}
-    p = ic.team_person(d, firm)
+    p = ic.team_person(d, firm, firm_reserved=True)
     assert (p["status"], p["initials"]) == ("active", "ES")
+    # firm initials not reserved for the row in its project (another person holds them
+    # there): not shown, as the directory shows them (R3.2)
+    assert ic.team_person(d, firm)["initials"] == ""
     assert ic.team_person({**d, "inactive_at": T0}, firm)["status"] == "inactive"
     assert ic.team_person(d, {**firm, "firm_status": "inactive"})["status"] == "firm_inactive"
     assert ic.team_person({**d, "inactive_at": T0},

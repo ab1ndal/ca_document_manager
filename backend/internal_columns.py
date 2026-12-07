@@ -780,15 +780,19 @@ def team_ids(column: dict, value) -> list[str]:
     return person_ids(value) if column.get("type") == "person" else []
 
 
-def team_person(d: dict, firm: dict | None) -> dict:
+def team_person(d: dict, firm: dict | None, *, firm_reserved: bool = False) -> dict:
     """One person as the write judges it, from a directory row (`id, kind, name, initials,
     inactive_at`) and its firm row (staff: `firm_status`, the name parts, `initials`):
-    `{id, kind, name, initials, status, name_override, display_name, given_name, surname}`."""
+    `{id, kind, name, initials, status, name_override, display_name, given_name, surname}`.
+    `initials` = the shown ones (`firm_rules.effective_initials`: the row's own, else the firm
+    initials only when `firm_reserved`, i.e. reserved for this row in its project)."""
+    from backend.firm_rules import effective_initials
     from backend.people_directory import status_of
 
+    shown = effective_initials(d, firm, firm_reserved)
     firm = firm or {}
     return {"id": d["id"], "kind": d["kind"], "name": d.get("name"),
-            "initials": d.get("initials") or firm.get("initials") or "",
+            "initials": shown,
             "status": status_of(d.get("inactive_at"), firm.get("firm_status")),
             **{k: firm.get(k) for k in ("name_override", "display_name", "given_name",
                                         "surname")}}

@@ -38,6 +38,7 @@ from backend.store import (
     FIRM_LEASE_SECONDS,
     FIRM_REFRESH_OUTCOMES,
     FIRM_REFRESH_SOURCES,
+    FirmStatusRefused,
     InitialsTaken,
     PersonConflict,
     StalePerson,
@@ -761,7 +762,9 @@ class InMemoryStore:
         phist = [k for (p, k), v in sorted(self._dir_initials.items(),
                                            key=lambda kv: (kv[1]["reserved_at"], kv[0][1]))
                  if p == pid and v["person_id"] == did]
-        fhist = self._firm_history(f["id"]) if f else []
+        # firm aliases another person of the project holds there name that person here
+        fhist = [k for k in (self._firm_history(f["id"]) if f else [])
+                 if self._dir_initials.get((pid, k), {}).get("person_id", did) == did]
         shown = fr.effective_initials(d, f, reserved)
         holder = bool(shown) and any(o["conflict_initials"] == shown
                                      for (p, _), o in self._directory.items()
@@ -1828,11 +1831,15 @@ class InMemoryStore:
                                 {"person": c["id"], **detail})
             return [self._firm_out(c["id"]) for c in items]
 
-    def set_firm_status(self, person_id, status, *, expected_version, by) -> dict:
+    def set_firm_status(self, person_id, status, *, expected_version, by, guard=None) -> dict:
         status = fr.check_firm_status(status)
         with self._lock:
             r = self._need_firm(person_id)
             self._check_version(r, expected_version)
+            refused = fr.status_refusal([dict(f) for f in self._firm.values()], person_id,
+                                        status, guard)
+            if refused:
+                raise FirmStatusRefused(refused)
             if r["firm_status"] != status:
                 before = r["firm_status"]
                 self._bump_firm(r, by, firm_status=status, status_at=self.now(), status_by=by)
@@ -1904,6 +1911,8 @@ class InMemoryStore:
             if not cand or r["entra_oid"]:
                 raise PersonConflict("no_link_candidate", self._firm_out(person_id))
             if decision == "same":
+                if r["firm_status"] == "left":
+                    raise PersonConflict("person_left", self._firm_out(person_id))
                 other = next((i for i, o in self._firm.items() if o["entra_oid"] == cand), None)
                 if other:
                     raise PersonConflict("oid_in_use", self._firm_out(other))
@@ -2522,7 +2531,9 @@ class InMemoryStore:
             d = self._directory.get((project_id, pid))
             if d is not None:
                 f = self._firm.get(d["firm_person_id"]) if d["firm_person_id"] else None
-                out[pid] = ic.team_person(d, f)
+                out[pid] = ic.team_person(
+                    d, f, firm_reserved=bool(f and self._reserved_for(project_id,
+                                                                      f["initials"], pid)))
         return out
 
     def set_internal_value(self, project_id, *, column_id, rfi_id, value, expected_version,

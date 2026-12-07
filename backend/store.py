@@ -315,6 +315,24 @@ class StalePerson(Exception):
         self.current = current
 
 
+@dataclass(frozen=True)
+class FirmGuard:
+    """Who asks for a firm status change (`firm_rules.status_refusal`): the caller's object id
+    and emails, and the env Admins (`FIRM_ADMINS`)."""
+    caller_oid: str
+    caller_emails: frozenset[str]
+    env_admins: frozenset[str]
+
+
+class FirmStatusRefused(Exception):
+    """A firm status change refused under the firm lock (`code`: `left_company`,
+    `cannot_mark_self`, `last_admin`). Nothing was written."""
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
 class InitialsTaken(ValueError):
     """Typed initials held by someone else: `str(e) == INITIALS_TAKEN` (callers matching the old
     ValueError keep working); `holder` = the holder's label (never an id or email), `project` =
@@ -3039,9 +3057,11 @@ class Store(Protocol):
         ...
 
     def set_firm_status(self, person_id: str, status: str, *, expected_version: int | None,
-                        by: str) -> dict:
+                        by: str, guard: FirmGuard | None = None) -> dict:
         """active | inactive | left; unchanged: no-op, no audit. Audit `firm_person_status_set
-        {person, from, to, projects: n}`. Never touches project rows."""
+        {person, from, to, projects: n}`. Never touches project rows. `guard` (the route): under
+        the firm lock, `firm_rules.status_refusal` over every firm row -> FirmStatusRefused
+        (nothing written)."""
         ...
 
     def set_firm_person(self, person_id: str, *, expected_version: int | None, by: str,
@@ -3067,7 +3087,9 @@ class Store(Protocol):
         """A possible UPN re-use (`linkCheck`): "same" links the candidate object id (audit
         `firm_person_linked`); "new" blocks the row from email matches (audit
         `firm_person_link_refused`), so the next refresh adds the Entra user as a new person.
-        No candidate -> PersonConflict("no_link_candidate")."""
+        No candidate -> PersonConflict("no_link_candidate"); "same" on a row marked left ->
+        PersonConflict("person_left") (linking would make the signed-in user left: set the
+        status to active first)."""
         ...
 
     def add_audit(self, project_id: str | None, by: str, action: str, detail: dict) -> None: ...

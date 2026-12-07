@@ -35,6 +35,7 @@ from backend.store import (
     FIRM_LEASE_SECONDS,
     FIRM_REFRESH_OUTCOMES,
     FIRM_REFRESH_SOURCES,
+    FirmStatusRefused,
     InitialsTaken,
     PersonConflict,
     StalePerson,
@@ -1634,6 +1635,8 @@ class PostgresStore:
         " ARRAY(SELECT i.initials FROM directory_initials i WHERE i.project_id = d.project_id"
         "  AND i.person_id = d.id ORDER BY i.reserved_at, i.initials),"
         " ARRAY(SELECT i.initials FROM firm_initials i WHERE i.firm_person_id = d.firm_person_id"
+        "  AND NOT EXISTS (SELECT 1 FROM directory_initials y WHERE y.project_id = d.project_id"
+        "   AND y.initials = i.initials AND y.person_id <> d.id)"
         "  ORDER BY i.reserved_at, i.initials),"
         " EXISTS (SELECT 1 FROM directory_people o WHERE o.project_id = d.project_id"
         "  AND o.id <> d.id AND o.conflict_initials = COALESCE(d.initials,"
@@ -2671,7 +2674,10 @@ class PostgresStore:
                             {"person": c["id"], **detail})
             return self._firm_views(conn, self._firm_rows(conn, "f.id = ANY(%s)", (ids,)))
 
-    def set_firm_status(self, person_id, status, *, expected_version, by) -> dict:
+    _GUARD_COLS = ("id", "entra_oid", "oid_source", "link_blocked", "upn", "email",
+                   "firm_status")
+
+    def set_firm_status(self, person_id, status, *, expected_version, by, guard=None) -> dict:
         status = fr.check_firm_status(status)
         with self._tx() as conn:
             self._lock_people(conn, ())
@@ -2680,6 +2686,12 @@ class PostgresStore:
                 raise KeyError(person_id)
             r, h = rows[0]
             self._stale_check(conn, r, h, expected_version)
+            if guard is not None:  # under the firm lock: every status write is serialized
+                everyone = [dict(zip(self._GUARD_COLS, x)) for x in conn.execute(
+                    "SELECT " + ", ".join(self._GUARD_COLS) + " FROM firm_people").fetchall()]
+                refused = fr.status_refusal(everyone, person_id, status, guard)
+                if refused:
+                    raise FirmStatusRefused(refused)
             if r["firm_status"] != status:
                 self._bump(conn, person_id, by, firm_status=status, status_at=self.now(),
                            status_by=by)
@@ -2763,6 +2775,8 @@ class PostgresStore:
             if not cand or r["entra_oid"]:
                 raise PersonConflict("no_link_candidate", self._firm_views(conn, rows)[0])
             if decision == "same":
+                if r["firm_status"] == "left":
+                    raise PersonConflict("person_left", self._firm_views(conn, rows)[0])
                 other = self._firm_rows(conn, "f.entra_oid = %s", (cand,))
                 if other:
                     raise PersonConflict("oid_in_use", self._firm_views(conn, other)[0])
@@ -3354,25 +3368,40 @@ class PostgresStore:
 
     @staticmethod
     def _team_people(conn, project_id, ids: list[str]) -> dict[str, dict]:
-        """The directory rows of `ids` (FOR SHARE, id order: two writers never lock people in
-        opposite orders), then their firm rows (FOR SHARE, id order; read under the lock, so
-        a firm status committed meanwhile is the one judged) -> `ic.team_person` dicts."""
+        """The firm rows of `ids`' staff (FOR SHARE, id order), then the directory rows of `ids`
+        (FOR SHARE, id order): firm before directory, the order of every people write
+        (`_lock_people` -> firm rows -> directory rows), so a save never waits in a cycle with a
+        firm initials / status change. Read under the locks, so a firm status committed
+        meanwhile is the one judged (a staff row's firm person never changes) ->
+        `ic.team_person` dicts (initials as shown: firm initials only when reserved for the
+        row in the project)."""
         if not ids:
             return {}
-        rows = conn.execute(
-            "SELECT id, kind, name, initials, inactive_at, firm_person_id FROM directory_people"
-            " WHERE project_id = %s AND id = ANY(%s) ORDER BY id FOR SHARE",
-            (project_id, sorted(set(ids)))).fetchall()
-        fids = sorted({r[5] for r in rows if r[5]})
+        want = sorted(set(ids))
+        fids = [r[0] for r in conn.execute(
+            "SELECT DISTINCT firm_person_id FROM directory_people WHERE project_id = %s"
+            " AND id = ANY(%s) AND firm_person_id IS NOT NULL ORDER BY 1",
+            (project_id, want)).fetchall()]
         firm = {f[0]: dict(zip(("firm_status", "name_override", "display_name", "given_name",
                                 "surname", "initials"), f[1:]))
                 for f in (conn.execute(
                     "SELECT id, firm_status, name_override, display_name, given_name, surname,"
                     " initials FROM firm_people WHERE id = ANY(%s) ORDER BY id FOR SHARE",
                     (fids,)).fetchall() if fids else [])}
-        return {r[0]: ic.team_person(dict(zip(("id", "kind", "name", "initials", "inactive_at"),
-                                              r[:5])), firm.get(r[5]))
-                for r in rows}
+        rows = conn.execute(
+            "SELECT id, kind, name, initials, inactive_at, firm_person_id FROM directory_people"
+            " WHERE project_id = %s AND id = ANY(%s) ORDER BY id FOR SHARE",
+            (project_id, want)).fetchall()
+        reserved = {(r[0], r[1]) for r in conn.execute(
+            "SELECT person_id, initials FROM directory_initials WHERE project_id = %s"
+            " AND person_id = ANY(%s)", (project_id, want)).fetchall()}
+        out = {}
+        for r in rows:
+            f = firm.get(r[5])
+            out[r[0]] = ic.team_person(
+                dict(zip(("id", "kind", "name", "initials", "inactive_at"), r[:5])), f,
+                firm_reserved=bool(f and f["initials"] and (r[0], f["initials"]) in reserved))
+        return out
 
     def set_internal_value(self, project_id, *, column_id, rfi_id, value, expected_version,
                            by, by_name, audit, lease_id=None, session_id=None,

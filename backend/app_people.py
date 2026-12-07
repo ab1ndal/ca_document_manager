@@ -31,6 +31,8 @@ from backend.entra_people import CsvFormatError
 from backend.errors import NotFound
 from backend.store import (
     FIRM_REVIEW_BATCH_MAX,
+    FirmGuard,
+    FirmStatusRefused,
     InitialsTaken,
     PersonConflict,
     StalePerson,
@@ -47,6 +49,8 @@ CSV_TYPES = ("text/csv", "application/vnd.ms-excel")
 VIEWER_KEYS = ("id", "kind", "name", "initials", "company", "status")
 _VIEWER_STATUS = {"firm_inactive": "inactive"}
 MAX_ID = 64  # directory ids are 12 hex, firm ids short: anything longer is refused (422)
+# a firm status change refused under the firm lock (`FirmStatusRefused`) -> HTTP status
+_REFUSED_STATUS = {"left_company": 403, "cannot_mark_self": 400, "last_admin": 409}
 
 
 # ====================================================================== request bodies
@@ -440,9 +444,18 @@ def _add_firm_routes(app: FastAPI) -> None:
                 return _error("cannot_mark_self", 400)
             if _last_admin(st.store, st.settings, target):
                 return _error("last_admin")
-        with _writing():
-            return st.store.set_firm_status(person_id, body.status,
-                                            expected_version=body.version, by=user.upn)
+        # the same checks again inside the write, under the firm lock (two Admins marking each
+        # other at once: the second sees the first)
+        guard = FirmGuard(caller_oid=user.oid or "",
+                          caller_emails=frozenset(normalize_emails(user.emails)),
+                          env_admins=frozenset(a.lower() for a in st.settings.firm_admins))
+        try:
+            with _writing():
+                return st.store.set_firm_status(person_id, body.status,
+                                                expected_version=body.version, by=user.upn,
+                                                guard=guard)
+        except FirmStatusRefused as e:
+            return _error(e.code, _REFUSED_STATUS[e.code])
 
     @app.post("/api/firm/people/{person_id}/link")
     def firm_link(request: Request, person_id: str, body: FirmLinkBody,

@@ -254,6 +254,32 @@ def test_assign_staff_initials_taken_409_names_holder(env):
     assert r.json()["holder"] == "Quin Zed (QZ)"
 
 
+def test_firm_alias_held_by_another_project_person_is_not_theirs_there(env):
+    """An outside person holds ES in the project; a staff member has firm initials ES and the
+    project override EX. In this project ES names the outside person only: the staff row's
+    history leaves the firm alias out, so text "ES" converts to the reserved holder (never
+    `ambiguous`)."""
+    from backend.people_directory import match_person_cell
+
+    out = env.http.post(f"{BASE}/people", headers=PM_AUTH,
+                        json={"kind": "outside_person", "name": "Ed Sun", "initials": "ES"})
+    assert out.status_code == 201, out.text
+    firm = env.store.add_firm_person_manual(email="esme.stone@nya.com", name="Esme Stone",
+                                            initials="ES", by="admin@nya.com")
+    staff = env.http.post(f"{BASE}/people", headers=PM_AUTH,
+                          json={"kind": "staff", "firmPersonId": firm["id"], "role": "staff",
+                                "initials": "EX"})
+    assert staff.status_code == 201, staff.text
+    people = env.store.list_directory(P)
+    row = next(p for p in people if p["id"] == staff.json()["id"])
+    assert row["initials"] == "EX" and "ES" not in row["initialsHistory"]
+    m = match_person_cell(people, "ES")
+    assert (m.result, m.ids) == ("matched", [out.json()["id"]])
+    assert match_person_cell(people, "EX").ids == [row["id"]]
+    # the firm list still shows ES as the person's firm initials
+    assert env.store.firm_person(firm["id"])["initials"] == "ES"
+
+
 def test_add_outside_person_201_audited(env):
     r = env.http.post(f"{BASE}/people", headers=PM_AUTH,
                       json={"kind": "outside_person", "name": "Ann Brown", "company": "HDR"})
@@ -654,6 +680,102 @@ def test_cannot_mark_last_env_admin_left(env):
         assert r.status_code == 409 and r.json() == {"error": "last_admin"}
     finally:
         del TOKENS["third-token"]
+
+
+def test_status_checks_rerun_under_the_firm_lock(env, monkeypatch):
+    """Two Admins marking each other at once: both route pre-checks pass (simulated by
+    switching them off), the store's own checks under the firm lock refuse the second write."""
+    from backend import app_people
+
+    monkeypatch.setattr(app_people, "_last_admin", lambda *a, **k: False)
+    monkeypatch.setattr(app_people, "_is_caller", lambda *a, **k: False)
+    _manual(env.store, "admin@nya.com", "Ada", by="boss@nya.com")
+    _manual(env.store, "boss@nya.com", "Bo", by="admin@nya.com")
+    ada = env.store.find_firm_person(emails=["admin@nya.com"])
+    bo = env.store.find_firm_person(emails=["boss@nya.com"])
+    # Bo marks Ada left (allowed: Bo stays)
+    r = env.http.post(f"/api/firm/people/{ada['id']}/status", headers=BOSS_AUTH,
+                      json={"version": ada["version"], "status": "left"})
+    assert r.status_code == 200, r.text
+    # Ada's request, checked before Bo's write committed, reaches the store now: refused
+    r = env.http.post(f"/api/firm/people/{bo['id']}/status", headers=ADMIN_AUTH,
+                      json={"version": bo["version"], "status": "left"})
+    assert r.status_code in (403, 409)
+    assert env.store.firm_person(bo["id"])["firmStatus"] == "active"
+    # a third Admin: Bo is the last env Admin not left -> refused in the store
+    third = User("oid-third", "third@nya.com", "Tri", True, frozenset({"third@nya.com"}))
+    TOKENS["third-token"] = third
+    try:
+        r = env.http.post(f"/api/firm/people/{bo['id']}/status",
+                          headers={"Authorization": "Bearer third-token"},
+                          json={"version": bo["version"], "status": "left"})
+        assert r.status_code == 409 and r.json() == {"error": "last_admin"}
+        # and nobody marks themselves, whatever the pre-check said
+        _manual(env.store, "third@nya.com", "Tri", by="boss@nya.com")
+        tri = env.store.find_firm_person(emails=["third@nya.com"])
+        r = env.http.post(f"/api/firm/people/{tri['id']}/status",
+                          headers={"Authorization": "Bearer third-token"},
+                          json={"version": tri["version"], "status": "inactive"})
+        assert r.status_code == 400 and r.json() == {"error": "cannot_mark_self"}
+    finally:
+        del TOKENS["third-token"]
+    assert env.store.firm_person(bo["id"])["firmStatus"] == "active"
+
+
+def test_store_status_guard_refuses_a_caller_marked_left_meanwhile(env):
+    from backend.store import FirmGuard, FirmStatusRefused
+
+    _manual(env.store, "admin@nya.com", "Ada", by="boss@nya.com")
+    _manual(env.store, "boss@nya.com", "Bo", by="admin@nya.com")
+    ada = env.store.find_firm_person(emails=["admin@nya.com"])
+    bo = env.store.find_firm_person(emails=["boss@nya.com"])
+    admins = frozenset({"admin@nya.com", "boss@nya.com"})
+    bo_guard = FirmGuard("", frozenset({"boss@nya.com"}), admins)
+    ada_guard = FirmGuard("", frozenset({"admin@nya.com"}), admins)
+    env.store.set_firm_status(ada["id"], "left", expected_version=ada["version"],
+                              by="boss@nya.com", guard=bo_guard)
+    with pytest.raises(FirmStatusRefused) as e:
+        env.store.set_firm_status(bo["id"], "left", expected_version=bo["version"],
+                                  by="admin@nya.com", guard=ada_guard)
+    assert e.value.code == "left_company"
+    assert env.store.firm_person(bo["id"])["firmStatus"] == "active"
+    # no guard (CLIs): unchanged behaviour
+    env.store.set_firm_status(bo["id"], "inactive", expected_version=bo["version"],
+                              by="cli")
+    assert env.store.firm_person(bo["id"])["firmStatus"] == "inactive"
+
+
+def _with_link_candidate(store, person_id, oid):
+    from backend.entra_people import RefreshPlan
+
+    assert store.claim_firm_refresh("h-link", trigger="admin")
+    out = store.apply_firm_refresh(RefreshPlan(link_candidates=[(person_id, oid)]),
+                                   holder="h-link", source="entra", by="system")
+    assert out["status"] == "applied", out
+    assert store.finish_firm_refresh("h-link", status="ok", counts={})
+    return store.firm_person(person_id)
+
+
+def test_link_same_refused_on_a_left_row(env):
+    """"Same person" on a row marked left would make that account's user left (locked out):
+    409 `person_left`, nothing linked; after setting the row active it links."""
+    old = _manual(env.store, "old.admin@nya.com", "Old Ada", by="boss@nya.com")
+    left = env.store.set_firm_status(old["id"], "left", expected_version=old["version"],
+                                     by="boss@nya.com")
+    row = _with_link_candidate(env.store, old["id"], "0a1b2c3d-0000-4000-8000-000000000042")
+    assert row["linkCheck"] is True and row["version"] >= left["version"]
+    r = env.http.post(f"/api/firm/people/{old['id']}/link", headers=ADMIN_AUTH,
+                      json={"version": row["version"], "decision": "same"})
+    assert r.status_code == 409 and r.json()["error"] == "person_left"
+    after = env.store.firm_person(old["id"])
+    assert after["linked"] is False and after["linkCheck"] is True
+    # "New person" stays possible on a left row
+    act = env.http.post(f"/api/firm/people/{old['id']}/status", headers=ADMIN_AUTH,
+                        json={"version": after["version"], "status": "active"})
+    assert act.status_code == 200, act.text
+    r = env.http.post(f"/api/firm/people/{old['id']}/link", headers=ADMIN_AUTH,
+                      json={"version": act.json()["version"], "decision": "same"})
+    assert r.status_code == 200 and r.json()["linked"] is True
 
 
 def test_firm_left_event_in_admin_firm_audit(env):

@@ -185,6 +185,52 @@ def check_firm_status(status) -> str:
     return status
 
 
+def status_refusal(rows: Iterable[Mapping], target_id: str, status: str,
+                   guard) -> str | None:
+    """The firm status write's own checks, run by the stores under the firm lock on every firm
+    row (`FIRM_COLS` dicts), so two Admins marking each other at once cannot both pass (S8):
+    `left_company` (the caller is left now), then, for a change away from active,
+    `cannot_mark_self` (the caller's own row, by `member_access`'s matcher: the row holding the
+    caller's object id, else an unlinked row with one of their emails) and `last_admin` (no env
+    Admin would stay not left). None = allowed; `guard` None (CLIs) = no checks."""
+    if guard is None:
+        return None
+    rows = list(rows)
+    oid = (guard.caller_oid or "").strip().lower()
+    keys = {e.lower() for e in guard.caller_emails} - {""}
+
+    def keys_of(r) -> set[str]:
+        return {(r.get("upn") or "").lower(), (r.get("email") or "").lower()} - {""}
+
+    me = next((r for r in rows if oid and (r.get("entra_oid") or "").lower() == oid), None)
+    if me is not None:
+        caller_rows = [me]
+    else:
+        caller_rows = [r for r in rows if not r.get("link_blocked") and (
+            (not r.get("entra_oid") and keys_of(r) & keys)
+            or (oid and r.get("oid_source") == "csv" and (r.get("upn") or "").lower() in keys))]
+    if any(r.get("firm_status") == "left" for r in caller_rows):
+        return "left_company"
+    target = next((r for r in rows if r["id"] == target_id), None)
+    if target is None or status == "active" or target.get("firm_status") == status:
+        return None
+    if me is not None:
+        is_caller = target["id"] == me["id"]
+    else:
+        is_caller = not target.get("entra_oid") and bool(keys_of(target) & keys)
+    if is_caller:
+        return "cannot_mark_self"
+    admins = {a.lower() for a in guard.env_admins} - {""}
+    if keys_of(target) & admins:
+        gone: set[str] = set()
+        for r in rows:
+            if r.get("firm_status") == "left" or r["id"] == target_id:
+                gone |= keys_of(r)
+        if not admins - gone:
+            return "last_admin"
+    return None
+
+
 def check_name_override(name) -> str | None:
     """A typed name override: trimmed, at most 200 characters; "" clears it (None)."""
     text = check_member_name(name)
@@ -331,7 +377,9 @@ def directory_view(d: Mapping, firm: Mapping | None, member: Mapping | None, *,
     """One `list_directory` entry. `d` = a directory_people row, `firm` its firm person (staff),
     `member` its project_members row (staff; None = the row is gone, old code's hard delete
     during a rollback window: listed inactive, never dropped), `history` = every value reserved
-    for the person (project reservations, then firm ones), `holder_conflict` = another row of
+    for the person (project reservations, then firm ones; a firm value reserved by another
+    person of the project is left out by the stores, so matching text never finds two people
+    for a project's initials), `holder_conflict` = another row of
     the project wants this row's value (`conflict_initials`)."""
     staff = d["kind"] == "staff"
     missing = staff and member is None

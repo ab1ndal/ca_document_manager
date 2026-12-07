@@ -296,6 +296,8 @@ const FIRM_ERRORS = {
   refresh_running: "A refresh is running. The list updates when it finishes.",
   graph_off: ENTRA_OFF_TEXT,
   no_link_candidate: "There's nothing to check for this person any more. The list was reloaded.",
+  person_left: "This person is marked as left NYA. Set them to active first, then link the account.",
+  oid_in_use: "That Microsoft account already belongs to another person in the NYA list.",
   bad_request: "That value isn't valid. Check it and try again.",
   not_csv: "That isn't a CSV file. Download the users file from Microsoft Entra and choose it here.",
   too_large: "The file is larger than 5 MB. Download only the users list from Microsoft Entra.",
