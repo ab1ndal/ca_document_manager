@@ -374,7 +374,8 @@ unattended build runs through D1; nothing waits for a deploy. **Why B2 after C:*
 import and `test_views.py` / `test_views_conditions.py` / `test_conditions_cli.py` import
 `increment_options` for the legacy classifier paths that C2 deletes, so B2 before C2 cannot reach a
 green fast suite. **Proof tags (local, not pushed):** `retire-before` = the `release/next2` commit
-just before Task A1 (small-batch merged, migration 17); `retire-after` = the D1 commit, set before
+just before Task A1 (small-batch merged, migration 17); `retire-c3` = the C3 commit (Task C3
+real-sync check; before side `retire-c3^`; converge r4.2); `retire-after` = the D1 commit, set before
 internal-columns branches. Both are at migration 17, so neither migrates the copy past the other. B3 and the `/config/increments` route removal are not
 built in this round (next release).
 
@@ -393,7 +394,8 @@ built in this round (next release).
    G-C1; then the retire proof on the same fresh copy: `snapshot_cli take` first from a worktree at
    tag `retire-before` (`backups/retire-monday-before.json`), then from a worktree at tag
    `retire-after` (`retire-monday-after.json`), `compare` identical and `moves` no move. Any
-   difference: stop, nothing merges. Not `main` vs `release/next2` HEAD: by Monday HEAD also holds
+   difference: stop, nothing merges (a G-B1 `note:` for a catalog-only option, Task B0, is not a
+   difference; converge r4.2). Not `main` vs `release/next2` HEAD: by Monday HEAD also holds
    stages 3-6 (internal-columns adds the "Back with NYA since" field to the `fields` section,
    `2026-12-04-internal-columns.md:769-770`), whose intended differences would hide a retire
    regression. A `main` vs HEAD `compare` may be run afterwards as **informational only**, each line
@@ -462,6 +464,40 @@ so it runs after C (hot-file rule).
       (`named_fields.find_field`). Missing or ambiguous: the views are built with the type as
       the reference (classify's no-dropdown behaviour), and the response carries a notice shown
       in the section: `The Increment field isn't used to place RFIs: no field named "Increment" in this project` (existing `IncrementField.warning()` wording).
+      **Converge r4.1 (binding; overrides the sentence above where they differ):** the field
+      lookup is written into the stored review rules for good (stored rules keep the key they
+      were written with), and the catalog is built from stored RFIs only
+      (`acc/fields.py` `discover_rfi`), so before the first sync `find_field` is always
+      `missing`. Therefore:
+      (1) **The increments starter needs the first sync.** The route refuses the `increments`
+      preset with 409 `not_synced` (nothing written, tag set not saved either: the check runs
+      first) while `store.sync_health(pid)` has neither `lastIncrementalSuccessAt` nor
+      `lastFullSuccessAt` (the same two fields the checklist's "First sync done" step reads,
+      `setupChecklist.js:41-73`). The card is shown **disabled** until that step is `done`,
+      with the line `Run the first sync before creating increment views.` The `all` preset
+      needs no sync (it has no field leaves).
+      (2) **Missing / ambiguous field after the sync needs an explicit confirm.** The route
+      answers 409 `increment_field_missing` with `{"message": IncrementField.warning()}`
+      (nothing written) unless the body carries `"withoutIncrementField": true`; the card then
+      shows the message (warning tone) and a second button `Create without the Increment field`
+      that resends with the flag. With the flag: 201 and the notice as before.
+      (3) **The problem stays visible.** `GET /views` marks each shared view whose base filter
+      is **exactly** `presets.increment_base_filter(n, None, tag_set)` for its tag set and `n`
+      (the view name parsed with that tag set, `word n`) while `increment_field(catalog).key`
+      now resolves, as `"rulesWithoutIncrementField": true`, and adds one listing notice
+      `{k} increment views don't use the Increment field yet.` A hand-edited base filter is
+      never matched, so never flagged or rebuilt. The setup Views section and ConfigTab's Edit
+      views show the notice with a button `Use the Increment field` (`edit_rules`), which calls
+      `POST /api/projects/{pid}/views/increment-rules` `{"views": [{"id", "version"}]}`: under the
+      settings lock (`SETTINGS_LOCK_WAIT`, 409 `sync_running`), it re-checks each view is still
+      flagged (else 409 `view_changed`, nothing written; converge r4.2: a flagged view's
+      `filter` must also be the empty `{"all": []}` the preset writes, so the base filter alone
+      decides membership and rebuilding it is complete), rebuilds each base filter with
+      `presets.increment_base_filter(n, key, tag_set)` and writes all of them in one
+      `store.update_views` call (versioned, each audited `view_updated`, all or nothing; a
+      version mismatch -> 409 `view_changed`), plus one audit `increment_rules_rebuilt
+      {count, fieldKey}`; shared Accept/Reject decisions stay (as `conditions_cli inc-rule`).
+      Declared before `/views/{view}`; does not match `runtime._NO_PREWARM`.
   - Shared views exist: the section lists them (name, "Review rules" badge when a base filter is
     set) with **Edit views**, which opens the RFI list with ConfigTab on "Edit views"
     (`ViewsConfig`). That link does **not exist yet** (App.jsx `PAGES` = setup/highlights only;
@@ -483,7 +519,9 @@ so it runs after C (hot-file rule).
   server-side, A3), each increments
   body with `"withAll": true|false` (missing = `true`, so an old or hand-written client never
   leaves RFIs unlisted); access
-  `edit_settings` for both presets; 409 `views_exist` when any shared view
+  `edit_settings` for both presets; increments body optionally `"withoutIncrementField": true`
+  (converge r4.1); 409 `not_synced` (increments, before the first sync), 409
+  `increment_field_missing` (increments, field missing/ambiguous, no flag); 409 `views_exist` when any shared view
   exists; 409 `view_id_used` (defensive, see generated ids); 409 `conditions_not_enabled` when
   the project is not in conditions mode; the route writes views, so it must **not** match
   `runtime._NO_PREWARM` (the pre-warm should rebuild after it); 422
@@ -584,8 +622,13 @@ def increment_base_filter(n: int, increment_key: str | None, tag_set: dict) -> d
 def increment_views(tag_set: dict, increment_key: str | None, columns: list[dict]) -> list[dict]
     # [{"id": new_view_id(f"{word} {n}"), "name": f"{word} {n}", "visibility": "shared",
     #   (generated id: slug + 6 random hex, store.new_view_id; never a fixed `inc-N`)
-    #   "filter": <tag matches INC n in type/title/question/field>, "base_filter": ..., "query": "",
-    #   "columns": columns, "position": i}]
+    #   "filter": {"v": 1, "kind": "rfi", "root": {"all": []}}  (empty, as legacy_view writes it,
+    #   conditions_legacy.py:199; converge r4.2), "base_filter": increment_base_filter(n, key,
+    #   tag_set), "query": "", "columns": columns, "position": i}]
+    # Membership comes only from the base filter (include + review listed, as UCSF): views.py
+    # drops a row failing `filter` before placing it (:1893, :2417, :2451), so a narrowing filter
+    # naming the Increment field would survive the A3 `increment-rules` rebuild (which rewrites
+    # base_filter only) and hide field-only RFIs for good.
     # The A3 route appends all_rfis_view(columns) at position N when withAll (default true).
 def all_rfis_view(columns: list[dict]) -> dict
 def starter_columns(catalog) -> list[dict]   # default columns + the two NYA date columns
@@ -627,6 +670,9 @@ mismatches for INC 1..10.
   "Phase 1".."Phase 4", ids match `^phase-\d-[0-9a-f]{6}$`);
   `test_increment_views_ids_are_generated_never_fixed` (two calls give disjoint ids; no id
   equals `{tagSet}-{n}`; ids are slug+hex, never UUIDs);
+  `test_increment_views_filter_is_empty_like_legacy` (converge r4.2: for n in 1..6, with a real
+  key and with None: `presets.increment_views(LEGACY_TAG_SET, k, cols)[n-1]["filter"] ==
+  conditions_legacy.legacy_view(n, None, increment_key=k)["filter"]`, i.e. `{"all": []}`);
   `test_starter_columns_include_required_nya_dates`;
   `test_all_rfis_view_has_no_base_filter`;
   `test_view_columns_equals_legacy_columns` (saved fields with raw-id labels, missing types,
@@ -697,7 +743,30 @@ the same folded name; the UI then re-reads the tag sets and retries with `tagSet
   `edit_settings`),
   `test_starter_route_triggers_prewarm` (`views/starter` does not match `runtime._NO_PREWARM`;
   any edit to that regex appends an alternative to the then-current text, never restates it),
-  `test_starter_missing_increment_field_notice` (201 + notice text exact, no ids),
+  `test_starter_missing_increment_field_notice` (converge r4.1: synced project, no Increment
+  field: without the flag 409 `increment_field_missing` with the exact `warning()` text,
+  nothing written; with `"withoutIncrementField": true` 201 + notice text exact, no ids;
+  parametrized missing / ambiguous),
+  **converge r4.1 additions:** `test_starter_increments_refused_before_first_sync` (no
+  `finish_sync` success row: increments -> 409 `not_synced`, no tag set saved, no views, no
+  audit; `all` -> 201; after `store.finish_sync(pid, "incremental", "ok", …)` the increments
+  preset proceeds),
+  `test_views_listing_flags_increment_views_built_without_field` (starter with the flag
+  before the field was named; then seed the catalog with one custom field named "Increment":
+  `GET /views` marks every `INC n` view `rulesWithoutIncrementField: true` + the notice; a view
+  whose base filter was edited is not marked; without a resolvable field nothing is marked),
+  `test_increment_rules_rebuild` (POST `/views/increment-rules`: the base filters now equal
+  `increment_base_filter(n, key, tag_set)`, versions bumped, one `view_updated` per view + one
+  `increment_rules_rebuilt`, decisions kept, listing no longer marks them, each view's `filter`
+  is still the empty `{"all": []}`, and (converge r4.2) an RFI whose title, type and question name
+  no increment but whose Increment field says INC 3 is absent from every INC view before the
+  rebuild and listed (`include`) in the INC 3 view group after it; a stale version or a
+  view no longer flagged -> 409 `view_changed`, nothing written; sync lock held -> 409
+  `sync_running`; a role without `edit_rules` in `access.py` (unassigned Principal) -> 403),
+  `test_increment_rules_route_triggers_prewarm`.
+  The other starter tests that use the increments preset run on a project with a recorded
+  sync success and a catalog holding one "Increment" field (shared fixture
+  `_synced_project_with_increment_field` in `test_app_conditions.py`).
   `test_starter_views_compile_for_any_tag_set` (parametrized: `{"word": "Phase", "from": 1, "to": 4}`
   and `{"word": "INC", "from": 1, "to": 10}`: 201, the saved tag set id is `phase` / `inc`,
   every created view's group request serves **undegraded** (no `review_rules_unusable`), and
@@ -713,6 +782,9 @@ the same folded name; the UI then re-reads the tag sets and retries with `tagSet
   record a visit, delete every shared view, run the starter again: the new views have new ids and
   no decisions or visits), `test_create_views_atomic_refuses_used_id` (a pre-existing
   `view_decisions` row for the id -> `ViewIdUsed`, nothing stored).
+  (Converge r4.1: A3 Files also cover the `GET /views` flag + notice in `_view_json` / the
+  listing and the `POST /views/increment-rules` route in `app_conditions.py`; no new store
+  method: `sync_health`, `update_views` and the catalog read exist.)
 - [ ] **Step 2:** FAIL. **Step 3:** implement. **Step 4:** `ENV_FILE=C:/Users/abindal/Documents/00_Python/CA_document_manager/.env.local poetry run pytest -n auto`
   green; PG run (§2 item 1b) of `tests/test_store_contract.py tests/test_app_conditions.py`
   green with no `db` test skipped.
@@ -785,20 +857,38 @@ UI/UX pass (decisions to carry into impeccable):
   `emptyViewsText for editors and viewers`,
   `initialEditSheet from ?edit=views opens views with edit_rules`,
   `initialEditSheet ignores edit=views without edit_rules`, `initialEditSheet ignores other values`,
-  `withoutEditParam removes only edit`.
+  `withoutEditParam removes only edit`;
+  converge r4.1: `starterCards disables the increments card until the first sync` (sync step
+  not `done` -> increments card `disabled` with `Run the first sync before creating increment views.`,
+  the All RFIs card enabled), `starterRequest adds withoutIncrementField only after the confirm`,
+  `describeStarterError maps not_synced and increment_field_missing` (the latter returns the
+  server message plus the `Create without the Increment field` action),
+  `incrementRulesNotice shows the rebuild button only with edit_rules` (from the listing's
+  `rulesWithoutIncrementField` marks). `ViewsSection` / `ViewsConfig` render that notice;
+  `starterCards` takes `syncDone` (the checklist's sync step state).
 - [ ] **Step 2:** FAIL. **Step 3:** implement (impeccable before, taste after).
 - [ ] **Step 4:** `npx vitest run && npm run lint && npm run build` green; browser check against
   the local API (`AUTH_MODE=dev`): new project → setup → both starters (on two projects), double
   click, second tab 409, sync-lock busy (start `backend.sync --every` in another shell), keyboard
   only, 375 px width; Edit views from the setup section opens ConfigTab on "Edit views" (PM), a
   Staff user's `?edit=views` shows the plain list, and a reload after either has no `edit` param;
-  a "Phase 1-4" starter project's views open undegraded.
+  a "Phase 1-4" starter project's views open undegraded. Converge r4.1: a new local project has
+  no ACC sync (Q8 default), so the check first sees the disabled increments card, then marks the
+  project synced on `cadocmgr_dev` only (`poetry run python -c` opening the local store and
+  calling `store.finish_sync(pid, "incremental", "ok", {}, [], None, None)`), sees the
+  `increment_field_missing` confirm and creates with it. The `Use the Increment field` notice
+  and rebuild are checked in the browser only if the local project's catalog can be given a
+  custom field named "Increment" without ACC (catalog write on `cadocmgr_dev`); otherwise the
+  API tests above cover them and the PR description says so.
 - [ ] **Step 5: commit** `feat(setup): views section with starter views and checklist step`
 
 **What can go wrong**
 - *Checklist step 5 blocks activating an existing setup-status project* that the admin means to
   activate before views exist: intended, because the page would be empty. The step links to the
   section.
+- *Increment views created before the field exists* (converge r4.1): refused before the first
+  sync, need an explicit confirm after it, and stay flagged in the listing with a one-click
+  rebuild once the catalog resolves the field; they never silently stay on the type-only rule.
 - *The listing request fails:* the step shows "unknown" (no false "done"). Activation stays
   enabled only when every required step is `done` (existing rule).
 - *MainPage empty state flashes during the cached-listing → fresh-listing swap*
@@ -846,6 +936,16 @@ UI/UX pass (decisions to carry into impeccable):
   difference as `option "<label>" only in field list` / `named "<a>" in field list, "<b>" in catalog`
   (labels only, no option ids printed). Exit 1 on any difference. On difference: fix the catalog
   data (Setup → Fields rename) first, never the code (user decision 2, 2026-12-01).
+  **Catalog-only options (converge r4.2):** an option id only the catalog has prints
+  `note: option "<label>" only in catalog (added in ACC)` and does **not** fail the gate (B2 makes
+  the catalog the source; stored conditions-view rules keep option ids, so a new option moves no
+  RFI between INC buckets). Only field-list-only options and renamed options fail. Known case: the
+  local copy's catalog holds `INC 8` for UCSF's Increment field (`ba7a05f1-...`), the field list
+  INC 1-6 only (verified on `cadocmgr_dev` 2026-12-05). Tests
+  `test_legacy_check_catalog_only_option_is_note` (catalog = field list + one extra option: exit
+  0, one note line naming the label, no id printed), `test_legacy_check_renamed_option_fails`,
+  `test_legacy_check_field_list_only_option_fails` (exit 1). Monday Q14 asks the user to confirm;
+  default meanwhile: note, not failure.
 - [ ] **G-B2 learned labels covered:** the same command checks that every `attribute_labels` row
   (attr and option) has a catalog display name for that key/option. Exit 1 lists the uncovered
   labels by name. Fix: `catalog_cli seed-legacy` (still present, idempotent) or a manual name.
@@ -940,6 +1040,13 @@ Azure setting must not take the API down). Test `test_retired_catalog_source_env
 **What can go wrong**
 - *An RFI's Increment cell or the INC 3 export shows a different label:* G-B1 equality makes it
   impossible for UCSF; the B2 proof's `values` section catches any other label change.
+- *`IncrementField.options` gains catalog-only options* (converge r4.2): for UCSF, `INC 8` (added
+  in ACC, catalog only) becomes an option. After C2 nothing that buckets RFIs in conditions mode
+  reads `IncrementField.options` (stored view rules carry option ids; the map names cells and
+  exports, and the leaves of increment views built after B2), so no existing RFI moves; an RFI
+  tagged INC 8 shows "INC 8" instead of an unnamed option. The B2 proof (`compare`) confirms no
+  bucket moved; a `values` line for an INC 8 cell is this intended change: name it in the PR as
+  expected (stop if any other line appears), never a silent pass.
 - *A new project's import now learns fewer names:* before, the field list (UCSF's ids) leaked into
   every project's known names (`attribute_labels()` without a project). Removing it is a
   correctness fix (nothing project-specific in code). Pinned by
@@ -1011,8 +1118,8 @@ in the listing shows the loud note from A1), `lib/setup.js` (`setupLaterItems`).
 **Files:** Delete `backend/classify.py`, `backend/conditions_legacy.py` (after A2 moved what
 stays: `increment_base_filter`, `column_keys`, `view_columns` + helpers, `DEFAULT_FIELDS` in
 `conditions/presets.py`, `parse_view_increment` in `conditions/tags.py`; a conditions-mode
-import of either module still left at C2 is a stop-and-report, never improvised), `tests/test_classify.py` (cases live in `test_conditions_presets.py` and
-`test_conditions_tags.py`), `tests/test_conditions_legacy.py`; Modify (lines in §1b)
+import of either module still left at C2 is a stop-and-report, never improvised), `tests/test_classify.py` (cases live on, frozen, in `tests/data/legacy_oracle.json`, read by
+`test_conditions_presets.py` and `test_conditions_tags.py`; Step 0), `tests/test_conditions_legacy.py`; Modify (lines in §1b)
 `backend/views.py`, `backend/app.py` (`/config/increments` both routes, `_mirror_into_views`,
 admin health `conditionsShadow`), `backend/app_conditions.py` (`_mirror_increments` and its
 callers; `_mode` (:116-121) stops calling `effective_mode` and reads the raw column,
@@ -1027,7 +1134,8 @@ only view serving uses `effective_mode`'s ERROR-logged fallback),
 `migrate-legacy`, `mode`, `inc-rule`, their helpers), `backend/snapshot_cli.py`
 (`AXES["conditions"]`, `--conditions-mode`, `:307` increments read), `backend/fields.py`
 (`strip_increment_terms` if now unused), `CLAUDE.md` (Increments, Groups "Legacy-mode projects
-are unchanged; shadow…", CLIs), tests: `test_views.py` (legacy-path tests deleted; tests of
+are unchanged; shadow…", CLIs; add `projects_cli set-conditions-mode --project <id> [--by <upn>]`,
+converge r4.1), tests: `test_views.py` (legacy-path tests deleted; tests of
 shared helpers kept), `test_snapshot_cli.py`, `test_conditions_cli.py`, `test_app.py`,
 `test_app_conditions.py`, `test_views_conditions.py`, `test_highlights.py` (cases built with
 `conditions_mode="legacy"` rebuilt in conditions mode), `test_conditions_project.py:247-249`,
@@ -1040,6 +1148,18 @@ tests need (narrow scope, v1 received rule, a `legacy_view`-shaped view, the `in
 verbatim into `tests/fixtures.py` (test-only, no production import), so the timing test keeps
 its "within 20 % of the narrow scope" baseline; retiring that relative budget for an absolute one
 needs the user's OK (not proposed).
+**Converge r4.1 Files (added):** `tests/test_conditions_tags.py` (imports `backend.classify` as
+`C` and `tests.test_classify` as `TC` at module level, reads its cases from `test_classify.py`
+parametrize marks, `test_classify_suite_*`, `C.normalize is T.normalize`, the `C.text_evidence`
+assert at :75), `tests/test_conditions_presets.py` (A2's live oracles `classify.classify`,
+`conditions_legacy.legacy_base_filter` / `legacy_columns` / `DEFAULT_FIELDS`), new
+`tests/data/legacy_oracle.json` (frozen expected values, Step 0), `backend/projects_cli.py` +
+`tests/test_projects_cli.py` (the `set-conditions-mode` escape hatch).
+**Interface (converge r4.1):** `projects_cli set-conditions-mode --project <id> [--by <upn>]`
+sets `conditions` through `store.set_conditions_mode(pid, "conditions", by)` (audited
+`conditions_mode_set`, the store method that still accepts `conditions`); unknown project ->
+exit 2 with a plain message; a row already `conditions` -> no write, no audit, exit 0. `--by`
+defaults to the same value the other `projects_cli` commands use.
 **Sync behaviour changes in C2, not C3 (converge r3):** `sync.py:395` sets `self.scope_mode =
 cproject.effective_mode(project)`, so once `effective_mode` returns `conditions` for a legacy or
 shadow row, the sync already runs such a row on the conditions scope (`scoped` at `sync.py:377-378`
@@ -1061,6 +1181,30 @@ warning). **`/config/increments`:** C2 reduces both routes to stubs (GET returns
 import of `classify` / `conditions_legacy`; test `test_config_increments_stubs`. They are removed
 with B3 in the next release (stale browser tabs, review focus 5).
 
+- [ ] **Step 0 (converge r4.1; before any deletion, same commit as C2): freeze the oracles.**
+  While `classify` / `conditions_legacy` / `tests/test_classify.py` still exist, write
+  `tests/data/legacy_oracle.json` with a one-off `poetry run python -` heredoc (not committed as
+  a script) holding: (a) `typos` = `TC.TYPOS`; (b) `text_evidence`: for every text of
+  `test_conditions_tags.py`'s `CLASSIFY_TEXTS` (the `TC` parametrize texts plus its literal
+  extras), `[(ev.raw, sorted(ev.incs), _KIND[ev.kind])]` of `C.text_evidence(text, "title")`, plus the
+  `"INC2/1NC3"` case; (c) `buckets_without_field`: each RFI case of
+  `test_increment_base_filter_without_field_matches_classify` with its `classify.classify(ev, n)`
+  bucket for n 1..6; (d) `legacy_base_filter`: `{n: legacy_base_filter(n, KEY)}` for n 1..6 and
+  the test key; (e) `view_columns`: each input of `test_view_columns_equals_legacy_columns`
+  with its `legacy_columns` output; (f) `default_fields` = `conditions_legacy.DEFAULT_FIELDS`.
+  Run the A2/tags tests once against the live oracles **and** the JSON (both must agree), then
+  rewrite: `test_conditions_tags.py` drops `from backend import classify as C` and
+  `from tests import test_classify as TC`, builds its suite from the JSON,
+  `test_classify_suite_through_generic_parser` compares `T` against the frozen triples (renamed
+  `test_tag_parser_matches_frozen_suite`), `test_classify_suite_is_not_empty` checks the JSON
+  list, the `C.text_evidence` assert at :75 uses the frozen value, and
+  `test_classify_shares_normalize` (`C.normalize is T.normalize`) is deleted (nothing to share);
+  `test_conditions_presets.py` compares `presets.increment_base_filter(n, KEY, LEGACY_TAG_SET)`,
+  the no-field buckets, `view_columns` and `DEFAULT_FIELDS` with the JSON (`LEGACY_TAG_SET`
+  comes from `tests/fixtures.py`, moved there in this task); `test_parse_view_increment_moved`
+  keeps its value asserts and drops `classify.parse_view_increment is tags.parse_view_increment`.
+  Only then delete the modules and `test_classify.py`. (A2 may write the presets tests against
+  the JSON from the start; either way no test imports a deleted module after C2.)
 - [ ] **Step 1:** `grep -rn "classify\|conditions_legacy\|legacy_base_filter\|is_candidate\|config/increments\|\"increments\"\|shadow\|SHADOW\|set_conditions_mode\|conditions_mode=\|decide_atomic\|get_decisions\|migrate-legacy\|inc-rule" backend frontend/src tests`
   → only code being removed, the highlight shadow (Phase D), the C3 sync fallback and the two
   `/config/increments` stubs. `/rfis/attributes` stays (B3, next release). `presets.view_columns`
@@ -1083,9 +1227,17 @@ with B3 in the next release (stale browser tabs, review focus 5).
   `test_prewarm_records_from_previous_version_still_parse` (a stored record with
   `"shadow": true` keys loads),
   `test_snapshot_axes_only_none_left` (`prove` rejects `--axis conditions` with exit 2 and a
-  plain message).
+  plain message),
+  converge r4.1: `test_projects_cli_sets_conditions_mode` (row forced to `legacy` via
+  `fakes.force_conditions_mode`; run `set-conditions-mode`: row is `conditions`, exactly one
+  `conditions_mode_set` audit row; a second run writes nothing and exits 0; unknown project
+  exit 2), PG variant via the direct-SQL legacy row.
 - [ ] **Step 3:** remove; **Step 4:** `ENV_FILE=<main checkout>/.env.local poetry run pytest -n auto`;
-  PG run (§2 item 1b, `-rs`) of every touched test file, no `db` test skipped;
+  PG run (§2 item 1b, `-rs`) of every touched test file, no `db` test skipped; must stay green
+  (converge r4.1): `tests/test_conditions_tags.py` and `tests/test_conditions_presets.py` on the
+  frozen JSON, with no `import` of `backend.classify`, `backend.conditions_legacy` or
+  `tests.test_classify` left in `tests/` (`grep -rn "classify\|conditions_legacy" tests` -> only
+  `fixtures.py` comments / data names);
   `ENV_FILE=C:/Users/abindal/Documents/00_Python/CA_document_manager/.env.local poetry run pytest -rs -m timing tests/test_views_groups_perf.py`
   (no `-n`, on its own: timing tests skip under `-n`; the file uses `InMemoryStore`, so no
   `PG_TEST_DB`) green against the moved fixtures, **with zero skipped and the p95 lines
@@ -1105,7 +1257,8 @@ with B3 in the next release (stale browser tabs, review focus 5).
   shows `conditionsMode: "legacy"`, and the server logs ERROR. Data is unchanged. Fix:
   `UPDATE` is not possible through the CLI anymore, so C2 keeps one escape hatch:
   `projects_cli set-conditions-mode --project <id>` (sets `conditions`, audited), tested by
-  `test_projects_cli_sets_conditions_mode`.
+  `test_projects_cli_sets_conditions_mode` (built in C2: Files, Interface and Step 2 above,
+  converge r4.1).
 - *Decision freshness on `inc-N` views changes:* view decisions already use the v2 signature
   (`_decide_view`), so `legacy_signature_fresh` is only a converter helper. The B/C proof's
   `decisionStale` check in `views` catches a change.
@@ -1140,17 +1293,21 @@ functioning").
 - [ ] **Real-sync check before merge to `main` (Monday; needs the user's OK, Q8: it uses NYA's ACC
   account, read-only; not a build gate, the build commits C3 on green tests):** the local refresh deletes the copied tokens, so connect ACC on the local app
   instead (APS creds in `.env.local`, `APS_REDIRECT_URI=http://localhost:8000/callback`,
-  `TOKEN_ENC_ALLOW_PLAINTEXT=1`, Setup → Connect on `cadocmgr_dev`). Then, from a `main`
-  worktree: `backend.sync --project <ucsf> --mode incremental`, `--mode full`,
-  `snapshot_cli take --out backups/retire-C3-main.json`; refresh the DB, reconnect, repeat from
-  the branch (`retire-C3-branch.json`); `snapshot_cli compare` identical and the two `sync done`
-  count lines equal (changed close to 0 on the second run). If the user declines the local
+  `TOKEN_ENC_ALLOW_PLAINTEXT=1`, Setup → Connect on `cadocmgr_dev`). Then (converge r4.2: proof
+  tags as in §4a step 3; never `main`, which lacks migration 17 and small-batch, and never
+  `release/next2` HEAD, which by Monday holds stages 3-6): from a worktree at the commit just
+  before C3 (`retire-c3^`): `backend.sync --project <ucsf> --mode incremental`, `--mode full`,
+  `snapshot_cli take --out backups/retire-C3-before.json`; refresh the DB, reconnect, repeat from
+  a worktree at tag `retire-c3` (`retire-C3-after.json`); `snapshot_cli compare` identical and
+  the two `sync done` count lines equal (changed close to 0 on the second run). A `main` vs HEAD
+  compare may be run afterwards as informational only (§4a). If the user declines the local
   connection: say so in the PR and rely on the post-merge check only.
 - [ ] **Merge window:** C2 and C3 merge only on a weekday between 06:00 and 18:00 PT (the
   scheduler runs incrementals 06-20 PT, full syncs 01-05 PT). **Done** = one incremental
   `sync done` without ERROR within 10 minutes of deploy (press Sync now if none fires) **and** the
   next nightly full sync with changed close to 0 and no ERROR. Either failing → revert C3 at once.
-- [ ] Commit `refactor(sync): one scope path; the assigned-to-NYA rule is only the fallback`.
+- [ ] Commit `refactor(sync): one scope path; the assigned-to-NYA rule is only the fallback`;
+  tag that commit `retire-c3` (local, not pushed, as B0's `retire-gates`; converge r4.2).
 
 **What can go wrong:** sync is the riskiest file in the repo. It is kept separate so a revert is
 small, and it merges only after C2 has been live for a day with clean sync logs.
@@ -1215,7 +1372,7 @@ reviewed migration:
 ## Open questions for the user (Monday)
 
 Consistency pass 2026-12-05: Q2, Q7, Q9 and Q10 are answered by the user's decisions / build order
-(marked below); Q12 and Q13 are new. All are collected in `docs/TODO.md` "For Monday".
+(marked below); Q12, Q13 and Q14 (converge r4.2) are new. All are collected in `docs/TODO.md` "For Monday".
 
 1. **New project views (Phase A):** no view at creation, with the setup page offering "All RFIs"
    or "Increment views", and the checklist requires one (proposed). Or create "All RFIs"
@@ -1265,6 +1422,10 @@ Consistency pass 2026-12-05: Q2, Q7, Q9 and Q10 are answered by the user's decis
 13. **Monday live re-check (§4a):** OK to run it before the first PR of this plan (az settings read,
    read-only `psql`, `local_db_refresh.py --yes` from live, the gates and proofs rerun on the fresh
    copy, `pg_dump` before C2's PR)? Default meanwhile: nothing touches live; nothing merges.
+14. **Increment options only in the catalog (G-B1, converge r4.2):** UCSF's Increment field has
+   `INC 8` in ACC (catalog) but not in `fieldList.json`. After B2 it is a named option (cells and
+   exports show "INC 8"; no existing RFI changes bucket). OK, or should a catalog-only option fail
+   the gate until you review it? Default meanwhile: a `note:` line, the gate passes.
 
 ## Sources (coding-practice research)
 
@@ -1336,3 +1497,9 @@ Consistency pass (2026-12-05):
 - converge r3: B2 deletes `fieldList.json` / `fields.increment_options` while `tests/test_classify.py:10-19` reads the file at import and `test_views.py:11,59,994`, `test_views_conditions.py:20,28,100`, `test_conditions_cli.py:16,55` import it (verified on release/next2) -> applied (both fixes: order now A -> B0/B1 -> C1/C2 -> C3 -> B2 -> D1, B2 Step 0 asserts the classifier and its tests are gone; B2 adds `fx.INCREMENT_OPTIONS_MAP` + `fx.seed_increment_catalog` and names the remaining test files in the Step 1 grep expectations; orchestrator: the other plans' "views.py order" line still says A2 -> B2 -> C2 -> D1, stage-internal only, align when convenient).
 - converge r3: Monday proof `main` vs `release/next2` HEAD would mix in stages 3-6 (internal-columns' "Back with NYA since" field in the `fields` section) -> applied (local tags `retire-before` (before A1, migration 17) and `retire-after` (D1 commit); §4a step 3 takes before first, then after, `compare` + `moves`; main vs HEAD only informational; in-build B2/C2/D1 proofs compare against the commit just before the task, not `main`).
 - converge r3: C2 changes `sync.scope_mode` through `effective_mode` (`sync.py:395`) and breaks `tests/test_sync.py:921-927, 948-964` but did not list test_sync.py -> applied (test_sync.py in C2 Files; `set_scope` uses `fakes.force_conditions_mode`; `test_legacy_mode_search_bodies_unchanged` replaced by `test_legacy_row_syncs_on_conditions_scope`; C2 spec says sync behaviour changes from C2, `sync.py` untouched until C3, which only removes dead branches). No new user-only questions.
+- converge r4.1: increments starter fixes the Increment-field lookup into stored rules before the first sync, so views stay type-only for good (verified `named_fields.py:38-45`, catalog from stored RFIs only, `setupChecklist.js:41-102` sync/fields steps untied to views) -> applied (spec: 409 `not_synced` + disabled card `Run the first sync before creating increment views.`; 409 `increment_field_missing` unless `"withoutIncrementField": true` behind a `Create without the Increment field` confirm; `GET /views` marks exact type-only preset views `rulesWithoutIncrementField` once the field resolves + `POST /views/increment-rules` rebuild under the settings lock via `update_views`, audited `increment_rules_rebuilt`; tests `test_starter_increments_refused_before_first_sync`, `test_views_listing_flags_increment_views_built_without_field`, `test_increment_rules_rebuild`, vitest disabled-card case; browser check marks the local project synced on `cadocmgr_dev`).
+- converge r4.1: C2 deletes classify/test_classify while `test_conditions_tags.py` (:4, :6, :30-75, :214) and A2's `test_conditions_presets.py` use them as live oracles -> applied (C2 Step 0 freezes every oracle into `tests/data/legacy_oracle.json` before deletion; both files in C2 Files and rewritten on the frozen values; identity tests `C.normalize is T.normalize` and `classify.parse_view_increment is ...` deleted; Step 4 names both as must-stay-green with a no-import grep).
+- converge r4.1: `projects_cli set-conditions-mode` escape hatch referenced (Phase A post-deploy, review focus 1, C2 What can go wrong) but built nowhere (verified absent in `backend/projects_cli.py`) -> applied (C2 Files + Interface + `test_projects_cli_sets_conditions_mode` in Step 2 + CLAUDE.md CLI line). No new user-only questions (the confirm/rebuild flow is the default; no Monday item).
+- converge r4.2: A2 `increment_views` gave starter views a narrowing `filter` naming the Increment field that the `increment-rules` rebuild (base_filter only) never rewrites, so field-only RFIs stay hidden after the rebuild (verified `views.py:1893` drops rows failing `filter`; `conditions_legacy.py:199` writes `{"all": []}`) -> applied (filter empty like `legacy_view`; rebuild re-checks the empty filter; `test_increment_views_filter_is_empty_like_legacy`; `test_increment_rules_rebuild` extended with a field-only RFI listed in INC 3 after the rebuild).
+- converge r4.2: G-B1 had no rule for a catalog-only Increment option and the local copy has one (`INC 8`; `fieldList.json` INC 1-6 only, verified) -> applied (catalog-only = `note:` line, gate passes; only field-list-only / renamed options fail; tests `test_legacy_check_catalog_only_option_is_note` + two failing cases; B2 What can go wrong names the options gaining INC 8; §4a step 3 says a note is not a difference; Monday Q14 + TODO For Monday 21a, default note).
+- converge r4.2: C3 real-sync check compared a `main` worktree with the branch (main lacks migration 17 / small-batch; HEAD holds stages 3-6 by Monday) -> applied (before side at `retire-c3^`, after side at new local tag `retire-c3` set on the C3 commit; `main` vs HEAD informational only, as §4a).
