@@ -31,11 +31,18 @@ def listed_columns(view: dict, columns: list[dict], keys: list[str]) -> list[dic
     return [by_key[k] for k in keys if k in by_key and may_list(by_key[k], view)]
 
 
+# `internalPeople` goes to every caller with `view`: the firm status is a manage_members detail
+# (R2.7 S1), so "inactive at NYA" reads as plain "inactive" there (people routes keep it)
+_SHOWN_STATUS = {"firm_inactive": "inactive"}
+
+
 def people_map(store, project_id: str, ids, *, column: str | None = None) -> dict[str, dict]:
     """`{id: {label, initials, status}}` of the Person ids a response carries: one
-    `directory_labels` read (none when `ids` holds no string). An id the project's directory
-    does not hold, or a malformed entry, -> `{label: "Unknown person", initials: "", status:
-    "unknown"}` and one WARNING naming the project (and `column`), never the value."""
+    `directory_labels` read (none when `ids` holds no string). `status` is the project word:
+    `firm_inactive` is shown as `inactive` (every caller with `view` gets this map). An id the
+    project's directory does not hold, or a malformed entry, -> `{label: "Unknown person",
+    initials: "", status: "unknown"}` and one WARNING naming the project (and `column`), never
+    the value."""
     wanted = list(dict.fromkeys(i for i in ids if isinstance(i, str)))
     if not wanted:
         return {}
@@ -44,8 +51,9 @@ def people_map(store, project_id: str, ids, *, column: str | None = None) -> dic
     if missing:
         log.warning("internal values: %d unknown person id(s) in project %s%s", missing,
                     project_id, f" column {column}" if column else "")
-    return {i: dict(known[i]) if i in known
-            else {"label": UNKNOWN_PERSON, "initials": "", "status": "unknown"}
+    return {i: {**known[i], "status": _SHOWN_STATUS.get(known[i].get("status"),
+                                                        known[i].get("status"))}
+            if i in known else {"label": UNKNOWN_PERSON, "initials": "", "status": "unknown"}
             for i in wanted}
 
 

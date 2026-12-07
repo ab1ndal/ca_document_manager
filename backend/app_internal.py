@@ -205,12 +205,13 @@ def _people(store, pid: str, cells: list[tuple[dict, Any]]) -> dict[str, dict]:
     return people_map(store, pid, ids, column=names or None)
 
 
-def _person_refused(e: PersonNotAssignable) -> JSONResponse:
-    """400 person_unnamed; 403 person_inactive (`scope: "firm"` when inactive at NYA) /
-    person_former, naming the person by label only."""
+def _person_refused(e: PersonNotAssignable, *, manage: bool) -> JSONResponse:
+    """400 person_unnamed; 403 person_inactive (`scope: "firm"` when inactive at NYA, only for
+    a `manage_members` caller: R2.7 S1) / person_former, naming the person by label only."""
     if e.code == "person_unnamed":
         return _err(e.code, 400)
-    extra = {"scope": "firm"} if e.person.get("status") == "firm_inactive" else {}
+    extra = ({"scope": "firm"} if manage and e.person.get("status") == "firm_inactive"
+             else {})
     return _err(e.code, 403, person={"label": e.person.get("label")}, **extra)
 
 
@@ -779,7 +780,7 @@ def add_internal_routes(app: FastAPI) -> None:
         except UnknownPerson:
             return _err("unknown_person", 400)
         except PersonNotAssignable as e:
-            return _person_refused(e)
+            return _person_refused(e, manage=allowed(ctx.access, "manage_members"))
         except ic.InvalidValue as e:
             return _err(e.code, 400)
         except KeyError:
