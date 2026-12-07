@@ -22,7 +22,12 @@ beforeAll(() => {
     disconnect() {}
   };
 });
-afterEach(cleanup);
+// AG Grid React finishes opening an editor on a zero-delay timer (focus, editor tooltip): let it
+// run before the grid is destroyed, or it reaches a destroyed grid (an uncaught error).
+afterEach(async () => {
+  await act(() => new Promise((r) => setTimeout(r, 0)));
+  cleanup();
+});
 // the mounted grid is slow under a full parallel run
 const SLOW = { timeout: 4000 };
 
@@ -202,7 +207,8 @@ describe("the editor and the cell's reservation", () => {
     const arg = cellLock.begin.mock.calls[0][0];
     expect(arg.row.id).toBe("a");
     expect(arg.column).toEqual(REF);
-    expect(arg.readEditorValue()).toBe("R-1");
+    // the grid says "started" before React has drawn the editor: its value reads once it is there
+    await waitFor(() => expect(arg.readEditorValue()).toBe("R-1"), SLOW);
     act(() => grid().stopEditing(true));
     await waitFor(() => expect(cellLock.end).toHaveBeenCalledTimes(1), SLOW);
     expect(onEditInternal).not.toHaveBeenCalled();

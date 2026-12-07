@@ -14,7 +14,12 @@ beforeAll(() => {
     disconnect() {}
   };
 });
-afterEach(cleanup);
+// AG Grid React finishes opening an editor on a zero-delay timer (focus, editor tooltip): let it
+// run before the grid is destroyed, or it reaches a destroyed grid (an uncaught error).
+afterEach(async () => {
+  await act(() => new Promise((r) => setTimeout(r, 0)));
+  cleanup();
+});
 
 const STATUS = {
   id: "status", key: "nya:status", name: "NYA status", type: "choice",
@@ -121,6 +126,28 @@ describe("RFITable on a mounted grid", () => {
     await waitFor(() => expect(grid().getEditingCells()).toHaveLength(1));
     expect(onOpenRfi).not.toHaveBeenCalled();
     act(() => grid().stopEditing(true));
+  });
+
+  it("names arriving while an editor is open keep it open; the re-sort waits for it to close", async () => {
+    const REF = { id: "ref", key: "nya:ref", name: "Our ref", type: "text" };
+    const data = [{ id: "a", customIdentifier: "001", title: "Alpha", "nya:ref": "R-7" }];
+    const props = { canEditInternal: true, data, fields: [FIELDS[0], nya(REF, 1)] };
+    const { grid, rerender } = mount(props);
+    await screen.findByText("R-7");
+    const sorts = vi.fn();
+    grid().addEventListener("sortChanged", sorts);
+    act(() => grid().startEditingCell({ rowIndex: 0, colKey: "nya:ref" }));
+    await waitFor(() => expect(document.querySelector(".ag-cell-inline-editing input")).toBeTruthy());
+    rerender(
+      <div style={{ height: 600, width: 1200 }}>
+        <RFITable {...props} lookups={{ users: { u1: "Maria Lopez" } }} onGridReadyApi={() => {}} />
+      </div>
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    expect(grid().getEditingCells()).toHaveLength(1);
+    expect(sorts).not.toHaveBeenCalled();
+    act(() => grid().stopEditing(true));
+    await waitFor(() => expect(sorts).toHaveBeenCalledTimes(1));
   });
 
   it("an RFI back with NYA shows the pill in words; the toolbar filter keeps only those rows", async () => {
