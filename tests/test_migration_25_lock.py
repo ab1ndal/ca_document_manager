@@ -28,6 +28,6 @@ def test_migration_25_lock_timeout_fails_fast_and_retries():
             assert holder.execute(
                 "SELECT max(version) FROM schema_migrations").fetchone()[0] == 24
             holder.rollback()
-        assert db.migrate(pool) == [25]
+        assert db.migrate(pool) == [v for v, _ in db.MIGRATIONS if v >= 25]
         with pool.connection() as conn:
             assert conn.execute("SELECT to_regclass('firm_people')").fetchone()[0] is not None
