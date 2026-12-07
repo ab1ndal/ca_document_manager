@@ -398,12 +398,10 @@ def _listed_keys(view: dict, *, shown_only: bool = False) -> list[str]:
 
 
 def _alias_candidates(store, pid: str, view: dict) -> list[dict]:
-    """Columns that can stand in for a log header on this view: the ones it lists plus every
-    project-scope column of its kind (offered to every view)."""
-    listed = _listable_on(store, pid, view)
-    keys = {c["key"] for c in listed}
-    return listed + [c for c in store.list_internal_columns(pid, kind=_view_kind(view))
-                     if c["scope"] == "project" and c["key"] not in keys]
+    """Columns that can stand in for a log header on this view: the ones it lists, the same
+    set the export maps (`match_log_columns`), so "covered" never claims a column the export
+    would not read. A project column not shown on the view does not count."""
+    return _listable_on(store, pid, view)
 
 
 def _listable_on(store, pid: str, view: dict, *, shown_only: bool = False) -> list[dict]:

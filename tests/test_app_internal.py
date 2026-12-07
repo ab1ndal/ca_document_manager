@@ -722,15 +722,23 @@ def test_preset_skips_engr_when_engineer_assigned_exists(env):
     never creates an "Engr" next to it, and the layouts list maps Engr to it."""
     ea = col(env, scope="project", name="Engineer assigned")
     mine = shared_view(env)
+    url = f"{BASE}/views/{mine['id']}/log-layouts"
+
+    def engr_preset():
+        lay = env.http.get(url, headers=AUTH).json()["layouts"][0]
+        return lay, next(c for c in lay["presetColumns"] if c["name"] == "Engr")
+
+    # not shown on the view: the export would not read it, so Engr is not covered
+    lay, engr = engr_preset()
+    assert "Engr" not in lay["mapping"] and engr["onView"] is False
+    list_on(env, mine["id"], ea["key"])
+    lay, engr = engr_preset()
+    assert lay["mapping"]["Engr"] == {"key": ea["key"]} and engr["onView"] is True
     v = env.store.get_view_def(P, mine["id"])
     r = env.http.post(f"{BASE}/views/{mine['id']}/internal-columns/preset", headers=AUTH,
                       json={"layout": "inc3-log", "version": v["version"]})
     assert r.status_code == 201, r.text
     assert "Engr" not in [c["name"] for c in r.json()["created"]]
-    list_on(env, mine["id"], ea["key"])
-    lay = env.http.get(f"{BASE}/views/{mine['id']}/log-layouts", headers=AUTH).json()["layouts"][0]
-    assert lay["mapping"]["Engr"] == {"key": ea["key"]}
-    assert next(c for c in lay["presetColumns"] if c["name"] == "Engr")["onView"] is True
 
 
 def test_preset_refused_when_layout_not_enabled(env):
