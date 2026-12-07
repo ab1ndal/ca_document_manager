@@ -4747,6 +4747,7 @@ _GENERATION_NEUTRAL = frozenset({
     "cell_lock_health",
     # submittals (migration 22): no RFI view input; the submittal generation is Task 3's
     "upsert_submittals", "submittal_rederive_rows", "apply_submittal_derivations",
+    "submittal_revision_marks",
     "set_submittal_detail", "set_submittal_detail_error", "submittal_detail_unattempted",
     "submittal_detail_due", "submittal_current_sigs", "set_submittal_files",
     "submittal_files_due", "submittal_live_ids", "mark_submittals_deleted",

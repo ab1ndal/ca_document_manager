@@ -504,7 +504,8 @@ def apply_submittal_rules(store, project_id: str, ctx: ConditionContext | None =
     stored config). `removed_setup`: setup parties just removed (their marks are undone where
     nothing else holds them). Then stores the party-set and scope hashes. `dry_run`: counts
     only, nothing written. **The caller holds the submittal sync lock** (class 4) unless
-    `dry_run`. Returns `{"marked", "unmarked", "regrouped", "rescoped"}`."""
+    `dry_run`. Returns `{"marked", "unmarked", "regrouped", "rescoped", "revisionRows"}`
+    (`revisionRows`: the revision rows planned, migration 26)."""
     from backend import submittal_parties
     from backend.sync_submittals import rederive_submittals
 
@@ -524,7 +525,8 @@ def apply_submittal_rules(store, project_id: str, ctx: ConditionContext | None =
         if h is not None:
             fields["scope_hash"] = h
         store.set_kind_state(project_id, SUBMITTAL, **fields)
-    return {k: int(out.get(k, 0)) for k in ("marked", "unmarked", "regrouped", "rescoped")}
+    return {k: int(out.get(k, 0))
+            for k in ("marked", "unmarked", "regrouped", "rescoped", "revisionRows")}
 
 
 # ---------------------------------------------------------------- mode, tag sets in use

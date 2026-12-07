@@ -119,7 +119,7 @@ SUBMITTAL_SETTINGS_LOCK_WAIT = 60.0
 SUBMITTAL_SETTINGS_LOCK_RETRY = 0.5
 REDERIVE_BUDGET_SECONDS = 30.0
 NYA_PARTIES_KEY = submittal_parties.CONFIG_KEY
-REDERIVE_KEYS = ("marked", "unmarked", "regrouped", "rescoped")
+REDERIVE_KEYS = ("marked", "unmarked", "regrouped", "rescoped", "revisionRows")
 
 
 def _settings_sleep(seconds: float) -> None:

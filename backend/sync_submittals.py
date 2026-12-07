@@ -39,7 +39,8 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Callable, Iterable
 from zoneinfo import ZoneInfo
 
-from backend import item_kinds, submittal_parties, submittal_rules, sync_core
+from backend import (item_kinds, submittal_parties, submittal_revisions, submittal_rules,
+                     sync_core)
 from backend.errors import AccAuthExpired
 from backend.sources.paging import page_verified
 from backend.sources.submittals import (SourceError, SubmittalRecord, parties_json,
@@ -235,6 +236,36 @@ def derive(state: str, revision: int | None, parties: list[dict],
             "received_at": received, "responded_at": responded}
 
 
+BAD_SOURCE_ID = "bad_source_id"
+
+
+def revision_rows(state: str, revision: int | None, parties: list[dict],
+                  revisions_stored: list[dict] | None, record_data: dict, ctx: NyaContext, *,
+                  stored_rows: dict | None, inaccessible: bool, has_detail: bool,
+                  now: datetime, removed: Iterable[str] = frozenset()
+                  ) -> tuple[tuple, list[str]]:
+    """The item's revision rows (`submittal_revisions.derive_revisions`) and run warnings.
+    `stored_rows`: the item's entry of `Store.submittal_revision_marks` (plans only)."""
+    rows, warnings = submittal_revisions.derive_revisions(
+        state=state, item_revision=revision, parties=parties,
+        revisions_stored=revisions_stored, record_data=record_data,
+        stored_rows=stored_rows or {}, ctx=ctx, inaccessible=inaccessible,
+        has_detail=has_detail, now=now, removed_setup_keys=removed)
+    return tuple(rows), warnings
+
+
+def _inaccessible_rows(item, derived: dict, ctx: NyaContext, stored_rows: dict | None,
+                       now: datetime) -> tuple[tuple, list[str]]:
+    """Revision rows of a stored item the source now refuses (403): every group None."""
+    if item is None:
+        return (), []
+    parties = merged_parties(derived.get("parties") or [], derived.get("revisions"),
+                             derived.get("parties") or [])
+    return revision_rows(item.state, item.revision, parties, derived.get("revisions"),
+                         item.data, ctx, stored_rows=stored_rows, inaccessible=True,
+                         has_detail=bool(item.has_detail), now=now)
+
+
 def files_json(files) -> list[dict]:
     """Stored `submittal_derived.files` (neutral shape; `ref` is the source's opaque file ref,
     used for downloads and never shown)."""
@@ -330,7 +361,7 @@ def _dry_counts(rows: list[SubmittalDerivation], stored: dict[str, tuple]) -> di
     """What `apply_submittal_derivations` would count, without writing (the preview)."""
     out = {"marked": 0, "unmarked": 0, "regrouped": 0, "rescoped": 0, "unchanged": 0}
     for r in rows:
-        mark, group, in_scope = stored[r.id]
+        mark, group, in_scope = stored[r.id][:3]
         changed = False
         if r.unmark and mark is not None:
             out["unmarked"] += 1
@@ -368,7 +399,11 @@ def rederive_submittals(store, project_id: str, *, nya: NyaParties, setup_partie
     removed = {f"setup:{k}:{i}" for k, i in removed_setup}
     rows = []
     stored: dict[str, tuple] = {}
-    for item, derived in store.submittal_rederive_rows(project_id):
+    items = store.submittal_rederive_rows(project_id)
+    marks = store.submittal_revision_marks(project_id, [item.id for item, _ in items])
+    stamp = clock()  # one time for every row this re-derivation marks
+    revision_count = 0
+    for item, derived in items:
         derived = derived or {}
         stored[item.id] = (derived.get("nya_first_seen_at"), derived.get("view_group"),
                            item.in_scope)
@@ -382,18 +417,25 @@ def rederive_submittals(store, project_id: str, *, nya: NyaParties, setup_partie
                   and stored_keys <= removed)
         if unmark:
             d["received_at"] = d["responded_at"] = None
+        revs, _warnings = revision_rows(
+            item.state, item.revision, parties, derived.get("revisions"), item.data, ctx,
+            stored_rows=marks.get(item.id), inaccessible=item.inaccessible_at is not None,
+            has_detail=bool(item.has_detail), now=stamp, removed=removed)
+        revision_count += len(revs)
         rows.append(SubmittalDerivation(
             id=item.id, took_part=d["took_part"], seen_by=d["seen_by"],
             view_group=d["view_group"], in_scope=bool(scope_pred(item.data)),
-            received_at=d["received_at"], responded_at=d["responded_at"], unmark=unmark))
+            received_at=d["received_at"], responded_at=d["responded_at"], unmark=unmark,
+            revisions=revs))
     if not rows:
         return {"marked": 0, "unmarked": 0, "regrouped": 0, "rescoped": 0, "unchanged": 0,
-                "items": 0}
+                "items": 0, "revisionRows": 0}
     if dry_run:
         out = _dry_counts(rows, stored)
     else:
-        out = dict(store.apply_submittal_derivations(project_id, rows, now=clock()))
+        out = dict(store.apply_submittal_derivations(project_id, rows, now=stamp))
     out["items"] = len(rows)
+    out["revisionRows"] = revision_count
     return out
 
 
@@ -454,6 +496,13 @@ class _Run:
         if code not in self.warnings:
             self.warnings.append(code)
 
+    def warn_revisions(self, warnings: Iterable[str]) -> None:
+        """Revision warnings (`revision_missing`, `revision_ahead`, `revision_vanished:<n>`):
+        each a run warning, counted by its code."""
+        for w in warnings:
+            self.warn(w)
+            self.count(w.split(":", 1)[0])
+
     def guard(self) -> None:
         """Before each batch and right before writing what was read: heartbeat, then
         `Fenced` on a lost lock, a changed connection, or a changed platform pick / kind
@@ -493,7 +542,8 @@ class _Run:
         self.ctx = NyaContext(nya, frozenset(acct.parties) & nya, setup,
                               scope_predicate(self.store, self.pid))
         h = submittal_parties.party_hash(nya)
-        if self.store.get_kind_state(self.pid, KIND).get("involvement_hash") != h:
+        if (self.store.get_kind_state(self.pid, KIND).get("involvement_hash") != h
+                or self.store.item_health(self.pid, KIND).get("revision_rows_missing", 0) > 0):
             out = rederive_submittals(self.store, self.pid, nya=nya, setup_parties=setup,
                                       scope_pred=self.ctx.scope_pred, now=self.now)
             self.count("rederived", out.get("items", 0))
@@ -527,7 +577,8 @@ class _Run:
         self.stored = {item.id: (item, derived or {})
                        for item, derived in self.store.submittal_rederive_rows(self.pid)}
 
-    def _upsert_row(self, rec: SubmittalRecord) -> SubmittalUpsert:
+    def _upsert_row(self, rec: SubmittalRecord, stored_rows: dict | None = None
+                    ) -> SubmittalUpsert:
         item, derived = self.stored.get(rec.source_id, (None, {}))
         revs_stored = derived.get("revisions")
         parties = parties_json(rec, revisions_from_json(revs_stored))
@@ -535,6 +586,11 @@ class _Run:
         inaccessible = item is not None and item.inaccessible_at is not None
         d = derive(rec.state, rec.revision, parties, revs_stored, data, self.ctx,
                    inaccessible=inaccessible, marked=False)
+        revs, warnings = revision_rows(
+            rec.state, rec.revision, parties, revs_stored, data, self.ctx,
+            stored_rows=stored_rows, inaccessible=inaccessible,
+            has_detail=bool(item is not None and item.has_detail), now=self.now())
+        self.warn_revisions(warnings)
         if rec.state == "unknown":
             self.warn(f"unknown_state:{rec.status_label or 'unlabelled'}")
         for key in rec.unmapped_filled:
@@ -547,14 +603,20 @@ class _Run:
             required_on_site_date=rec.required_on_site_date,
             source_updated_at=rec.updated_at, parties=parties,
             in_scope=bool(self.ctx.scope_pred(data)), took_part=d["took_part"],
-            view_group=d["view_group"], seen_by=d["seen_by"])
+            view_group=d["view_group"], seen_by=d["seen_by"], revisions=revs)
 
     def upsert(self, records: Iterable[SubmittalRecord]) -> None:
         rows = []
+        records = list(records)
+        bad = [r for r in records if r.source_id and submittal_revisions.SEP in r.source_id]
+        if bad:  # a `~` would make a row key ambiguous: never stored
+            self.warn(BAD_SOURCE_ID)
+            self.count(BAD_SOURCE_ID, len(bad))
+        records = [r for r in records
+                   if r.source_id and submittal_revisions.SEP not in r.source_id]
+        marks = self.store.submittal_revision_marks(self.pid, [r.source_id for r in records])
         for rec in records:
-            if not rec.source_id:
-                continue
-            rows.append(self._upsert_row(rec))
+            rows.append(self._upsert_row(rec, marks.get(rec.source_id)))
             item = self.stored.get(rec.source_id, (None, {}))[0]
             if item is not None and item.inaccessible_at is not None and rec.state != "void":
                 self.relisted_inaccessible.append(rec.source_id)
@@ -691,9 +753,15 @@ class _Run:
         self.count("by_id_read", len(read))
         self.count("void", sum(1 for r in records if r.state == "void"))
         self.guard()  # the reads above are written only under the same lock / connection
+        marks = self.store.submittal_revision_marks(self.pid, forbidden) if forbidden else {}
         for sid in forbidden:
+            item, derived = self.stored.get(sid, (None, {}))
+            revs, warnings = _inaccessible_rows(item, derived, self.ctx, marks.get(sid),
+                                                self.now())
+            self.warn_revisions(warnings)
             self.store.set_submittal_detail_error(self.pid, sid, "forbidden",
-                                                  inaccessible=True, now=self.now())
+                                                  inaccessible=True, now=self.now(),
+                                                  revision_rows=revs)
             self.count("inaccessible")
         self.upsert(records)
         if gone:
@@ -725,6 +793,8 @@ class _Run:
         out = crawl.run(ids, fail_fast=fail_fast)
         for w in crawl.warnings:
             self.warn(w)
+        for code, n in crawl.revision_counts.items():
+            self.count(code, n)
         return out
 
     def crawl_files(self, ids: list[str]) -> None:
@@ -829,6 +899,14 @@ class DetailCrawl:
         self.warnings: list[str] = []
         self.failed_ids: list[str] = []
         self.voids: list[SubmittalRecord] = []
+        self.revision_counts: dict[str, int] = {}
+
+    def _warn_revisions(self, warnings) -> None:
+        for w in warnings:
+            if w not in self.warnings:
+                self.warnings.append(w)
+            code = w.split(":", 1)[0]
+            self.revision_counts[code] = self.revision_counts.get(code, 0) + 1
 
     def run(self, ids: list[str], *, fail_fast: bool) -> dict[str, int]:
         out = {"detail_read": 0, "detail_failed": 0, "detail_changed": 0, "inaccessible": 0,
@@ -856,9 +934,11 @@ class DetailCrawl:
                            for sid, item, derived, fut in prepared]
                 if results:
                     self.guard()  # written only under the lock / connection read with
+                marks = self.store.submittal_revision_marks(
+                    self.pid, [r[0] for r in results]) if results else {}
                 for sid, item, derived, outcome, value in results:
                     tried += 1
-                    self._write(sid, item, derived, outcome, value, out)
+                    self._write(sid, item, derived, outcome, value, out, marks.get(sid))
                 if not probed and tried >= min(len(ids), DETAIL_FAIL_PROBE):
                     probed = True  # fail fast on the first reads only
                     if (tried >= DETAIL_FAIL_MIN
@@ -870,7 +950,7 @@ class DetailCrawl:
             self.warnings.append(f"detail_failed:{out['detail_failed']}")
         return out
 
-    def _write(self, sid, item, derived, outcome, value, out) -> None:
+    def _write(self, sid, item, derived, outcome, value, out, stored_rows=None) -> None:
         now = self.now()
         if outcome == "ok":
             revs = revisions_json(value)
@@ -878,46 +958,58 @@ class DetailCrawl:
             marked = derived.get("nya_first_seen_at") is not None
             d = derive(item.state, item.revision, parties, revs, item.data, self.ctx,
                        inaccessible=False, marked=marked)
+            rows, warnings = revision_rows(item.state, item.revision, parties, revs, item.data,
+                                           self.ctx, stored_rows=stored_rows,
+                                           inaccessible=False, has_detail=True, now=now)
+            self._warn_revisions(warnings)
             sig = submittal_rules.detail_sig(item.revision, item.source_updated_at, item.state)
             try:
                 changed = self.store.set_submittal_detail(
                     self.pid, sid, revisions=revs, parties=parties,
                     received_at=d["received_at"], responded_at=d["responded_at"],
                     took_part=d["took_part"], view_group=d["view_group"], sig=sig, now=now,
-                    seen_by=d["seen_by"])
+                    seen_by=d["seen_by"], revision_rows=rows)
             except KeyError:
                 return
             out["detail_read"] += 1
             out["detail_changed"] += int(bool(changed))
         elif outcome == "forbidden":
+            rows, warnings = _inaccessible_rows(item, derived, self.ctx, stored_rows, now)
+            self._warn_revisions(warnings)
             self.store.set_submittal_detail_error(self.pid, sid, "forbidden",
-                                                  inaccessible=True, now=now)
+                                                  inaccessible=True, now=now,
+                                                  revision_rows=rows)
             out["inaccessible"] += 1
         elif outcome == "gone":
             out["deleted"] += self.store.mark_submittals_deleted(self.pid, [sid], now=now)
         elif outcome == "void":
             self.voids.append(value)
-            self._upsert_void(value)
+            self._upsert_void(value, item, stored_rows)
         else:
             self.store.set_submittal_detail_error(self.pid, sid, str(value or "failed"),
                                                   inaccessible=False, now=now)
             out["detail_failed"] += 1
             self.failed_ids.append(sid)
 
-    def _upsert_void(self, rec: SubmittalRecord) -> None:
+    def _upsert_void(self, rec: SubmittalRecord, item=None, stored_rows=None) -> None:
         derived = self.store.get_submittal_derived(self.pid, rec.source_id) or {}
         parties = parties_json(rec, revisions_from_json(derived.get("revisions")))
         data = record_json(rec)
         d = derive(rec.state, rec.revision, parties, derived.get("revisions"), data, self.ctx,
                    inaccessible=False, marked=False)
+        rows, warnings = revision_rows(
+            rec.state, rec.revision, parties, derived.get("revisions"), data, self.ctx,
+            stored_rows=stored_rows, inaccessible=False,
+            has_detail=bool(item is not None and item.has_detail), now=self.now())
+        self._warn_revisions(warnings)
         self.store.upsert_submittals(self.pid, [SubmittalUpsert(
             id=rec.source_id, data=data, number=rec.number, number_sort=rec.number_sort,
             title=rec.title, state=rec.state, revision=rec.revision,
             spec_section=rec.spec_section, package=rec.package, due_date=rec.due_date,
             required_on_site_date=rec.required_on_site_date, source_updated_at=rec.updated_at,
             parties=parties, in_scope=bool(self.ctx.scope_pred(data)),
-            took_part=d["took_part"], view_group=d["view_group"], seen_by=d["seen_by"])],
-            now=self.now())
+            took_part=d["took_part"], view_group=d["view_group"], seen_by=d["seen_by"],
+            revisions=rows)], now=self.now())
 
 
 def _resolve_caps(kind: str, profile: str, detail_cap, files_cap, open_slice) -> dict:

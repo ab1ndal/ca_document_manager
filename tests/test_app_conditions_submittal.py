@@ -616,3 +616,11 @@ def test_try_submittal_days_held_counts_to_today(senv):
         "condition": scond({"field": "daysHeld", "op": "more_than", "value": 0})})
     assert r.status_code == 200, r.text
     assert r.json()["count"] == 1, r.json()
+
+
+def test_rederive_counts_keep_revision_rows():
+    import backend.app_conditions as ac
+
+    out = ac._rederive_counts({"marked": 1, "revisionRows": 7, "items": 3})
+    assert out == {"marked": 1, "unmarked": 0, "regrouped": 0, "rescoped": 0,
+                   "revisionRows": 7}
