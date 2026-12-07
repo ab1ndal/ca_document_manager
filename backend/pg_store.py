@@ -22,6 +22,7 @@ from backend import db, item_kinds
 from backend import firm_rules as fr
 from backend import internal_columns as ic
 from backend import people_directory as pd
+from backend import person_convert as pconv
 from backend.errors import (AccAuthExpired, CellLocked, Conflict, DuplicateName, Forbidden,
                             InternalValueConflict, RulesChanged, StaleCatalog,
                             StaleInternalColumn, StaleRule, StaleSettings, StaleView,
@@ -3587,12 +3588,99 @@ class PostgresStore:
     def internal_column_values(self, project_id, col_id) -> list[dict]:
         with self._tx() as conn:
             rows = conn.execute(
-                "SELECT item_id, value, updated_at, updated_by, updated_by_name"
+                "SELECT item_id, value, updated_at, updated_by, updated_by_name, version"
                 " FROM internal_values WHERE project_id = %s AND column_id = %s"
                 " AND value IS NOT NULL ORDER BY item_id COLLATE \"C\"",
                 (project_id, col_id)).fetchall()
         return [{"rfiId": r[0], "value": r[1], "updatedAt": r[2], "updatedBy": r[3],
-                 "updatedByName": r[4]} for r in rows]
+                 "updatedByName": r[4], "version": r[5]} for r in rows]
+
+    # ------------------------------------------------------------ Text -> Person (Task 5b)
+
+    def convert_internal_columns_to_person(self, project_id, col_ids, *, expected_versions,
+                                           expected_values_hash, by, by_name) -> dict:
+        ids = sorted({str(c) for c in col_ids})
+        with self._tx() as conn:
+            self._lock_project(conn, project_id)  # first: as every column write
+            locked = {r[0] for r in conn.execute(
+                "SELECT id FROM internal_columns WHERE project_id = %s AND id = ANY(%s)"
+                " ORDER BY id FOR UPDATE", (project_id, ids)).fetchall()}
+            views = self._views(conn, project_id)
+            views_by_id = {v["id"]: v for v in views}
+            columns = self._icols(conn, project_id)
+            by_id = {c["id"]: c for c in columns}
+            for cid in ids:
+                if cid not in locked:
+                    raise KeyError(cid)
+                if by_id[cid]["version"] != expected_versions.get(cid):
+                    raise StaleInternalColumn(ic.column_out(by_id[cid], views))
+            sources = pconv.check_sources(columns, list(col_ids), views_by_id)
+            rows = conn.execute(
+                "SELECT column_id, item_id, value, version FROM internal_values"
+                " WHERE project_id = %s AND column_id = ANY(%s) AND value IS NOT NULL"
+                " LIMIT %s", (project_id, ids, pconv.MAX_VALUES + 1)).fetchall()
+            if len(rows) > pconv.MAX_VALUES:
+                raise pconv.TooManyValues()
+            values = [{"columnId": r[0], "itemId": r[1], "value": r[2], "version": r[3]}
+                      for r in rows]
+            if pconv.values_hash(values) != expected_values_hash:
+                raise pconv.StalePreview()
+            people = self._dir_views(conn, "d.project_id = %s", (project_id,))
+            plan = pconv.plan_person_conversion(sources, values, people, views_by_id)
+            matched = {i: r["ids"] for i, r in plan["items"].items()
+                       if r["result"] == "matched"}
+            team = self._team_people(conn, project_id,
+                                     sorted({p for t in matched.values() for p in t}))
+            numbers = dict(conn.execute(
+                "SELECT id, data->>'customIdentifier' FROM rfis WHERE project_id = %s"
+                " AND id = ANY(%s)", (project_id, sorted(plan["items"]))).fetchall())
+            now = self.now()
+            archived, column, origin = pconv.convert_rows(columns, sources, by=by,
+                                                          by_name=by_name, now=now)
+            for row in archived:
+                conn.execute(_UPSERT_ICOL, _icol_params(project_id, row))
+                self._audit(conn, project_id, by, "internal_column_archived",
+                            {"column": row["id"], "name": row["name"], "source": "convert"})
+                _notify(conn, cl.columns_notify(project_id, row["scope"], row.get("viewId")))
+            conn.execute(_UPSERT_ICOL, _icol_params(project_id, column))
+            self._audit(conn, project_id, by, "internal_column_created",
+                        pconv.created_detail(column, origin, sources, views_by_id))
+            _notify(conn, cl.columns_notify(project_id, "project", None))
+            audits = pconv.value_audits(column, matched, numbers, team)
+            with conn.cursor() as cur:
+                cur.executemany(
+                    "INSERT INTO internal_values (project_id, column_id, item_id, value,"
+                    " version, updated_at, updated_by, updated_by_name)"
+                    " VALUES (%s, %s, %s, %s, 1, %s, %s, %s)",
+                    [(project_id, column["id"], item_id, Jsonb(matched[item_id]), now, by,
+                      by_name) for item_id in sorted(matched)])
+                cur.executemany(
+                    "INSERT INTO audit_log (at, by_user, project_id, action, detail,"
+                    " detail_bytes) SELECT %s, %s, %s, %s, d, octet_length(d::text)"
+                    " FROM (SELECT %s::jsonb AS d) x",
+                    [(now, by, project_id, action, Jsonb(d)) for action, d in audits])
+            all_cols = pconv.columns_after(columns, archived, column)
+            updated = []
+            for cur_view, new_cols in pconv.views_to_update(views, sources, column):
+                row = plan_view_update(views, cur_view, {"columns": new_cols}, by, now)
+                row, _ = ic.plan_view_columns(row, all_cols)
+                conn.execute(_UPSERT_VIEW, _view_params(project_id, row))
+                self._audit_view(conn, project_id, by, "view_updated", row["id"], cur_view,
+                                 row)
+                _notify(conn, cl.view_notify(project_id, row["id"]))
+                updated.append(row["id"])
+            self._audit(conn, project_id, by, "internal_column_converted",
+                        pconv.summary_audit(plan, sources, views_by_id, column, numbers))
+        return {"column": ic.column_out(column, views),
+                "sources": [ic.column_out(c, views) for c in archived], "plan": plan,
+                "numbers": numbers, "views": updated}
+
+    def internal_columns_converted(self, project_id) -> dict[str, list[dict]]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT detail FROM audit_log WHERE action = 'internal_column_converted'"
+                " AND project_id = %s ORDER BY at, id", (project_id,)).fetchall()
+        return pconv.converted_map(r[0] for r in rows)
 
     def add_internal_columns(self, project_id, definitions, *, view_id, expected_version,
                              draft_columns, by, by_name):

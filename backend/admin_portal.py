@@ -230,6 +230,7 @@ AUDIT_LABELS: dict[str, str] = {
     "internal_column_updated": "NYA column changed",
     "internal_column_archived": "NYA column archived",
     "internal_column_restored": "NYA column restored",
+    "internal_column_converted": "NYA Text columns converted to Person",
     "internal_value_set": "NYA value set",
     "inactive_person_assigned": "Inactive person assigned",
     "cell_lock_taken_over": "NYA cell edit taken over",
@@ -312,8 +313,8 @@ AUDIT_GROUPS: dict[str, tuple[str, ...]] = {
         "nya_parties_updated", "log_review_days_set"),
     "Fields": (
         "field_updated", "option_updated", "internal_column_created", "internal_column_updated",
-        "internal_column_archived", "internal_column_restored", "internal_value_set",
-        "inactive_person_assigned", "cell_lock_taken_over"),
+        "internal_column_archived", "internal_column_restored", "internal_column_converted",
+        "internal_value_set", "inactive_person_assigned", "cell_lock_taken_over"),
     "Members and access": (
         "member_added", "member_removed", "role_changed", "member_initials_set",
         "member_name_filled", "firm_person_imported", "firm_person_added",
@@ -593,6 +594,12 @@ def _summary(action: str, d: dict, names: AuditNames) -> str | None:  # noqa: C9
         text = _named_change("option", d.get("before"), d.get("after"),
                              f'"{name}"' if name else "an option")
         return f"{text} of field {_field_name(d, names)}"
+    if action == "internal_column_converted":
+        n = len(d.get("from") or [])
+        sources = f"{n} Text columns" if n != 1 else "a Text column"
+        teams = d.get("matched")
+        count = f" ({teams} teams)" if isinstance(teams, int) else ""
+        return f"Converted {sources} {_quoted(d.get('name'))} into a Person column{count}"
     if action.startswith("internal_column"):
         if action == "internal_column_updated":
             return _named_change("NYA column", d.get("before"), d.get("after"))

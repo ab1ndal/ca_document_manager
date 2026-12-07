@@ -2543,6 +2543,58 @@ because that is what Convert does, stated up front.
   two sources).
 - *Old app instance during the deploy:* the route is new; old code never reads it.
 
+**As built (2026-12-06; binding for Tasks 7, 8, 9, 9b):**
+- Pure rules in a new module `backend/person_convert.py` (not `internal_columns.py`, already 830
+  lines): `check_sources(columns, ids, views_by_id)` (`ConversionRefused(code, **detail)`:
+  `bad_sources` (empty / duplicate ids / two project-scope sources), `not_text_column {column:
+  {name}}` (archived, non-Text or non-RFI), `names_differ`, `same_name_column_left_out {columns:
+  [{name, type, viewName}]}`; unknown id -> KeyError; sources ordered project scope first, then by
+  creation), `values_hash`, `plan_person_conversion(sources, values, people, views)` ->
+  `{items: {rfi id: {texts: [{columnId, viewName, text}], result, ids?, failedParts?: [{text,
+  result, viewName}]}}, counts: {matched, matchedInactive, unmatched, ambiguous, conflicting,
+  tooMany, empty}, unmatchedTexts: [{text, count, looksLikeInitials}]}` (a failing text decides
+  the RFI in the order unmatched > ambiguous > too_many; blank texts are skipped; an RFI with only
+  blank texts is `empty`), `view_columns_with`, `summary_audit`, `convert_rows`, `value_audits`,
+  `StalePreview`, `TooManyValues`, `MAX_VALUES = 20_000`. Tests `tests/test_person_convert.py`.
+- Store `convert_internal_columns_to_person(pid, col_ids, *, expected_versions,
+  expected_values_hash, by, by_name)` (both stores + protocol). **Deviation:** no `matches`
+  parameter: the store reads the directory and runs the matching itself inside the transaction
+  (the plan's step 2 anyway). Lock order project row -> source columns `FOR UPDATE` (sorted id) ->
+  matched directory rows / their firm rows `FOR SHARE` (`_team_people`) -> value inserts. Every
+  refusal (StaleInternalColumn, ConversionRefused, StalePreview, TooManyValues, KeyError) writes
+  nothing. Values and audit rows go in with `executemany`; one `cell` notify is not sent per value
+  (the `columns` notify of the new project-scope column makes open tabs reload), plus one `view`
+  notify per rewritten view. The fake lists it in `_GENERATION_SELF` (moves the generation only
+  when a view was rewritten). `internal_column_values` rows now carry `version` (additive).
+- **Deviation (no migration):** `internal_columns` has no origin column (phase 1 keeps
+  `copiedFrom` / `preset` only in the `internal_column_created` audit). The Person column's
+  sources are read back from the `internal_column_converted` audit row (`from: [{column, view,
+  name, viewName}]`, `to`) by the new read `Store.internal_columns_converted(pid) -> {person column
+  id: [{column, view}]}` (one statement on the `audit_log_action_at` index, run only when a listed
+  column is a Person column). `GET /internal-columns` (both forms) answers `convertedFrom:
+  [{columnId, viewName}]` on a converted Person column; Task 9's converted-texts route uses the
+  same read. Switching to a stored column would need a new migration number (not taken here).
+- Route `POST /internal-columns/convert-to-person` (`edit_settings` + `manage_members`, body
+  `{columnIds (1-20), versions, valuesHash?, confirm}`): 400 `no_people` (empty directory),
+  `not_text_column`, `names_differ`, `bad_sources`, `bad_request` (confirm without valuesHash);
+  409 `same_name_column_left_out` (also for a `DuplicateName` raised by a concurrent create: the
+  set is re-checked to name the column), `stale_internal_column {column, viewName}`, `stale_preview`;
+  413 `too_many_values`. Preview 200 / convert 201 body: `{name, sources: [{viewName, values}],
+  counts, rows (only the RFIs that get no value, by RFI number, at most 500 + rowsMore),
+  unmatchedTexts, internalPeople, valuesHash (preview only), column (convert only, with
+  convertedFrom)}`. `runtime._NO_PREWARM` no longer matches `internal-columns/convert-to-person`;
+  `PrewarmOnWrite` reads the body (`_BODY_DECIDES`) and forgets the generation / kicks the
+  pre-warm only for `confirm: true` (the preview writes nothing).
+- Frontend: `lib/convertToPerson.js` (words, `sameNameTextColumns`), `components/columns/
+  ConvertToPersonDialog.jsx`, the edit dialog of a Text NYA column offers "Convert to Person
+  column…" (RFI views, `edit_settings` + `manage_members`; ColumnsPanel `canManageMembers`,
+  MainPage passes it and `onOpenArchived` -> Project setup `#archived-columns`). Until Task 8's
+  AddPersonDialog and staff picker exist, the dialog's "Add as outside person…" (name, company,
+  initials prefilled) and "Find in the NYA list…" (`GET /people/candidates`, "Add to project")
+  are small inline forms over `POST /people` (`api.addProjectPerson`, `api.peopleCandidates`);
+  Task 8 may swap them for its own dialogs. After a convert the panel merges the archived sources
+  and the new column into the field source and re-reads the open view.
+
 ### Task 6: People CLI (`backend/people_cli.py`)
 
 > **Revision 2:** binding over this task where they differ: R2.3 (CSV and email-only lookups), R2.8 (`graph-check`) (section "Revision 2" above).

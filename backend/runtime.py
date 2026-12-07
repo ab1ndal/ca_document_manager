@@ -530,7 +530,8 @@ _PROJECT_WRITE = re.compile(r"^/api/projects/([^/]+)/(.+)$")
 _NO_PREWARM = re.compile(r"^(views/refresh|sync|views/[^/]+/seen(/undo)?|conditions/try"
                          r"|conditions/tags/parse|audit/export"
                          # NYA columns and values, the log layout setting: no view input
-                         r"|views/[^/]+/internal-values|internal-columns/[^/]+(/archive|/restore)?"
+                         r"|views/[^/]+/internal-values"
+                         r"|internal-columns/(?!convert-to-person$)[^/]+(/archive|/restore)?"
                          r"|log-layouts"
                          # NYA cell edit locks (a heartbeat every 7 s per editor): no view input
                          r"|views/[^/]+/cell-locks(/renew|/release|/take-over)?"
@@ -539,14 +540,19 @@ _NO_PREWARM = re.compile(r"^(views/refresh|sync|views/[^/]+/seen(/undo)?|conditi
 _WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
-def _adds_to_view(raw: bytes) -> bool:
+def _adds_to_view(raw: bytes, key: str = "addTo") -> bool:
     """A POST /internal-columns body with a non-empty `addTo` (it lists the new column in
-    views); an unreadable body counts as one (the kick is the safe side)."""
+    views), or a convert-to-person body with `confirm` (`key`; the preview writes nothing);
+    an unreadable body counts as one (the kick is the safe side)."""
     try:
         data = json.loads(raw or b"{}")
     except ValueError:
         return True
-    return not isinstance(data, dict) or bool(data.get("addTo"))
+    return not isinstance(data, dict) or bool(data.get(key))
+
+
+# POST paths whose body decides whether they write a view -> the deciding body key
+_BODY_DECIDES = {"internal-columns": "addTo", "internal-columns/convert-to-person": "confirm"}
 
 
 class PrewarmOnWrite:
@@ -566,9 +572,10 @@ class PrewarmOnWrite:
         if m is None or _NO_PREWARM.match(m.group(2)):
             return await self.app(scope, receive, send)
         status: list[int] = []
-        # POST /internal-columns writes a view only with `addTo`: the body decides
-        body: list[bytes] | None = (
-            [] if m.group(2) == "internal-columns" and scope.get("method") == "POST" else None)
+        # POST /internal-columns writes a view only with `addTo`, a convert only with
+        # `confirm`: the body decides
+        decides = (_BODY_DECIDES.get(m.group(2)) if scope.get("method") == "POST" else None)
+        body: list[bytes] | None = [] if decides is not None else None
         app_receive = receive
         if body is not None:
             async def app_receive():
@@ -578,7 +585,7 @@ class PrewarmOnWrite:
                 return message
 
         def writes_views() -> bool:
-            return body is None or _adds_to_view(b"".join(body))
+            return body is None or _adds_to_view(b"".join(body), decides or "addTo")
 
         async def capture(message):
             if message.get("type") == "http.response.start":

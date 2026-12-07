@@ -1144,3 +1144,172 @@ def test_archived_values_export_display_is_name_initials_with_status(penv):
     assert v["display"] == "Eleanor Siow (ES); Jane Doe (JD) (inactive)"
     assert set(body["internalPeople"]) == {penv.es, penv.jane}
     assert all(i not in v["display"] for i in (penv.es, penv.jane))
+
+
+# ====================================================================== Text -> Person (5b)
+# Same-name Text "Engr" columns (one per INC view) become one project-wide Person column.
+
+R2 = fx.RFI_05891["id"]
+CONVERT = f"{BASE}/internal-columns/convert-to-person"
+
+
+def _text(env, column, rfi, text):
+    env.store.set_internal_value(P, column_id=column, rfi_id=rfi, value=text,
+                                 expected_version=None, by="pm|pm@nya.com", by_name="Pam",
+                                 audit={"column": column, "rfi": rfi}, ignore_locks=True)
+
+
+@pytest.fixture
+def cenv(env):
+    """View-scope Text "Engr" in INC 2 and INC 3 (listed there), people ES, AZ, AG."""
+    env.c2 = col(env, name="Engr", scope="view", viewId="inc-2")
+    env.c3 = col(env, name="Engr", scope="view", viewId="inc-3")
+    list_on(env, "inc-2", env.c2["key"])
+    list_on(env, "inc-3", env.c3["key"], enabled=False)
+    env.es = _outside(env, "Eleanor Siow", "ES")
+    env.az = _outside(env, "Ana Zhou", "AZ")
+    env.ag = _outside(env, "Al Green", "AG")
+    return env
+
+
+def convert(env, cols=None, headers=PM_AUTH, **body):
+    cols = cols if cols is not None else [env.c2, env.c3]
+    current = {c["id"]: c for c in env.store.list_internal_columns(P, include_archived=True)}
+    return env.http.post(CONVERT, headers=headers, json={
+        "columnIds": [c["id"] for c in cols],
+        "versions": {c["id"]: current[c["id"]]["version"] for c in cols}, **body})
+
+
+def test_convert_preview_writes_and_audits_nothing(cenv):
+    _text(cenv, cenv.c2["id"], R1, "AG, AZ")
+    _text(cenv, cenv.c3["id"], R1, "ag,az")
+    _text(cenv, cenv.c2["id"], R2, "JB w/ XQ")
+    _text(cenv, cenv.c2["id"], R3, "ES")
+    _text(cenv, cenv.c3["id"], R3, "AZ")
+    before = len(cenv.store.list_audit(P, limit=10_000))
+    cols_before = cenv.store.list_internal_columns(P, include_archived=True)
+    r = convert(cenv)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["name"] == "Engr"
+    assert body["sources"] == [{"viewName": "INC 2", "values": 3},
+                               {"viewName": "INC 3", "values": 2}]
+    assert body["counts"]["matched"] == 1 and body["counts"]["unmatched"] == 1
+    assert body["counts"]["conflicting"] == 1
+    by_number = {row["rfiNumber"]: row for row in body["rows"]}
+    assert by_number["05891"]["result"] == "unmatched"
+    assert {p["text"] for p in by_number["05891"]["failedParts"]} == {"JB", "XQ"}
+    assert by_number["05819"]["texts"] == [{"viewName": "INC 2", "text": "ES"},
+                                           {"viewName": "INC 3", "text": "AZ"}]
+    assert [t["text"] for t in body["unmatchedTexts"]] == ["JB", "XQ"]
+    assert set(body["internalPeople"]) == {cenv.ag, cenv.az}
+    assert len(cenv.store.list_audit(P, limit=10_000)) == before
+    assert cenv.store.list_internal_columns(P, include_archived=True) == cols_before
+
+
+def test_convert_writes_one_person_column(cenv):
+    _text(cenv, cenv.c2["id"], R1, "AG, AZ")
+    _text(cenv, cenv.c3["id"], R1, "AG, AZ")
+    _text(cenv, cenv.c2["id"], R2, "XQ")
+    preview = convert(cenv).json()
+    r = convert(cenv, valuesHash=preview["valuesHash"], confirm=True)
+    assert r.status_code == 201, r.text
+    body = r.json()
+    column = body["column"]
+    assert column["type"] == "person" and column["scope"] == "project"
+    assert column["name"] == "Engr"
+    assert column["convertedFrom"] == [{"columnId": cenv.c2["id"], "viewName": "INC 2"},
+                                       {"columnId": cenv.c3["id"], "viewName": "INC 3"}]
+    cell = cenv.store.get_internal_cell(P, [column["id"]], R1)[column["id"]]
+    assert cell["value"] == [cenv.ag, cenv.az]
+    assert cenv.store.get_internal_cell(P, [column["id"]], R2) == {}
+    cols3 = cenv.store.get_view_def(P, "inc-3")["columns"]
+    keys = [c["key"] for c in cols3]
+    at = keys.index(cenv.c3["key"])
+    assert keys[at + 1] == column["key"] and cols3[at + 1]["enabled"] is False
+    listed = cenv.http.get(f"{BASE}/internal-columns?all=1", headers=PM_AUTH).json()["columns"]
+    person = next(c for c in listed if c["id"] == column["id"])
+    assert person["convertedFrom"][0]["viewName"] == "INC 2"
+    assert all(c["archivedAt"] for c in listed if c["id"] in (cenv.c2["id"], cenv.c3["id"]))
+    plain = cenv.http.get(f"{BASE}/internal-columns", headers=AUTH).json()["columns"]
+    assert next(c for c in plain if c["id"] == column["id"])["convertedFrom"]
+    summary = audits(cenv, "internal_column_converted")[0]["detail"]
+    assert summary["matched"] == 1
+    assert summary["unmatched"] == [{"rfiNumber": "05891", "text": "XQ"}]
+
+
+def test_convert_needs_edit_settings_and_manage_members(cenv):
+    for headers in (AUTH, PRINCIPAL_AUTH):
+        assert convert(cenv, headers=headers).status_code == 403
+    assert convert(cenv, headers=ADMIN_AUTH).status_code == 200
+
+
+def test_convert_refused_for_non_text(cenv):
+    num = col(cenv, name="Count", type="number")
+    r = convert(cenv, [num])
+    assert r.status_code == 400
+    assert r.json() == {"error": "not_text_column", "column": {"name": "Count"}}
+
+
+def test_convert_names_differ_400(cenv):
+    other = col(cenv, name="Owner", scope="view", viewId="inc-4")
+    r = convert(cenv, [cenv.c2, other])
+    assert r.status_code == 400 and r.json()["error"] == "names_differ"
+
+
+def test_convert_left_out_column_409_named(cenv):
+    col(cenv, name="engr", type="choice", scope="view", viewId="inc-4")
+    r = convert(cenv)
+    assert r.status_code == 409
+    assert r.json() == {"error": "same_name_column_left_out",
+                        "columns": [{"name": "engr", "type": "choice", "viewName": "INC 4"}]}
+
+
+def test_convert_refused_without_people(env, monkeypatch):
+    c = col(env, name="Engr")
+    monkeypatch.setattr(env.store, "list_directory", lambda pid: [])
+    r = convert(env, [c])
+    assert r.status_code == 400 and r.json()["error"] == "no_people"
+
+
+def test_convert_stale_preview_409(cenv):
+    _text(cenv, cenv.c2["id"], R1, "ES")
+    preview = convert(cenv).json()
+    _text(cenv, cenv.c2["id"], R2, "AZ")
+    r = convert(cenv, valuesHash=preview["valuesHash"], confirm=True)
+    assert r.status_code == 409 and r.json() == {"error": "stale_preview"}
+    assert all(c["archivedAt"] is None
+               for c in cenv.store.list_internal_columns(P, include_archived=True))
+
+
+def test_convert_stale_column_version_409_names_view(cenv):
+    r = cenv.http.post(CONVERT, headers=PM_AUTH, json={
+        "columnIds": [cenv.c2["id"], cenv.c3["id"]],
+        "versions": {cenv.c2["id"]: 1, cenv.c3["id"]: 7}})
+    assert r.status_code == 409 and r.json()["error"] == "stale_internal_column"
+    assert r.json()["viewName"] == "INC 3"
+
+
+def test_convert_needs_values_hash(cenv):
+    assert convert(cenv, confirm=True).status_code == 400
+
+
+def test_convert_response_has_no_ids(cenv):
+    _text(cenv, cenv.c2["id"], R1, "ES")
+    _text(cenv, cenv.c3["id"], R1, "AZ")
+    _text(cenv, cenv.c2["id"], R2, "AG")
+    preview = convert(cenv).json()
+    done = convert(cenv, valuesHash=preview["valuesHash"], confirm=True).json()
+    for body in (preview, done):
+        text = json.dumps({k: v for k, v in body.items()
+                           if k not in ("internalPeople", "column", "valuesHash")})
+        for secret in (cenv.es, cenv.az, cenv.ag, R1, R2, cenv.c2["id"], cenv.c3["id"]):
+            assert secret not in text, secret
+
+
+def test_convert_prewarms_only_on_confirm():
+    assert runtime._NO_PREWARM.match("internal-columns/hot")
+    assert not runtime._NO_PREWARM.match("internal-columns/convert-to-person")
+    assert not runtime._adds_to_view(b'{"confirm": false}', "confirm")
+    assert runtime._adds_to_view(b'{"confirm": true}', "confirm")
+    assert runtime._BODY_DECIDES["internal-columns/convert-to-person"] == "confirm"

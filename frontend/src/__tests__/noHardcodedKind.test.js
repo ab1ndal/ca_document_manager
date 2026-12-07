@@ -37,6 +37,9 @@ const KIND_LITERAL_OK = new Set(["lib/itemKinds.js", "pages/DashboardPage.jsx"])
 // kind-aware (Task 12: the detail panel, the table's number / attachments cells; Task 13: the
 // export). Everything else is shared and says its nouns through the kind.
 const RFI_WORDS_OK = new Set([
+  // Text -> Person convert of NYA columns: RFI columns only (people-directory Task 5b)
+  "components/columns/ConvertToPersonDialog.jsx",
+  "lib/convertToPerson.js",
   "lib/itemKinds.js",
   "lib/findRfi.js",
   "components/FindRfi.jsx",

@@ -366,6 +366,13 @@ SAMPLES = {
                            "viewName": "INC 3", "rfi": "r-uuid", "rfiNumber": "05221",
                            "before": None, "after": "hi", "version": 1},
     "internal_values_read": {"column": SENTINEL, "columnName": "Notes", "count": 4},
+    "internal_column_converted": {"from": [{"column": SENTINEL, "view": "v-uuid",
+                                            "name": "Engr", "viewName": "INC 2"},
+                                           {"column": SENTINEL, "view": "v-uuid",
+                                            "name": "Engr", "viewName": "INC 3"}],
+                                  "to": SENTINEL, "name": "Engr", "matched": 212,
+                                  "matchedInactive": 0, "unmatched": [], "ambiguous": [],
+                                  "conflicting": [], "tooMany": []},
     "cell_lock_taken_over": {"column": SENTINEL, "columnName": "Notes", "view": "v-uuid",
                              "viewName": "INC 3", "rfi": "r-uuid", "rfiNumber": "05221",
                              "from": "Ann Lee", "to": "Pat PM"},
@@ -619,3 +626,11 @@ def test_cell_lock_taken_over_summary():
     no_view = {k: v for k, v in SAMPLES["cell_lock_taken_over"].items()
                if k not in ("view", "viewName", "from")}
     assert ap.audit_summary(_e("cell_lock_taken_over", no_view), NAMES) ==         'Took over editing NYA column "Notes" on RFI 05221'
+
+
+def test_internal_column_converted_summary():
+    """Text -> Person (people-directory Task 5b): names, counts, never an id."""
+    text = ap.audit_summary(_e("internal_column_converted",
+                               SAMPLES["internal_column_converted"]), NAMES)
+    assert text == 'Converted 2 Text columns "Engr" into a Person column (212 teams)'
+    assert ap.audit_label("internal_column_converted") == "NYA Text columns converted to Person"

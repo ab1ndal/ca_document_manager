@@ -384,3 +384,17 @@ export const cellLocks = (api, viewId, session, opts) =>
 /** The absolute URL of the view's live stream for this tab (`since` is added by the reader). */
 export const liveUrl = (api, viewId, session) =>
   api.url(`${viewPath(viewId)}/live?session=${encodeURIComponent(session)}`);
+
+/**
+ * POST /internal-columns/convert-to-person {columnIds, versions, valuesHash?, confirm}: the
+ * preview (confirm false, writes nothing) or the conversion (people-directory Task 5b).
+ */
+export const convertColumnsToPerson = (api, body, opts) =>
+  api.post("/internal-columns/convert-to-person", body, opts);
+
+/** POST /people {kind: "outside_person" | "company" | "staff", ...} -> the person. */
+export const addProjectPerson = (api, body, opts) => api.post("/people", body, opts);
+
+/** GET /people/candidates?q= -> {kept, new, truncated}: NYA staff a PM can add. */
+export const peopleCandidates = (api, q, opts) =>
+  api.get(`/people/candidates?q=${encodeURIComponent(q ?? "")}`, opts);

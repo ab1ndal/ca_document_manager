@@ -10969,3 +10969,383 @@ def test_inactivate_vs_assign_serialise(pg_store, clock):
     with pytest.raises(PersonNotAssignable) as e:
         _team_set(store, engr, "r2", [es])
     assert e.value.code == "person_inactive"
+
+
+# ---------------------------------------------------------------- Text -> Person (people Task 5b)
+
+def _cv_setup(store):
+    """`_ic_setup` (shared INC 2, INC 3) + INC 4, view-scope Text "Engr" in INC 2 and INC 3
+    (listed there; INC 3's hidden) and people ES, AZ, AG."""
+    views = _ic_setup(store)
+    store.create_view(P, "rfi", _shared("INC 4", id="inc-4", owner_key="a@nya.com"), IC_BY)
+    e2 = _ic_col(store, "Engr", view="inc-2")
+    e3 = _ic_col(store, "Engr", view="inc-3")
+    for vid, key, enabled in (("inc-2", e2["key"], True), ("inc-3", e3["key"], False)):
+        v = store.get_view_def(P, vid)
+        store.update_view(P, vid, {"columns": [{"key": "title", "enabled": True},
+                                               {"key": key, "enabled": enabled},
+                                               {"key": "status", "enabled": True}]},
+                          v["version"], IC_BY)
+    add = lambda n, i: store.add_directory_person(P, "outside_person", name=n, initials=i,
+                                                  by=IC_BY)["id"]
+    return views, e2, e3, {"ES": add("Eleanor Siow", "ES"), "AZ": add("Ana Zhou", "AZ"),
+                           "AG": add("Al Green", "AG")}
+
+
+def _cv_values(store, cols):
+    return [{"columnId": c["id"], "itemId": v["rfiId"], "value": v["value"],
+             "version": v["version"]}
+            for c in cols for v in store.internal_column_values(P, c["id"])]
+
+
+def _cv_convert(store, cols, values_hash=None, by=IC_BY):
+    from backend import person_convert as pc
+
+    current = {c["id"]: c for c in store.list_internal_columns(P, include_archived=True)}
+    return store.convert_internal_columns_to_person(
+        P, [c["id"] for c in cols],
+        expected_versions={c["id"]: current[c["id"]]["version"] for c in cols},
+        expected_values_hash=(values_hash if values_hash is not None
+                              else pc.values_hash(_cv_values(store, cols))),
+        by=by, by_name=IC_NAME)
+
+
+def _cv_audits(store, action):
+    return [a["detail"] for a in store.list_audit(P, limit=10_000) if a["action"] == action]
+
+
+def test_convert_merges_same_name_view_columns(store, clock):
+    _, e2, e3, ppl = _cv_setup(store)
+    _ic_set(store, e2, "r1", "AG, AZ")
+    _ic_set(store, e3, "r1", "ag, az")
+    _ic_set(store, e2, "r2", "ES")
+    out = _cv_convert(store, [e2, e3])
+    col = out["column"]
+    assert (col["name"], col["type"], col["scope"]) == ("Engr", "person", "project")
+    assert col["archivedAt"] is None and col["version"] == 1
+    listed = {c["id"]: c for c in store.list_internal_columns(P, include_archived=True)}
+    assert listed[e2["id"]]["archivedAt"] is not None
+    assert listed[e3["id"]]["archivedAt"] is not None
+    assert listed[e2["id"]]["version"] == e2["version"] + 1
+    cell = store.get_internal_cell(P, [col["id"]], "r1")[col["id"]]
+    assert (cell["value"], cell["version"]) == ([ppl["AG"], ppl["AZ"]], 1)
+    assert store.get_internal_cell(P, [col["id"]], "r2")[col["id"]]["value"] == [ppl["ES"]]
+    for vid, enabled in (("inc-2", True), ("inc-3", False)):
+        cols = store.get_view_def(P, vid)["columns"]
+        keys = [c["key"] for c in cols]
+        old = e2["key"] if vid == "inc-2" else e3["key"]
+        assert keys == ["title", old, col["key"], "status"], vid
+        assert cols[2]["enabled"] is enabled and cols[2]["type"] == "nya-person"
+    assert "nya:" + col["id"] not in [c["key"] for c in store.get_view_def(P, "inc-4")["columns"]]
+    sets = [a for a in _cv_audits(store, "internal_value_set") if a.get("source") == "convert"]
+    assert sorted(a["rfi"] for a in sets) == ["r1", "r2"]
+    assert all(a["before"] is None and a["column"] == col["id"] for a in sets)
+    assert len([a for a in _cv_audits(store, "internal_column_archived")
+                if a.get("source") == "convert"]) == 2
+    created = [a for a in _cv_audits(store, "internal_column_created")
+               if a["column"] == col["id"]][0]
+    assert created["convertedFrom"] == [{"name": "Engr", "viewName": "INC 2"},
+                                        {"name": "Engr", "viewName": "INC 3"}]
+    summary = _cv_audits(store, "internal_column_converted")
+    assert len(summary) == 1 and summary[0]["matched"] == 2 and summary[0]["to"] == col["id"]
+    assert sorted(out["views"]) == ["inc-2", "inc-3"]
+    assert any(a["id"] == "inc-3" for a in _cv_audits(store, "view_updated"))
+
+
+def test_convert_cross_column_conflict_listed(store, clock):
+    _, e2, e3, ppl = _cv_setup(store)
+    _ic_set(store, e2, "r1", "ES")
+    _ic_set(store, e3, "r1", "AG")
+    out = _cv_convert(store, [e2, e3])
+    col = out["column"]
+    assert store.get_internal_cell(P, [col["id"]], "r1") == {}
+    assert [v["value"] for v in store.internal_column_values(P, e2["id"])] == ["ES"]
+    assert [v["value"] for v in store.internal_column_values(P, e3["id"])] == ["AG"]
+    summary = _cv_audits(store, "internal_column_converted")[0]
+    assert summary["conflicting"] == [{"rfiNumber": "", "texts": [
+        {"viewName": "INC 2", "text": "ES"}, {"viewName": "INC 3", "text": "AG"}]}]
+    assert out["plan"]["items"]["r1"]["result"] == "conflicting"
+
+
+def test_convert_refused_when_a_same_name_column_is_left_out(store, clock):
+    from backend.person_convert import ConversionRefused
+
+    _, e2, e3, _ = _cv_setup(store)
+    _ic_col(store, "ENGR", view="inc-4")
+    _ic_set(store, e2, "r1", "ES")
+    before = store.list_internal_columns(P, include_archived=True)
+    with pytest.raises(ConversionRefused) as e:
+        _cv_convert(store, [e2, e3])
+    assert e.value.code == "same_name_column_left_out"
+    assert e.value.detail["columns"] == [{"name": "ENGR", "type": "text", "viewName": "INC 4"}]
+    assert store.list_internal_columns(P, include_archived=True) == before
+    assert _cv_audits(store, "internal_column_converted") == []
+
+
+def test_convert_refused_for_other_type_same_name(store, clock):
+    from backend.person_convert import ConversionRefused
+
+    _, e2, e3, _ = _cv_setup(store)
+    _ic_col(store, "Engr", type_="choice", view="inc-4", options=[{"label": "A"}])
+    with pytest.raises(ConversionRefused) as e:
+        _cv_convert(store, [e2, e3])
+    assert e.value.detail["columns"][0]["type"] == "choice"
+
+
+def test_convert_single_project_scope_text_column(store, clock):
+    _ic_setup(store)
+    src = _ic_col(store, "Engr", scope="project")
+    es = store.add_directory_person(P, "outside_person", name="Eleanor Siow", initials="ES",
+                                    by=IC_BY)["id"]
+    _ic_set(store, src, "r1", "ES")
+    # a private view listing the project-scope source gets the new key too
+    store.create_view(P, "rfi", _private("Mine", "a@nya.com", id="mine",
+                                         columns=[{"key": src["key"], "enabled": True}]),
+                      "a@nya.com")
+    out = _cv_convert(store, [src])
+    assert out["column"]["name"] == "Engr" and out["column"]["id"] != src["id"]
+    assert store.get_internal_cell(P, [out["column"]["id"]], "r1")[out["column"]["id"]][
+        "value"] == [es]
+    assert [c["key"] for c in store.get_view_def(P, "mine")["columns"]] == [
+        src["key"], out["column"]["key"]]
+    assert "mine" in out["views"]
+
+
+def test_convert_person_column_records_sources(store, clock):
+    _, e2, e3, _ = _cv_setup(store)
+    out = _cv_convert(store, [e2, e3])
+    assert store.internal_columns_converted(P) == {out["column"]["id"]: [
+        {"column": e2["id"], "view": "inc-2"}, {"column": e3["id"], "view": "inc-3"}]}
+    store.create_project("other-1", "Other", "acc", IC_BY)
+    assert store.internal_columns_converted("other-1") == {}
+
+
+def test_convert_stale_values_hash_writes_nothing(store, clock):
+    from backend import person_convert as pc
+    from backend.errors import StaleInternalColumn
+
+    _, e2, e3, _ = _cv_setup(store)
+    _ic_set(store, e2, "r1", "ES")
+    stale = pc.values_hash(_cv_values(store, [e2, e3]))
+    _ic_set(store, e3, "r2", "AZ")
+    before = store.list_internal_columns(P, include_archived=True)
+    audits_before = len(store.list_audit(P, limit=10_000))
+    with pytest.raises(pc.StalePreview):
+        _cv_convert(store, [e2, e3], values_hash=stale)
+    with pytest.raises(StaleInternalColumn):
+        store.convert_internal_columns_to_person(
+            P, [e2["id"], e3["id"]], expected_versions={e2["id"]: 9, e3["id"]: 1},
+            expected_values_hash=stale, by=IC_BY, by_name=IC_NAME)
+    with pytest.raises(KeyError):
+        store.convert_internal_columns_to_person(
+            P, ["nope"], expected_versions={"nope": 1}, expected_values_hash=stale, by=IC_BY,
+            by_name=IC_NAME)
+    assert store.list_internal_columns(P, include_archived=True) == before
+    assert len(store.list_audit(P, limit=10_000)) == audits_before
+
+
+def test_convert_keeps_unmatched_text_in_archived_column(store, clock):
+    _, e2, e3, ppl = _cv_setup(store)
+    _ic_set(store, e2, "r1", "JB w/ XQ")
+    _ic_set(store, e2, "r2", "ES")
+    out = _cv_convert(store, [e2, e3])
+    assert store.get_internal_cell(P, [out["column"]["id"]], "r1") == {}
+    assert {v["rfiId"]: v["value"] for v in store.internal_column_values(P, e2["id"])} == {
+        "r1": "JB w/ XQ", "r2": "ES"}
+    summary = _cv_audits(store, "internal_column_converted")[0]
+    assert summary["unmatched"] == [{"rfiNumber": "", "text": "JB w/ XQ"}]
+    assert out["plan"]["unmatchedTexts"][0]["text"] in ("JB", "XQ")
+
+
+def test_convert_matches_old_reserved_initials(store, clock):
+    _, e2, e3, ppl = _cv_setup(store)
+    store.set_directory_initials(P, ppl["ES"], "ESI", expected_version=None, by=IC_BY)
+    _ic_set(store, e2, "r1", "ES")
+    _ic_set(store, e3, "r1", "ESI")
+    out = _cv_convert(store, [e2, e3])
+    assert store.get_internal_cell(P, [out["column"]["id"]], "r1")[out["column"]["id"]][
+        "value"] == [ppl["ES"]]
+
+
+def test_convert_inactive_match_audited(store, clock):
+    _, e2, e3, ppl = _cv_setup(store)
+    store.set_directory_active(P, ppl["AZ"], False, expected_version=None, by=IC_BY)
+    _ic_set(store, e2, "r1", "AG, AZ")
+    out = _cv_convert(store, [e2, e3])
+    assert store.get_internal_cell(P, [out["column"]["id"]], "r1")[out["column"]["id"]][
+        "value"] == [ppl["AG"], ppl["AZ"]]
+    got = _cv_audits(store, "inactive_person_assigned")
+    assert got == [{"column": out["column"]["id"], "columnName": "Engr", "rfi": "r1",
+                    "rfiNumber": None, "person": ppl["AZ"], "status": "inactive",
+                    "source": "convert"}]
+    assert out["plan"]["counts"]["matchedInactive"] == 1
+
+
+def test_convert_too_many_values_refused(store, clock, monkeypatch):
+    from backend import person_convert as pc
+
+    _, e2, e3, _ = _cv_setup(store)
+    for i in range(3):
+        _ic_set(store, e2, f"r{i}", "ES")
+    monkeypatch.setattr(pc, "MAX_VALUES", 2)
+    with pytest.raises(pc.TooManyValues):
+        _cv_convert(store, [e2, e3])
+    assert all(c["archivedAt"] is None
+               for c in store.list_internal_columns(P, include_archived=True))
+
+
+def _cv_race(pg_store, clock, other):
+    """A convert of "Engr" (INC 2 + INC 3) and `other(second store, e2, e3)` run at once
+    from two connections -> (convert outcome, other outcome); never a deadlock or a 500."""
+    from backend import pg_store as pg_store_mod
+    from backend import person_convert as pc
+    from backend.errors import DuplicateName, StaleInternalColumn
+
+    _, e2, e3, _ = _cv_setup(pg_store)
+    _ic_set(pg_store, e2, "r1", "ES")
+    second = pg_store_mod.PostgresStore(pg_store._pool, now=clock, box=pg_store._box)
+    barrier = threading.Barrier(2)
+    outcome: dict = {}
+    errors: list = []
+    versions = {e2["id"]: e2["version"], e3["id"]: e3["version"]}
+    values_hash = pc.values_hash(_cv_values(pg_store, [e2, e3]))
+
+    def run(name, fn):
+        try:
+            barrier.wait(timeout=20)
+            fn()
+            outcome[name] = "ok"
+        except pc.ConversionRefused as e:
+            outcome[name] = e.code
+        except (StaleInternalColumn, DuplicateName, pc.StalePreview) as e:
+            outcome[name] = type(e).__name__
+        except Exception as e:  # noqa: BLE001 - reported below (DeadlockDetected, ...)
+            errors.append(repr(e))
+
+    threads = [
+        threading.Thread(target=run, args=("convert", lambda: pg_store
+                                           .convert_internal_columns_to_person(
+                                               P, [e2["id"], e3["id"]],
+                                               expected_versions=versions,
+                                               expected_values_hash=values_hash, by=IC_BY,
+                                               by_name=IC_NAME))),
+        threading.Thread(target=run, args=("other", lambda: other(second, e2, e3)))]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=30)
+    assert not errors, errors
+    return outcome, e2, e3
+
+
+@pytest.mark.db
+def test_convert_concurrent_same_name_create_never_500(pg_store, clock):
+    from backend import internal_columns as ic
+
+    def create(s, e2, e3):
+        s.create_internal_column(P, ic.check_new_column(
+            {"name": "engr", "type": "text", "scope": "view", "viewId": "inc-4"}),
+            by=IC_BY, by_name=IC_NAME)
+
+    outcome, e2, e3 = _cv_race(pg_store, clock, create)
+    # either the convert ran first (the create then clashes with the Person "Engr") or the
+    # create did (the convert then names the left-out column); never both written
+    assert sorted(outcome.values()) in (["DuplicateName", "ok"],
+                                        ["ok", "same_name_column_left_out"])
+    live = [c["type"] for c in pg_store.list_internal_columns(P) if c["name"].lower() == "engr"]
+    # converted: only the Person column; refused: nothing archived, the new Text column too
+    assert live == (["person"] if outcome["convert"] == "ok" else ["text"] * 3)
+
+
+@pytest.mark.db
+def test_convert_concurrent_source_rename_no_deadlock(pg_store, clock):
+    def rename(s, e2, e3):
+        s.update_internal_column(P, e3["id"], expected_version=e3["version"], by=IC_BY,
+                                 name="Engineer")
+
+    outcome, e2, e3 = _cv_race(pg_store, clock, rename)
+    # the rename first -> the convert's versions are stale; the convert first -> the rename
+    # finds the source archived at a newer version
+    assert sorted(outcome.values()) == ["StaleInternalColumn", "ok"]
+
+
+@pytest.mark.db
+def test_convert_concurrent_source_archive_no_deadlock(pg_store, clock):
+    def archive(s, e2, e3):
+        s.set_internal_column_archived(P, e3["id"], True, expected_version=e3["version"],
+                                       by=IC_BY)
+
+    outcome, e2, e3 = _cv_race(pg_store, clock, archive)
+    # the archive first -> the convert's versions are stale; the convert first -> the
+    # archive finds the column already archived at a newer version
+    assert sorted(outcome.values()) == ["StaleInternalColumn", "ok"]
+
+
+@pytest.mark.db
+def test_convert_takes_project_lock_before_column_locks(pg_store, clock, monkeypatch):
+    """Lock order project row -> source columns (sorted id), as phase 1's column writes."""
+    _, e2, e3, _ = _cv_setup(pg_store)
+    seen: list[str] = []
+    real = pg_store._lock_project
+
+    def spy(conn, project_id):
+        seen.append("project")
+        return real(conn, project_id)
+
+    monkeypatch.setattr(pg_store, "_lock_project", spy)
+    import psycopg
+
+    real_execute = psycopg.Connection.execute
+
+    def execute(self, query, *a, **kw):
+        if isinstance(query, str) and query.startswith("SELECT id FROM internal_columns") \
+                and "FOR UPDATE" in query:
+            seen.append("columns")
+        return real_execute(self, query, *a, **kw)
+
+    monkeypatch.setattr(psycopg.Connection, "execute", execute)
+    _cv_convert(pg_store, [e2, e3])
+    assert seen[:2] == ["project", "columns"]
+
+
+@pytest.mark.db
+@pytest.mark.timing
+@pytest.mark.timeout(900)
+def test_convert_6500_values_under_3s(pg_store, clock):
+    """Two "Engr" sources over 6,500 real-size stored RFIs (every RFI in INC 2, 3,250 in
+    INC 3, same initials): the convert transaction stays under 3 s."""
+    import time as _time
+
+    import orjson
+
+    from backend import person_convert as pc
+    from tests.test_views_groups_perf import _rows
+    from tests.test_views_groups_perf import N_OPEN_OTHER, N_TOTAL, N_WITH_NYA
+
+    store = pg_store
+    _, e2, e3, ppl = _cv_setup(store)
+    rows = _rows(N_TOTAL, N_WITH_NYA, N_OPEN_OTHER)
+    for i in range(0, len(rows), 500):
+        store.upsert_detail_rows(P, rows[i:i + 500])
+    ids = sorted(r["id"] for r in rows)[:6500]
+    initials = ["ES", "AZ", "AG", "AG, AZ"]
+    now = store.now()
+    with store._pool.connection() as conn, conn.cursor() as cur:
+        with cur.copy("COPY internal_values (project_id, column_id, item_id, value, version,"
+                      " updated_at, updated_by, updated_by_name) FROM STDIN") as cp_:
+            for i, rid in enumerate(ids):
+                cp_.write_row((P, e2["id"], rid, orjson.dumps(initials[i % 4]).decode(), 1,
+                               now, IC_BY, IC_NAME))
+                if i % 2 == 0:
+                    cp_.write_row((P, e3["id"], rid, orjson.dumps(initials[i % 4]).decode(),
+                                   1, now, IC_BY, IC_NAME))
+        conn.execute("ANALYZE internal_values")
+    values = _cv_values(store, [e2, e3])
+    assert len(values) == len(ids) + (len(ids) + 1) // 2
+    started = _time.perf_counter()
+    out = _cv_convert(store, [e2, e3], values_hash=pc.values_hash(values))
+    elapsed = _time.perf_counter() - started
+    print(f"convert of {len(values)} values over {len(ids)} RFIs: {elapsed * 1000:.0f} ms")
+    assert out["plan"]["counts"]["matched"] == len(ids)
+    assert store.count_internal_values(P)[out["column"]["id"]] == len(ids)
+    assert elapsed < 3.0, elapsed

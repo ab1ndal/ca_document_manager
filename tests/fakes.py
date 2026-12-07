@@ -25,6 +25,7 @@ from backend import db
 from backend import firm_rules as fr
 from backend import people_directory as pd
 from backend import internal_columns as ic
+from backend import person_convert as pconv
 from backend.errors import (AccAuthExpired, AccError, CellLocked, Conflict, Forbidden,
                             RulesChanged,
                             StaleCatalog, StaleInternalColumn, StaleRule, StaleSettings,
@@ -2807,10 +2808,93 @@ class InMemoryStore:
         with self._lock:
             rows = [{"rfiId": rid, "value": copy.deepcopy(v["value"]),
                      "updatedAt": v["updatedAt"], "updatedBy": v["updatedBy"],
-                     "updatedByName": v["updatedByName"]}
+                     "updatedByName": v["updatedByName"], "version": v["version"]}
                     for (p, cid, rid), v in self._internal_vals.items()
                     if p == project_id and cid == col_id and v["value"] is not None]
             return sorted(rows, key=lambda r: r["rfiId"])
+
+    # ------------------------------------------------------------ Text -> Person (Task 5b)
+
+    def convert_internal_columns_to_person(self, project_id, col_ids, *, expected_versions,
+                                           expected_values_hash, by, by_name) -> dict:
+        ids = sorted({str(c) for c in col_ids})
+        events: list[str] = []
+        with self._lock:
+            self._need_project(project_id)
+            cols = self._icols(project_id)
+            views = self._project_views(project_id)
+            views_by_id = {v["id"]: v for v in views}
+            for cid in ids:
+                if cid not in cols:
+                    raise KeyError(cid)
+                if cols[cid]["version"] != expected_versions.get(cid):
+                    raise StaleInternalColumn(self._icol_out(project_id, cols[cid]))
+            columns = sorted(cols.values(), key=lambda c: (c["createdAt"], c["id"]))
+            sources = pconv.check_sources(columns, list(col_ids), views_by_id)
+            values = [{"columnId": cid, "itemId": rid, "value": copy.deepcopy(v["value"]),
+                       "version": v["version"]}
+                      for (p, cid, rid), v in self._internal_vals.items()
+                      if p == project_id and cid in ids and v["value"] is not None]
+            if len(values) > pconv.MAX_VALUES:
+                raise pconv.TooManyValues()
+            if pconv.values_hash(values) != expected_values_hash:
+                raise pconv.StalePreview()
+            people = [self._dir_out(d) for (pid, _), d in self._directory.items()
+                      if pid == project_id]
+            plan = pconv.plan_person_conversion(sources, values, people, views_by_id)
+            matched = {i: r["ids"] for i, r in plan["items"].items()
+                       if r["result"] == "matched"}
+            team = self._team_people(project_id, {p for t in matched.values() for p in t})
+            numbers = {}
+            for rid in plan["items"]:
+                row = self._rfis.get((project_id, rid))
+                if row is not None:
+                    numbers[rid] = self._frozen(project_id, rid, row).data.get(
+                        "customIdentifier")
+            now = self.now()
+            archived, column, origin = pconv.convert_rows(columns, sources, by=by,
+                                                          by_name=by_name, now=now)
+            for row in archived:
+                cols[row["id"]] = row
+                self._audit_add(project_id, by, "internal_column_archived",
+                                {"column": row["id"], "name": row["name"], "source": "convert"})
+                events.append(cl.columns_notify(project_id, row["scope"], row.get("viewId")))
+            cols[column["id"]] = column
+            self._audit_add(project_id, by, "internal_column_created",
+                            pconv.created_detail(column, origin, sources, views_by_id))
+            events.append(cl.columns_notify(project_id, "project", None))
+            for item_id in sorted(matched):
+                self._internal_vals[(project_id, column["id"], item_id)] = {
+                    "value": list(matched[item_id]), "version": 1, "updatedAt": now,
+                    "updatedBy": by, "updatedByName": by_name}
+            for action, detail in pconv.value_audits(column, matched, numbers, team):
+                self._audit_add(project_id, by, action, detail)
+            all_cols = pconv.columns_after(columns, archived, column)
+            updated = []
+            for cur, new_cols in pconv.views_to_update(views, sources, column):
+                row = plan_view_update(views, cur, {"columns": new_cols}, by, now)
+                row, _ = ic.plan_view_columns(row, all_cols)
+                self._views[project_id][row["id"]] = row
+                self._audit_view(project_id, by, "view_updated", row["id"], cur, row)
+                events.append(cl.view_notify(project_id, row["id"]))
+                updated.append(row["id"])
+            self._audit_add(project_id, by, "internal_column_converted",
+                            pconv.summary_audit(plan, sources, views_by_id, column, numbers))
+            self._ibump(project_id, "rfi")
+            self._icbump(project_id, "rfi")
+            if updated:
+                self._moved()  # views are a view input (Postgres: their xmin)
+            out = {"column": self._icol_out(project_id, column),
+                   "sources": [self._icol_out(project_id, c) for c in archived],
+                   "plan": copy.deepcopy(plan), "numbers": numbers, "views": updated}
+        self._emit(events)
+        return out
+
+    def internal_columns_converted(self, project_id) -> dict[str, list[dict]]:
+        with self._lock:
+            return pconv.converted_map(a["detail"] for a in self._audit
+                                       if a["project_id"] == project_id
+                                       and a["action"] == "internal_column_converted")
 
     def add_internal_columns(self, project_id, definitions, *, view_id, expected_version,
                              draft_columns, by, by_name):
@@ -4574,7 +4658,7 @@ _GENERATION_NEUTRAL = frozenset({
     # move it themselves when they also write a view)
     "internal_stamp", "count_internal_values", "internal_column_values",
     "update_internal_column", "set_internal_column_archived", "set_internal_value",
-    "views_owning_internal_columns",
+    "views_owning_internal_columns", "internal_columns_converted",
     # NYA cell edit locks + live reads (migration 24): never a view input
     "add_live_listener", "acquire_cell_lock", "renew_cell_lock", "release_cell_lock",
     "take_over_cell_lock", "release_session_locks", "internal_columns_stamp",
@@ -4604,6 +4688,8 @@ _GENERATION_SELF = frozenset({
     "set_attachment_names", "set_activity_log", "set_rfi_comments", "mark_history_stale",
     "set_received_v2", "record_discovered", "set_catalog_names", "upsert_search_rows",
     "upsert_detail_rows", "create_internal_column", "add_internal_columns",
+    # Text -> Person conversion (Task 5b): rewrites views only when one lists a source
+    "convert_internal_columns_to_person",
 })
 # Writes of RFI rows / view decisions only: they move the rows part, not the context part.
 _GENERATION_ROWS_ONLY = frozenset({"mark_deleted", "decide_view_atomic",

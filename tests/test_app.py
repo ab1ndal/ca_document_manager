@@ -293,6 +293,8 @@ PROTECTED = [
     ("POST", f"{BASE}/internal-columns/hot/archive", {"version": 1}, "view"),
     ("POST", f"{BASE}/internal-columns/hot/restore", {"version": 1}, "view"),
     ("GET", f"{BASE}/internal-columns/hot/values", None, "edit_settings"),
+    ("POST", f"{BASE}/internal-columns/convert-to-person",
+     {"columnIds": ["hot"], "versions": {"hot": 1}}, "edit_settings"),
     ("GET", f"{BASE}/views/INC%203/internal-values?rfiId=x", None, "view"),
     ("PUT", f"{BASE}/views/INC%203/internal-values",
      {"rfiId": "x", "columnId": "hot", "value": "A", "expectedVersion": None}, "edit_internal"),

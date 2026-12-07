@@ -3,12 +3,14 @@ import { AlertCircle, Copy, FileSpreadsheet, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { ConfirmDialog } from "@/components/setup/parts";
+import ConvertToPersonDialog from "@/components/columns/ConvertToPersonDialog";
 import InternalColumnDialog from "@/components/columns/InternalColumnDialog";
 import ProblemNote from "@/components/columns/ProblemNote";
 import { useReturnFocus } from "@/hooks/useReturnFocus";
 import {
   addPresetColumns, archiveInternalColumn, copyInternalColumns, createInternalColumn, updateInternalColumn, viewLogLayouts,
 } from "@/lib/api";
+import { sameNameTextColumns } from "@/lib/convertToPerson";
 import { TYPE_WORDS } from "@/lib/internalColumns";
 import {
   COPY_HELP, archiveText, copyNote, copySources, columnErrorText, layoutActionText, layoutGoneText, layoutHelpText, nyaRights,
@@ -31,10 +33,12 @@ const optionsText = (column) =>
  * who can; the edit / archive dialogs for a listed NYA column (`editColumn`, picked in the list).
  * Every add is one view write carrying the panel's whole draft (`draft`); the returned view is
  * adopted (`onAdopt`), so nothing is left unsaved. Returned columns go to `onInternal`.
+ * `canConvert` (project settings rights and the right to manage people) offers "Convert to
+ * Person column…" on a Text column; `onOpenArchived` opens Project setup's archived columns.
  */
 export default function NyaColumnsSection({
   api, view, draft, canSettings, fieldSource, views, disabled = false, editColumn = null, onEditDone,
-  onAdopt, onReloadView, onInternal, idPrefix = "nya",
+  onAdopt, onReloadView, onInternal, idPrefix = "nya", canConvert = false, onOpenArchived = null,
 }) {
   const kind = useItemKind().kind;
   const rights = useMemo(() => nyaRights({ view, canSettings }), [view, canSettings]);
@@ -42,6 +46,7 @@ export default function NyaColumnsSection({
   const [copying, setCopying] = useState(false);
   const [layout, setLayout] = useState(null); // the layout whose dialog is open (kept if a re-read drops it)
   const [archiving, setArchiving] = useState(null); // column
+  const [converting, setConverting] = useState(null); // {name, sources}: the same-name Text columns
   const [archiveBusy, setArchiveBusy] = useState(false);
   const [layouts, setLayouts] = useState(null);
   const [note, setNote] = useState("");
@@ -162,6 +167,16 @@ export default function NyaColumnsSection({
     }
   };
 
+  // The sources are archived and the open view lists the Person column: merge both, read the
+  // view again (its saved columns changed on the server).
+  const converted = ({ column, sources: done }) => {
+    const at = new Date().toISOString();
+    onInternal?.([...done.map((c) => ({ ...c, archivedAt: at })), column]);
+    onReloadView?.(null);
+    done.length && setNote(`${column?.name ?? "The column"} is now a Person column.`);
+    setProblem("");
+  };
+
   const archivingShownIn = archiving ? showsIn(archiving, views) : [];
 
   if (!view) return null;
@@ -231,7 +246,27 @@ export default function NyaColumnsSection({
           onEditDone?.();
           setArchiving(column);
         }}
+        onConvert={
+          canConvert && kind === DEFAULT_KIND // RFI columns only (the server refuses others)
+            ? () => {
+                const column = editColumn;
+                onEditDone?.();
+                setConverting({ name: column.name, sources: sameNameTextColumns(fieldSource?.internal, column, views) });
+              }
+            : null
+        }
       />
+      {converting?.sources?.length ? (
+        <ConvertToPersonDialog
+          open
+          onOpenChange={(next) => !next && setConverting(null)}
+          api={api}
+          name={converting.name}
+          sources={converting.sources}
+          onConverted={converted}
+          onOpenArchived={onOpenArchived}
+        />
+      ) : null}
       <ConfirmDialog
         open={!!archiving}
         onOpenChange={(next) => !next && setArchiving(null)}

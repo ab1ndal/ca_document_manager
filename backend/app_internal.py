@@ -19,6 +19,11 @@ plan Task 5). All routes under `/api/projects/{pid}`, `view` first (`project_acc
 - `GET|PUT /log-layouts?kind=`, `GET /views/{view}/log-layouts`: the project's log formats, per
   document kind (default rfi; the RFI answer is the one from before kinds). The PUT replaces
   only that kind's ids in the stored plain list (`log_layouts`); a view lists its kind's only.
+- `POST /internal-columns/convert-to-person` (`edit_settings` and `manage_members`): every
+  same-name Text column into one project-wide Person column (people-directory Task 5b): a
+  preview (writes nothing), then `confirm` with the preview's `valuesHash`
+  (`backend.person_convert`). The column lists answer `convertedFrom` on a converted Person
+  column.
 - `GET|PUT /log-review-days?kind=`: the "Due (+N days)" days of the kind's layouts
   (`log_review_days`, `{layout id: 1..90}`; default 21), `edit_settings`, audited
   `log_review_days_set`.
@@ -51,6 +56,7 @@ from backend import cell_locks as cl
 from backend import internal_columns as ic
 from backend import item_kinds
 from backend import log_layouts as LL
+from backend import person_convert as pconv
 from backend.access import allowed
 from backend.api_deps import ProjectCtx, check_kind, json_response, project_access
 from backend.app_conditions import _can_edit, _stale_view, _view_json, stored_view
@@ -149,6 +155,13 @@ class PresetBody(_Body):
     layout: str = Field(max_length=64)
     version: StrictInt = Field(ge=1)
     columns: list | None = Field(None, max_length=500)
+
+
+class ConvertBody(_Body):
+    columnIds: list[str] = Field(min_length=1, max_length=20)
+    versions: dict[str, StrictInt] = Field(default_factory=dict, max_length=20)
+    valuesHash: str | None = Field(None, max_length=64)
+    confirm: bool = False
 
 
 class LayoutsBody(_Body):
@@ -420,6 +433,70 @@ def _added(store, ctx: ProjectCtx, view: dict, definitions: list[dict], version:
                           "view": _view_json(updated, ctx, _cctx(ctx, updated))}, 201)
 
 
+def _converted_from(store, pid: str, columns: list[dict]) -> dict[str, list[dict]]:
+    """{Person column id: [{columnId, viewName}]} of the converted Person columns among
+    `columns` (one audit read, only when a Person column is listed; view names only)."""
+    if not any(c.get("type") == "person" for c in columns):
+        return {}
+    converted = store.internal_columns_converted(pid)
+    wanted = {c["id"] for c in columns} & set(converted)
+    if not wanted:
+        return {}
+    views = _views_by_id(store, pid)
+    return {cid: [{"columnId": s["column"],
+                   "viewName": (views.get(s["view"]) or {}).get("name") if s["view"] else None}
+                  for s in converted[cid]] for cid in wanted}
+
+
+def _with_converted(out: dict, converted: dict[str, list[dict]]) -> dict:
+    if out["id"] in converted:
+        out["convertedFrom"] = converted[out["id"]]
+    return out
+
+
+def _refused(e: pconv.ConversionRefused) -> JSONResponse:
+    status = 409 if e.code == "same_name_column_left_out" else 400
+    return _err(e.code, status, **e.detail)
+
+
+def _numbers(store, pid: str, ids) -> dict[str, str]:
+    rfis = store.get_rfis(pid, list(ids))
+    return {i: ((r.data or {}).get("customIdentifier") or "") for i, r in rfis.items()}
+
+
+def _conversion_json(store, pid: str, sources: list[dict], views: dict[str, dict],
+                     plan: dict, numbers: dict, values_hash: str | None) -> dict:
+    """The preview / result body: names, counts and the RFIs that get no value, by RFI
+    number and view name (no person, column or RFI id outside `internalPeople` keys)."""
+    per_source: dict[str, int] = {}
+    for row in plan["items"].values():
+        for t in row["texts"]:
+            per_source[t["columnId"]] = per_source.get(t["columnId"], 0) + 1
+    rows = []
+    for item_id, row in plan["items"].items():
+        if row["result"] in ("matched", "empty"):
+            continue
+        out = {"rfiNumber": numbers.get(item_id) or "",
+               "texts": [{"viewName": t["viewName"], "text": t["text"]} for t in row["texts"]
+                         if t["text"]],
+               "result": row["result"]}
+        if row.get("failedParts"):
+            out["failedParts"] = row["failedParts"]
+        rows.append(out)
+    rows.sort(key=lambda r: r["rfiNumber"])
+    ids = {i for row in plan["items"].values() for i in row.get("ids") or ()}
+    body = {"name": pconv.target_name(sources),
+            "sources": [{"viewName": pconv.view_name(c, views),
+                         "values": per_source.get(c["id"], 0)} for c in sources],
+            "counts": plan["counts"], "rows": rows[:pconv.ROWS_MAX],
+            "rowsMore": max(0, len(rows) - pconv.ROWS_MAX),
+            "unmatchedTexts": plan["unmatchedTexts"],
+            "internalPeople": people_map(store, pid, sorted(ids), column="convert")}
+    if values_hash is not None:
+        body["valuesHash"] = values_hash
+    return body
+
+
 def _layouts_setting(store, pid: str) -> list[str]:
     return [lay.id for lay in LL.project_layouts(store.get_config(pid, LL.CONFIG_KEY))]
 
@@ -465,18 +542,23 @@ def add_internal_routes(app: FastAPI) -> None:
         kind = check_kind(kind, ctx.project)
         store = store_of(request)
         if not all_:
-            return json_response({"columns": [column_json(c)
-                                              for c in _readable(store, ctx, kind)]})
+            cols = _readable(store, ctx, kind)
+            converted = _converted_from(store, ctx.pid, cols)
+            return json_response({"columns": [_with_converted(column_json(c), converted)
+                                              for c in cols]})
         if not allowed(ctx.access, "edit_settings"):
             raise Forbidden()
         views = _views_by_id(store, ctx.pid, _kinds(ctx))
         counts = store.count_internal_values(ctx.pid)
         out = []
-        for c in store.list_internal_columns(ctx.pid, include_archived=True, kind=kind):
+        cols = store.list_internal_columns(ctx.pid, include_archived=True, kind=kind)
+        converted = _converted_from(store, ctx.pid, cols)
+        for c in cols:
             view = _owning_view(c, views) if c["scope"] == "view" else None
             if view is not None and not _visible_to(view, ctx):
                 continue  # another user's private view (cannot own columns; defensive)
-            out.append({**column_json(c), "valueCount": counts.get(c["id"], 0),
+            out.append({**_with_converted(column_json(c), converted),
+                        "valueCount": counts.get(c["id"], 0),
                         "viewName": view["name"] if view is not None else None})
         return json_response({"columns": out})
 
@@ -676,6 +758,81 @@ def add_internal_routes(app: FastAPI) -> None:
         out = _cell_json(cell)
         return json_response({**out, "internalPeople": _people(store, ctx.pid,
                                                                 [(column, out["value"])])})
+
+    # ------------------------------------------------------------ Text -> Person
+
+    @app.post(f"{base}/internal-columns/convert-to-person", dependencies=[Depends(_capped)])
+    def convert_to_person(request: Request, body: ConvertBody,
+                          ctx: ProjectCtx = Depends(project_access("edit_settings"))):
+        """Preview (`confirm` false: writes and audits nothing) or convert (`confirm` with
+        the preview's `valuesHash`). Inactive matches are assignments of inactive people,
+        so `manage_members` too."""
+        if not allowed(ctx.access, "manage_members"):
+            raise Forbidden()
+        store = store_of(request)
+        people = store.list_directory(ctx.pid)
+        if not people:
+            return _err("no_people", 400)
+        views = _views_by_id(store, ctx.pid)
+        try:
+            sources = pconv.check_sources(
+                store.list_internal_columns(ctx.pid, include_archived=True),
+                body.columnIds, views)
+        except pconv.ConversionRefused as e:
+            return _refused(e)
+        except KeyError:
+            raise NotFound() from None
+        for c in sources:
+            if c["version"] != body.versions.get(c["id"]):
+                return _err("stale_internal_column", 409, column=column_json(c),
+                            viewName=pconv.view_name(c, views))
+        if not body.confirm:
+            values = [{"columnId": c["id"], "itemId": v["rfiId"], "value": v["value"],
+                       "version": v["version"]}
+                      for c in sources for v in store.internal_column_values(ctx.pid, c["id"])]
+            if len(values) > pconv.MAX_VALUES:
+                return _err("too_many_values", 413)
+            plan = pconv.plan_person_conversion(sources, values, people, views)
+            return json_response(_conversion_json(
+                store, ctx.pid, sources, views, plan, _numbers(store, ctx.pid, plan["items"]),
+                pconv.values_hash(values)))
+        if not body.valuesHash:
+            return _err("bad_request", 400, detail="valuesHash is required to convert")
+        try:
+            result = store.convert_internal_columns_to_person(
+                ctx.pid, body.columnIds, expected_versions=body.versions,
+                expected_values_hash=body.valuesHash, by=_by(ctx), by_name=ctx.user.name)
+        except StaleInternalColumn as e:
+            return _err("stale_internal_column", 409, column=column_json(e.current),
+                        viewName=pconv.view_name(e.current, views))
+        except pconv.ConversionRefused as e:
+            return _refused(e)
+        except pconv.StalePreview:
+            return _err("stale_preview", 409)
+        except pconv.TooManyValues:
+            return _err("too_many_values", 413)
+        except DuplicateName:  # a same-name column the checks did not see: never a 500
+            try:
+                pconv.check_sources(store.list_internal_columns(ctx.pid, include_archived=True),
+                                    body.columnIds, _views_by_id(store, ctx.pid))
+            except pconv.ConversionRefused as e:
+                return _refused(e)
+            except KeyError:
+                pass
+            return _err("same_name_column_left_out", 409, columns=[])
+        except KeyError:
+            raise NotFound() from None
+        forget_internal_stamp(ctx.pid)
+        views = _views_by_id(store, ctx.pid)
+        sources = result["sources"]
+        out = _conversion_json(store, ctx.pid, sources, views, result["plan"],
+                               {k: v or "" for k, v in result["numbers"].items()}, None)
+        column = column_json(result["column"])
+        column["convertedFrom"] = [{"columnId": c["id"],
+                                    "viewName": pconv.view_name(c, views)} for c in sources]
+        logger.info("internal columns: %d Text column(s) converted to one Person column,"
+                    " %d values written", len(sources), result["plan"]["counts"]["matched"])
+        return json_response({**out, "column": column}, 201)
 
     # ------------------------------------------------------------ copy / preset
 

@@ -695,6 +695,12 @@ export default function MainPage({
     window.history.replaceState({}, "", `${pathname}${search}#fields`);
     onOpenSetup();
   };
+  // Project setup scrolled to the archived NYA columns (after a Text -> Person convert).
+  const openSetupArchived = () => {
+    const { pathname, search } = window.location;
+    window.history.replaceState({}, "", `${pathname}${search}#archived-columns`);
+    onOpenSetup();
+  };
 
   // ------------------------------------------------------------------ derived view state
 
@@ -1596,6 +1602,8 @@ export default function MainPage({
             onOpenSetupFields={canOpenSetup ? openSetupFields : null}
             focusFallbacks={columnsFocusFallbacks}
             canSettings={allowSettings}
+            canManageMembers={can(project, "manage_members")}
+            onOpenArchived={canOpenSetup ? openSetupArchived : null}
             views={listing?.views}
             onInternalColumns={mergeInternalColumns}
           />

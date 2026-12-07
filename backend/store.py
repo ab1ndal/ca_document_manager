@@ -1893,8 +1893,33 @@ class Store(Protocol):
         ...
 
     def internal_column_values(self, project_id: str, col_id: str) -> list[dict]:
-        """Every non-null value of one column: [{rfiId, value, updatedAt, updatedBy,
+        """Every non-null value of one column: [{rfiId, value, version, updatedAt, updatedBy,
         updatedByName}] by rfi id."""
+        ...
+
+    def convert_internal_columns_to_person(self, project_id: str, col_ids: list[str], *,
+                                           expected_versions: dict[str, int],
+                                           expected_values_hash: str, by: str,
+                                           by_name: str | None) -> dict:
+        """Text -> Person (people-directory Task 5b), one transaction: the project row lock,
+        then the source columns FOR UPDATE in sorted id order (lock order project -> columns
+        -> directory rows -> value rows, as every column write); a version other than
+        `expected_versions` -> StaleInternalColumn; the sources re-checked
+        (`person_convert.check_sources`: ConversionRefused; unknown id -> KeyError); over
+        `person_convert.MAX_VALUES` -> TooManyValues; `values_hash` other than
+        `expected_values_hash` -> StalePreview; nothing written on any refusal. Then the
+        matching re-run over the directory (matched people FOR SHARE), every source archived
+        (`internal_column_archived`), the project-scope Person column created under the same
+        name (`internal_column_created` with `origin.convertedFrom`), one value per matched
+        RFI (`internal_value_set` source "convert", `inactive_person_assigned` per non-active
+        person), every view listing a source key lists the new key right after it
+        (`view_updated` for shared views) and one `internal_column_converted` summary.
+        -> {column, sources, plan, numbers: {rfi id: number}, views: [updated view ids]}."""
+        ...
+
+    def internal_columns_converted(self, project_id: str) -> dict[str, list[dict]]:
+        """{Person column id: [{column, view}]} of the project's conversions (read from the
+        `internal_column_converted` audit rows; the column row has no origin field)."""
         ...
 
     def add_internal_columns(self, project_id: str, definitions: list[dict], *, view_id: str,

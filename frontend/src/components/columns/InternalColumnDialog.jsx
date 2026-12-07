@@ -1,5 +1,5 @@
 import React, { useId, useState } from "react";
-import { AlertTriangle, Archive, Globe2, LayoutList } from "lucide-react";
+import { AlertTriangle, Archive, Globe2, LayoutList, UserRound } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -33,6 +33,8 @@ const TYPE_HINTS = {
  *   rights      nyaRights(...) (create only: which scopes are allowed, with the reasons)
  *   fieldSource for the "also an ACC field" warning
  *   onArchive   edit only: "Archive column" (closes this dialog; the caller confirms)
+ *   onConvert   edit only, Text columns: "Convert to Person column…" (closes this dialog; the
+ *               caller opens the conversion; null when the user may not)
  */
 export default function InternalColumnDialog({ open, onOpenChange, ...props }) {
   const returnFocus = useReturnFocus(props.focusFallbacks);
@@ -43,7 +45,7 @@ export default function InternalColumnDialog({ open, onOpenChange, ...props }) {
   );
 }
 
-function ColumnForm({ mode = "create", column = null, view, rights, fieldSource, onSubmit, onReload, onArchive, onCancel, returnFocus }) {
+function ColumnForm({ mode = "create", column = null, view, rights, fieldSource, onSubmit, onReload, onArchive, onConvert, onCancel, returnFocus }) {
   const ids = {
     name: useId(), nameMsg: useId(), type: useId(), scope: useId(), options: useId(), optMsg: useId(), fixed: useId(),
   };
@@ -234,11 +236,21 @@ function ColumnForm({ mode = "create", column = null, view, rights, fieldSource,
         </div>
 
         <DialogFooter className="gap-2 border-t border-slate-100 px-6 py-4 sm:justify-between">
-          {editing && onArchive ? (
-            <Button type="button" variant="ghost" className="text-rose-700 hover:bg-rose-50 hover:text-rose-800" onClick={onArchive} disabled={busy}>
-              <Archive aria-hidden="true" />
-              Archive column
-            </Button>
+          {editing && (onArchive || (onConvert && column?.type === "text")) ? (
+            <div className="flex flex-wrap gap-1">
+              {onArchive ? (
+                <Button type="button" variant="ghost" className="text-rose-700 hover:bg-rose-50 hover:text-rose-800" onClick={onArchive} disabled={busy}>
+                  <Archive aria-hidden="true" />
+                  Archive column
+                </Button>
+              ) : null}
+              {onConvert && column?.type === "text" ? (
+                <Button type="button" variant="ghost" onClick={onConvert} disabled={busy}>
+                  <UserRound aria-hidden="true" />
+                  Convert to Person column…
+                </Button>
+              ) : null}
+            </div>
           ) : (
             <span />
           )}
