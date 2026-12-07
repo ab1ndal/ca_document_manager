@@ -47,6 +47,13 @@ class _LeaseLost(Exception):
     pass
 
 
+def _log_failure(what: str, e: BaseException) -> None:
+    """An unexpected refresh failure, logged by its type and SQLSTATE only: a database error's
+    text and DETAIL line can hold a UPN, an email or an object id (logs carry codes and counts
+    only)."""
+    log.error("%s: %s sqlstate=%s", what, type(e).__name__, getattr(e, "sqlstate", None))
+
+
 def new_holder() -> str:
     """A lease holder naming this host and process (never a person)."""
     return f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
@@ -162,7 +169,8 @@ class FirmDirectoryRefresher:
             directory = self.directory_factory()
             result = directory.list_users(
                 priority="high" if trigger == "admin" else "low",
-                deadline_s=self._deadline_s, on_page=lambda n: self._renew(holder))
+                deadline_s=self._deadline_s, on_page=lambda n: self._renew(holder),
+                on_wait=lambda: self._renew(holder))
             pages = result.pages
             plan = plan_refresh(self.store.firm_refresh_rows(), result.users,
                                 complete=result.complete, domains=self.domains, source="graph",
@@ -196,8 +204,8 @@ class FirmDirectoryRefresher:
             finished = True
             self._log(e.code, trigger, pages, {}, started)
             return out
-        except Exception:
-            log.exception("firm_refresh failed (trigger=%s)", trigger)
+        except Exception as e:  # noqa: BLE001 - logged by type and SQLSTATE only
+            _log_failure("firm_refresh failed (trigger=%s)" % trigger, e)
             return {"status": "error", "counts": {"pages": pages}, "warnings": [],
                     "error": "refresh_failed"}
         finally:
@@ -262,8 +270,8 @@ class FirmDirectoryRefresher:
             self._log("lease_lost", "csv", 0, {}, started)
             return {"status": "warning", "preview": None, "applied": {}, "warnings": [],
                     "error": "lease_lost"}
-        except Exception:
-            log.exception("firm_refresh csv failed")
+        except Exception as e:  # noqa: BLE001 - logged by type and SQLSTATE only
+            _log_failure("firm_refresh csv failed", e)
             return {"status": "error", "preview": None, "applied": {}, "warnings": [],
                     "error": "refresh_failed"}
         finally:

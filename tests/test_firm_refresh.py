@@ -44,7 +44,8 @@ class StubDirectory:
         self.error = error or GraphError("graph_failed", 500)
         self.calls: list[dict] = []
 
-    def list_users(self, *, priority="low", max_pages=100, deadline_s=240, on_page=None):
+    def list_users(self, *, priority="low", max_pages=100, deadline_s=240, on_page=None,
+                   on_wait=None):
         self.calls.append({"priority": priority, "deadline_s": deadline_s})
         users = []
         for i, p in enumerate(self.pages, start=1):
@@ -186,6 +187,53 @@ def test_lease_renewed_per_page(clock, monkeypatch):
     monkeypatch.setattr(env.store, "renew_firm_refresh", renew)
     assert env.r.run(trigger="admin", by="a@x.com")["status"] == "ok"
     assert renewals == [("host:1:abcd", 120)] * 4  # 3 pages + just before the apply
+
+
+def test_throttled_page_renews_the_lease_through_retry_after_waits(clock):
+    """Two 429s with Retry-After 60 then the page: 120 s of waits on one page (inside the 240 s
+    deadline) outlast a 120 s lease renewed only per page; the waits renew it, so the read is
+    applied (not `lease_lost`)."""
+    from backend.entra_directory import GraphDirectory
+    from tests.test_entra_directory import FakeCredential, Resp, StubSession, _graph_user, page
+
+    mono = SimpleNamespace(t=1_000.0)
+    wall = SimpleNamespace(t=1_000.0)
+
+    def sleep(s):
+        mono.t += s
+        wall.t += s
+        clock.advance(seconds=s)
+
+    session = StubSession(Resp(429, headers={"Retry-After": "60"}),
+                          Resp(429, headers={"Retry-After": "60"}), page([_graph_user(1)]))
+    graph = GraphDirectory(FakeCredential(lambda: wall.t), session=session, sleep=sleep,
+                           clock=lambda: mono.t, wall=lambda: wall.t)
+    store = InMemoryStore(now=clock)
+    r = FirmDirectoryRefresher(store, lambda: graph, SETTINGS, now=clock, holder="host:1:abcd")
+    out = r.run(trigger="admin", by="a@example-test.com")
+    assert out["status"] == "ok" and out["error"] is None, out
+    assert out["counts"]["written"]["adds"] == 1
+    assert store.firm_refresh_state()["lastStatus"] == "ok"
+
+
+def test_unexpected_failure_logs_type_and_sqlstate_only(clock, caplog, monkeypatch):
+    """A database error during the apply can carry a UPN / object id in its text and DETAIL:
+    the log names the type and SQLSTATE only."""
+    caplog.set_level(logging.DEBUG)
+    env = make(clock)
+
+    class UniqueViolation(Exception):
+        sqlstate = "23505"
+
+    def boom(plan, **kw):
+        raise UniqueViolation(f"duplicate key: Key (entra_oid)=({_oid(1)}) zq1@example-test.com")
+
+    monkeypatch.setattr(env.store, "apply_firm_refresh", boom)
+    out = env.r.run(trigger="admin", by="a@example-test.com")
+    assert out["error"] == "refresh_failed"
+    assert "UniqueViolation sqlstate=23505" in caplog.text
+    assert _oid(1) not in caplog.text and "zq1@" not in caplog.text
+    assert "Traceback" not in caplog.text
 
 
 def test_lease_lost_mid_read_applies_nothing_and_warns(clock):

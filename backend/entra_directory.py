@@ -149,8 +149,10 @@ class GraphDirectory:
     def _remaining(self, deadline: float) -> float:
         return deadline - self._clock()
 
-    def _get(self, url: str, params: dict | None, priority: str, deadline: float):
-        """One page with the retry rules; -> the decoded JSON body."""
+    def _get(self, url: str, params: dict | None, priority: str, deadline: float,
+             on_wait: Callable[[], None] | None = None):
+        """One page with the retry rules; -> the decoded JSON body. `on_wait()` runs before and
+        after each throttled wait (the refresher renews its lease there)."""
         auth_retried = False
         throttled = 0
         session = self._session or requests.Session()
@@ -194,17 +196,23 @@ class GraphDirectory:
                 if wait >= self._remaining(deadline):
                     raise GraphError("graph_timeout", status)
                 log.info("graph throttled: status=%d wait_s=%g try=%d", status, wait, throttled)
+                if on_wait is not None:
+                    on_wait()
                 self._sleep(wait)
+                if on_wait is not None:
+                    on_wait()
                 continue
             raise GraphError("graph_failed", status)
 
     def list_users(self, *, priority: Literal["low", "high"] = "low", max_pages: int = 100,
                    deadline_s: float = DEFAULT_DEADLINE_S,
-                   on_page: Callable[[int], None] | None = None) -> ListResult:
+                   on_page: Callable[[int], None] | None = None,
+                   on_wait: Callable[[], None] | None = None) -> ListResult:
         """Every user of the tenant as `EntraUser` (guests and unusable objects counted in
-        `skipped`). `on_page(pages_read)` runs after each page (the refresher renews its lease
-        there; whatever it raises stops the read). Raises GraphError; never returns a partial
-        list."""
+        `skipped`). `on_page(pages_read)` runs after each page and `on_wait()` before and after
+        each throttled wait (the refresher renews its lease there, so Retry-After waits never
+        outlast it; whatever they raise stops the read). Raises GraphError; never returns a
+        partial list."""
         if priority not in ("low", "high"):
             raise ValueError(f"unknown priority {priority!r}")
         started = self._clock()
@@ -217,7 +225,7 @@ class GraphDirectory:
             while True:
                 if pages >= max_pages:
                     raise GraphError("graph_too_many_pages")
-                body = self._get(url, params, priority, deadline)
+                body = self._get(url, params, priority, deadline, on_wait)
                 pages += 1
                 for obj in body["value"]:
                     user, reason = from_graph(obj)
