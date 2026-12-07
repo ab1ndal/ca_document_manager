@@ -189,7 +189,8 @@ def test_decide_rejects_ineligible_row(svc, store):
 def test_decide_returns_reclassified_row_and_bucket(svc):
     r = row_of(svc.get_view("INC 3", ALICE), ID_05819)[1]
     out = svc.decide("INC 3", ID_05819, "accepted", None, r["signature"], ALICE)
-    assert set(out) == {"row", "bucket"}
+    assert set(out) == {"row", "bucket", "internalPeople"}
+    assert out["internalPeople"] == {}  # the view lists no Person column
     assert out["bucket"] == "items"
     row = out["row"]
     assert row["id"] == ID_05819 and row["signature"] == r["signature"]

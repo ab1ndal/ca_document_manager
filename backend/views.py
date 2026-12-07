@@ -2871,8 +2871,10 @@ class ViewService:
             internal["internalColumnsStamp"] = self.store.internal_columns_stamp(
                 self.project_id, self.kind)
             t_ov = time.perf_counter()
-            overlay(self.store, self.project_id, view, out, nya_keys,
-                    preview=None if nya_full else NOTES_PREVIEW)
+            # Person labels of the ids these rows carry (`{}` when none; absent = no keys)
+            internal["internalPeople"] = overlay(
+                self.store, self.project_id, view, out, nya_keys,
+                preview=None if nya_full else NOTES_PREVIEW)
             overlay_ms = (time.perf_counter() - t_ov) * 1000.0
 
         sync = self._sync_warnings(warnings, user, ctx, built.pending)
@@ -3117,10 +3119,10 @@ class ViewService:
                                           expected_version, signature, evaluate,
                                           f"{user.oid}|{user.upn}", kind=self.kind)
         except Conflict:
-            row, bucket = self._current_view(plan, item_id, user, ctx, in_scope)
-            raise Conflict(row, bucket) from None
-        row, bucket = self._current_view(plan, item_id, user, ctx, in_scope)
-        return {"row": row, "bucket": bucket}
+            row, bucket, people = self._current_view(plan, item_id, user, ctx, in_scope)
+            raise Conflict(row, bucket, people) from None
+        row, bucket, people = self._current_view(plan, item_id, user, ctx, in_scope)
+        return {"row": row, "bucket": bucket, "internalPeople": people}
 
     def _decide_view(self, view: dict, rfi_id: str, decision: str | None,
                      expected_version: int | None, signature: str, user) -> dict:
@@ -3152,63 +3154,67 @@ class ViewService:
                                           expected_version, signature, evaluate,
                                           f"{user.oid}|{user.upn}")
         except Conflict:
-            row, bucket = self._current_view(plan, rfi_id, user, ctx, in_scope)
-            raise Conflict(row, bucket) from None
-        row, bucket = self._current_view(plan, rfi_id, user, ctx, in_scope)
-        return {"row": row, "bucket": bucket}
+            row, bucket, people = self._current_view(plan, rfi_id, user, ctx, in_scope)
+            raise Conflict(row, bucket, people) from None
+        row, bucket, people = self._current_view(plan, rfi_id, user, ctx, in_scope)
+        return {"row": row, "bucket": bucket, "internalPeople": people}
 
     def _current_view(self, plan: _ViewPlan, rfi_id: str, user, ctx: dict,
-                      in_scope: Callable[[dict], bool]) -> tuple[dict | None, str | None]:
+                      in_scope: Callable[[dict], bool]
+                      ) -> tuple[dict | None, str | None, dict[str, dict]]:
         """The current full row and bucket of one RFI in a saved view, or (None, None) (also
-        for an RFI NYA never took part in: not listed in any group). Another kind:
-        `_kind_current_view`."""
+        for an RFI NYA never took part in: not listed in any group), plus the response's
+        `internalPeople` (the overlay's labels of the Person ids on the row; `{}` when
+        none). Another kind: `_kind_current_view`."""
         if self.kind != RFI:
             return self._kind_current_view(plan, rfi_id, user, ctx, in_scope)
         rfi = self.store.get_rfi(self.project_id, rfi_id)
         if (rfi is None or rfi.deleted_at is not None or rfi.nya_first_seen_at is None
                 or not in_scope(rfi.data)):
-            return None, None
+            return None, None, {}
         if plan.filter is not None and not plan.filter.matches(rfi.data):
-            return None, None
+            return None, None, {}
         view_id = plan.view["id"]
         decisions = self.store.get_view_decisions(self.project_id, view_id)
         bucket, meta = self._place(rfi, plan, decisions)
         if bucket is None:
-            return None, None
+            return None, None, {}
         last = self.store.get_last_seen(self.project_id, user.oid, view_id)
         derived = self._derived([rfi], "*")
         row = self._row(rfi, meta, self._new_state(rfi, last), "*", ctx, derived)
         keys = [k for k in column_keys(plan.view.get("columns")) if parse_key(k)]
-        if keys:  # plain values: both callers encode with jsonable_encoder
-            overlay(self.store, self.project_id, plan.view, {bucket: [row]}, keys, raw=False)
-        return row, bucket
+        # plain values: both callers encode with jsonable_encoder
+        people = (overlay(self.store, self.project_id, plan.view, {bucket: [row]}, keys,
+                          raw=False) if keys else {})
+        return row, bucket, people
 
     def _kind_current_view(self, plan: _ViewPlan, item_id: str, user, ctx: dict,
                            in_scope: Callable[[Any], bool]
-                           ) -> tuple[dict | None, str | None]:
+                           ) -> tuple[dict | None, str | None, dict[str, dict]]:
         """`_current_view` of another kind, from `Store.get_submittal_row` (one joined read;
         never the bare record) evaluated on its engine data."""
         row = self.store.get_submittal_row(self.project_id, item_id)
         if row is None:
-            return None, None
+            return None, None, {}
         item = row.item
         if (item.deleted_at is not None or item.nya_first_seen_at is None or item.ignored
                 or not in_scope(item)):
-            return None, None
+            return None, None, {}
         sub = _SubmittalItem(row, ctx["names"])
         if plan.filter is not None and not plan.filter.matches(sub.data):
-            return None, None
+            return None, None, {}
         view_id = plan.view["id"]
         decisions = self.store.get_view_decisions(self.project_id, view_id)
         bucket, meta = self._place(sub, plan, decisions)
         if bucket is None:
-            return None, None
+            return None, None, {}
         last = self.store.get_last_seen(self.project_id, user.oid, view_id)
         out = self._row(sub, meta, self._new_state(sub, last), "*", ctx)
         keys = [k for k in column_keys(plan.view.get("columns")) if parse_key(k)]
-        if keys:  # plain values: both callers encode with jsonable_encoder
-            overlay(self.store, self.project_id, plan.view, {bucket: [out]}, keys, raw=False)
-        return out, bucket
+        # plain values: both callers encode with jsonable_encoder
+        people = (overlay(self.store, self.project_id, plan.view, {bucket: [out]}, keys,
+                          raw=False) if keys else {})
+        return out, bucket, people
 
     def _kind_listed_in_view(self, view: dict, item_id: str) -> bool:
         """`listed_in_view` of another kind: the item's row (`get_submittal_row`), the cached

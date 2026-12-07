@@ -2500,9 +2500,18 @@ class InMemoryStore:
             return {cid: ic.ColumnValues(listable[cid]["type"], cells, frozenset(truncated))
                     for cid, (cells, truncated) in found.items()}
 
+    def _team_people(self, project_id, ids) -> dict[str, dict]:
+        out = {}
+        for pid in sorted(set(ids)):
+            d = self._directory.get((project_id, pid))
+            if d is not None:
+                f = self._firm.get(d["firm_person_id"]) if d["firm_person_id"] else None
+                out[pid] = ic.team_person(d, f)
+        return out
+
     def set_internal_value(self, project_id, *, column_id, rfi_id, value, expected_version,
                            by, by_name, audit, lease_id=None, session_id=None,
-                           ignore_locks=False) -> dict:
+                           ignore_locks=False, allow_inactive=False) -> dict:
         events: list[str] = []
         with self._lock:
             col = self._internal_cols.get(project_id, {}).get(column_id)
@@ -2510,6 +2519,8 @@ class InMemoryStore:
                 raise KeyError(column_id)
             if col["archivedAt"] is not None:
                 raise ValueError("archived")
+            team = ic.team_ids(col, value)
+            people = self._team_people(project_id, team) if team else {}
             key = (project_id, column_id, rfi_id)
             mine = None
             if not ignore_locks:
@@ -2525,6 +2536,8 @@ class InMemoryStore:
                 self._lock_saved(key, mine, stored["version"] if stored else None, events)
                 out = copy.deepcopy(ic.cell_out(stored))
             else:
+                added_inactive = ic.check_team(col, people, normalized, stored,
+                                               allow_inactive=allow_inactive)
                 new = {"value": normalized,
                        "version": (stored["version"] if stored else 0) + 1,
                        "updatedAt": self.now(), "updatedBy": by, "updatedByName": by_name}
@@ -2532,6 +2545,8 @@ class InMemoryStore:
                 self._audit_add(project_id, by, "internal_value_set", {
                     **audit, "before": stored["value"] if stored else None,
                     "after": normalized, "version": new["version"]})
+                for detail in ic.inactive_audits(audit, added_inactive):
+                    self._audit_add(project_id, by, "inactive_person_assigned", detail)
                 self._ibump(project_id, col.get("itemKind") or "rfi")
                 events.append(cl.cell_notify(project_id, column_id, rfi_id, new["version"]))
                 self._lock_saved(key, mine, new["version"], events)

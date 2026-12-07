@@ -33,12 +33,15 @@ class AccError(Exception):
 
 
 class Conflict(Exception):
-    """409 {"error": "conflict", "row": Row | null, "bucket": str | null}."""
+    """409 {"error": "conflict", "row": Row | null, "bucket": str | null, "internalPeople"}
+    (`people`: the labels of the Person ids on `row`, `{}` when none)."""
 
-    def __init__(self, row: dict | None = None, bucket: str | None = None):
+    def __init__(self, row: dict | None = None, bucket: str | None = None,
+                 people: dict | None = None):
         super().__init__("conflict")
         self.row = row
         self.bucket = bucket
+        self.people = people or {}
 
 
 class ServiceUnavailable(Exception):

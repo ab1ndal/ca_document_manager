@@ -614,9 +614,9 @@ def _add_exception_handlers(app: FastAPI) -> None:
                               handler(429, lambda e: {"error": "too_many_streams"}))
     app.add_exception_handler(TooManyLocks, handler(429, lambda e: {"error": "too_many_locks"}))
     app.add_exception_handler(BadSession, handler(400, lambda e: {"error": "bad_session"}))
-    app.add_exception_handler(Conflict, handler(409, lambda e: {"error": "conflict",
-                                                                "row": e.row,
-                                                                "bucket": e.bucket}))
+    app.add_exception_handler(Conflict, handler(409, lambda e: {
+        "error": "conflict", "row": e.row, "bucket": e.bucket,
+        "internalPeople": getattr(e, "people", None) or {}}))
 
     def db_down(request: Request, exc: Exception) -> JSONResponse:
         logger.warning("database unavailable on %s %s: %s", request.method, request.url.path, exc)

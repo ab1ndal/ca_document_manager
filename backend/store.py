@@ -326,6 +326,26 @@ class InitialsTaken(ValueError):
         self.project = project
 
 
+class UnknownPerson(ValueError):
+    """A Person value names an id that is not a person of the project (400 unknown_person);
+    nothing was written."""
+
+    def __init__(self):
+        super().__init__("unknown_person")
+        self.code = "unknown_person"
+
+
+class PersonNotAssignable(ValueError):
+    """A Person value adds someone who may not be added (`people_directory.assignable`):
+    `code` person_inactive | person_former | person_unnamed, `person` = {label, status}
+    (never an id or email). Nothing was written."""
+
+    def __init__(self, code: str, person: dict):
+        super().__init__(code)
+        self.code = code
+        self.person = person
+
+
 class FirmRefreshBusy(Exception):
     """Another refresh holds the firm list lease."""
 
@@ -1836,7 +1856,8 @@ class Store(Protocol):
                            expected_version: int | None, by: str, by_name: str | None,
                            audit: dict, lease_id: str | None = None,
                            session_id: str | None = None,
-                           ignore_locks: bool = False) -> dict:
+                           ignore_locks: bool = False,
+                           allow_inactive: bool = False) -> dict:
         """One cell, compare-and-set (`internal_columns.plan_value`, re-validated against
         the column as locked): unknown column -> KeyError; archived ->
         ValueError("archived"); InvalidValue; InternalValueConflict(current). A value equal
@@ -1848,7 +1869,18 @@ class Store(Protocol):
         session + holder key) -> CellLocked(lock row), nothing written. The caller's own lock
         is deleted with the write (also on the no-op path), sending `unlock` (r "saved",
         v = the cell's version) after the `cell` notify of a write (v = the new version).
-        No live lock: written as before (the CAS is the guarantee)."""
+        No live lock: written as before (the CAS is the guarantee).
+        Person columns (people-directory Task 5): after the column, the people of the new
+        team are locked (directory rows FOR SHARE in id order, then their firm rows; so a
+        concurrent `set_directory_active` / `set_firm_status`, which take FOR UPDATE on the
+        row they change, serialises with the write), then the cell. Lock order: column ->
+        directory -> firm -> cell lock -> value; no cycle. A team id that is not a person of
+        the project -> UnknownPerson; an id **added** relative to the stored team that
+        `people_directory.assignable` refuses -> PersonNotAssignable (inactive / left NYA
+        only with `allow_inactive`, which the route grants to `manage_members` callers who
+        asked); kept and removed ids pass whatever their status. Each added inactive person
+        is audited `inactive_person_assigned {column, ..., rfi, person, status}` in the same
+        transaction as the `internal_value_set` row (a refused write leaves neither)."""
         ...
 
     def get_internal_value_times(self, project_id: str, column_ids: list[str],

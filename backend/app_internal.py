@@ -58,7 +58,8 @@ from backend.conditions.presets import view_columns
 from backend.errors import (BadSession, CellLocked, DuplicateName, Forbidden,
                             InternalValueConflict, NotFound, StaleInternalColumn, StaleView)
 from backend.internal_columns import TEAMMATE, who  # noqa: F401  (re-exported)
-from backend.store import view_columns_ok
+from backend.internal_overlay import people_map
+from backend.store import PersonNotAssignable, UnknownPerson, view_columns_ok
 from backend.views import _owner_key, forget_internal_stamp
 
 __all__ = ["add_internal_routes", "who", "TEAMMATE", "MAX_BODY_BYTES",
@@ -134,6 +135,8 @@ class ValueBody(_Body):
     # optional (old tabs send neither and save while nobody holds the cell)
     lease: str | None = Field(None, min_length=1, max_length=64)
     session: str | None = Field(None, max_length=64)
+    # Person columns: adding someone inactive / left NYA (needs manage_members; audited)
+    allowInactive: bool = False
 
 
 class CopyBody(_Body):
@@ -178,6 +181,24 @@ def _cell_json(cell: dict) -> dict:
     return {"value": cell.get("value"), "version": cell.get("version"),
             "updatedAt": cell.get("updatedAt"),
             "updatedBy": who(cell.get("updatedByName")) if cell.get("version") else None}
+
+
+def _people(store, pid: str, cells: list[tuple[dict, Any]]) -> dict[str, dict]:
+    """`internalPeople` of a response carrying (column, value) pairs: the labels of the ids
+    held by its Person values (one `directory_labels` read when any), `{}` when none."""
+    ids = [i for column, value in cells if column.get("type") == "person"
+           for i in ic.stored_person_ids(value)]
+    names = ", ".join(sorted({c["id"] for c, _ in cells if c.get("type") == "person"}))
+    return people_map(store, pid, ids, column=names or None)
+
+
+def _person_refused(e: PersonNotAssignable) -> JSONResponse:
+    """400 person_unnamed; 403 person_inactive (`scope: "firm"` when inactive at NYA) /
+    person_former, naming the person by label only."""
+    if e.code == "person_unnamed":
+        return _err(e.code, 400)
+    extra = {"scope": "firm"} if e.person.get("status") == "firm_inactive" else {}
+    return _err(e.code, 403, person={"label": e.person.get("label")}, **extra)
 
 
 def _kinds(ctx: ProjectCtx) -> tuple[str, ...]:
@@ -555,6 +576,7 @@ def add_internal_routes(app: FastAPI) -> None:
         view = (_owning_view(column, _views_by_id(store, ctx.pid, _kinds(ctx)))
                 if column["scope"] == "view" else None)
         cells = store.internal_column_values(ctx.pid, col_id)
+        people = _people(store, ctx.pid, [(column, c["value"]) for c in cells])
         values = []
         if ic.kind_of(column) == "rfi":
             rfis = store.get_rfis(ctx.pid, [c["rfiId"] for c in cells])
@@ -565,7 +587,8 @@ def add_internal_routes(app: FastAPI) -> None:
                                "title": data.get("title") or "",
                                "viewName": view["name"] if view is not None else None,
                                "value": cell["value"],
-                               "display": ic.display_value(column, cell["value"]),
+                               "display": ic.display_value(column, cell["value"], people,
+                                                           with_status=True),
                                "updatedAt": cell["updatedAt"],
                                "updatedBy": who(cell.get("updatedByName"))})
         else:  # another kind: its own number and title (`itemNumber`), one read
@@ -576,13 +599,15 @@ def add_internal_routes(app: FastAPI) -> None:
                                "title": title or "",
                                "viewName": view["name"] if view is not None else None,
                                "value": cell["value"],
-                               "display": ic.display_value(column, cell["value"]),
+                               "display": ic.display_value(column, cell["value"], people,
+                                                           with_status=True),
                                "updatedAt": cell["updatedAt"],
                                "updatedBy": who(cell.get("updatedByName"))})
         store.add_audit(ctx.pid, ctx.user.upn, "internal_values_read",
                         {"column": col_id, "columnName": column["name"],
                          "count": len(values)})
-        return json_response({"column": column_json(column), "values": values})
+        return json_response({"column": column_json(column), "values": values,
+                              "internalPeople": people})
 
     # ------------------------------------------------------------ values
 
@@ -601,7 +626,8 @@ def add_internal_routes(app: FastAPI) -> None:
             cell = _cell_json(cells.get(c["id"]) or {})
             fields.append({"key": c["key"], "name": c["name"], "type": c["type"],
                            "options": c["options"], **cell})
-        return json_response({"fields": fields})
+        people = _people(store, ctx.pid, [(c, f["value"]) for c, f in zip(columns, fields)])
+        return json_response({"fields": fields, "internalPeople": people})
 
     @app.put(f"{base}/views/{{view}}/internal-values", dependencies=[Depends(_capped)])
     def put_value(request: Request, view: str, body: ValueBody,
@@ -618,17 +644,26 @@ def add_internal_routes(app: FastAPI) -> None:
             if kept is None or not ic.same_value(body.value, kept):  # a retired choice kept
                 return _err(e.code, 400)
         audit = _audit_target(saved, column, _view_kind(saved), body.rfiId, number)
+        # Person: adding someone inactive / left NYA needs manage_members AND the flag (the
+        # store judges only the people added to the stored team, under the people locks)
+        allow_inactive = body.allowInactive and allowed(ctx.access, "manage_members")
         try:
             cell = store.set_internal_value(
                 ctx.pid, column_id=column["id"], rfi_id=body.rfiId, value=body.value,
                 expected_version=body.expectedVersion, by=_by(ctx), by_name=ctx.user.name,
                 audit=audit, lease_id=body.lease, session_id=session,
-                ignore_locks=not live_on(request))
+                ignore_locks=not live_on(request), allow_inactive=allow_inactive)
         except CellLocked as e:  # someone else edits this cell: nothing written
             return json_response(cl.locked_json(e.current, viewer_session=session,
                                                 viewer_key=_by(ctx)), 423)
         except InternalValueConflict as e:
-            return _err("conflict", 409, **_cell_json(e.current))
+            current = _cell_json(e.current)
+            return _err("conflict", 409, **current,
+                        internalPeople=_people(store, ctx.pid, [(column, current["value"])]))
+        except UnknownPerson:
+            return _err("unknown_person", 400)
+        except PersonNotAssignable as e:
+            return _person_refused(e)
         except ic.InvalidValue as e:
             return _err(e.code, 400)
         except KeyError:
@@ -638,7 +673,9 @@ def add_internal_routes(app: FastAPI) -> None:
                 return _err("column_archived", 409)
             raise
         forget_internal_stamp(ctx.pid)
-        return json_response(_cell_json(cell))
+        out = _cell_json(cell)
+        return json_response({**out, "internalPeople": _people(store, ctx.pid,
+                                                                [(column, out["value"])])})
 
     # ------------------------------------------------------------ copy / preset
 

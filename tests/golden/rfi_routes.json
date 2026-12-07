@@ -643,6 +643,7 @@
  "decide": {
   "body": {
    "bucket": "items",
+   "internalPeople": {},
    "row": {
     "assignedTo": [
      {
@@ -3016,12 +3017,14 @@
      "value": "Glen",
      "version": 1
     }
-   ]
+   ],
+   "internalPeople": {}
   },
   "status": 200
  },
  "put internal value": {
   "body": {
+   "internalPeople": {},
    "updatedAt": "2026-11-25T12:00:00+00:00",
    "updatedBy": "Ursula",
    "value": "Glen",
@@ -3176,6 +3179,7 @@
    "hasReview": true,
    "increment": 3,
    "internalColumnsStamp": "1",
+   "internalPeople": {},
    "internalReadAt": "2026-11-25T12:00:00+00:00",
    "internalStamp": "2",
    "items": [
@@ -3337,6 +3341,7 @@
    "hasReview": true,
    "increment": 3,
    "internalColumnsStamp": "1",
+   "internalPeople": {},
    "internalReadAt": "2026-11-25T12:00:00+00:00",
    "internalStamp": "2",
    "items": [
@@ -3498,6 +3503,7 @@
    "hasReview": true,
    "increment": 3,
    "internalColumnsStamp": "1",
+   "internalPeople": {},
    "internalReadAt": "2026-11-25T12:00:00+00:00",
    "internalStamp": "2",
    "items": [
@@ -3653,6 +3659,7 @@
    "hasReview": true,
    "increment": 3,
    "internalColumnsStamp": "1",
+   "internalPeople": {},
    "internalReadAt": "2026-11-25T12:00:00+00:00",
    "internalStamp": "2",
    "items": [
@@ -3729,6 +3736,7 @@
    "hasReview": true,
    "increment": 3,
    "internalColumnsStamp": "1",
+   "internalPeople": {},
    "internalReadAt": "2026-11-25T12:00:00+00:00",
    "internalStamp": "2",
    "items": [
@@ -3801,6 +3809,7 @@
    "hasReview": true,
    "increment": 3,
    "internalColumnsStamp": "1",
+   "internalPeople": {},
    "internalReadAt": "2026-11-25T12:00:00+00:00",
    "internalStamp": "2",
    "items": [

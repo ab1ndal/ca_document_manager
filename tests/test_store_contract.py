@@ -10826,3 +10826,146 @@ def test_firm_candidates(store, clock):
     store.create_project("pl", "Project L", "acc", "admin@nyase.com")
     assert [c["name"] for c in store.firm_candidates("pl")] == [
         "Ivo Off", "Kim Kept", "Ned New", "Oli On"]
+
+
+# ---------------------------------------------------------------- Person values (people Task 5)
+
+def _person_setup(store):
+    """`_ic_setup` + the project-scope Person column "Engr" + Eleanor Siow (ES, active) and
+    Jane Doe (JD, marked inactive on the project)."""
+    _ic_setup(store)
+    engr = _ic_col(store, "Engr", type_="person", scope="project")
+    es = store.add_directory_person(P, "outside_person", name="Eleanor Siow", initials="ES",
+                                    by=IC_BY)["id"]
+    jane = store.add_directory_person(P, "outside_person", name="Jane Doe", initials="JD",
+                                      by=IC_BY)["id"]
+    store.set_directory_active(P, jane, False, expected_version=None, by=IC_BY)
+    return engr, es, jane
+
+
+def _team_set(store, col, rfi, value, expected=None, allow=False, by=IC_BY):
+    return store.set_internal_value(P, column_id=col["id"], rfi_id=rfi, value=value,
+                                    expected_version=expected, by=by, by_name=IC_NAME,
+                                    audit={"column": col["id"], "columnName": col["name"],
+                                           "view": "inc-3", "viewName": "INC 3",
+                                           "rfi": rfi, "rfiNumber": "001"},
+                                    allow_inactive=allow)
+
+
+def test_set_internal_value_person_team_ordered(store, clock):
+    engr, es, jane = _person_setup(store)
+    assert _team_set(store, engr, "r1", es)["value"] == [es]  # a bare id -> [id]
+    two = _team_set(store, engr, "r1", [es, jane], expected=1, allow=True)
+    assert (two["value"], two["version"]) == ([es, jane], 2)
+    assert _team_set(store, engr, "r1", [jane, es], expected=2)["version"] == 3  # lead moved
+    assert _team_set(store, engr, "r1", [jane, es], expected=1)["version"] == 3  # no-op
+    got = store.get_internal_values(P, ["engr"], "inc-3", None)["engr"]
+    assert got.type == "person" and json.loads(got.cells["r1"][0]) == [jane, es]
+
+
+def test_set_internal_value_person_inactive_refused(store, clock):
+    from backend.store import PersonNotAssignable, UnknownPerson
+
+    engr, es, jane = _person_setup(store)
+    with pytest.raises(PersonNotAssignable) as e:
+        _team_set(store, engr, "r1", [es, jane])
+    assert (e.value.code, e.value.person) == ("person_inactive", {
+        "label": "Jane Doe (JD)", "status": "inactive"})
+    with pytest.raises(UnknownPerson):
+        _team_set(store, engr, "r1", [es, "ffffffffffff"])
+    store.create_project("other-1", "Other", "acc", IC_BY)
+    theirs = store.add_directory_person("other-1", "outside_person", name="Olga Other",
+                                        initials="OO", by=IC_BY)["id"]
+    with pytest.raises(UnknownPerson):
+        _team_set(store, engr, "r1", [theirs])
+    assert store.count_internal_values(P) == {}
+    kept = _kept(store, "fred@nyase.com", "Fred Former")
+    store.assign_firm_person(P, kept["id"], "staff", by=IC_BY)
+    fred = next(p["id"] for p in store.list_directory(P) if p.get("firmPersonId") == kept["id"])
+    assert _team_set(store, engr, "r2", [fred])["version"] == 1  # active at NYA: fine
+    store.set_firm_status(kept["id"], "left", expected_version=None, by=IC_BY)
+    with pytest.raises(PersonNotAssignable) as e:
+        _team_set(store, engr, "r3", [fred])
+    assert e.value.code == "person_former"
+    assert _team_set(store, engr, "r2", [es, fred], expected=1)["version"] == 2  # kept: fine
+    out = _team_set(store, engr, "r3", [fred], allow=True)
+    assert out["value"] == [fred]
+    rows = _ic_audits(store, "inactive_person_assigned")
+    assert [(r["detail"]["person"], r["detail"]["status"], r["detail"]["rfi"])
+            for r in rows] == [(fred, "former", "r3")]
+
+
+def test_set_internal_value_extra_audit_same_tx(store, clock):
+    """The `inactive_person_assigned` rows are written with the value in one transaction: a
+    refused write leaves neither row, an allowed one both."""
+    from backend.errors import InternalValueConflict
+    from backend.store import PersonNotAssignable
+
+    engr, es, jane = _person_setup(store)
+    with pytest.raises(PersonNotAssignable):
+        _team_set(store, engr, "r1", [jane])
+    _team_set(store, engr, "r1", [es])
+    with pytest.raises(InternalValueConflict):  # stale version: refused before anything
+        _team_set(store, engr, "r1", [es, jane], expected=None, allow=True)
+    assert len(_ic_audits(store, "internal_value_set")) == 1
+    assert _ic_audits(store, "inactive_person_assigned") == []
+    _team_set(store, engr, "r1", [es, jane], expected=1, allow=True)
+    assert len(_ic_audits(store, "internal_value_set")) == 2
+    assert len(_ic_audits(store, "inactive_person_assigned")) == 1
+    n = len(store.list_audit(P, 500))
+    _team_set(store, engr, "r1", [es, jane], expected=1, allow=True)  # resave: no-op
+    _team_set(store, engr, "r1", [jane], expected=2)  # removing an active person: fine
+    assert len(store.list_audit(P, 500)) == n + 1
+    assert len(_ic_audits(store, "inactive_person_assigned")) == 1
+
+
+@pytest.mark.db
+def test_inactivate_vs_assign_serialise(pg_store, clock):
+    """A value write holds the person's directory row FOR SHARE until it commits: a PM marking
+    that person inactive waits for it; after the mark commits, a second assignment without
+    `allow_inactive` is refused."""
+    from backend import pg_store as pg_store_mod
+    from backend.store import PersonNotAssignable
+
+    store = pg_store
+    engr, es, _ = _person_setup(store)
+    writer = pg_store_mod.PostgresStore(store._pool, now=clock, box=store._box)
+    holding, release = threading.Event(), threading.Event()
+    real_icell = writer._icell
+
+    def paused_icell(conn, *a):
+        holding.set()  # the person rows are locked by now
+        assert release.wait(timeout=20)
+        return real_icell(conn, *a)
+
+    writer._icell = paused_icell
+    done, errors = {}, []
+
+    def assign():
+        try:
+            done["assign"] = _team_set(writer, engr, "r1", [es])
+        except Exception as e:  # noqa: BLE001 - reported below
+            errors.append(repr(e))
+
+    def inactivate():
+        try:
+            done["inactive"] = store.set_directory_active(P, es, False, expected_version=None,
+                                                          by="pm@nyase.com")
+        except Exception as e:  # noqa: BLE001 - reported below
+            errors.append(repr(e))
+
+    t1 = threading.Thread(target=assign)
+    t1.start()
+    assert holding.wait(timeout=20)
+    t2 = threading.Thread(target=inactivate)
+    t2.start()
+    t2.join(timeout=1.0)
+    assert t2.is_alive() and "inactive" not in done  # waits on the FOR SHARE row lock
+    release.set()
+    t1.join(timeout=20)
+    t2.join(timeout=20)
+    assert not errors and not t1.is_alive() and not t2.is_alive()
+    assert done["assign"]["value"] == [es] and done["inactive"]["status"] == "inactive"
+    with pytest.raises(PersonNotAssignable) as e:
+        _team_set(store, engr, "r2", [es])
+    assert e.value.code == "person_inactive"

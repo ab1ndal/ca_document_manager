@@ -231,6 +231,7 @@ AUDIT_LABELS: dict[str, str] = {
     "internal_column_archived": "NYA column archived",
     "internal_column_restored": "NYA column restored",
     "internal_value_set": "NYA value set",
+    "inactive_person_assigned": "Inactive person assigned",
     "cell_lock_taken_over": "NYA cell edit taken over",
     # Members and access
     "member_added": "Member added",
@@ -312,7 +313,7 @@ AUDIT_GROUPS: dict[str, tuple[str, ...]] = {
     "Fields": (
         "field_updated", "option_updated", "internal_column_created", "internal_column_updated",
         "internal_column_archived", "internal_column_restored", "internal_value_set",
-        "cell_lock_taken_over"),
+        "inactive_person_assigned", "cell_lock_taken_over"),
     "Members and access": (
         "member_added", "member_removed", "role_changed", "member_initials_set",
         "member_name_filled", "firm_person_imported", "firm_person_added",
@@ -602,6 +603,13 @@ def _summary(action: str, d: dict, names: AuditNames) -> str | None:  # noqa: C9
         where = f" in {_view(d, names)}" if d.get("view") else ""
         number = d.get("itemNumber") if d.get("itemKind") else d.get("rfiNumber")
         return (f"Set NYA column {_quoted(d.get('columnName'))} on "
+                f"{_item(d, names, fallback=number)}{where}")
+    if action == "inactive_person_assigned":
+        where = f" in {_view(d, names)}" if d.get("view") else ""
+        number = d.get("itemNumber") if d.get("itemKind") else d.get("rfiNumber")
+        who = ("someone who left NYA" if d.get("status") == "former"
+               else "someone marked inactive")
+        return (f"Assigned {who} in NYA column {_quoted(d.get('columnName'))} on "
                 f"{_item(d, names, fallback=number)}{where}")
     if action == "cell_lock_taken_over":
         where = f" in {_view(d, names)}" if d.get("view") else ""

@@ -261,11 +261,141 @@ def test_may_list():
     assert not ic.may_list(col(scope="view", viewId="inc-3", viewCreatedAt=later), view)
 
 
-def test_person_type_not_available():
+# ------------------------------------------------------------------ Person (people-directory Task 5)
+
+ES, AZ, CB, YH, HDR, SCH = ("a1b2c3d4e5f6", "0f9e8d7c6b5a", "0000000000c1", "0000000000c2",
+                            "0000000000c3", "0000000000c4")
+PEOPLE = {ES: {"label": "Eleanor Siow (ES)", "initials": "ES", "status": "active"},
+          AZ: {"label": "Ana Zhou (AZ)", "initials": "AZ", "status": "inactive"},
+          CB: {"label": "Carl Bo (CB)", "initials": "CB", "status": "active"},
+          YH: {"label": "Yan Ho (YH)", "initials": "YH", "status": "former"},
+          HDR: {"label": "HDR", "initials": "HDR", "status": "active"},
+          SCH: {"label": "SCHUFF", "initials": "SCHUFF", "status": "active"}}
+PERSON = col("person")
+
+
+def test_person_column_project_scope_only():
+    assert "person" in ic.AVAILABLE_TYPES
+    out = ic.check_new_column({"name": "Engr", "type": "person", "scope": "project"})
+    assert (out["type"], out["scope"], out["options"]) == ("person", "project", [])
     with pytest.raises(InvalidColumn) as e:
-        ic.check_new_column({"name": "Engr", "type": "person", "scope": "project"})
-    assert code(e) == "type_not_available"
-    assert "person" in ic.TYPES and "person" not in ic.AVAILABLE_TYPES
+        ic.check_new_column({"name": "Engr", "type": "person", "scope": "view",
+                             "viewId": "inc-3"})
+    assert code(e) == "person_project_scope"
+    with pytest.raises(InvalidColumn) as e:  # a copy into a view is refused the same way
+        ic.plan_added_columns([{"name": "Engr", "type": "person"}],
+                              {"id": "inc-3", "created_at": T0, "visibility": "shared"}, [],
+                              by="u", by_name=None, now=T0)
+    assert code(e) == "person_project_scope"
+
+
+def test_person_value_is_ordered_list():
+    assert ic.validate_value(PERSON, [ES, AZ]) == [ES, AZ]
+    assert ic.validate_value(PERSON, [AZ, ES]) == [AZ, ES]
+    assert not ic.same_value([ES, AZ], [AZ, ES])  # a reorder moves the lead: a change
+    assert ic.validate_value(PERSON, []) is None and ic.validate_value(PERSON, None) is None
+    stored = {"value": [ES, AZ], "version": 3}
+    assert ic.plan_value(PERSON, stored, [ES, AZ], 1) == ("noop", None)
+    assert ic.plan_value(PERSON, stored, [AZ, ES], 3) == ("write", [AZ, ES])
+    assert ic.plan_value(PERSON, stored, [], 3) == ("write", None)
+
+
+def test_bare_string_person_value_normalised_to_list():
+    assert ic.validate_value(PERSON, ES) == [ES]
+    assert ic.plan_value(PERSON, {"value": [ES], "version": 1}, ES, None) == ("noop", None)
+
+
+def test_person_value_duplicate_and_too_many_refused():
+    from backend.people_directory import MAX_PERSONS_PER_VALUE
+
+    cases = [([ES, ES], "duplicate_person"),
+             ([f"{i:012x}" for i in range(MAX_PERSONS_PER_VALUE + 1)], "too_many_people"),
+             (["ES"], "unknown_person"), ([ES, 7], "unknown_person"),
+             (["A1B2C3D4E5F6"], "unknown_person"), ({"id": ES}, "bad_person"),
+             (True, "bad_person")]
+    for value, want in cases:
+        with pytest.raises(InvalidValue) as e:
+            ic.validate_value(PERSON, value)
+        assert code(e) == want, value
+    assert len(ic.validate_value(PERSON, [f"{i:012x}" for i in range(
+        MAX_PERSONS_PER_VALUE)])) == MAX_PERSONS_PER_VALUE
+
+
+def test_display_value_person_list():
+    assert ic.display_value(PERSON, [ES, AZ], PEOPLE) == "Eleanor Siow (ES); Ana Zhou (AZ)"
+    assert ic.display_initials([ES, AZ], PEOPLE) == "ES, AZ"
+    assert ic.display_value(PERSON, [ES, "ffffffffffff"], PEOPLE) == (
+        "Eleanor Siow (ES); Unknown person")
+    assert ic.display_value(PERSON, [ES, AZ, YH], PEOPLE, with_status=True) == (
+        "Eleanor Siow (ES); Ana Zhou (AZ) (inactive); Yan Ho (YH) (left NYA)")
+    assert ic.display_value(PERSON, None, PEOPLE) is None
+    assert ic.display_initials(None, PEOPLE) is None
+
+
+def test_display_initials_company_label_whole():
+    assert ic.display_initials([CB, YH, HDR, SCH], PEOPLE) == "CB, YH, HDR, SCHUFF"
+    no_initials = {**PEOPLE, HDR: {"label": "HDR Inc", "initials": "", "status": "active"}}
+    assert ic.display_initials([HDR], no_initials) == "HDR Inc"
+
+
+def test_person_sort_key_lead_label_then_team_size():
+    keys = [ic.sort_key(PERSON, v, PEOPLE) for v in ([AZ], [ES], [AZ, ES], None, [])]
+    assert keys[0] < keys[2] < keys[1] < keys[3] == keys[4]
+
+
+def _team_person(status="active", **kw):
+    return {"id": ES, "kind": "outside_person", "name": "Eleanor Siow", "initials": "ES",
+            "status": status, **kw}
+
+
+def test_check_team_judges_added_people_only():
+    from backend.store import PersonNotAssignable, UnknownPerson
+
+    people = {ES: _team_person("inactive"), AZ: {**_team_person(), "id": AZ, "name": "Ana Zhou",
+                                                  "initials": "AZ"}}
+    with pytest.raises(PersonNotAssignable) as e:
+        ic.check_team(PERSON, people, [ES], None, allow_inactive=False)
+    assert (e.value.code, e.value.person) == ("person_inactive", {
+        "label": "Eleanor Siow (ES)", "status": "inactive"})
+    assert ic.check_team(PERSON, people, [ES], None, allow_inactive=True) == [(ES, "inactive")]
+    kept = {"value": [ES], "version": 1}
+    assert ic.check_team(PERSON, people, [ES, AZ], kept, allow_inactive=False) == []
+    assert ic.check_team(PERSON, people, [AZ], kept, allow_inactive=False) == []
+    with pytest.raises(UnknownPerson):
+        ic.check_team(PERSON, people, [ES, CB], kept, allow_inactive=True)
+    former = {ES: _team_person("former")}
+    with pytest.raises(PersonNotAssignable) as e:
+        ic.check_team(PERSON, former, [ES], None, allow_inactive=False)
+    assert e.value.code == "person_former"
+    firm = {ES: _team_person("firm_inactive")}
+    with pytest.raises(PersonNotAssignable) as e:
+        ic.check_team(PERSON, firm, [ES], None, allow_inactive=False)
+    assert (e.value.code, e.value.person["status"]) == ("person_inactive", "firm_inactive")
+    unnamed = {ES: {"id": ES, "kind": "staff", "name": None, "initials": "", "status": "active"}}
+    with pytest.raises(PersonNotAssignable) as e:  # never, even with the flag
+        ic.check_team(PERSON, unnamed, [ES], None, allow_inactive=True)
+    assert (e.value.code, e.value.person["label"]) == ("person_unnamed", "Invited member")
+    assert ic.check_team(col(), {}, "text", None, allow_inactive=False) == []
+
+
+def test_team_person_status_and_staff_names():
+    d = {"id": ES, "kind": "staff", "name": None, "initials": None, "inactive_at": None}
+    firm = {"firm_status": "active", "display_name": "Eleanor Siow", "initials": "ES"}
+    p = ic.team_person(d, firm)
+    assert (p["status"], p["initials"]) == ("active", "ES")
+    assert ic.team_person({**d, "inactive_at": T0}, firm)["status"] == "inactive"
+    assert ic.team_person(d, {**firm, "firm_status": "inactive"})["status"] == "firm_inactive"
+    assert ic.team_person({**d, "inactive_at": T0},
+                          {**firm, "firm_status": "left"})["status"] == "former"
+    assert ic.team_person({**d, "initials": "ESX"}, firm)["initials"] == "ESX"
+
+
+def test_inactive_audits_name_the_cell_and_person():
+    audit = {"column": "engr", "columnName": "Engr", "view": "inc-3", "viewName": "INC 3",
+             "rfi": "r1", "rfiNumber": "001", "extra": 1}
+    assert ic.inactive_audits(audit, [(ES, "inactive")]) == [
+        {"column": "engr", "columnName": "Engr", "view": "inc-3", "viewName": "INC 3",
+         "rfi": "r1", "rfiNumber": "001", "person": ES, "status": "inactive"}]
 
 
 # ------------------------------------------------------------------ item kinds (submittals Task 10)

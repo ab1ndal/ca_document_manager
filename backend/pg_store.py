@@ -3330,9 +3330,31 @@ class PostgresStore:
                       "l": mine["lease_id"]})
         _notify(conn, cl.unlock_notify(mine, "saved", version=version))
 
+    @staticmethod
+    def _team_people(conn, project_id, ids: list[str]) -> dict[str, dict]:
+        """The directory rows of `ids` (FOR SHARE, id order: two writers never lock people in
+        opposite orders), then their firm rows (FOR SHARE, id order; read under the lock, so
+        a firm status committed meanwhile is the one judged) -> `ic.team_person` dicts."""
+        if not ids:
+            return {}
+        rows = conn.execute(
+            "SELECT id, kind, name, initials, inactive_at, firm_person_id FROM directory_people"
+            " WHERE project_id = %s AND id = ANY(%s) ORDER BY id FOR SHARE",
+            (project_id, sorted(set(ids)))).fetchall()
+        fids = sorted({r[5] for r in rows if r[5]})
+        firm = {f[0]: dict(zip(("firm_status", "name_override", "display_name", "given_name",
+                                "surname", "initials"), f[1:]))
+                for f in (conn.execute(
+                    "SELECT id, firm_status, name_override, display_name, given_name, surname,"
+                    " initials FROM firm_people WHERE id = ANY(%s) ORDER BY id FOR SHARE",
+                    (fids,)).fetchall() if fids else [])}
+        return {r[0]: ic.team_person(dict(zip(("id", "kind", "name", "initials", "inactive_at"),
+                                              r[:5])), firm.get(r[5]))
+                for r in rows}
+
     def set_internal_value(self, project_id, *, column_id, rfi_id, value, expected_version,
                            by, by_name, audit, lease_id=None, session_id=None,
-                           ignore_locks=False) -> dict:
+                           ignore_locks=False, allow_inactive=False) -> dict:
         with self._tx() as conn:
             r = conn.execute(f"SELECT {_ICOL_SQL_COLS} FROM internal_columns"
                              " WHERE project_id = %s AND id = %s FOR SHARE",
@@ -3342,6 +3364,8 @@ class PostgresStore:
             col = _icol_row(r)
             if col["archivedAt"] is not None:
                 raise ValueError("archived")
+            team = ic.team_ids(col, value)  # Person: InvalidValue before any person lock
+            people = self._team_people(conn, project_id, team) if team else {}
             mine = None if ignore_locks else self._value_lock(
                 conn, project_id, column_id, rfi_id, lease_id, session_id, by)
             stored = self._icell(conn, project_id, column_id, rfi_id)
@@ -3349,6 +3373,8 @@ class PostgresStore:
             if action == "noop":
                 self._lock_saved(conn, mine, stored["version"] if stored else None)
                 return ic.cell_out(stored)
+            added_inactive = ic.check_team(col, people, normalized, stored,
+                                           allow_inactive=allow_inactive)
             now = self.now()
             params = {"p": project_id, "c": column_id, "i": rfi_id, "now": now, "by": by,
                       "name": by_name, "v": None if normalized is None else Jsonb(normalized),
@@ -3366,6 +3392,8 @@ class PostgresStore:
                     if action == "noop":
                         self._lock_saved(conn, mine, stored["version"])
                         return ic.cell_out(stored)
+                    added_inactive = ic.check_team(col, people, normalized, stored,
+                                                   allow_inactive=allow_inactive)
                     params["v"] = None if normalized is None else Jsonb(normalized)
                     params["exp"] = stored["version"]
             if stored is not None:
@@ -3382,6 +3410,8 @@ class PostgresStore:
             self._audit(conn, project_id, by, "internal_value_set", {
                 **audit, "before": stored["value"] if stored else None, "after": normalized,
                 "version": new["version"]})
+            for detail in ic.inactive_audits(audit, added_inactive):
+                self._audit(conn, project_id, by, "inactive_person_assigned", detail)
             _notify(conn, cl.cell_notify(project_id, column_id, rfi_id, new["version"]))
             self._lock_saved(conn, mine, new["version"])
         return ic.cell_out(new)

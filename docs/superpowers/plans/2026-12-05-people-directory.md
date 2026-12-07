@@ -2294,6 +2294,58 @@ never shown):
 - *Search / filter by person:* `q` does not match internal values (phase-1 non-goal); AG Grid's column
   filter works on the label via `valueGetter` (Task 7). Stated in the UI help text, not silently.
 
+**As built (2026-12-06; binding for Tasks 5b, 7, 9, 9b, 9c):**
+- Step 0: the merged phase-1 `get_internal_values(project_id, column_ids, view_id, view_created_at,
+  rfi_ids=None, *, preview=None, kind="rfi")` already returns `{column id: ColumnValues(type, cells,
+  truncated)}` (one statement, the column type included), so the [HOT] fallback that adds `c.type`
+  was not needed; the overlay reads Person keys from that type.
+- `internal_columns.py`: `AVAILABLE_TYPES = TYPES`; a Person column outside project scope ->
+  `InvalidColumn("person_project_scope")` (also a copy / preset into a view). `person_ids(value)` is
+  the shape check (`bad_person` for a non-list, `unknown_person` for a non-12-hex entry,
+  `duplicate_person`, `too_many_people` over `people_directory.MAX_PERSONS_PER_VALUE` = 8); a bare
+  string id -> `[id]`; `[]` / `None` clear. `validate_value(column, value)` keeps its signature (no
+  `person=` / `allow_inactive=` parameters: the directory check lives in the store, under the locks).
+  `display_value(column, value, people=None, *, with_status=False)` ("; "-joined labels, an id not in
+  `people` -> "Unknown person"; `with_status` adds `people_directory.display_suffix`: " (inactive)" /
+  " (left NYA)", the wording of revision 1, not the older " (former)"), `display_initials(value,
+  people)` (", "-joined initials, a person without initials by label), `sort_key(column, value,
+  people=None)` (lead's label casefolded, then team size; an empty team last). Pure store helpers
+  shared by both stores: `team_ids`, `team_person(d, firm)` (status via `people_directory.status_of`,
+  so `firm_inactive` / `former` are judged), `check_team(...)` (UnknownPerson; only ids **added**
+  relative to the stored team are judged by `assignable`; returns the added non-active ids),
+  `inactive_audits(audit, added)`.
+- Store (`set_internal_value(..., allow_inactive=False)`, both stores + Store protocol): after the
+  column (FOR SHARE), the new team's directory rows (`FOR SHARE`, id order), then their firm rows
+  (`FOR SHARE`, id order, a second statement: `FOR SHARE` cannot lock the nullable side of a LEFT
+  JOIN, and the firm status is read under its lock), then the cell lock row and the value row. Lock
+  order column -> directory -> firm -> cell lock -> value; `set_directory_active` /
+  `set_firm_status` take FOR UPDATE on their row only, so no cycle. **Deviation:** no
+  `extra_audit` / `person_ids` parameters and no `added_inactive` return: the store derives the team
+  from the column it locked and writes one `inactive_person_assigned {column, columnName, view,
+  viewName, rfi, rfiNumber | itemKind, itemNumber, person, status}` per added non-active person in
+  the same transaction as `internal_value_set` (a refused write leaves neither; the route cannot
+  forget it). New errors in `backend/store.py`: `UnknownPerson` (400 `unknown_person`),
+  `PersonNotAssignable(code, {label, status})`. Admin portal: label "Inactive person assigned"
+  (group Fields) and a summary ("Assigned someone marked inactive / someone who left NYA in NYA
+  column ... on RFI ...").
+- Route `PUT /views/{v}/internal-values`: body `allowInactive` (default false) counts only with
+  `manage_members`; refusals: 400 `unknown_person`; 403 `{error: "person_inactive" |
+  "person_former", person: {label}}` (+ `scope: "firm"` when inactive at NYA); 400
+  `person_unnamed`. A Person cell goes through the same cell-lock (423) and live `cell` notify path
+  as every NYA cell (live `cells` frames carry the id list; open tabs label ids from `GET /people`,
+  reloaded on a `peopleStamp` change, R2.9).
+- `internalPeople` (`internal_overlay.people_map`: `{id: {label, initials, status}}`, one
+  `directory_labels` read per response, unknown / malformed -> "Unknown person" + one WARNING with
+  project and column, never the value) is in: the rows response (always with `nya:` keys; `{}` when
+  none), the decision response and its 409 body (always), the detail read, the PUT 200 and 409
+  bodies, and the archived-column export (`display` = "Name (INI)" + status suffix, `value` = the
+  id list). `overlay(...)` now returns the map; `ViewService._current_view` returns `(row, bucket,
+  people)`; `errors.Conflict` gained `people`. The RFI route golden file
+  (`tests/golden/rfi_routes.json`) gained the `internalPeople` keys (additive).
+- Timing (`test_overlay_person_6500_rows_under_25ms`, local Postgres, 6,500 RFIs, 1 Person column at
+  20 % fill + 5 other columns): the Person column's overlay alone 14.6 ms median (budget 25 ms); it
+  adds ~5 ms to the overlay of the 5 other columns (24 -> 30 ms).
+
 #### Revision deltas for Task 5b (binding over the Task 5b text below)
 
 - Matching runs over `list_directory` (every kind and status; staff initials history includes firm

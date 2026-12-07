@@ -13,10 +13,16 @@ from datetime import date
 from typing import Any, NamedTuple
 
 from backend.item_kinds import ALL_KINDS
+from backend.people_directory import MAX_PERSONS_PER_VALUE, display_suffix
 from backend.store import fold_name
 
 TYPES = ("text", "notes", "date", "choice", "yesno", "number", "person")
-AVAILABLE_TYPES = TYPES[:-1]
+AVAILABLE_TYPES = TYPES
+# A Person column is project scope only (one owner per RFI, whichever view shows it). Its
+# value is an ordered team of project directory ids, first = lead (people-directory plan,
+# Task 5); ids are opaque 12-hex strings, never shown.
+PERSON_ID_RE = re.compile(r"^[0-9a-f]{12}$")
+UNKNOWN_PERSON = "Unknown person"
 SCOPES = ("view", "project")
 # The item kinds a column may be created for (every kind; the route also refuses a kind the
 # project has not switched on: 404 `kind_not_enabled`). A column belongs to one kind: it is
@@ -58,6 +64,16 @@ def preview_text(type_: str, value, preview: int | None) -> tuple[Any, bool]:
     return value, False
 
 
+def stored_person_ids(value: object) -> list[str]:
+    """The ids a stored (or embedded) Person value holds, never raising: a list's string
+    entries in order, a bare string as one; anything else none."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list):
+        return [v for v in value if isinstance(v, str)]
+    return []
+
+
 _OPTION_ID_RE = re.compile(r"^o([1-9][0-9]{0,8})$")
 _DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 _TEXT_FOLD_RE = re.compile(r"\r\n|[\r\n\t]")
@@ -66,12 +82,14 @@ __all__ = ["TYPES", "AVAILABLE_TYPES", "SCOPES", "KEY_PREFIX", "ID_RE", "Invalid
            "InvalidColumn", "column_key", "parse_key", "split_fields", "fold_name",
            "check_name", "new_column_id", "name_conflict", "check_new_column",
            "validate_options", "validate_value", "display_value", "may_list", "copy_plan",
-           "sort_key"]
+           "sort_key", "person_ids", "stored_person_ids", "display_initials",
+           "PERSON_ID_RE", "UNKNOWN_PERSON"]
 
 
 class InvalidValue(ValueError):
     """A cell value refused; `code` is bad_text | too_long | bad_date | bad_number |
-    bad_yesno | unknown_option | retired_option | bad_person."""
+    bad_yesno | unknown_option | retired_option | bad_person | unknown_person |
+    duplicate_person | too_many_people."""
 
     def __init__(self, code: str):
         super().__init__(code)
@@ -80,7 +98,8 @@ class InvalidValue(ValueError):
 
 class InvalidColumn(ValueError):
     """A column definition refused; `code` is invalid_name | invalid_type |
-    type_not_available | invalid_scope | invalid_options | too_many_options."""
+    type_not_available | invalid_scope | invalid_options | too_many_options |
+    person_project_scope."""
 
     def __init__(self, code: str):
         super().__init__(code)
@@ -243,6 +262,8 @@ def check_new_column(body: dict) -> dict:
         raise InvalidColumn("invalid_scope")
     if scope == "project" and view_id is not None:
         raise InvalidColumn("invalid_scope")
+    if type_ == "person" and scope != "project":
+        raise InvalidColumn("person_project_scope")
     raw = body.get("options")
     if type_ == "choice":
         options = validate_options(raw if raw is not None else [], None)
@@ -298,11 +319,35 @@ def _option(column: dict, oid) -> dict | None:
     return None
 
 
+def person_ids(value: object) -> list[str]:
+    """The ordered, distinct directory ids of a Person value (the shape only; the store
+    checks they are people of the project): None / [] -> []; a bare string id -> [id]; a
+    non-list -> bad_person; an entry that is not a 12-hex id -> unknown_person; duplicates
+    -> duplicate_person; over `MAX_PERSONS_PER_VALUE` -> too_many_people."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list):
+        raise InvalidValue("bad_person")
+    for v in value:
+        if not isinstance(v, str) or not PERSON_ID_RE.match(v):
+            raise InvalidValue("unknown_person")
+    if len(set(value)) != len(value):
+        raise InvalidValue("duplicate_person")
+    if len(value) > MAX_PERSONS_PER_VALUE:
+        raise InvalidValue("too_many_people")
+    return list(value)
+
+
 def validate_value(column: dict, value: object) -> object:
-    """The normalized value to store, or None (clears); InvalidValue."""
+    """The normalized value to store, or None (clears); InvalidValue. Person: the
+    `person_ids` list (empty -> None)."""
     if value is None:
         return None
     t = column.get("type")
+    if t == "person":
+        return person_ids(value) or None
     if t in ("text", "notes"):
         if not isinstance(value, str):
             raise InvalidValue("bad_text")
@@ -358,11 +403,29 @@ def _number_text(value) -> str:
     return repr(value)
 
 
-def display_value(column: dict, value: object) -> str | None:
-    """What the table and export show (never an id); parity with the frontend."""
+def person_entry(people: dict | None, person_id: str) -> dict:
+    """`people[person_id]` (`{label, initials, status}`), else the "Unknown person" entry."""
+    entry = (people or {}).get(person_id)
+    return entry if entry else {"label": UNKNOWN_PERSON, "initials": "", "status": "unknown"}
+
+
+def display_value(column: dict, value: object, people: dict | None = None, *,
+                  with_status: bool = False) -> str | None:
+    """What the table and export show (never an id); parity with the frontend. Person: the
+    team's labels from `people` (`{id: {label, initials, status}}` as `directory_labels`)
+    joined with "; " ("Eleanor Siow (ES); Ana Zhou (AZ)"), an id not in it "Unknown
+    person"; `with_status` adds " (inactive)" / " (left NYA)" (the archived-column export,
+    read for PM review)."""
     if value is None:
         return None
     t = column.get("type")
+    if t == "person":
+        parts = []
+        for pid in stored_person_ids(value):
+            e = person_entry(people, pid)
+            parts.append(e["label"] + (display_suffix(e.get("status") or "")
+                                       if with_status else ""))
+        return "; ".join(parts) or None
     if t == "choice":
         opt = _option(column, value)
         if opt is None:
@@ -378,13 +441,30 @@ def display_value(column: dict, value: object) -> str | None:
     return str(value)
 
 
-def sort_key(column: dict, value: object) -> tuple:
+def display_initials(value: object, people: dict | None = None) -> str | None:
+    """The team as the log writes it: initials joined with ", " ("AG, AZ"; a company's
+    initials are its whole short label: "CB, YH, HDR, SCHUFF"); someone without initials by
+    their label, an id not in `people` "Unknown person"."""
+    parts = []
+    for pid in stored_person_ids(value):
+        e = person_entry(people, pid)
+        parts.append((e.get("initials") or "").strip() or e["label"])
+    return ", ".join(parts) or None
+
+
+def sort_key(column: dict, value: object, people: dict | None = None) -> tuple:
     """Sort order of what the cell shows (parity with the frontend comparator): choice by
     option position (active before retired, unknown after), numbers numeric, dates ISO, Yes
-    before No, text casefolded; None always last."""
+    before No, text casefolded, Person by the lead's label (casefolded) then the team size;
+    None (and an empty team) always last."""
     if value is None:
         return (9,)
     t = column.get("type")
+    if t == "person":
+        ids = stored_person_ids(value)
+        if not ids:
+            return (9,)
+        return (0, person_entry(people, ids[0])["label"].casefold(), len(ids))
     if t == "choice":
         options = column.get("options") or []
         for pos, o in enumerate(options):
@@ -683,3 +763,69 @@ def plan_value(column: dict, stored: dict | None, value, expected_version: int |
     if expected_version != current_version:
         raise InternalValueConflict(cell_out(stored))
     return "write", normalized
+
+
+# ------------------------------------------------------------------ Person writes (pure)
+# Shared by both stores' `set_internal_value`: the store locks the column, then the people of
+# the new team (`team_ids`; directory rows FOR SHARE in id order, then their firm rows), then
+# the cell; `check_team` judges the planned write against the stored team.
+
+_AUDIT_TARGET_KEYS = ("column", "columnName", "view", "viewName", "rfi", "rfiNumber",
+                      "itemKind", "itemNumber")
+
+
+def team_ids(column: dict, value) -> list[str]:
+    """The ids of a Person column's new value (`person_ids`: InvalidValue on a bad shape);
+    [] for any other type."""
+    return person_ids(value) if column.get("type") == "person" else []
+
+
+def team_person(d: dict, firm: dict | None) -> dict:
+    """One person as the write judges it, from a directory row (`id, kind, name, initials,
+    inactive_at`) and its firm row (staff: `firm_status`, the name parts, `initials`):
+    `{id, kind, name, initials, status, name_override, display_name, given_name, surname}`."""
+    from backend.people_directory import status_of
+
+    firm = firm or {}
+    return {"id": d["id"], "kind": d["kind"], "name": d.get("name"),
+            "initials": d.get("initials") or firm.get("initials") or "",
+            "status": status_of(d.get("inactive_at"), firm.get("firm_status")),
+            **{k: firm.get(k) for k in ("name_override", "display_name", "given_name",
+                                        "surname")}}
+
+
+def check_team(column: dict, people: dict[str, dict], normalized, stored: dict | None, *,
+               allow_inactive: bool) -> list[tuple[str, str]]:
+    """A Person write about to happen: every id of the new team must be a person of the
+    project (`people`, read under the lock; else UnknownPerson); only the ids **added**
+    relative to the stored team are judged by `people_directory.assignable` (kept or removed
+    ones pass whatever their status) -> PersonNotAssignable(code, {label, status}). Returns
+    the added (id, status) whose status is not active (one `inactive_person_assigned` audit
+    each). Other types: []."""
+    from backend.people_directory import assignable, person_label
+    from backend.store import PersonNotAssignable, UnknownPerson
+
+    if column.get("type") != "person":
+        return []
+    team = stored_person_ids(normalized)
+    if any(pid not in people for pid in team):
+        raise UnknownPerson()
+    before = set(stored_person_ids(stored["value"] if stored is not None else None))
+    out = []
+    for pid in team:
+        if pid in before:
+            continue
+        p = people[pid]
+        code = assignable(p, allow_inactive=allow_inactive)
+        if code is not None:
+            raise PersonNotAssignable(code, {"label": person_label(p), "status": p["status"]})
+        if p["status"] != "active":
+            out.append((pid, p["status"]))
+    return out
+
+
+def inactive_audits(audit: dict, added_inactive: list[tuple[str, str]]) -> list[dict]:
+    """The `inactive_person_assigned` details of a write: the cell (as its
+    `internal_value_set` audit names it) + the person's directory id and status."""
+    target = {k: audit[k] for k in _AUDIT_TARGET_KEYS if k in audit}
+    return [{**target, "person": pid, "status": status} for pid, status in added_inactive]
