@@ -53,8 +53,8 @@ export default function EngineerTable({ block, columns = [], value, onPick }) {
           <tbody>
             {rows
               .filter((r) => r.kind !== "total")
-              .map((r) => (
-                <tr key={`${r.kind}:${r.label}`} className="border-t border-slate-100">
+              .map((r, i) => (
+                <tr key={`${i}:${r.kind}:${r.label}`} className="border-t border-slate-100">
                   <th scope="row" className={`${td} sticky left-0 bg-white font-normal ${r.kind === "unassigned" ? "text-slate-600" : ""}`}>{r.label}</th>
                   <td className={td}>{r.awaitingNya}</td>
                   <td className={`${td} ${r.overdue ? "font-medium text-red-800" : ""}`}>{r.overdue}</td>

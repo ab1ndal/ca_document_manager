@@ -200,7 +200,8 @@ class DashboardService:
         written)."""
         if weeks not in WEEK_CHOICES:
             raise ValueError("invalid_weeks")
-        pcols = self.person_columns()
+        # no people numbers (the firm headlines build): no Person column read at all
+        pcols = self.person_columns() if can_see_people else []
         if person_column is not None:
             column = next((c for c in pcols if c["id"] == person_column), None)
             if column is None:

@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from functools import lru_cache
 
-from backend import inc3_log, nya_ball
+from backend import inc3_log, nya_ball, people_tally
 from backend.people_directory import display_suffix
 from backend.conditions.fields import PT
 from backend.rfi_columns import parse_ts, people_ids
@@ -466,7 +466,7 @@ def _by_engineer(awaiting: list[RfiFact], now: _Now, column: dict | None,
         fs = row.pop("facts")
         s = stats(fs)
         rows.append({**row, "member": s["awaitingNya"] - row["lead"], **s})
-    rows.sort(key=lambda r: (-r["awaitingNya"], r["label"]))
+    rows.sort(key=lambda r: people_tally.sort_key(r["awaitingNya"], r["label"]))
     return {"column": {"id": column.get("id"), "name": column.get("name")}, "rows": rows,
             "unassigned": {"label": NO_ENGINEER, **stats(unassigned)},
             "total": stats(awaiting)}

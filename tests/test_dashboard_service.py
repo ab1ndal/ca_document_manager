@@ -413,3 +413,18 @@ def test_engineer_counts_match_people_tally(store):
     have = {r["label"]: (r["awaitingNya"], r["overdue"], r["lead"]) for r in dash["rows"]}
     assert want == have and want
     assert dash["unassigned"]["awaitingNya"] == tally["unassigned"]["awaiting"]
+
+
+def test_no_people_numbers_reads_no_person_column(store, monkeypatch):
+    """The firm headlines build (`can_see_people=False`) never reads Person columns or their
+    values."""
+    _person_col(store)
+
+    def boom(*a, **k):
+        raise AssertionError("Person column read without people numbers")
+
+    monkeypatch.setattr(store, "list_internal_columns", boom)
+    monkeypatch.setattr(store, "internal_column_values", boom)
+    monkeypatch.setattr(store, "internal_stamp", boom)
+    out = DashboardService(svc(store)).summary(None, ALICE, can_see_people=False)
+    assert "byEngineer" not in out and "personColumns" not in out
