@@ -1,6 +1,7 @@
 """Response dashboard route: `GET /api/projects/{pid}/dashboard` (needs `view`). Per-engineer
-numbers (`byInitials`, `byEngineer`, detail initials) only for PM, Admin and every firm
-Principal (`can_see_people`). Error bodies carry codes only."""
+numbers (`byInitials`, `byEngineer`, `personColumns`, detail initials / engineers) for everyone
+with `view` on the project, Staff included (user decision 2026-12-06, as the "Engr" tally
+strip); names and initials only, never an email, UPN or id. Error bodies carry codes only."""
 from __future__ import annotations
 
 from fastapi import Depends, FastAPI, Query
@@ -11,8 +12,8 @@ from backend.dashboard import DashboardService
 
 
 def can_see_people(access: Access) -> bool:
-    """PM / Admin (`manage_members`) and every firm Principal, assigned or not."""
-    return allowed(access, "manage_members") or access.role in ("admin", "principal")
+    """Everyone with `view` on the project (Staff included; user decision 2026-12-06)."""
+    return allowed(access, "view")
 
 
 def add_dashboard_routes(app: FastAPI) -> None:

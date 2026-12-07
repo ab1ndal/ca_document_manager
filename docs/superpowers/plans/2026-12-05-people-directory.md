@@ -3529,6 +3529,16 @@ directory.
 
 #### Revision deltas for Task 9c (binding over the Task 9c text below)
 
+- **Who sees it (user decision 2026-12-06, overrides the `can_see_people` default below):** every
+  per-engineer number on the dashboard (`byEngineer`, `personColumns`, `byInitials`, detail
+  `initials` / `engineers`) goes to everyone with `view` on the project, Staff included, as the
+  Engr tally strip (Q11). `app_dashboard.can_see_people(access)` = `allowed(access, "view")`; the
+  firm headlines builder still passes `can_see_people=False` (no people numbers there). Privacy
+  unchanged: names / initials with the directory status words only, never an email, UPN or id
+  (`test_dashboard_staff_engineer_rows_carry_no_email_or_id`). The "Add a project-wide Person
+  column" prompt still follows `manage_members` / `edit_settings`; other viewers see "No
+  project-wide Person column yet."
+
 - Engineer rows carry the directory status words incl. "(inactive)" for firm-inactive people; labels
   through `directory_labels` (Task 3). At revision time `DashboardService.summary` already takes
   `engineers=None, engineer_column=None, engineer_labels=None` (`backend/dashboard.py:182-183`) and
@@ -3563,7 +3573,8 @@ the commit message), `frontend/src/lib/api.js` (the dashboard call gains `person
   one of them -> `ValueError("invalid_person_column")` (checked after `invalid_weeks`). None exist
   -> `byEngineer = {"column": null, "reason": "no_person_column"}` as stage 6, plus `personColumns:
   []`.
-- The payload gains `personColumns: [{id, name}]` (only when `can_see_people`, as `byEngineer`).
+- The payload gains `personColumns: [{id, name}]` (only when `can_see_people`, as `byEngineer`;
+  since 2026-12-06 `can_see_people` holds for everyone with `view`).
 - Engineers map: one `Store.internal_column_values(pid, column_id)` read **inside** the
   `DASHBOARD_FACTS`-keyed build (Task 9b's `extra_key = (person_column_id, stamp)`), each value
   parsed as the people-directory ordered id list (`people_directory` parser; a value that is not an
@@ -3573,7 +3584,7 @@ the commit message), `frontend/src/lib/api.js` (the dashboard call gains `person
   `{error: "invalid_person_column"}` for an unknown, archived, view-scope or non-Person column.
 
 **Frontend (dashboard page):**
-- "Open RFIs per engineer" table (`can_see_people` users only, as the payload): one row per person
+- "Open RFIs per engineer" table (everyone with `view` since 2026-12-06, as the payload): one row per person
   (label, initials, "(inactive)" / "(former)" marker in text, awaiting NYA, overdue, due soon,
   oldest age, lead), "No engineer assigned" row, a total row counting each RFI once; footer "An RFI
   with two engineers counts for both". Words in `lib/dashboard.js`.
@@ -3597,7 +3608,8 @@ the commit message), `frontend/src/lib/api.js` (the dashboard call gains `person
   first by position, `person_column=<second>` uses the second, `personColumns` lists both in
   order), `test_engineer_breakdown_unknown_value_no_id`; `tests/test_app_dashboard.py`
   `test_dashboard_invalid_person_column_400` (unknown id, archived Person, view-scope Person, a
-  Text column -> 400 each), `test_dashboard_person_columns_hidden_without_can_see_people`; vitest
+  Text column -> 400 each), `test_dashboard_person_columns_hidden_without_can_see_people` (2026-12-06: replaced by
+  `test_dashboard_person_columns_shown_to_staff`); vitest
   `dashboard.test.js`: `engineer sheet rows match the table`, `no engineer sheet without person
   column`, `person param round-trips in the URL`; `DashboardPage.test.jsx`: `engineer table renders
   sorted with total row`, `picker shown only with several person columns`, `invalid person column
@@ -3833,7 +3845,8 @@ unchanged. Their full text follows.
   team included) belong to the RFI across every round; the current team is what the app shows and
   exports; earlier rounds' teams stay in the audit history; the INC 3 log export notes RFIs answered
   more than once. One export row per round is a logged follow-up. OK for the Engr team too?
-- **Q11 (round 2, default changed round 3)** Engr tally strip visible to everyone with `view`
+- **Q11 (round 2, default changed round 3; answered 2026-12-06: everyone with `view`, the
+  strip and the dashboard's per-engineer numbers alike)** Engr tally strip visible to everyone with `view`
   (**default**, as in the Excel log, where every engineer reads the header tally), or PM / Admin /
   Principal only? Even under the narrower answer, Staff see their own chip ("You: 12 · 3 overdue")
   and the Unassigned chip.

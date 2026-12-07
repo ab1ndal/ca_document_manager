@@ -141,6 +141,13 @@ describe("DashboardPage", () => {
     expect(fig.textContent).not.toMatch(/[0-9a-f]{12}/);
   });
 
+  it("Staff see the engineer table (per-engineer numbers for everyone with view)", async () => {
+    const staff = { ...PROJECT, permissions: ["view"] };
+    renderPage({ project: staff, api: makeApi(() => Promise.resolve({ ...PAYLOAD, byEngineer: ENGINEERS, personColumns: [ENGR] })) });
+    const fig = (await screen.findByText("Open RFIs per engineer")).closest("figure");
+    expect(within(fig).getByRole("rowheader", { name: /^Ana Zhou/ })).toBeTruthy();
+  });
+
   it("picker shown only with several person columns", async () => {
     const api = makeApi(() => Promise.resolve({ ...PAYLOAD, byEngineer: ENGINEERS, personColumns: [ENGR, REVIEWER] }));
     renderPage({ api });
