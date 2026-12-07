@@ -124,7 +124,10 @@ SUBMITTAL_SETTINGS_LOCK_WAIT = 60.0
 SUBMITTAL_SETTINGS_LOCK_RETRY = 0.5
 REDERIVE_BUDGET_SECONDS = 30.0
 NYA_PARTIES_KEY = submittal_parties.CONFIG_KEY
-REDERIVE_KEYS = ("marked", "unmarked", "regrouped", "rescoped", "revisionRows")
+# marked / unmarked count submittals; revisionsMarked / revisionsUnmarked the table's
+# revision rows (what the NYA-parties confirm and saved texts name)
+REDERIVE_KEYS = ("marked", "unmarked", "regrouped", "rescoped", "revisionRows",
+                 "revisionsMarked", "revisionsUnmarked")
 
 
 def _settings_sleep(seconds: float) -> None:

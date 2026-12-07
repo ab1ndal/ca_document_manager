@@ -4,7 +4,12 @@
 import { ApiError } from "./api.js";
 import { formatCalendarDate } from "./dates.js";
 
-export const submittalDetailPath = (id) => `/submittals/${encodeURIComponent(id)}`;
+/**
+ * The stored detail of submittal row `id`; with `viewId` (the view the panel is open in) the
+ * server judges each `revisionRows[].listed` by that view, as it judges carry-forward and edits.
+ */
+export const submittalDetailPath = (id, viewId = null) =>
+  `/submittals/${encodeURIComponent(id)}${viewId ? `?view=${encodeURIComponent(viewId)}` : ""}`;
 
 // In display order: a revision's files list in this order.
 const FILE_CATEGORIES = [
@@ -111,7 +116,8 @@ export const isDownloadUnavailable = (e) =>
 
 /**
  * The revision row to copy NYA values from: the highest revision below `focus` that is listed
- * (`detail.revisionRows`: [{id, revision, listed}]), else null. The server picks the same one.
+ * (`detail.revisionRows`: [{id, revision, listed}], `listed` judged by the open view when the
+ * detail was read with it), else null. The server picks the same one.
  */
 export function previousListedRevision(revisionRows, focus) {
   if (!Array.isArray(revisionRows) || !Number.isInteger(focus)) return null;

@@ -44,7 +44,9 @@ def test_row_key_round_trip():
     assert rv.row_key("abc", 2) == "abc~2"
     assert rv.parse_row_key(rv.row_key("abc", 3)) == ("abc", 3)
     assert rv.parse_row_key("abc") == ("abc", None)
-    for bad in ("abc~x", "abc~", "~1"):
+    assert rv.parse_row_key("abc~0") == ("abc", 0)
+    # one key per row: "~02", "~+2", "~ 2" and a non-ASCII digit are never aliases of "~2"
+    for bad in ("abc~x", "abc~", "~1", "abc~02", "abc~00", "abc~+2", "abc~ 2", "abc~٢"):
         with pytest.raises(ValueError):
             rv.parse_row_key(bad)
 
@@ -242,3 +244,16 @@ def test_review_days_value():
     assert rv.review_days(15) == 15
     for bad in (0, 91, "x", True, 2.5):
         assert rv.review_days(bad) == 21
+
+
+def test_item_hidden():
+    assert rv.item_hidden("void", False, True) and rv.item_hidden("in_review", True, True)
+    assert rv.item_hidden("draft", False, False)
+    assert not rv.item_hidden("draft", False, True)  # a marked earlier row stays listed
+    assert not rv.item_hidden("in_review", False, False)
+
+
+def test_mark_changes():
+    before = {("a", 0): True, ("a", 1): False, ("b", 0): True}
+    after = {("a", 0): True, ("a", 1): True, ("b", 0): False, ("c", 0): True}
+    assert rv.mark_changes(before, after) == (2, 1)

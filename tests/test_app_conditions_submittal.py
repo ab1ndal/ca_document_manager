@@ -623,7 +623,7 @@ def test_rederive_counts_keep_revision_rows():
 
     out = ac._rederive_counts({"marked": 1, "revisionRows": 7, "items": 3})
     assert out == {"marked": 1, "unmarked": 0, "regrouped": 0, "rescoped": 0,
-                   "revisionRows": 7}
+                   "revisionRows": 7, "revisionsMarked": 0, "revisionsUnmarked": 0}
 
 
 def test_try_kind_counts_revision_rows(senv):

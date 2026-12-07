@@ -739,14 +739,18 @@ def cell_out(stored: dict | None) -> dict:
                                        "updatedByName")}
 
 
-def plan_value(column: dict, stored: dict | None, value, expected_version: int | None):
+def plan_value(column: dict, stored: dict | None, value, expected_version: int | None, *,
+               strict: bool = False):
     """The write of one cell, given the locked column and the stored cell (None: no row,
     else {value, version, ...}): ("noop", None) when the stored value already equals the new
     one (a retried write whose response was lost; also a retired choice kept), else
     ("write", normalized value). Refusals: InvalidValue; InternalValueConflict when
-    `expected_version` is not the stored version (None = no row)."""
+    `expected_version` is not the stored version (None = no row); `strict`: also before a
+    no-op (the caller must know whether this write changed the cell)."""
     from backend.errors import InternalValueConflict
 
+    if strict and expected_version != (stored["version"] if stored is not None else None):
+        raise InternalValueConflict(cell_out(stored))
     stored_value = stored["value"] if stored is not None else None
     try:
         normalized = validate_value(column, value)

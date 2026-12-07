@@ -3,8 +3,8 @@
 - `GET /find?number=` (`view`): live, numbered, not ignored submittals by typed number,
   `{"items": [{id, number, title, state, group, match}]}` (`ViewService.find_items`); empty,
   too long or odd text -> 400 bad_number.
-- `GET /{sid}` (`view`): the detail panel (`ViewService.item_detail`; store only, never the
-  source): unknown, other-project, deleted, ignored (void, draft) or refused items -> 404; an
+- `GET /{sid}?view=` (`view`): the detail panel (`ViewService.item_detail`; store only, never
+  the source; `view`: the open view, which `revisionRows[].listed` is judged against): unknown, other-project, deleted, ignored (void, draft) or refused items -> 404; an
   allow-listed payload (`submittal_rows.detail`: names, never ids, never the raw payload).
 - `GET /{sid}/attachments` (`export`): the stored files `{ref, name, category, revision}`
   (`submittal_rows.shown_files`; None = not read yet). `ref` is opaque (by file name), never the
@@ -29,7 +29,7 @@ import logging
 import time
 from typing import Callable
 
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, Query, Request
 from pydantic import BaseModel, Field
 
 from backend import attachments, item_kinds, submittal_revisions
@@ -143,9 +143,25 @@ def add_submittal_routes(app: FastAPI, *, audit_download: Callable[..., None],
             return _error("bad_number", 400)
 
     @app.get(f"{base}/{{sid}}")
-    def submittal_detail(sid: str, ctx: ProjectCtx = Depends(project_access("view"))):
+    def submittal_detail(request: Request, sid: str,
+                         view: str | None = Query(None, max_length=64),
+                         ctx: ProjectCtx = Depends(project_access("view"))):
+        """`view` (optional): the submittal view the panel is open in; `revisionRows[].listed`
+        then says whether that view lists each row (`listed_in_view`: scope, filter, base),
+        so "Open rev N" and the carry-forward source match what the server accepts. An
+        unknown, unseen or other-kind view -> listed by mark and group only."""
+        from backend.app_conditions import stored_view  # route-time: no import cycle
+
         kr = ctx.kind_runtime(KIND)
-        return json_response(kr.views.item_detail(sid, project=ctx.project))
+        saved = None
+        if view:
+            try:
+                saved = stored_view(store_of(request), ctx.pid, view, ctx.user)
+            except NotFound:
+                saved = None
+            if saved is not None and (saved.get("item_kind") or "rfi") != KIND:
+                saved = None
+        return json_response(kr.views.item_detail(sid, project=ctx.project, view=saved))
 
     @app.get(f"{base}/{{sid}}/attachments")
     def submittal_attachments(request: Request, sid: str,

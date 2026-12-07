@@ -264,3 +264,16 @@ describe("patchProjectStatus", () => {
     expect(api.patch).toHaveBeenCalledWith("", { status: "active" }, { timeoutMs: 8000 });
   });
 });
+
+describe("NYA-parties counts", () => {
+  it("name the table's revision rows when the server counts them, else submittals", async () => {
+    const { nyaPartiesConfirmText, nyaPartiesSavedText } = await import("../setup.js");
+    expect(nyaPartiesConfirmText({ marked: 0, unmarked: 0, revisionsMarked: 2, revisionsUnmarked: 1 })).toBe(
+      "This marks 2 submittal revisions as NYA's (1 unmarked). Save?"
+    );
+    expect(nyaPartiesSavedText({ revisionsMarked: 1, revisionsUnmarked: 0 })).toBe(
+      "Saved. 1 submittal revision newly marked as NYA's, 0 unmarked."
+    );
+    expect(nyaPartiesConfirmText({ marked: 3, unmarked: 0 })).toBe("This marks 3 submittals as NYA's (0 unmarked). Save?");
+  });
+});

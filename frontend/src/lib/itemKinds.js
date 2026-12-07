@@ -133,7 +133,8 @@ export function numberLabel(row, ui = KIND_UI[DEFAULT_KIND]) {
 /** An earlier revision row (the server's `isCurrentRevision: false`); never an RFI. */
 export const isSuperseded = (row) => row?.isCurrentRevision === false;
 
-const REV_TAIL = /^(.*?)\s*\brev(?:ision)?\.?\s*(\d{1,4})$/i;
+// "rev" must follow a space: "033100-REV2" is a number, never number "033100-" + rev 2
+const REV_TAIL = /^(.*?)\s+rev(?:ision)?\.?\s*(\d{1,4})$/i;
 
 /**
  * Typed text with a trailing revision ("03 30 00-12 rev 2", "033100-01 Rev2") ->

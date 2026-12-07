@@ -849,3 +849,108 @@ def test_carry_forward_rfi_view_404(clock):
     assert carry(env, row_key(SID, 2), view="inc-3").status_code == 404
     assert undo(env, row_key(SID, 2), [{"column": "engr", "version": 1}],
                 view="inc-3").status_code == 404
+
+
+# ====================================================================== review fixes
+
+def test_carry_forward_same_value_race_not_undone(clock, monkeypatch):
+    """Someone fills the empty target with the same value between the read and the copy:
+    their write is never claimed as the copy's (so Undo can never clear it)."""
+    env = _carry_env(clock, notes=False)
+    k1, k2 = row_key(SID, 1), row_key(SID, 2)
+    assert put(env, "AB", item=k1).status_code == 200
+    real = env.store.set_internal_value
+
+    def raced(*a, **kw):
+        real(P, column_id="engr", rfi_id=k2, value="AB", expected_version=None, by="other",
+             by_name="Pat", audit={}, ignore_locks=True)
+        monkeypatch.setattr(env.store, "set_internal_value", real)
+        return real(*a, **kw)
+    monkeypatch.setattr(env.store, "set_internal_value", raced)
+    r = carry(env, k2)
+    assert r.status_code == 200, r.text
+    assert (r.json()["copied"], r.json()["skippedFilled"]) == ([], 1)
+    assert cell_of(env, k2, "engr")["value"] == "AB"
+
+
+def test_carry_forward_skips_hidden_columns(clock):
+    """Only the columns the view shows are copied (a hidden cell is never filled)."""
+    env = _carry_env(clock)
+    k1, k2 = row_key(SID, 1), row_key(SID, 2)
+    assert put(env, "AB", item=k1).status_code == 200
+    assert put(env, "x", item=k1, column="notes").status_code == 200
+
+    def hide(key):
+        v = env.store.get_view_def(P, "sub-inc-3")
+        cols = [{**c, "enabled": False} if c.get("key") == key else c for c in v["columns"]]
+        env.store.update_view(P, "sub-inc-3", {"columns": cols}, v["version"], BY)
+
+    hide("nya:notes")
+    r = carry(env, k2)
+    assert r.status_code == 200, r.text
+    copied = r.json()["copied"]
+    assert [c["column"] for c in copied] == ["engr"]
+    assert cell_of(env, k2, "notes").get("value") is None
+    hide("nya:engr")  # Undo still reaches a column hidden after the copy
+    assert [c["column"] for c in undo(env, k2, copied).json()["cleared"]] == ["engr"]
+
+
+def test_noncanonical_row_key_refused(clock):
+    """A key such as SID~02 names no row: never an alias of SID~2."""
+    env = _carry_env(clock, notes=False)
+    alias = f"{SID}~02"
+    r = put(env, "AB", item=alias)
+    assert r.status_code in (404, 409), r.text
+    assert cell_of(env, row_key(SID, 2), "engr").get("value") is None
+    assert cell_of(env, alias, "engr").get("value") is None
+    assert env.http.get(f"{BASE}/submittals/{alias}", headers=AUTH).status_code == 404
+    got = env.http.post(f"{BASE}/views/sub-inc-3/cell-locks", headers=AUTH, json={
+        "itemId": alias, "columnId": "engr", "session": "sessionAAAAAAAAAAAA1"})
+    assert got.status_code != 200, got.text
+
+
+def test_bare_id_values_never_read(clock):
+    """A value keyed by the bare submittal id (written before migration 26) is kept in place
+    but never surfaces: not in live catch-up, not in the column values list."""
+    env = _carry_env(clock, notes=False)
+    since = clock()
+    env.store.set_internal_value(P, column_id="engr", rfi_id=SID, value="OLD",
+                                 expected_version=None, by=BY, by_name="Old", audit={},
+                                 ignore_locks=True)
+    assert put(env, "AB", item=row_key(SID, 1)).status_code == 200
+    got = env.store.internal_changes_since(P, ["engr"], since, 100, None)
+    assert [c["itemId"] for c in got] == [row_key(SID, 1)]
+    assert env.store.internal_cells(P, [("engr", SID)], None) == {}
+    r = env.http.get(f"{BASE}/internal-columns/engr/values", headers=PM_AUTH)
+    assert [v["itemNumber"] for v in r.json()["values"]] == ["00280 rev 1"]
+    assert cell_of(env, SID, "engr")["value"] == "OLD"  # kept, never deleted
+
+
+def test_detail_listed_per_view(clock, monkeypatch):
+    """With ?view= each revision row is listed only when that view lists it (scope, filter,
+    base), as the carry-forward source; without it, mark and group only."""
+    from backend.views import ViewService
+    env = _two_revisions(clock)
+    k1 = row_key(SID, 1)
+    real = ViewService.listed_in_view
+    monkeypatch.setattr(ViewService, "listed_in_view",
+                        lambda self, view, key: key != k1 and real(self, view, key))
+    url = f"{BASE}/submittals/{row_key(SID, 2)}"
+    plain = env.http.get(url, headers=AUTH).json()["revisionRows"]
+    assert [x["listed"] for x in plain] == [True, True]
+    per_view = env.http.get(f"{url}?view=sub-inc-3", headers=AUTH)
+    assert per_view.status_code == 200, per_view.text
+    assert [x["listed"] for x in per_view.json()["revisionRows"]] == [False, True]
+    # an unknown view: judged by mark and group only, never an error
+    other = env.http.get(f"{url}?view=nope", headers=AUTH).json()["revisionRows"]
+    assert [x["listed"] for x in other] == [True, True]
+
+
+def test_view_search_by_revision_label(clock):
+    env = _two_revisions(clock)
+
+    def ids(body):
+        return {x["id"] for b in ("items", "review", "rejected") for x in body[b]}
+    assert ids(rows(env, q="00280")) == {row_key(SID, 1), row_key(SID, 2)}
+    assert ids(rows(env, q="00280 rev 1")) == {row_key(SID, 1)}
+    assert ids(rows(env, q="00280 REV 2")) == {row_key(SID, 2)}

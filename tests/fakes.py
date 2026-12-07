@@ -2548,7 +2548,8 @@ class InMemoryStore:
 
     def set_internal_value(self, project_id, *, column_id, rfi_id, value, expected_version,
                            by, by_name, audit, lease_id=None, session_id=None,
-                           ignore_locks=False, allow_inactive=False) -> dict:
+                           ignore_locks=False, allow_inactive=False,
+                           strict=False) -> dict:
         events: list[str] = []
         with self._lock:
             col = self._internal_cols.get(project_id, {}).get(column_id)
@@ -2568,7 +2569,8 @@ class InMemoryStore:
                     elif lock["expires_at"] > self.now():
                         raise CellLocked(self._lock_out(lock))
             stored = self._internal_vals.get(key)
-            action, normalized = ic.plan_value(col, stored, value, expected_version)
+            action, normalized = ic.plan_value(col, stored, value, expected_version,
+                                               strict=strict)
             if action == "noop":
                 self._lock_saved(key, mine, stored["version"] if stored else None, events)
                 out = copy.deepcopy(ic.cell_out(stored))
@@ -2778,21 +2780,23 @@ class InMemoryStore:
                        for c in self._icol_list(project_id))
 
     def _item_ignored(self, project_id, kind, item_id) -> bool:
-        """`is_ignored` of a stored item of `kind` (an item the store lacks: not ignored)."""
+        """`is_ignored` of a stored item of `kind` (an RFI the store lacks: not ignored; a
+        submittal cell without its revision row: ignored, as `pg_store._LIVE_NOT_IGNORED`)."""
         if kind == "rfi":
             row = self._rfis.get((project_id, item_id))
             return row is not None and self._ignored(
                 row, self._derived.get(project_id, {}).get(item_id, {}))
         if kind == "submittal":
-            # a cell is keyed by its table row (row key): joined through the revision row
+            # a cell is keyed by its table row (row key): joined through the revision row; a
+            # key with no revision row (a bare id written before migration 26) is never read
             try:
                 sid, rev = submittal_revisions.parse_row_key(item_id)
             except ValueError:
-                return False
+                return True
             rv = self._sub_revs.get((project_id, sid, rev)) if rev is not None else None
             sub = self._subs.get((project_id, sid))
             if rv is None or sub is None:
-                return False
+                return True
             d = self._sub_derived.get((project_id, sid)) or {}
             return submittal_revisions.row_ignored(
                 sub["state"], d.get("inaccessible_at") is not None, rv["is_current"])
@@ -3752,6 +3756,19 @@ class InMemoryStore:
     def _sub_ignored(self, key) -> bool:
         return self._sub_frozen(key).ignored
 
+    def _sub_rev_marked(self, key, *, earlier: bool) -> bool:
+        """A revision row of the item NYA took part in (`earlier`: not the current one)."""
+        return any(p == key[0] and i == key[1] and r["nya_first_seen_at"] is not None
+                   and not (earlier and r["is_current"])
+                   for (p, i, _), r in self._sub_revs.items())
+
+    def _sub_hidden(self, key) -> bool:
+        """As `pg_store._SUB_HIDDEN` (`submittal_revisions.item_hidden`)."""
+        s, d = self._subs[key], self._sub_derived.get(key) or {}
+        return submittal_revisions.item_hidden(
+            s["state"], d.get("inaccessible_at") is not None,
+            self._sub_rev_marked(key, earlier=True))
+
     def _sub_live(self, project_id):
         return [k for k in sorted(self._subs) if k[0] == project_id
                 and self._subs[k]["deleted_at"] is None]
@@ -3797,7 +3814,8 @@ class InMemoryStore:
                     out.setdefault(sid, {})[rev] = {
                         "nya_first_seen_at": row["nya_first_seen_at"],
                         "nya_seen_by": list(row["nya_seen_by"] or []),
-                        "is_current": row["is_current"], "view_group": row["view_group"]}
+                        "is_current": row["is_current"], "view_group": row["view_group"],
+                        "received_at": row["received_at"], "responded_at": row["responded_at"]}
         return out
 
     def upsert_submittals(self, project_id, rows, *, now) -> dict[str, int]:
@@ -3852,9 +3870,12 @@ class InMemoryStore:
                               **(self._sub_crawl.get(key) or {})})
 
     def apply_submittal_derivations(self, project_id, rows, *, now) -> dict[str, int]:
-        out = {"marked": 0, "unmarked": 0, "regrouped": 0, "rescoped": 0, "unchanged": 0}
+        out = {"marked": 0, "unmarked": 0, "regrouped": 0, "rescoped": 0, "unchanged": 0,
+               "revisionsMarked": 0, "revisionsUnmarked": 0}
         with self._lock:
             user = self._identity_user(project_id)
+            marks_before = {(k[1], k[2]): r["nya_first_seen_at"] is not None
+                            for k, r in self._sub_revs.items() if k[0] == project_id}
             for r in rows:
                 key = (project_id, str(r.id))
                 if key not in self._subs:
@@ -3887,6 +3908,10 @@ class InMemoryStore:
                 if not written:
                     out["unchanged"] += 1
                 self._sub_write_revisions(project_id, str(r.id), r.revisions, now)
+            after = {(k[1], k[2]): r["nya_first_seen_at"] is not None
+                     for k, r in self._sub_revs.items() if k[0] == project_id}
+            marked, unmarked = submittal_revisions.mark_changes(marks_before, after)
+            out["revisionsMarked"], out["revisionsUnmarked"] = marked, unmarked
         return out
 
     def set_submittal_detail(self, project_id, sid, *, revisions, parties, received_at,
@@ -3935,7 +3960,7 @@ class InMemoryStore:
 
     def submittal_detail_unattempted(self, project_id, *, limit) -> list[str]:
         with self._lock:
-            return [k[1] for k in self._sub_live(project_id) if not self._sub_ignored(k)
+            return [k[1] for k in self._sub_live(project_id) if not self._sub_hidden(k)
                     and (self._sub_crawl.get(k) or {}).get("detail_attempted_at") is None
                     ][:max(0, int(limit))]
 
@@ -3946,7 +3971,7 @@ class InMemoryStore:
     def submittal_detail_due(self, project_id, *, limit, open_slice, now) -> list[str]:
         far = datetime.min.replace(tzinfo=UTC)
         with self._lock:
-            live = [k for k in self._sub_live(project_id) if not self._sub_ignored(k)]
+            live = [k for k in self._sub_live(project_id) if not self._sub_hidden(k)]
             crawl = {k: self._sub_crawl.get(k) or {} for k in live}
             due = [k for k in live if crawl[k].get("detail_read_at") is None
                    or crawl[k].get("detail_sig") != self._sub_sig(k)]
@@ -3985,7 +4010,7 @@ class InMemoryStore:
         with self._lock:
             due = []
             for k in self._sub_live(project_id):
-                if self._sub_ignored(k):
+                if self._sub_hidden(k):
                     continue
                 c, s = self._sub_crawl.get(k) or {}, self._subs[k]
                 if (c.get("files_read_at") is None or c.get("files_error") is not None
@@ -4150,8 +4175,9 @@ class InMemoryStore:
                 if k[0] != project_id:
                     continue
                 d, c = self._sub_derived.get(k) or {}, self._sub_crawl.get(k) or {}
-                live, ignored = s["deleted_at"] is None, self._sub_ignored(k)
-                marked = d.get("nya_first_seen_at") is not None
+                live, ignored = s["deleted_at"] is None, self._sub_hidden(k)
+                marked = (d.get("nya_first_seen_at") is not None
+                          or self._sub_rev_marked(k, earlier=False))
                 if live and d.get("inaccessible_at") is not None:
                     out["inaccessible"] += 1
                 if ignored:
@@ -4179,7 +4205,9 @@ class InMemoryStore:
     def find_submittals_by_number(self, project_id, text, *, limit=FIND_LIMIT):
         with self._lock:
             rows = [self._sub_frozen(k) for k in self._sub_live(project_id)]
-        return rank_submittal_matches(rows, text, limit)
+            keep = {k[1] for k in self._sub_live(project_id)
+                    if self._sub_rev_marked(k, earlier=True)}
+        return rank_submittal_matches(rows, text, limit, keep=keep)
 
     def submittal_numbers(self, project_id, ids) -> dict[str, str | None]:
         return {k: n for k, (n, _) in self.submittal_heads(project_id, ids).items()}

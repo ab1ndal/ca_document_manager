@@ -19,6 +19,7 @@
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Iterable
@@ -34,6 +35,7 @@ REVIEW_DAYS_MIN, REVIEW_DAYS_MAX = 1, 90
 REVISION_MISSING = "revision_missing"
 REVISION_AHEAD = "revision_ahead"
 REVISION_VANISHED = "revision_vanished"   # + ":<n>"
+_CANONICAL_REV = re.compile(r"0|[1-9][0-9]*")
 
 
 def row_key(sid: str, revision: int) -> str:
@@ -43,11 +45,12 @@ def row_key(sid: str, revision: int) -> str:
 
 def parse_row_key(key: str) -> tuple[str, int | None]:
     """`(submittal id, revision)`; a bare id (no `~`) -> `(id, None)`; a malformed key
-    (empty id or a non-numeric revision) -> ValueError."""
+    (empty id, a non-numeric revision, or one `row_key` never writes: "~02", "~+2", a
+    non-ASCII digit) -> ValueError, so one row has exactly one key everywhere."""
     sid, sep, rev = str(key).rpartition(SEP)
     if not sep:
         return str(key), None
-    if not sid or not rev.isdigit():
+    if not sid or not _CANONICAL_REV.fullmatch(rev):
         raise ValueError("bad row key")
     return sid, int(rev)
 
@@ -112,6 +115,15 @@ def row_ignored(state: str, inaccessible: bool, is_current: bool) -> bool:
     """Void or inaccessible -> every row; a draft item state -> the current row only."""
     return (bool(inaccessible) or state == "void"
             or (is_current and state in submittal_rules.IGNORED_STATES))
+
+
+def item_hidden(state: str, inaccessible: bool, earlier_marked: bool) -> bool:
+    """The item is out of the crawls, coverage notices and Find: void or inaccessible, or a
+    draft state with no earlier (not current) revision row NYA took part in (such a row
+    stays listed in "Closed" and needs its detail, files and Find)."""
+    if bool(inaccessible) or state == "void":
+        return True
+    return state in submittal_rules.IGNORED_STATES and not earlier_marked
 
 
 def _revision(revisions_stored, r: int) -> dict | None:
@@ -233,7 +245,8 @@ def derive_revisions(*, state: str, item_revision, parties, revisions_stored,
                      ) -> tuple[list[RevisionDerivation], list[str]]:
     """Every revision row of one item and the run warnings. `ctx`: `nya`, `account`, `setup`
     (a `sync_submittals.NyaContext`). `stored_rows`: `{revision: {"nya_first_seen_at",
-    "nya_seen_by", ...}}` (`Store.submittal_revision_marks`); it only plans."""
+    "nya_seen_by", "received_at", "responded_at", ...}}` (`Store.submittal_revision_marks`);
+    it only plans."""
     from backend.store import plan_submittal_derivation
 
     removed = frozenset(removed_setup_keys or ())
@@ -256,8 +269,14 @@ def derive_revisions(*, state: str, item_revision, parties, revisions_stored,
             _Plan(took, keys, unmark), now, None, mark, None, None, None, stored_keys)
         received = responded = None
         if (took or mark is not None) and not unmark:
-            received, responded = revision_dates(r, revisions_stored, record_data, cur,
-                                                 ctx.nya)
+            if r != cur and _revision(revisions_stored, r) is None and stored:
+                # an earlier row whose revision the detail has not given yet (a bump before
+                # the first detail read): its dates came from the record while it was
+                # current; nothing here knows better, so the stored ones are kept
+                received, responded = stored.get("received_at"), stored.get("responded_at")
+            else:
+                received, responded = revision_dates(r, revisions_stored, record_data, cur,
+                                                     ctx.nya)
         out.append(RevisionDerivation(
             revision=r, is_current=r == cur, took_part=took, nya_first_seen_at=new_mark,
             seen_by=list(seen_by or []), unmark=unmark,
@@ -266,3 +285,12 @@ def derive_revisions(*, state: str, item_revision, parties, revisions_stored,
                                       inaccessible=inaccessible),
             received_at=received, responded_at=responded))
     return out, warnings
+
+
+def mark_changes(before: dict[tuple[str, int], bool],
+                 after: dict[tuple[str, int], bool]) -> tuple[int, int]:
+    """(revision rows newly marked, revision rows unmarked) between two reads of the rows'
+    marks (`(item id, revision) -> marked`; a row missing before counts as unmarked)."""
+    marked = sum(1 for k, m in after.items() if m and not before.get(k, False))
+    unmarked = sum(1 for k, m in before.items() if m and not after.get(k, False))
+    return marked, unmarked

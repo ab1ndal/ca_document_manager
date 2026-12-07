@@ -7297,7 +7297,8 @@ def test_apply_derivations_sticky_and_unmark(store, clock):
     keep = SubmittalDerivation("s1", took_part=False, seen_by=[], view_group=2, in_scope=True,
                                received_at=None, responded_at=None)
     assert store.apply_submittal_derivations(P, [keep], now=clock()) == {
-        "marked": 0, "unmarked": 0, "regrouped": 1, "rescoped": 0, "unchanged": 0}
+        "marked": 0, "unmarked": 0, "regrouped": 1, "rescoped": 0, "unchanged": 0,
+        "revisionsMarked": 0, "revisionsUnmarked": 0}
     assert store.get_submittal(P, "s1").nya_first_seen_at is not None
     x = _xmin(store, "submittal_derived", "s1") if hasattr(store, "_pool") else None
     assert store.apply_submittal_derivations(P, [keep], now=clock())["unchanged"] == 1
@@ -7310,7 +7311,8 @@ def test_apply_derivations_sticky_and_unmark(store, clock):
                                view_group=1, in_scope=False, received_at=clock(),
                                responded_at=None)
     assert store.apply_submittal_derivations(P, [mark], now=clock()) == {
-        "marked": 1, "unmarked": 0, "regrouped": 1, "rescoped": 1, "unchanged": 0}
+        "marked": 1, "unmarked": 0, "regrouped": 1, "rescoped": 1, "unchanged": 0,
+        "revisionsMarked": 0, "revisionsUnmarked": 0}
     got, d = store.get_submittal(P, "s2"), store.get_submittal_derived(P, "s2")
     assert got.nya_first_seen_at == clock() and not got.in_scope
     assert d["nya_seen_by"] == ["setup:company:c1"] and d["received_at"] == clock()

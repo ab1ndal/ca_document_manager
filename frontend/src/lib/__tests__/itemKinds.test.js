@@ -91,6 +91,7 @@ describe("revision rows", () => {
     expect(splitRevision("033100-01")).toEqual({ number: "033100-01", revision: null });
     expect(splitRevision("rev 2")).toEqual({ number: "rev 2", revision: null });
     expect(splitRevision("Prevent 2")).toEqual({ number: "Prevent 2", revision: null });
+    expect(splitRevision("033100-REV2")).toEqual({ number: "033100-REV2", revision: null });
   });
 
   it("the counts title says what is counted, by kind", () => {

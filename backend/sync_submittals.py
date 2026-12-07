@@ -357,10 +357,20 @@ def _lookup_lists(lk) -> dict[str, dict]:
 
 # ---------------------------------------------------------------- store-only re-derivation
 
-def _dry_counts(rows: list[SubmittalDerivation], stored: dict[str, tuple]) -> dict:
-    """What `apply_submittal_derivations` would count, without writing (the preview)."""
-    out = {"marked": 0, "unmarked": 0, "regrouped": 0, "rescoped": 0, "unchanged": 0}
+def _dry_counts(rows: list[SubmittalDerivation], stored: dict[str, tuple],
+                marks: dict[str, dict[int, dict]] | None = None) -> dict:
+    """What `apply_submittal_derivations` would count, without writing (the preview);
+    `marks` (`Store.submittal_revision_marks`): the revision rows' counts too."""
+    out = {"marked": 0, "unmarked": 0, "regrouped": 0, "rescoped": 0, "unchanged": 0,
+           "revisionsMarked": 0, "revisionsUnmarked": 0}
     for r in rows:
+        for rv in r.revisions:
+            had = ((marks or {}).get(r.id) or {}).get(rv.revision, {}).get(
+                "nya_first_seen_at") is not None
+            if had and rv.unmark:
+                out["revisionsUnmarked"] += 1
+            elif not had and rv.nya_first_seen_at is not None:
+                out["revisionsMarked"] += 1
         mark, group, in_scope = stored[r.id][:3]
         changed = False
         if r.unmark and mark is not None:
@@ -429,9 +439,9 @@ def rederive_submittals(store, project_id: str, *, nya: NyaParties, setup_partie
             revisions=revs))
     if not rows:
         return {"marked": 0, "unmarked": 0, "regrouped": 0, "rescoped": 0, "unchanged": 0,
-                "items": 0, "revisionRows": 0}
+                "revisionsMarked": 0, "revisionsUnmarked": 0, "items": 0, "revisionRows": 0}
     if dry_run:
-        out = _dry_counts(rows, stored)
+        out = _dry_counts(rows, stored, marks)
     else:
         out = dict(store.apply_submittal_derivations(project_id, rows, now=stamp))
     out["items"] = len(rows)
@@ -577,8 +587,8 @@ class _Run:
         self.stored = {item.id: (item, derived or {})
                        for item, derived in self.store.submittal_rederive_rows(self.pid)}
 
-    def _upsert_row(self, rec: SubmittalRecord, stored_rows: dict | None = None
-                    ) -> SubmittalUpsert:
+    def _upsert_row(self, rec: SubmittalRecord, stored_rows: dict | None = None, *,
+                    now: datetime) -> SubmittalUpsert:
         item, derived = self.stored.get(rec.source_id, (None, {}))
         revs_stored = derived.get("revisions")
         parties = parties_json(rec, revisions_from_json(revs_stored))
@@ -589,7 +599,7 @@ class _Run:
         revs, warnings = revision_rows(
             rec.state, rec.revision, parties, revs_stored, data, self.ctx,
             stored_rows=stored_rows, inaccessible=inaccessible,
-            has_detail=bool(item is not None and item.has_detail), now=self.now())
+            has_detail=bool(item is not None and item.has_detail), now=now)
         self.warn_revisions(warnings)
         if rec.state == "unknown":
             self.warn(f"unknown_state:{rec.status_label or 'unlabelled'}")
@@ -615,15 +625,18 @@ class _Run:
         records = [r for r in records
                    if r.source_id and submittal_revisions.SEP not in r.source_id]
         marks = self.store.submittal_revision_marks(self.pid, [r.source_id for r in records])
+        # one time for the call: a new row's first_seen_at and its planned mark are the same
+        # instant (`newState` per row)
+        now = self.now()
         for rec in records:
-            rows.append(self._upsert_row(rec, marks.get(rec.source_id)))
+            rows.append(self._upsert_row(rec, marks.get(rec.source_id), now=now))
             item = self.stored.get(rec.source_id, (None, {}))[0]
             if item is not None and item.inaccessible_at is not None and rec.state != "void":
                 self.relisted_inaccessible.append(rec.source_id)
         if not rows:
             return
         self.guard()  # nothing read under an old connection / pick / lock is written
-        out = self.store.upsert_submittals(self.pid, rows, now=self.now())
+        out = self.store.upsert_submittals(self.pid, rows, now=now)
         for k in ("inserted", "updated", "unchanged"):
             self.count(k, out.get(k, 0))
 
@@ -997,10 +1010,11 @@ class DetailCrawl:
         data = record_json(rec)
         d = derive(rec.state, rec.revision, parties, derived.get("revisions"), data, self.ctx,
                    inaccessible=False, marked=False)
+        now = self.now()  # the planned marks and a new row's first_seen_at: one instant
         rows, warnings = revision_rows(
             rec.state, rec.revision, parties, derived.get("revisions"), data, self.ctx,
             stored_rows=stored_rows, inaccessible=False,
-            has_detail=bool(item is not None and item.has_detail), now=self.now())
+            has_detail=bool(item is not None and item.has_detail), now=now)
         self._warn_revisions(warnings)
         self.store.upsert_submittals(self.pid, [SubmittalUpsert(
             id=rec.source_id, data=data, number=rec.number, number_sort=rec.number_sort,
@@ -1009,7 +1023,7 @@ class DetailCrawl:
             required_on_site_date=rec.required_on_site_date, source_updated_at=rec.updated_at,
             parties=parties, in_scope=bool(self.ctx.scope_pred(data)),
             took_part=d["took_part"], view_group=d["view_group"], seen_by=d["seen_by"],
-            revisions=rows)], now=self.now())
+            revisions=rows)], now=now)
 
 
 def _resolve_caps(kind: str, profile: str, detail_cap, files_cap, open_slice) -> dict:

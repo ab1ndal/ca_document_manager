@@ -732,10 +732,13 @@ def files_sig_current(stored: str | None, revision, source_updated_at) -> bool:
 
 
 def rank_submittal_matches(rows: Iterable["StoredSubmittal"], text: str,
-                           limit: int = FIND_LIMIT) -> list["StoredSubmittal"]:
+                           limit: int = FIND_LIMIT, *,
+                           keep: Iterable[str] = ()) -> list["StoredSubmittal"]:
     """Live, not ignored, numbered items matching `text`: exact number first, then number
     prefix, then title contains (case-folded); within each by number, then id. Unnumbered
-    items are never found (they have no number to link)."""
+    items are never found (they have no number to link). `keep`: ids of items with a marked
+    earlier revision row, found while draft (`submittal_revisions.item_hidden`)."""
+    keep = frozenset(keep)
     q = (text or "").strip().lower()
     if not q:
         return []
@@ -750,7 +753,9 @@ def rank_submittal_matches(rows: Iterable["StoredSubmittal"], text: str,
             return 2
         return None
 
-    hits = [(r, s) for s in rows if s.number and s.deleted_at is None and not s.ignored
+    hits = [(r, s) for s in rows if s.number and s.deleted_at is None
+            and not submittal_revisions.item_hidden(s.state, s.inaccessible_at is not None,
+                                                    s.id in keep)
             for r in [rank(s)] if r is not None]
     hits.sort(key=lambda h: (h[0], h[1].number, h[1].id))
     return [s for _, s in hits[:max(0, int(limit))]]
@@ -1908,11 +1913,13 @@ class Store(Protocol):
                            audit: dict, lease_id: str | None = None,
                            session_id: str | None = None,
                            ignore_locks: bool = False,
-                           allow_inactive: bool = False) -> dict:
+                           allow_inactive: bool = False, strict: bool = False) -> dict:
         """One cell, compare-and-set (`internal_columns.plan_value`, re-validated against
         the column as locked): unknown column -> KeyError; archived ->
         ValueError("archived"); InvalidValue; InternalValueConflict(current). A value equal
-        to the stored one is a success with no write. Audit `internal_value_set`
+        to the stored one is a success with no write, unless `strict` (carry-forward: only
+        cells this call wrote are undone): then a version other than `expected_version` is
+        a conflict even when the value already matches. Audit `internal_value_set`
         {**audit, before, after, version}. -> {value, version, updatedAt, updatedBy,
         updatedByName}.
         Cell locks (migration 24), unless `ignore_locks` (the kill switch): a live lock of
@@ -2437,8 +2444,9 @@ class Store(Protocol):
     def submittal_revision_marks(self, project_id: str, ids
                                  ) -> dict[str, dict[int, dict]]:
         """`{id: {revision: {"nya_first_seen_at", "nya_seen_by", "is_current",
-        "view_group"}}}` of the stored revision rows of `ids` (one read; an item without rows
-        is absent). Plans revision writes; never decides a clear."""
+        "view_group", "received_at", "responded_at"}}}` of the stored revision rows of `ids`
+        (one read; an item without rows is absent). Plans revision writes; never decides a
+        clear."""
         ...
 
     def submittal_detail_unattempted(self, project_id: str, *, limit: int) -> list[str]:

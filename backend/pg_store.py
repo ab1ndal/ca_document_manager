@@ -687,17 +687,31 @@ _SUB_IGNORED_REV = ("(s.state = 'void' OR d.inaccessible_at IS NOT NULL OR (r.is
                         f"'{x}'" for x in sorted(SUBMITTAL_IGNORED_STATES)) + ")))")
 assert "void" in SUBMITTAL_IGNORED_STATES  # the per-row rule above names it apart
 
+# an item's revision rows NYA took part in (any; earlier = not the current one): a draft item
+# with a marked earlier row still lists that row ("Closed"), so the crawls, the coverage
+# notices and Find keep it (`submittal_revisions.item_hidden`)
+_SUB_REV_MARKED = ("EXISTS (SELECT 1 FROM submittal_revisions x WHERE x.project_id = s.project_id"
+                   " AND x.id = s.id AND x.nya_first_seen_at IS NOT NULL{extra})")
+_SUB_EARLIER_MARKED = _SUB_REV_MARKED.format(extra=" AND NOT x.is_current")
+# the item is hidden from the crawls, notices and Find: void / refused, or draft with no
+# marked earlier row (`submittal_revisions.item_hidden`)
+_SUB_HIDDEN = ("(s.state = 'void' OR d.inaccessible_at IS NOT NULL OR (s.state IN ("
+               + ", ".join(f"'{x}'" for x in sorted(SUBMITTAL_IGNORED_STATES))
+               + f") AND NOT {_SUB_EARLIER_MARKED}))")
+
 # A submittal cell is keyed by its table row (`submittal_revisions.row_key`): joined through
 # the revision row, so a void item hides every row's cells and a draft item its current row's
 _LIVE_NOT_IGNORED = (
     " AND NOT EXISTS (SELECT 1 FROM rfis r LEFT JOIN rfi_derived d"
     " ON d.project_id = r.project_id AND d.rfi_id = r.id WHERE c.item_kind = 'rfi'"
     f" AND r.project_id = v.project_id AND r.id = v.item_id AND {_IGNORED_SQL})"
-    " AND NOT EXISTS (SELECT 1 FROM submittal_revisions sr JOIN submittals s"
-    " ON s.project_id = sr.project_id AND s.id = sr.id LEFT JOIN submittal_derived d"
-    " ON d.project_id = s.project_id AND d.id = s.id WHERE c.item_kind = 'submittal'"
-    " AND sr.project_id = v.project_id AND sr.row_key = v.item_id"
-    f" AND {_SUB_IGNORED_REV.replace('r.is_current', 'sr.is_current')})")
+    # a submittal cell needs its revision row, not ignored: a value keyed by a bare id
+    # (written before migration 26) matches no row and is never read again
+    " AND (c.item_kind <> 'submittal' OR EXISTS (SELECT 1 FROM submittal_revisions sr"
+    " JOIN submittals s ON s.project_id = sr.project_id AND s.id = sr.id"
+    " LEFT JOIN submittal_derived d ON d.project_id = s.project_id AND d.id = s.id"
+    " WHERE sr.project_id = v.project_id AND sr.row_key = v.item_id"
+    f" AND NOT {_SUB_IGNORED_REV.replace('r.is_current', 'sr.is_current')}))")
 _INTERNAL_CELLS_SQL = (
     _LIVE_CELL_SELECT
     + " AND (v.column_id, v.item_id) IN (SELECT * FROM unnest(%(cs)s::text[], %(is)s::text[]))"
@@ -943,20 +957,27 @@ _SUB_VIEW_WHERE = ("s.project_id = %(pid)s AND s.deleted_at IS NULL AND s.in_sco
                    f" AND NOT {_SUB_IGNORED}")
 _SUB_HEALTH_SQL = (
     "SELECT"
-    f"  count(*) FILTER (WHERE s.deleted_at IS NULL AND NOT {_SUB_IGNORED}"
+    "  count(*) FILTER (WHERE s.deleted_at IS NULL AND NOT {hidden}"
     f"    AND (c.detail_read_at IS NULL OR c.detail_sig IS DISTINCT FROM {_SUB_SIG})),"
-    "  count(*) FILTER (WHERE s.deleted_at IS NULL AND d.nya_first_seen_at IS NOT NULL"
-    f"    AND NOT {_SUB_IGNORED} AND c.detail_error IS NOT NULL),"
-    "  count(*) FILTER (WHERE s.deleted_at IS NULL AND d.nya_first_seen_at IS NOT NULL"
-    f"    AND NOT {_SUB_IGNORED} AND c.files_error IS NOT NULL),"
-    "  count(*) FILTER (WHERE s.deleted_at IS NOT NULL AND d.nya_first_seen_at IS NOT NULL"
-    f"    AND NOT {_SUB_IGNORED}),"
+    "  count(*) FILTER (WHERE s.deleted_at IS NULL AND {marked}"
+    "    AND NOT {hidden} AND c.detail_error IS NOT NULL),"
+    "  count(*) FILTER (WHERE s.deleted_at IS NULL AND {marked}"
+    "    AND NOT {hidden} AND c.files_error IS NOT NULL),"
+    "  count(*) FILTER (WHERE s.deleted_at IS NOT NULL AND {marked}"
+    "    AND NOT {hidden}),"
     "  count(*) FILTER (WHERE s.deleted_at IS NULL AND d.inaccessible_at IS NOT NULL),"
-    f"  count(*) FILTER (WHERE s.deleted_at IS NULL AND NOT {_SUB_IGNORED}"
+    "  count(*) FILTER (WHERE s.deleted_at IS NULL AND NOT {hidden}"
     "    AND rv.id IS NULL)"
-    # one hashed pass over the project's revision rows (not a lookup per item)
-    f" FROM {_SUB_FROM_ALL} LEFT JOIN (SELECT DISTINCT x.id FROM submittal_revisions x"
-    "  WHERE x.project_id = %(pid)s) rv ON rv.id = s.id WHERE s.project_id = %(pid)s")
+    # one hashed pass over the project's revision rows (not a lookup per item); NYA took part
+    # in the item: its own mark or any revision row's (a past revision's manager)
+    f" FROM {_SUB_FROM_ALL} LEFT JOIN (SELECT x.id,"
+    "  bool_or(x.nya_first_seen_at IS NOT NULL) AS marked,"
+    "  bool_or(x.nya_first_seen_at IS NOT NULL AND NOT x.is_current) AS earlier"
+    "  FROM submittal_revisions x WHERE x.project_id = %(pid)s GROUP BY x.id) rv"
+    "  ON rv.id = s.id WHERE s.project_id = %(pid)s").replace(
+    "{hidden}", _SUB_HIDDEN.replace(_SUB_EARLIER_MARKED, "COALESCE(rv.earlier, false)")).replace(
+    "{marked}", "(d.nya_first_seen_at IS NOT NULL OR COALESCE(rv.marked, false))")
+assert "EXISTS" not in _SUB_HEALTH_SQL and "{hidden}" not in _SUB_HEALTH_SQL
 
 
 def _sub_row(row) -> SubmittalRow:
@@ -3560,7 +3581,8 @@ class PostgresStore:
 
     def set_internal_value(self, project_id, *, column_id, rfi_id, value, expected_version,
                            by, by_name, audit, lease_id=None, session_id=None,
-                           ignore_locks=False, allow_inactive=False) -> dict:
+                           ignore_locks=False, allow_inactive=False,
+                           strict=False) -> dict:
         with self._tx() as conn:
             r = conn.execute(f"SELECT {_ICOL_SQL_COLS} FROM internal_columns"
                              " WHERE project_id = %s AND id = %s FOR SHARE",
@@ -3575,7 +3597,8 @@ class PostgresStore:
             mine = None if ignore_locks else self._value_lock(
                 conn, project_id, column_id, rfi_id, lease_id, session_id, by)
             stored = self._icell(conn, project_id, column_id, rfi_id)
-            action, normalized = ic.plan_value(col, stored, value, expected_version)
+            action, normalized = ic.plan_value(col, stored, value, expected_version,
+                                               strict=strict)
             if action == "noop":
                 self._lock_saved(conn, mine, stored["version"] if stored else None)
                 return ic.cell_out(stored)
@@ -3594,7 +3617,8 @@ class PostgresStore:
                     " ON CONFLICT DO NOTHING", params).rowcount
                 if not written:  # a first writer won meanwhile: judge against its row
                     stored = self._icell(conn, project_id, column_id, rfi_id)
-                    action, normalized = ic.plan_value(col, stored, value, expected_version)
+                    action, normalized = ic.plan_value(col, stored, value, expected_version,
+                                               strict=strict)
                     if action == "noop":
                         self._lock_saved(conn, mine, stored["version"])
                         return ic.cell_out(stored)
@@ -5647,13 +5671,15 @@ class PostgresStore:
             return out
         with self._tx() as conn:
             rows = conn.execute(
-                "SELECT id, revision, nya_first_seen_at, nya_seen_by, is_current, view_group"
+                "SELECT id, revision, nya_first_seen_at, nya_seen_by, is_current, view_group,"
+                " received_at, responded_at"
                 " FROM submittal_revisions WHERE project_id = %s AND id = ANY(%s)"
                 " ORDER BY id, revision", (project_id, ids)).fetchall()
-        for sid, rev, mark, seen_by, cur, group in rows:
+        for sid, rev, mark, seen_by, cur, group, rec, resp in rows:
             out.setdefault(sid, {})[int(rev)] = {
                 "nya_first_seen_at": mark, "nya_seen_by": list(seen_by or []),
-                "is_current": bool(cur), "view_group": group}
+                "is_current": bool(cur), "view_group": group,
+                "received_at": rec, "responded_at": resp}
         return out
 
     def submittal_rederive_rows(self, project_id) -> list[tuple[StoredSubmittal, dict]]:
@@ -5666,7 +5692,8 @@ class PostgresStore:
         return [(_submittal(r[:n]), _sub_derived(r[n:])) for r in rows]
 
     def apply_submittal_derivations(self, project_id, rows, *, now) -> dict[str, int]:
-        out = {"marked": 0, "unmarked": 0, "regrouped": 0, "rescoped": 0, "unchanged": 0}
+        out = {"marked": 0, "unmarked": 0, "regrouped": 0, "rescoped": 0, "unchanged": 0,
+               "revisionsMarked": 0, "revisionsUnmarked": 0}
         folded = {str(r.id): r for r in rows}
         ids = sorted(folded)
         for start in range(0, len(ids), BATCH_SIZE):
@@ -5714,9 +5741,19 @@ class PostgresStore:
                         out["regrouped"] += 1
                     if not written:
                         out["unchanged"] += 1
-                _write_revisions(conn, project_id, [
-                    (sid, rev) for sid in batch if sid in cur
-                    for rev in folded[sid].revisions], now)
+                marks_sql = ("SELECT id, revision, nya_first_seen_at IS NOT NULL"
+                             " FROM submittal_revisions WHERE project_id = %s"
+                             " AND id = ANY(%s)")
+                before = {(i, int(n)): m for i, n, m in conn.execute(
+                    marks_sql, (project_id, batch)).fetchall()}
+                if _write_revisions(conn, project_id, [
+                        (sid, rev) for sid in batch if sid in cur
+                        for rev in folded[sid].revisions], now):
+                    after = {(i, int(n)): m for i, n, m in conn.execute(
+                        marks_sql, (project_id, batch)).fetchall()}
+                    marked, unmarked = submittal_revisions.mark_changes(before, after)
+                    out["revisionsMarked"] += marked
+                    out["revisionsUnmarked"] += unmarked
         return out
 
     def set_submittal_detail(self, project_id, sid, *, revisions, parties, received_at,
@@ -5772,13 +5809,13 @@ class PostgresStore:
         with self._tx() as conn:
             rows = conn.execute(
                 f"SELECT s.id FROM {_SUB_FROM_ALL} WHERE s.project_id = %s"
-                f" AND s.deleted_at IS NULL AND NOT {_SUB_IGNORED}"
+                f" AND s.deleted_at IS NULL AND NOT {_SUB_HIDDEN}"
                 " AND c.detail_attempted_at IS NULL ORDER BY s.id LIMIT %s",
                 (project_id, max(0, int(limit)))).fetchall()
         return [r[0] for r in rows]
 
     def submittal_detail_due(self, project_id, *, limit, open_slice, now) -> list[str]:
-        live = (f"s.project_id = %(p)s AND s.deleted_at IS NULL AND NOT {_SUB_IGNORED}")
+        live = (f"s.project_id = %(p)s AND s.deleted_at IS NULL AND NOT {_SUB_HIDDEN}")
         with self._tx() as conn:
             due = [r[0] for r in conn.execute(
                 f"SELECT s.id FROM {_SUB_FROM_ALL} WHERE {live}"
@@ -5831,7 +5868,7 @@ class PostgresStore:
         with self._tx() as conn:
             rows = conn.execute(
                 f"SELECT s.id FROM {_SUB_FROM_ALL} WHERE s.project_id = %(p)s"
-                f" AND s.deleted_at IS NULL AND NOT {_SUB_IGNORED}"
+                f" AND s.deleted_at IS NULL AND NOT {_SUB_HIDDEN}"
                 " AND (c.files_read_at IS NULL OR c.files_error IS NOT NULL"
                 f"  OR c.files_sig IS NULL OR NOT (c.files_sig = {_SUB_FILES_BASE}"
                 f"  OR left(c.files_sig, length({_SUB_FILES_BASE}) + 1)"
@@ -5883,8 +5920,9 @@ class PostgresStore:
             return []
         with self._tx() as conn:
             rows = conn.execute(
-                f"SELECT {_SUB_COLS} FROM {_SUB_FROM} WHERE s.project_id = %(p)s"
-                f" AND s.deleted_at IS NULL AND s.number IS NOT NULL AND NOT {_SUB_IGNORED}"
+                f"SELECT {_SUB_COLS}, {_SUB_EARLIER_MARKED} FROM {_SUB_FROM}"
+                " WHERE s.project_id = %(p)s"
+                f" AND s.deleted_at IS NULL AND s.number IS NOT NULL AND NOT {_SUB_HIDDEN}"
                 " AND (lower(s.number) LIKE %(pref)s ESCAPE '!'"
                 "  OR strpos(lower(COALESCE(s.title, '')), %(q)s) > 0)"
                 " ORDER BY lower(s.number) = %(q)s DESC,"
@@ -5892,7 +5930,8 @@ class PostgresStore:
                 "  s.number COLLATE \"C\", s.id COLLATE \"C\" LIMIT %(n)s",
                 {"p": project_id, "q": q, "pref": _like_prefix(q),
                  "n": max(FIND_CANDIDATES, 5 * int(limit))}).fetchall()
-        return rank_submittal_matches([_submittal(r) for r in rows], q, limit)
+        return rank_submittal_matches([_submittal(r[:-1]) for r in rows], q, limit,
+                                      keep={r[0] for r in rows if r[-1]})
 
     def submittal_numbers(self, project_id, ids) -> dict[str, str | None]:
         return {k: n for k, (n, _) in self.submittal_heads(project_id, ids).items()}

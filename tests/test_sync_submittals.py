@@ -1365,7 +1365,7 @@ def test_dry_run_counts_revision_rows(store, clock):
                                  setup_parties=frozenset(), scope_pred=ss.all_in_scope,
                                  now=clock, dry_run=True)
     assert set(out) == {"marked", "unmarked", "regrouped", "rescoped", "unchanged", "items",
-                        "revisionRows"}
+                        "revisionRows", "revisionsMarked", "revisionsUnmarked"}
     assert out["revisionRows"] == 2 and out["items"] == 1
     counts = cproject.apply_submittal_rules(store, P, now=clock, dry_run=True)
     assert counts["revisionRows"] == 2
@@ -1379,3 +1379,105 @@ def test_item_mark_is_any_revision(store, clock):
     assert marked(store, "1")  # the item-level mark: any revision took part
     rows = revs(store, "1")
     assert rows[0]["nya_first_seen_at"] is not None and rows[1]["nya_first_seen_at"] is None
+
+
+# ---------------------------------------------------------------- review fixes (draft bump)
+
+def _draft_bump(store, clock):
+    """Item 1: NYA in rev 0 (detail never read), then ACC opens rev 1 in Draft, list only.
+    Item 2: a draft NYA never took part in."""
+    env(store)
+    src = FakeSource([rec("1", revision=0, ball=[("user", NYA_U)]),
+                      rec("2", revision=0, state="draft")])
+    assert sync(src, store, clock, detail_cap=0, files_cap=0)["status"] == "ok"
+    clock.advance(hours=1)
+    src.records["1"] = rec("1", revision=1, state="draft", updated=clock())
+    res = sync(src, store, clock, mode="incremental", open_pass=False, detail_cap=0,
+               files_cap=0, open_slice=0)
+    assert res["status"] in ("ok", "warning"), res
+    rows = revs(store, "1")
+    assert rows[0]["view_group"] == 3 and rows[0]["nya_first_seen_at"] is not None
+    assert rows[1]["view_group"] is None
+
+
+def test_draft_bump_earlier_row_still_crawled(store, clock):
+    """A draft current revision hides its own row only: the item stays due for its detail
+    and files read and counts as unread, so the listed rev 0 row gets its response."""
+    _draft_bump(store, clock)
+    assert store.submittal_detail_due(P, limit=10, open_slice=0, now=clock()) == ["1"]
+    assert store.submittal_files_due(P, limit=10) == ["1"]
+    assert store.item_health(P, "submittal")["detail_unread"] == 1
+
+
+def test_draft_bump_earlier_row_found(store, clock):
+    from backend.views import ViewService
+    _draft_bump(store, clock)
+    assert [s.id for s in store.find_submittals_by_number(P, "S-1")] == ["1"]
+    assert store.find_submittals_by_number(P, "S-2") == []
+    [hit] = ViewService(store, P, kind="submittal").find_items("S-1")
+    assert (hit["id"], hit["revision"], hit["group"]) == ("1~0", 0, "closed")
+
+
+def test_health_counts_revision_only_mark(store, clock):
+    """NYA managed rev 0 only (the item mark stays empty): the row is listed, so its item
+    going from ACC is still a coverage notice."""
+    env(store)
+    r0 = dataclasses.replace(rev(0), manager=Party("user", NYA_U))
+    r1 = dataclasses.replace(rev(1), manager=Party("user", OTHER_U))
+    src = FakeSource([rec("1", revision=1, ball=[("user", OTHER_U)],
+                          manager=("user", OTHER_U))], revisions={"1": (r0, r1)})
+    assert sync(src, store, clock)["status"] in ("ok", "warning")
+    assert revs(store, "1")[0]["nya_first_seen_at"] is not None
+    assert derived(store, "1").get("nya_first_seen_at") is None
+    store.mark_submittals_deleted(P, ["1"], now=clock())
+    assert store.item_health(P, "submittal")["gone"] == 1
+
+
+def test_bump_before_detail_keeps_old_row_dates(store, clock):
+    """NYA manages rev 0 (Received from the record, detail unread); ACC bumps to rev 1: the
+    rev 0 row keeps its Received date until the detail gives rev 0 itself."""
+    env(store)
+    src = FakeSource([rec("1", revision=0, manager=("user", NYA_U), received=T0)])
+    assert sync(src, store, clock, detail_cap=0, files_cap=0)["status"] == "ok"
+    assert _rev_dates(store, "1")[0][0] == T0
+    clock.advance(hours=1)
+    src.records["1"] = rec("1", revision=1, manager=("user", OTHER_U), updated=clock(),
+                           received=clock())
+    res = sync(src, store, clock, mode="incremental", open_pass=False, detail_cap=0,
+               files_cap=0, open_slice=0)
+    assert res["status"] in ("ok", "warning"), res
+    assert _rev_dates(store, "1")[0][0] == T0
+
+
+def _rev_dates(store, sid):
+    return {n: (m["received_at"], m["responded_at"]) for n, m in revs(store, sid).items()}
+
+
+def test_setup_undo_counts_revision_rows(store, clock):
+    """The NYA-parties preview and save count the revision rows they mark and unmark (the
+    table lists rows), the same numbers both ways."""
+    env(store)
+    s1 = ("user", "S1")
+    r0 = dataclasses.replace(rev(0), manager=Party(*s1))
+    src = FakeSource([rec("1", revision=1, ball=[("user", OTHER_U)])],
+                     revisions={"1": (r0, rev(1))})
+    assert sync(src, store, clock)["status"] == "ok"
+    me = ("user", NYA_U)
+
+    def rederive(setup, removed=(), dry_run=False):
+        return ss.rederive_submittals(
+            store, P, nya=frozenset({me, *setup}), setup_parties=frozenset(setup),
+            scope_pred=ss.all_in_scope, now=clock, removed_setup=frozenset(removed),
+            dry_run=dry_run)
+
+    preview = rederive({s1}, dry_run=True)
+    assert (preview["revisionsMarked"], preview["revisionsUnmarked"]) == (1, 0)
+    saved = rederive({s1})
+    assert (saved["revisionsMarked"], saved["revisionsUnmarked"]) == (1, 0)
+    # S1 managed a past revision only: the item-level mark never moved
+    assert (saved["marked"], saved["unmarked"]) == (0, 0)
+    preview = rederive(set(), removed={s1}, dry_run=True)
+    assert (preview["revisionsMarked"], preview["revisionsUnmarked"]) == (0, 1)
+    saved = rederive(set(), removed={s1})
+    assert (saved["revisionsMarked"], saved["revisionsUnmarked"]) == (0, 1)
+    assert revs(store, "1")[0]["nya_first_seen_at"] is None

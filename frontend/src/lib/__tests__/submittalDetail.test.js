@@ -35,6 +35,7 @@ describe("submittal detail words", () => {
 
   it("the detail path encodes the id", () => {
     expect(submittalDetailPath("a/b")).toBe("/submittals/a%2Fb");
+    expect(submittalDetailPath("s1~2", "v 1")).toBe("/submittals/s1~2?view=v%201");
   });
 });
 

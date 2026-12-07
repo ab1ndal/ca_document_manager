@@ -280,7 +280,8 @@ def _sub_item_class(item, derived: dict, marks: dict, version: int, nya,
     from backend.sync_submittals import merged_parties
 
     row = marks.get(version)
-    current = item.revision if item.revision is not None else 0
+    # the current revision as the sync sets it (a stored revision above the listed one counts)
+    current, _ = submittal_revisions.current_revision(item.revision, derived.get("revisions"))
     is_current = bool(row["is_current"]) if row is not None else version == current
     if submittal_revisions.row_ignored(item.state, item.inaccessible_at is not None,
                                        is_current):

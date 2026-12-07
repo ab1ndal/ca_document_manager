@@ -100,14 +100,26 @@ export const NYA_PARTIES_WORDS = {
 };
 
 const submittals = (n) => `${Number(n ?? 0).toLocaleString("en-US")} ${Number(n) === 1 ? "submittal" : "submittals"}`;
+const revisionRows = (n) => `${Number(n ?? 0).toLocaleString("en-US")} ${Number(n) === 1 ? "submittal revision" : "submittal revisions"}`;
+
+// The table lists one row per revision, so the counts are the revision rows' when the server
+// sends them (`revisionsMarked` / `revisionsUnmarked`), else the submittals' (older answers).
+const markCounts = (out) =>
+  Number.isFinite(out?.revisionsMarked)
+    ? { marked: revisionRows(out.revisionsMarked), unmarked: Number(out.revisionsUnmarked ?? 0) }
+    : { marked: submittals(out?.marked ?? 0), unmarked: Number(out?.unmarked ?? 0) };
 
 /** The confirmation before a save: what the preview counted. */
-export const nyaPartiesConfirmText = ({ marked = 0, unmarked = 0 } = {}) =>
-  `This marks ${submittals(marked)} as NYA's (${Number(unmarked ?? 0).toLocaleString("en-US")} unmarked). Save?`;
+export const nyaPartiesConfirmText = (out = {}) => {
+  const c = markCounts(out || {});
+  return `This marks ${c.marked} as NYA's (${c.unmarked.toLocaleString("en-US")} unmarked). Save?`;
+};
 
 /** After a save: what it changed. */
-export const nyaPartiesSavedText = ({ marked = 0, unmarked = 0 } = {}) =>
-  `Saved. ${submittals(marked)} newly marked as NYA's, ${Number(unmarked ?? 0).toLocaleString("en-US")} unmarked.`;
+export const nyaPartiesSavedText = (out = {}) => {
+  const c = markCounts(out || {});
+  return `Saved. ${c.marked} newly marked as NYA's, ${c.unmarked.toLocaleString("en-US")} unmarked.`;
+};
 
 /** A failed NYA-parties preview or save in words; `saving` = a save (a timeout may have saved). */
 export function describeNyaPartiesError(err, { saving = false } = {}) {

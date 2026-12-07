@@ -1632,6 +1632,23 @@ def _sub_order(s: _SubmittalItem) -> tuple:
             item.id, row.revision_no if row.revision_no is not None else -1)
 
 
+def _terms_match(hay: str, terms: list[str]) -> bool:
+    """`matches_query`'s OR over an already lowered search text (`ItemAccess.hay`)."""
+    return any(t.lower() in hay for t in terms)
+
+
+def _sub_hay(s: _SubmittalItem) -> str:
+    """The search box's text of a submittal row: the record's (`search_text`) plus the row's
+    label ("03 30 00-12 rev 2"), so "00280 rev 1" finds that revision's row only (cached and
+    uncached builds alike: `_select` matches terms against this text too)."""
+    row = s.row
+    hay = search_text(row.item.data or {}, item_kinds.SUBMITTAL)
+    if row.row_key and row.revision_no is not None:
+        hay += " \n" + submittal_revisions.submittal_revision_label(row.item.number,
+                                                                     row.revision_no)
+    return hay.lower()
+
+
 ITEM_ACCESS: dict[str, ItemAccess] = {
     RFI: ItemAccess(
         id=lambda r: r.data.get("id"),
@@ -1644,7 +1661,7 @@ ITEM_ACCESS: dict[str, ItemAccess] = {
     item_kinds.SUBMITTAL: ItemAccess(
         id=lambda s: s.id,
         number=lambda s: str(s.row.item.number or ""),
-        hay=lambda s: search_text(s.row.item.data or {}, item_kinds.SUBMITTAL).lower(),
+        hay=_sub_hay,
         when=_sub_when,
         order=_sub_order,
         back_with_nya_since=lambda s: None),  # off for submittals in this release
@@ -2616,8 +2633,10 @@ class ViewService:
         if plan.filter is not None and not plan.filter.matches(rfi.data):
             return None
         bucket, meta = self._place(rfi, plan, decisions)
-        if (bucket is None or not matches_query(rfi.data, saved, self.kind)
-                or not matches_query(rfi.data, terms, self.kind)):
+        if bucket is None or not matches_query(rfi.data, saved, self.kind):
+            return None
+        if terms and not (matches_query(rfi.data, terms, self.kind) if self.kind == RFI
+                          else _terms_match(ITEM_ACCESS[self.kind].hay(rfi), terms)):
             return None
         return bucket, meta
 
@@ -3082,9 +3101,14 @@ class ViewService:
         for s in hits:
             num = (s.number or "").lower()
             match = "exact" if num == q else "prefix" if num.startswith(q) else "title"
-            # the newest revision row NYA took part in, else the current row (group None)
+            # the newest revision row NYA took part in that is in a group (a draft current
+            # row is not: an earlier marked row is), else the current row (group None)
             revs = marks.get(s.id) or {}
-            marked = [r for r, m in revs.items() if m.get("nya_first_seen_at") is not None]
+            inaccessible = s.inaccessible_at is not None
+            marked = [r for r, m in revs.items() if m.get("nya_first_seen_at") is not None
+                      and m.get("view_group") is not None
+                      and not submittal_revisions.row_ignored(
+                          s.state, inaccessible, bool(m.get("is_current")))]
             current = [r for r, m in revs.items() if m.get("is_current")]
             group = None
             if marked:
@@ -3103,7 +3127,8 @@ class ViewService:
                         "match": match})
         return out
 
-    def item_detail(self, item_id: str, *, project: dict | None = None) -> dict:
+    def item_detail(self, item_id: str, *, project: dict | None = None,
+                    view: dict | None = None) -> dict:
         """One stored item of this kind for the detail panel; the store only (never a
         source). RFI: `rfi_detail`. Another kind: any live item of the project (unknown,
         other-project, deleted or ignored (void, draft, refused by the source) -> NotFound,
@@ -3129,11 +3154,16 @@ class ViewService:
         files = derived.get("files")
         out = submittal_rows.detail(row, ctx, files if isinstance(files, list) else None)
         marks = self.store.submittal_revision_marks(self.project_id, [sid]).get(sid) or {}
-        out["revisionRows"] = [
-            {"id": submittal_revisions.row_key(sid, r), "revision": r,
-             "listed": (m.get("nya_first_seen_at") is not None
-                        and m.get("view_group") is not None)}
-            for r, m in sorted(marks.items())]
+        # listed: marked and grouped; with `view` (the panel's view), also listed by that view
+        # (`listed_in_view`: scope, filter, base), as carry-forward and the cell writes judge
+        rows = []
+        for r, m in sorted(marks.items()):
+            key = submittal_revisions.row_key(sid, r)
+            listed = m.get("nya_first_seen_at") is not None and m.get("view_group") is not None
+            if listed and view is not None:
+                listed = self.listed_in_view(view, key)
+            rows.append({"id": key, "revision": r, "listed": listed})
+        out["revisionRows"] = rows
         # the revision row's own mark (an item without a revision row yet: the item's)
         since = (row.rev_nya_first_seen_at if row.row_key
                  else derived.get("nya_first_seen_at"))

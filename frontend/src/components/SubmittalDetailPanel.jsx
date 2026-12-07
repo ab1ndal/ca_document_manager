@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Copy, Download } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge, NyaBadge } from "@/components/Badges";
@@ -401,8 +401,12 @@ const SUBMITTAL_SPEC = {
 
 /**
  * Right-side sheet with one whole submittal: the shared detail shell (header, Previous / Next,
- * Accept / Reject bar, toasts, return focus) with the submittal body. Props as the shell's.
+ * Accept / Reject bar, toasts, return focus) with the submittal body. Props as the shell's; the
+ * detail is read for the open view (`bodyProps.carry.viewId`), so the revision rows it offers
+ * ("Open rev N", the carry-forward source) are the ones that view lists.
  */
 export default function SubmittalDetailPanel(props) {
-  return <ItemDetailShell {...props} kind={SUBMITTAL} spec={SUBMITTAL_SPEC} />;
+  const viewId = props.bodyProps?.carry?.viewId ?? null;
+  const spec = useMemo(() => ({ ...SUBMITTAL_SPEC, path: (id) => submittalDetailPath(id, viewId) }), [viewId]);
+  return <ItemDetailShell {...props} kind={SUBMITTAL} spec={spec} />;
 }

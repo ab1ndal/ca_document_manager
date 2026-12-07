@@ -306,6 +306,22 @@ def _item_number(store, pid: str, kind: str, item_id: str) -> tuple[bool, str | 
     return row.item.deleted_at is None, number
 
 
+def _with_revision_row(store, pid: str, cells: list[dict]) -> list[dict]:
+    """The submittal cells keyed by an existing revision row (a value keyed by a bare id,
+    written before migration 26, is kept in place but never listed)."""
+    keys = {}
+    for cell in cells:
+        try:
+            sid, rev = submittal_revisions.parse_row_key(cell["rfiId"])
+        except ValueError:
+            continue
+        if rev is not None:
+            keys[cell["rfiId"]] = (sid, rev)
+    marks = store.submittal_revision_marks(pid, {sid for sid, _ in keys.values()})
+    return [c for c in cells if c["rfiId"] in keys
+            and keys[c["rfiId"]][1] in (marks.get(keys[c["rfiId"]][0]) or {})]
+
+
 def _empty_value(value) -> bool:
     """An NYA cell with nothing in it (never written, cleared, or an empty text / team)."""
     return value is None or value == "" or value == [] or value == {}
@@ -374,17 +390,19 @@ def _check_definition_rights(store, ctx: ProjectCtx, column: dict) -> None:
         raise Forbidden()
 
 
-def _listed_keys(view: dict) -> list[str]:
-    """The `nya:` keys the view's saved columns list, shown or hidden, in order."""
-    return [c["key"] for c in view_columns(view.get("columns")) if ic.parse_key(c["key"])]
+def _listed_keys(view: dict, *, shown_only: bool = False) -> list[str]:
+    """The `nya:` keys the view's saved columns list, shown or hidden (`shown_only`: the
+    enabled ones, as the table and panel show them), in order."""
+    return [c["key"] for c in view_columns(view.get("columns")) if ic.parse_key(c["key"])
+            and (not shown_only or c["enabled"])]
 
 
-def _listable_on(store, pid: str, view: dict) -> list[dict]:
-    """The live columns of the view's kind the view lists (enabled or not) and may list, in
-    its order."""
+def _listable_on(store, pid: str, view: dict, *, shown_only: bool = False) -> list[dict]:
+    """The live columns of the view's kind the view lists (enabled or not; `shown_only`:
+    enabled) and may list, in its order."""
     by_key = {c["key"]: c for c in store.list_internal_columns(pid, kind=_view_kind(view))}
     out = []
-    for key in _listed_keys(view):
+    for key in _listed_keys(view, shown_only=shown_only):
         col = by_key.get(key)
         if col is not None and ic.may_list(col, view):
             out.append(col)
@@ -734,6 +752,8 @@ def add_internal_routes(app: FastAPI) -> None:
         view = (_owning_view(column, _views_by_id(store, ctx.pid, _kinds(ctx)))
                 if column["scope"] == "view" else None)
         cells = store.internal_column_values(ctx.pid, col_id)
+        if ic.kind_of(column) == "submittal":
+            cells = _with_revision_row(store, ctx.pid, cells)
         people = _people(store, ctx.pid, [(column, c["value"]) for c in cells])
         values = []
         if ic.kind_of(column) == "rfi":
@@ -947,15 +967,18 @@ def add_internal_routes(app: FastAPI) -> None:
 
     # ------------------------------------------------------------ carry-forward
 
-    def _carry_target(request: Request, ctx: ProjectCtx, view: str, item_id: str):
+    def _carry_target(request: Request, ctx: ProjectCtx, view: str, item_id: str, *,
+                      shown_only: bool):
         """(store, view, item number, columns) of a carry-forward on a submittal view's
-        revision row; an RFI view -> 404, a bare id or an unlisted row -> 409 `not_in_view`."""
+        revision row; an RFI view -> 404, a bare id or an unlisted row -> 409 `not_in_view`.
+        `shown_only`: the columns the view shows (a copy never fills a hidden cell)."""
         store = store_of(request)
         saved = _visible_view(store, ctx, view)
         if _view_kind(saved) != "submittal":
             raise NotFound()
         _, number = _check_cell_target(store, ctx, saved, None, item_id)
-        return store, saved, number, _listable_on(store, ctx.pid, saved)
+        return store, saved, number, _listable_on(store, ctx.pid, saved,
+                                                  shown_only=shown_only)
 
     @app.post(f"{base}/views/{{view}}/internal-values/carry-forward",
               dependencies=[Depends(_capped)])
@@ -966,7 +989,8 @@ def add_internal_routes(app: FastAPI) -> None:
         `skippedInvalid` when a value no longer fits its column). Numbers only: the words are
         the UI's."""
         session = _session_of(body.session)
-        store, saved, number, columns = _carry_target(request, ctx, view, body.itemId)
+        store, saved, number, columns = _carry_target(request, ctx, view, body.itemId,
+                                                      shown_only=True)
         source = _carry_source(store, ctx, saved, body.itemId)
         _, from_rev = submittal_revisions.parse_row_key(source)
         ids = [c["id"] for c in columns]
@@ -982,14 +1006,21 @@ def add_internal_routes(app: FastAPI) -> None:
             if not _empty_value(target.get("value")):
                 filled += 1
                 continue
+            try:  # as the PUT route: a value that no longer fits (a retired choice) is skipped
+                ic.validate_value(column, value)
+            except ic.InvalidValue:
+                invalid += 1
+                continue
             audit = {**_audit_target(saved, column, "submittal", body.itemId, number),
                      "copiedFrom": source}
             try:
+                # strict: a cell someone filled meanwhile, even with the same value, is a
+                # conflict, so Undo only ever clears what this copy wrote
                 cell = store.set_internal_value(
                     ctx.pid, column_id=column["id"], rfi_id=body.itemId, value=value,
                     expected_version=target.get("version"), by=_by(ctx),
                     by_name=ctx.user.name, audit=audit, session_id=session,
-                    ignore_locks=not live_on(request))
+                    ignore_locks=not live_on(request), strict=True)
             except InternalValueConflict:  # written meanwhile: never overwritten
                 filled += 1
                 continue
@@ -1017,7 +1048,8 @@ def add_internal_routes(app: FastAPI) -> None:
         changed since is kept and counted). -> `{cleared: [{column, version}],
         skippedChanged, skippedLocked}`."""
         session = _session_of(body.session)
-        store, saved, number, columns = _carry_target(request, ctx, view, body.itemId)
+        store, saved, number, columns = _carry_target(request, ctx, view, body.itemId,
+                                                      shown_only=False)
         by_id = {c["id"]: c for c in columns}
         cleared: list[dict] = []
         changed = locked = 0
