@@ -115,6 +115,10 @@ PD = `.../2026-12-05-people-directory.md`.
   due = received + 21 BUSINESS days** (change; per-project setting). #47 business days **Mon-Fri, no
   holidays** (default). **#49 per-engineer numbers (dashboard + Engr tally) visible to everyone on the
   project** (change; apply after the people build). #40 Admins see full audit of every project (default).
+  Per-revision change plan done (`2026-12-06-submittals-per-revision.md`, 750 lines, hardened + 2 convergence
+  rounds: 6 then 4 applied); build after the people build. Its Q1-Q10 defaults: rows only for revisions NYA
+  took part in; manual "Copy empty NYA fields from rev N"; Days Held in calendar days; past rows show
+  current title/spec; one row per revision number (reopen shown in panel).
 **Release and live access**
 1. How do stages 1-6 go to `main`? **Default:** PRs in build order from each stage's merge commit on
    `release/next2`: small-batch; retire-legacy A, B, C1+C2, C3 (weekday 06-18 PT), D1; internal-columns;
