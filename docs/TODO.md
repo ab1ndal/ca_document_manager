@@ -107,6 +107,12 @@ PD = `.../2026-12-05-people-directory.md`.
   - **People directory building** on defaults (Q13-Q20) on `feat/people-directory` (worktree
     `.claude/worktrees/people`, test DB `cadocmgr_test_people`, migration **25**): Tasks 0-10, then Codex +
     Claude review + one fix round. No real Graph calls; CSV path until IT grants `User.Read.All`.
+    Built Tasks 0-9 + 10 docs (19 commits), reviewed (Codex + Claude), 13 findings fixed (firm status under
+    firm lock, lock order deadlock, viewer privacy of firm status, Graph lease through Retry-After, picker
+    keyboard). Fast 4407, vitest 1618, PG touched files ~500. **9b/9c (Engr tally, dashboard per-engineer)
+    were left uncommitted by a builder that stopped early** -> finisher running (+ #49 visibility change),
+    then a separate review of that part. Timing `test_people_list_300_people_under_50ms` 72-75 ms under load
+    (re-measure quiet).
     (`docs/superpowers/plans/2026-12-06-submittals-view.md`; user: plan + implement by Monday, mirror the RFI view).
 - **Answers (user, 2026-12-06):** People Q17 initials **firm-wide**; Q15 **PM may add** not-yet-reviewed people;
   Q16 Entra-disabled = **flag only** (all = defaults, as built). Submittals Q3 NYA took part = **any NYA role**
