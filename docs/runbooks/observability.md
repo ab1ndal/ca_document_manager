@@ -33,6 +33,8 @@ Main lines:
   routes (`m`, `r`, `n`, `e` errors, `slow`, `p50`, `p95`), view builds by `hit|incremental|full`,
   browser counts. Counters reset at each restart; the snapshot is how they survive.
 - `client error` (logger `backend.client`, WARNING, max 60/min) — a scrubbed browser error.
+- `firm_refresh status=...` (logger `backend.firm_refresh`, INFO, one per NYA-list refresh) — counts
+  and codes only (section 3).
 
 Rollback: App Setting `LOG_FORMAT=text` + restart (no deploy) gives the old text line with the
 data appended as JSON, so the greps below still match.
@@ -121,6 +123,15 @@ Before acting on an alert open the admin Projects tab: it names the project and 
 
 `GET /api/admin/health` (Admins) also has a `live` part (stream and listener state of the
 instance that answered, live lock rows, the NOTIFY queue): see `docs/runbooks/live-updates.md`.
+
+`GET /api/admin/health` also has a `firmDirectory` part (the NYA list's Entra refresh, codes and
+numbers only): `source` (`off|graph`), `running`, `lastStatus` (`ok|warning|error`), `lastError` (a
+code such as `graph_forbidden`), `lastSuccessAt`, `lastFinishedAt`, `counts`, and `stale` = true when
+the source is `graph` and no refresh succeeded for 36 h (the People tab shows it as a banner). Each
+refresh logs one INFO line (logger `backend.firm_refresh`):
+`firm_refresh status=<code> trigger=<schedule|admin|cli> pages=<n> adds=<n> links=<n> updates=<n>
+missing=<n> ms=<n>`; no names, emails or object ids. Codes, fixes and the IT permission step:
+`docs/runbooks/firm-directory.md`.
 
 ## 4. Browser reports
 
