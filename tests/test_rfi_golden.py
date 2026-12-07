@@ -55,7 +55,7 @@ def _get(env, path, headers=AUTH):
     return {"status": r.status_code, "body": r.json()}
 
 
-def capture(clock) -> dict:
+def capture(clock, before=None) -> dict:
     env = conditions(make(clock, views=False,
                           rfis=[*fx.real_rfis(), CLOSED, ANSWERED, VOID]))
     # scope: assigned to the connected account, any status, so every group has rows
@@ -64,6 +64,8 @@ def capture(clock) -> dict:
         "field": "assignedTo", "op": "in", "values": [{"ref": "connection"}]}}}, v,
         "admin@nya.com")
     cp.apply_rules(env.store, P, rederive_limit=None)
+    if before is not None:
+        before(env)
     http = env.http
     out: dict[str, dict] = {}
     # a highlight rule and an internal column (listed on INC 3) with one value
