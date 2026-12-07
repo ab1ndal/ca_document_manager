@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import ProjectSwitcher from "@/components/ProjectSwitcher";
 import { AppTitle } from "@/components/BrandMark";
 import Toaster from "@/components/Toaster";
-import { useToast } from "@/hooks/useToast";
+import { toastMsByKind, useToast } from "@/hooks/useToast";
 import ProjectDetails from "@/components/setup/ProjectDetails";
 import ConnectionSection from "@/components/setup/ConnectionSection";
 import PlatformProjectSection from "@/components/setup/PlatformProjectSection";
@@ -136,7 +136,8 @@ export default function ProjectSetupPage({
   const ui = kindUi(kind);
   const isRfi = ui.kind === DEFAULT_KIND;
   const [notice, setNotice] = useState(initialNotice || null);
-  const { toasts, toast, dismissToast } = useToast();
+  // a toast with Undo stays long enough to use it, and stops while hovered or focused
+  const { toasts, toast, dismissToast, holdToast } = useToast({ durationMs: toastMsByKind });
   const [connectionKey, setConnectionKey] = useState(0);
   // GET /views: the Views section (with the note for a project still on the old increment
   // setup) and the checklist's "Create the views" step.
@@ -390,7 +391,7 @@ export default function ProjectSetupPage({
           />
         </main>
       </div>
-      <Toaster toasts={toasts} onDismiss={dismissToast} />
+      <Toaster toasts={toasts} onDismiss={dismissToast} onHold={holdToast} />
     </div>
   );
 }

@@ -171,3 +171,36 @@ export function mergePeopleMaps(prev, next) {
   }
   return out;
 }
+
+const letters = (word) =>
+  String(word ?? "")
+    .normalize("NFKD")
+    .replace(/[^A-Za-z]/g, "")
+    .toUpperCase();
+
+/**
+ * The initials the add form proposes for an outside person / company (server `pick_initials`,
+ * without the numbered fallback: the server derives those): a company of one token of 1-8 letters
+ * by its label ("HDR", "SCHUFF"), else the first letters of the name's parts (at most 3: the first
+ * two and the last), extended with the last part's letters while `taken` holds them; "" when
+ * nothing free is found (the server then picks).
+ */
+export function proposeInitials(kind, name, taken = []) {
+  const used = new Set([...taken].filter(Boolean).map((t) => String(t).toUpperCase()));
+  const parts = String(name ?? "").split(/\s+/).map(letters).filter(Boolean);
+  if (!parts.length) return "";
+  if (kind === "company" && String(name).trim().split(/\s+/).length === 1) {
+    const label = parts[0];
+    if (label.length <= 8 && !used.has(label)) return label;
+  }
+  const picked = parts.length > 3 ? [...parts.slice(0, 2), parts[parts.length - 1]] : parts;
+  let value = picked.map((p) => p[0]).join("");
+  if (!used.has(value)) return value;
+  const max = kind === "company" ? 8 : 4;
+  for (const ch of picked[picked.length - 1].slice(1)) {
+    value += ch;
+    if (value.length > max) break;
+    if (!used.has(value)) return value;
+  }
+  return "";
+}

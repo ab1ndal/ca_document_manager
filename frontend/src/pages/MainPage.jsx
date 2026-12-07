@@ -184,7 +184,7 @@ export default function MainPage({
   const allowSettings = can(project, "edit_settings");
   const allowFullSync = can(project, "connect");
 
-  const { toasts, toast, dismissToast } = useToast({ initialNotice, durationMs: toastMsByKind });
+  const { toasts, toast, dismissToast, holdToast } = useToast({ initialNotice, durationMs: toastMsByKind });
 
   // Saved views, always asked by id: the cached listing first, then GET /views. A failed GET
   // keeps the cached copy and says so (a 404 / 403 = the project went away, never "no views").
@@ -1658,7 +1658,7 @@ export default function MainPage({
           p?.proceed();
         }}
       />
-      {openRfi ? null : <Toaster toasts={toasts} onDismiss={dismissToast} />}
+      {openRfi ? null : <Toaster toasts={toasts} onDismiss={dismissToast} onHold={holdToast} />}
     </div>
   );
 }

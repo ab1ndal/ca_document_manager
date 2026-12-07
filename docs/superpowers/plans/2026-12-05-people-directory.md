@@ -2864,7 +2864,7 @@ Company or group), `frontend/src/components/setup/StaffPicker.jsx` (cmdk combobo
 - Empty states: no outside people yet -> "No outside people yet. Add consultants or companies you assign
   RFIs to."; candidates empty -> "Nobody in the NYA list matches "<q>"." (+ the Admin link above).
 
-- [ ] **Step 1: Failing tests:** filters + counts; Remove button gone, menu shows Mark inactive;
+- [x] **Step 1: Failing tests:** filters + counts; Remove button gone, menu shows Mark inactive;
   mark-inactive calls `POST /people/{id}/inactive` with version and the row moves; staff picker groups
   kept / new, adding a new person shows the confirmation sentence, `initials_taken` asks for
   project-only initials and retries with them, an inactive assignment offers "Make active again";
@@ -2884,6 +2884,36 @@ Company or group), `frontend/src/components/setup/StaffPicker.jsx` (cmdk combobo
 - *Picker shows a room or a shared mailbox under "New in the NYA list":* only until the Admin's
   one-time prune; the second group is visually quieter and says what adding means.
 - *Long lists:* search box; no virtualisation (revision 2, R2.9 U2).
+
+**As built (2026-12-06; binding for Tasks 8b, 9, 10):**
+- `components/ui/ComboList.jsx` is the shared combobox + listbox (no cmdk): groups as `role="group"` +
+  `aria-labelledby`, `aria-selected` = chosen (not the highlight), `aria-multiselectable` when
+  `multiple`, Escape closes keeping the text, optional polite `status` line, `emptyContent`,
+  `focusKey` / `inputRef`. `conditions/ValuePicker.jsx` is now a thin wrapper over it; Task 9's Person
+  picker reuses it (`multiple` for the team).
+- `setup/StaffPicker.jsx` (200 ms debounce over `GET /people/candidates`, groups "NYA staff" / "New in
+  the NYA list (not reviewed yet)", status line, Try again); `setup/AddPeopleDialog.jsx` (three kinds;
+  staff: role, `reactivate` for an inactive assignment, project-only initials only after
+  `initials_taken`; outside / company: initials proposed by `lib/people.js proposeInitials`, company
+  up to 8 letters, `person_exists` -> "Add anyway" = `confirmDuplicate`); `setup/PersonRowMenu.jsx`;
+  `setup/PersonEditDialogs.jsx` (`ProjectInitialsDialog` with "Use NYA-wide initials", `EditPersonDialog`).
+  Words and helpers live in `lib/setup.js` (`PEOPLE_FILTERS`, `peopleFilterCounts`, `filterPeople`,
+  `personTag`, `personStatusWords`, `markInactiveText`, `markedInactiveToast`, `describePeopleError`,
+  `validateCompanyInitials`, `candidatesStatus`, `candidateItems`, the new CODE_MESSAGES).
+- The old-API fallback is the previous section, moved to `setup/LegacyMembersSection.jsx` (with
+  `notice`, `allowRemove=false`); `PeopleSection` renders it when `usePeople().oldServer`.
+- Role changes of active staff go through the existing `POST /members` (the directory has no role
+  write); the select shows only for active staff with a `memberEmail`.
+- "Open in the NYA list" / "Add someone to the NYA list" call an `onOpenFirmList(person?)` prop that
+  `ProjectSetupPage` does not pass yet: Task 8b wires it to the Admin People tab (until then both
+  are hidden).
+- The confirm line naming an env Principal / Admin (they keep access) is not shown: the directory view
+  carries no firm-role data. Task 8b may add it if the view gains a `firmRole`.
+- Mark inactive keeps the confirm open (busy) until the reload lands, then closes it and moves focus
+  to the next row's menu (else the previous, else the filter); the toast has Undo.
+- Toast hold (U19): `useToast` has per-toast timers and `holdToast(id, held)` (resume >= 2 s);
+  `Toaster` takes `onHold` (hover / focus flags) and every page passes it.
+- `isLastPm` counts active PMs only (`projectStatus`, else a directory person's `status`).
 
 ### Task 8b: Admin portal "People" tab (the NYA list)
 
@@ -4892,7 +4922,7 @@ Tests `peopleSection.render.test.jsx` (update), `addPersonDialog.render.test.jsx
   API has no such routes); today's add-member form and role change keep working against the old
   routes. No `DELETE /members` from the new bundle (mark inactive needs the new API).
 
-- [ ] **Step 1: Failing tests:** filters + counts; Remove button gone, menu shows Mark inactive;
+- [x] **Step 1: Failing tests:** filters + counts; Remove button gone, menu shows Mark inactive;
   mark-inactive calls `POST /people/{id}/inactive` with version and the row moves to "Inactive &
   former"; add outside person / company flows; initials taken shows holder; Admin-only firm actions;
   last-active-PM warning ignores inactive PMs; adding an inactive member's email offers "Make active

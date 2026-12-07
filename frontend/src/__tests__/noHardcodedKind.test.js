@@ -83,6 +83,7 @@ const RFI_WORDS_OK = new Set([
   "lib/projectPicker.js",
   "components/setup/ConnectionSection.jsx",
   "components/setup/PeopleSection.jsx",
+  "components/setup/LegacyMembersSection.jsx",
   "components/setup/PlatformProjectSection.jsx",
   "components/setup/ProjectStatusSection.jsx",
   "components/setup/SyncHistorySection.jsx",

@@ -50,7 +50,7 @@ export default function AdminPage({ api, me, onBack, backLabel = "Back", onLogou
   const [loc] = useState(() => readAdminLocation());
   const [tab, setTab] = useState(() => (admin ? initialTab || loc.tab : "projects"));
   const [filters, setFilters] = useState(loc.filters);
-  const { toasts, toast, dismissToast } = useToast({ durationMs: toastMsByKind });
+  const { toasts, toast, dismissToast, holdToast } = useToast({ durationMs: toastMsByKind });
   const headingRef = useRef(null);
   const title = adminTitle(me);
 
@@ -118,7 +118,7 @@ export default function AdminPage({ api, me, onBack, backLabel = "Back", onLogou
           )}
         </main>
       </div>
-      <Toaster toasts={toasts} onDismiss={dismissToast} />
+      <Toaster toasts={toasts} onDismiss={dismissToast} onHold={holdToast} />
     </div>
   );
 }
