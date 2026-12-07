@@ -36,13 +36,19 @@ def _records() -> tuple[list, dict]:
     for i in range(N):
         sid = f"s{i:05d}"
         ball = ((("company", f"C{i % 40}"),) if i % 3 else (("user", fx.NYA_USER_ID),))
+        # NYA's log shape (~1.6 revisions per item): 3 of 5 items with one revision, then 2,
+        # then 3 or 4 (about 5,100 revision rows in all)
+        count = (1, 1, 1, 2, 3 + (i // 5) % 2)[i % 5]
         rec = dataclasses.replace(
             base, source_id=sid, number=f"{i:05d}", number_sort=f"{i:05d}",
+            revision=count - 1,
             title=f"INC {1 + i % 6} - {base.title or 'Item'} {i}",
             ball_in_court=tuple(Party(k, v, None) for k, v in ball),
             raw={**payload, "id": sid})
         records.append(rec)
-        revisions[sid] = (rev(1, [task("company", f"C{i % 40}"), task("user", f"U{i % 25}")]),)
+        revisions[sid] = tuple(
+            rev(n, [task("company", f"C{(i + n) % 40}"), task("user", f"U{i % 25}")])
+            for n in range(count))
     return records, revisions
 
 
@@ -55,7 +61,7 @@ def test_rederive_3000_within_budget(pg_store, clock):
     store.set_item_kinds(P, ["rfi", "submittal"], BY)
     records, revisions = _records()
     res = ss.run_submittal_sync(FakeSource(records, revisions=revisions), store, P, "full",
-                                expect_platform=NO_PICK_CHECK, now=clock)
+                                expect_platform=NO_PICK_CHECK, now=clock, detail_cap=N)
     assert res["status"] in ("ok", "warning"), res
     # a setup party (one of 40 companies) that marks more items: a re-derive with writes
     store.put_settings_doc(P, submittal_parties.CONFIG_KEY, [{"kind": "company", "id": "C7"}],
@@ -67,4 +73,5 @@ def test_rederive_3000_within_budget(pg_store, clock):
         elapsed = time.perf_counter() - t
     print(f"\nrederive {N} submittals: {elapsed:.2f} s, {out}")
     assert out["marked"] > 0
+    assert out["revisionRows"] > int(1.6 * N)  # every revision row re-derived
     assert elapsed < ac.REDERIVE_BUDGET_SECONDS

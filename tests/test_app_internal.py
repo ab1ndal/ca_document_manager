@@ -301,7 +301,7 @@ def test_value_body_rejects_bool_version_and_oversize_ids(env):
     list_on(env, "inc-3", "nya:hot")
     assert put(env, "x", expected=True).status_code == 422
     assert put(env, "x", expected=0).status_code == 422
-    assert put(env, "x", rfi="r" * 65).status_code == 422
+    assert put(env, "x", rfi="r" * 97).status_code == 422  # ids up to 96 (row keys)
     assert put(env, "x", column="Bad Id").status_code == 422
     r = put(env, "x" * 70_000)
     assert r.status_code == 413 and r.json() == {"error": "too_large"}
@@ -805,7 +805,7 @@ def test_rfi_view_never_lists_submittal_layout(subenv):
     sub = subenv.http.get(f"{BASE}/views/sub-inc-3/log-layouts", headers=AUTH).json()
     assert [x["id"] for x in rfi["layouts"]] == ["inc3-log"]
     assert [x["id"] for x in sub["layouts"]] == ["inc3-submittals"]
-    assert sub["layouts"][0]["reviewDays"] == 21
+    assert sub["layouts"][0]["reviewBusinessDays"] == 21
     assert "reviewDays" not in rfi["layouts"][0]
     subenv.store.set_config(P, "log_layouts", None)
     rfi = subenv.http.get(f"{BASE}/views/inc-3/log-layouts", headers=AUTH).json()
@@ -833,34 +833,34 @@ def test_submittal_preset_columns_kind(subenv):
 
 
 def test_review_days_setting(subenv):
-    gen = subenv.store.view_generation(P)
-    sgen = subenv.store.view_generation(P, "submittal")
+    """The old `log_review_days` is RFI-layout only: the submittal layout uses the project's
+    NYA review time (`/settings/review-days`) and is not listed here."""
     got = subenv.http.get(f"{BASE}/log-review-days?kind=submittal", headers=AUTH).json()
-    assert got == {"reviewDays": {"inc3-submittals": 21}}
-    assert subenv.http.put(f"{BASE}/log-review-days?kind=submittal", headers=AUTH,
-                           json={"inc3-submittals": 14}).status_code == 403
+    assert got == {"reviewDays": {}}
     r = subenv.http.put(f"{BASE}/log-review-days?kind=submittal", headers=PM_AUTH,
                         json={"inc3-submittals": 14})
-    assert r.status_code == 200 and r.json() == {"reviewDays": {"inc3-submittals": 14}}
-    assert subenv.store.get_config(P, "log_review_days") == {"inc3-submittals": 14}
-    (a,) = _audits(subenv, "log_review_days_set")
-    assert a["detail"] == {"before": {"inc3-submittals": 21}, "after": {"inc3-submittals": 14},
-                           "itemKind": "submittal"}
-    layouts = subenv.store.get_config(P, "log_layouts")
-    assert layouts is None or isinstance(layouts, list)
-    for bad in (0, 91, "x", None):
-        r = subenv.http.put(f"{BASE}/log-review-days?kind=submittal", headers=PM_AUTH,
-                            json={"inc3-submittals": bad})
-        assert r.status_code == 422, bad
-    r = subenv.http.put(f"{BASE}/log-review-days?kind=submittal", headers=PM_AUTH,
-                        json={"inc3-log": 7})
     assert r.status_code == 400 and r.json()["error"] == "unknown_layout"
-    assert subenv.store.view_generation(P) == gen
-    assert subenv.store.view_generation(P, "submittal") == sgen
-    # the view's layout answer carries the saved value
-    subenv.store.set_config(P, "log_layouts", ["inc3-submittals"])
+    assert subenv.store.get_config(P, "log_review_days") is None
+
+
+def test_old_log_review_days_not_listed_for_submittal_layout(subenv):
+    from backend.app_internal import _review_days_json
+    assert _review_days_json(subenv.store, P, "submittal") == {"reviewDays": {}}
+    assert _review_days_json(subenv.store, P, "rfi") == {"reviewDays": {}}
+
+
+def test_view_layouts_send_review_business_days(subenv):
+    subenv.store.set_config(P, "log_layouts", ["inc3-log", "inc3-submittals"])
     sub = subenv.http.get(f"{BASE}/views/sub-inc-3/log-layouts", headers=AUTH).json()
-    assert sub["layouts"][0]["reviewDays"] == 14
+    assert sub["layouts"][0]["reviewBusinessDays"] == 21
+    assert "reviewDays" not in sub["layouts"][0]
+    assert subenv.http.put(f"{BASE}/settings/review-days?kind=submittal", headers=PM_AUTH,
+                           json={"reviewBusinessDays": 15}).status_code == 200
+    sub = subenv.http.get(f"{BASE}/views/sub-inc-3/log-layouts", headers=AUTH).json()
+    assert sub["layouts"][0]["reviewBusinessDays"] == 15
+    rfi = subenv.http.get(f"{BASE}/views/inc-3/log-layouts", headers=AUTH).json()
+    assert "reviewBusinessDays" not in rfi["layouts"][0]
+    assert "reviewDays" not in rfi["layouts"][0]
 
 
 def test_review_days_kind_checks(env):
@@ -1527,3 +1527,47 @@ def test_column_tally_no_account_warns(penv, monkeypatch):
     out = tally(penv, person="engr").json()
     assert TALLY_NO_ACCOUNT in out["warnings"]
     assert out["person"]["answeredWaiting"]["count"] == 0
+
+
+def test_item_id_max_96(env):
+    """Submittal table rows are keyed `<id>~<revision>`: item ids up to 96 characters pass
+    the body and the detail query (then answered as any unknown item), 97 is refused."""
+    col(env)
+    list_on(env, "inc-3", "nya:hot")
+    key = "s" * 88 + "~12"  # 91 characters
+    assert put(env, "x", rfi=key).status_code not in (422,)
+    assert put(env, "x", rfi="s" * 97).status_code == 422
+    ok = env.http.get(f"{BASE}/views/inc-3/internal-values?rfiId={key}", headers=AUTH)
+    assert ok.status_code != 422
+    long = env.http.get(f"{BASE}/views/inc-3/internal-values?rfiId={'s' * 97}", headers=AUTH)
+    assert long.status_code == 422
+
+
+def test_internal_value_audit_names_revision(clock):
+    """A value written on an earlier revision row names that row in the audit:
+    "03 30 00-12 rev 2", never the row key."""
+    import dataclasses
+
+    from backend import sync_submittals as ss
+    from backend.submittal_revisions import row_key
+    from backend.sync import NO_PICK_CHECK
+    from tests.test_app_submittals import SID, _two_revisions, create, list_on, put
+    from tests.test_sync_submittals import NYA_U, rev, task
+    env = _two_revisions(clock)
+    # a third round, the item numbered as ACC spec-section numbers look
+    src = env.src
+    src.records[SID] = dataclasses.replace(src.records[SID], number="03 30 00-12", revision=3)
+    src.revs[SID] = (rev(1, [task("user", NYA_U, "completed")]),
+                     rev(2, [task("user", NYA_U, "completed")]),
+                     rev(3, [task("user", NYA_U, "in_progress")]))
+    res = ss.run_submittal_sync(src, env.store, P, "full", expect_platform=NO_PICK_CHECK,
+                                now=env.clock)
+    assert res["status"] in ("ok", "warning"), res
+    assert create(env, itemKind="submittal").status_code == 201
+    list_on(env, "sub-inc-3", "nya:engr")
+    key = row_key(SID, 2)
+    w = put(env, "AB", item=key)
+    assert w.status_code == 200, w.text
+    [audit] = _audits(env, "internal_value_set")
+    assert audit["detail"]["rfi"] == key
+    assert audit["detail"]["itemNumber"] == "03 30 00-12 rev 2"

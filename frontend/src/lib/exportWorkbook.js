@@ -67,6 +67,9 @@ export function buildViewWorkbook(ExcelJS, data, fields, lookups, meta, exported
 
     const headerRow = ws.getRow(1);
     headerRow.font = { bold: true };
+    sheet.columns.forEach((c, i) => {
+      if (c.note) headerRow.getCell(i + 1).note = c.note;
+    });
     headerRow.alignment = { vertical: "middle" };
     headerRow.height = 20;
 

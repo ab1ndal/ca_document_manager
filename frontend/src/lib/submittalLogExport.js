@@ -1,8 +1,11 @@
 // "Export for Submittals log": the shown submittal view's rows in the team's Submittals sheet
-// (UCSF's INC 3 log, header row 7), in its column order, so the rows paste as they are. The
-// server sends the submittal rows (number, dates, response, NYA columns); this module orders the
-// columns, works out "Due (+N days)" as the sheet's formula does, and says every blank it
-// leaves (header notes + a warning), never filling one from another value.
+// (UCSF's INC 3 log, header row 7), in its column order, so the rows paste as they are. One
+// sheet row per table row = per submittal revision ("version"); a submittal's rows are regrouped
+// oldest revision first, as the log has them. The server sends the rows (number, dates,
+// response, NYA columns, the "NYA review due" date = Received + the project's NYA review time in
+// business days, and that N in `meta.reviewBusinessDays`); this module orders the columns, marks
+// OVERDUE as the sheet's formula does, and says every blank it leaves (header notes + a
+// warning), never filling one from another value.
 
 import { formatFileStamp } from "./dates.js";
 import { exportFileName } from "./exportSheets.js";
@@ -12,20 +15,26 @@ import { layoutNotes, mappedKeys, teamCellValue, toExcelDate } from "./inc3LogEx
 
 export const SUBMITTAL_LOG_HEADERS = Object.freeze([
   "Submittal No.", "Spec No.", "version", "Priority", "Description", "Rec'd",
-  "Due (+21 days)", "Due (ACC)", "Returned", "Days Held", "Approval Response", "Addl Notes",
+  "Due (+21 business days)", "Due (ACC)", "Returned", "Days Held", "Approval Response", "Addl Notes",
   "Bluebeam Studio", "Engr", "Drawing/ Spec Impact", "INFO/NMA/ ACD",
 ]);
 export const DEFAULT_REVIEW_DAYS = 21;
-const DUE_HEADER = /^Due \(\+\d+ days\)$/;
+// the log's own "Due (+21 days)" and the app's "Due (+N business days)"
+const DUE_HEADER = /^Due \(\+\d+ (?:business )?days\)$/;
 const DATE_FORMAT = "mm/dd/yyyy";
 // the submittal row keys the log reads (asked from the server with the mapped NYA columns)
 export const SUBMITTAL_LOG_FIELDS = Object.freeze([
   "number", "specSection", "revision", "priority", "title", "receivedByNyaAt",
-  "respondedByNyaAt", "daysHeld", "nyaDueDate", "response",
+  "respondedByNyaAt", "daysHeld", "nyaDueDate", "nyaReviewDue", "response",
 ]);
 const NO_NYA_TASK = "no open NYA review task in ACC";
 const NO_NUMBER = "no number in ACC yet";
+const NEVER_RETURNED = "earlier revision, NYA never returned it";
+const NO_SERVER_DUE = "the server sent no NYA review due date; update the app";
 const OVERDUE = "OVERDUE";
+// the log columns fed by a row key an earlier revision leaves blank (row `_blank`)
+const ROUND_COLUMNS = Object.freeze({ "Approval Response": "response" });
+export const VERSION_NOTE = "One row per revision, as ACC numbers them (rev 0 = first).";
 
 const empty = (v) => v === undefined || v === null || v === "";
 const pacificDayFmt = new Intl.DateTimeFormat("en-CA", {
@@ -40,37 +49,65 @@ export function pacificDay(value) {
   return Number.isNaN(d.getTime()) ? null : pacificDayFmt.format(d);
 }
 
-const reviewDaysOf = (layout) => {
-  const n = Number(layout?.reviewDays);
-  return Number.isInteger(n) && n >= 1 && n <= 90 ? n : DEFAULT_REVIEW_DAYS;
+const validDays = (v) => {
+  const n = Number(v);
+  return v !== null && v !== undefined && v !== "" && Number.isInteger(n) && n >= 1 && n <= 90 ? n : null;
 };
 
-/** The sheet's headers, "Due (+N days)" with the project's review days. */
-export function submittalLogHeaders(layout) {
+/**
+ * The N of "Due (+N business days)": the rows' own (`meta.reviewBusinessDays`, the same build
+ * as their `nyaReviewDue`), else the layout's (`reviewBusinessDays`), else 21.
+ */
+export const reviewDaysOf = (layout, rowsDays = null) =>
+  validDays(rowsDays) ?? validDays(layout?.reviewBusinessDays) ?? DEFAULT_REVIEW_DAYS;
+
+/** The sheet's headers, "Due (+N business days)" with the project's NYA review time. */
+export function submittalLogHeaders(layout, rowsDays = null) {
   const headers = layout?.headers?.length ? layout.headers : SUBMITTAL_LOG_HEADERS;
-  const n = reviewDaysOf(layout);
-  return headers.map((h) => (DUE_HEADER.test(h) ? `Due (+${n} days)` : h));
+  const n = reviewDaysOf(layout, rowsDays);
+  return headers.map((h) => (DUE_HEADER.test(h) ? `Due (+${n} business days)` : h));
 }
 
-const addDays = (date, n) => new Date(date.getTime() + n * 86_400_000);
+const isEarlier = (r) => r?.isCurrentRevision === false;
+
+/**
+ * The rows in log order: each submittal's revision rows together at its first row's place,
+ * oldest revision first (the table lists newest first); everything else keeps its order.
+ */
+export function logOrder(rows) {
+  const list = (rows || []).filter((r) => r && typeof r === "object");
+  const groups = new Map();
+  const order = [];
+  list.forEach((r, i) => {
+    const key = r.submittalId ? `s:${r.submittalId}` : `r:${i}`;
+    if (!groups.has(key)) {
+      groups.set(key, []);
+      order.push(key);
+    }
+    groups.get(key).push(r);
+  });
+  const rev = (r) => (Number.isInteger(r.revision) ? r.revision : -1);
+  return order.flatMap((key) => groups.get(key).map((r, i) => [r, i]).sort((a, b) => rev(a[0]) - rev(b[0]) || a[1] - b[1]).map(([r]) => r));
+}
 
 /**
  * Sheet rows from submittal view rows: [{values: [...per header], _blank: {header: why},
- * number}], in the rows' order. `today`: the Pacific date ("YYYY-MM-DD") the "OVERDUE" check
- * uses (the sheet's `TODAY()`); `layout.mapping` fills the team columns from the view's NYA
- * columns (`columns`, by key).
+ * number}], in log order (`logOrder`). `today`: the Pacific date ("YYYY-MM-DD") the "OVERDUE"
+ * check uses (the sheet's `TODAY()`); `layout.mapping` fills the team columns from the view's
+ * NYA columns (`columns`, by key). The due date is the server's `nyaReviewDue`; an earlier
+ * revision is never OVERDUE.
  */
 export function buildSubmittalLogRows(rows, { layout = null, columns = null, today, people = undefined } = {}) {
   const sourceHeaders = layout?.headers?.length ? layout.headers : SUBMITTAL_LOG_HEADERS;
   const team = new Set([...(layout?.team || []), ...(layout?.overridable || [])]);
   const byKey = new Map((columns || []).map((c) => [c.key, c]));
-  const days = reviewDaysOf(layout);
   const todayDate = toExcelDate(today ?? pacificDay(new Date()));
-  return (rows || []).filter((r) => r && typeof r === "object").map((r) => {
+  return logOrder(rows).map((r) => {
     const blank = {};
+    const earlier = isEarlier(r);
     const received = toExcelDate(pacificDay(r.receivedByNyaAt));
     const returned = toExcelDate(pacificDay(r.respondedByNyaAt));
-    const due = received ? addDays(received, days) : null;
+    const due = empty(r.nyaReviewDue) ? null : toExcelDate(String(r.nyaReviewDue).slice(0, 10));
     const server = {
       "Submittal No.": empty(r.number) ? null : String(r.number),
       "Spec No.": empty(r.specSection) ? null : String(r.specSection),
@@ -78,8 +115,9 @@ export function buildSubmittalLogRows(rows, { layout = null, columns = null, tod
       Priority: empty(r.priority) ? null : String(r.priority),
       Description: empty(r.title) ? null : String(r.title),
       "Rec'd": received,
-      // the sheet: =IF(F="","",IF(AND(J="",TODAY()>F+N),"OVERDUE",F+N))
-      due: !due ? null : !returned && todayDate && todayDate > due ? OVERDUE : due,
+      // the sheet: =IF(F="","",IF(AND(J="",TODAY()>F+N),"OVERDUE",F+N)), N in business days;
+      // an earlier revision can't still be held, so it shows its date
+      due: !due ? null : !earlier && !returned && todayDate && todayDate > due ? OVERDUE : due,
       // a calendar date: its own day, never shifted to Pacific time
       "Due (ACC)": empty(r.nyaDueDate) ? null : toExcelDate(String(r.nyaDueDate).slice(0, 10)),
       Returned: returned,
@@ -88,6 +126,12 @@ export function buildSubmittalLogRows(rows, { layout = null, columns = null, tod
     };
     if (server["Submittal No."] === null) blank["Submittal No."] = NO_NUMBER;
     if (server["Due (ACC)"] === null) blank["Due (ACC)"] = NO_NYA_TASK;
+    if (server["Days Held"] === null && earlier && received && !returned) blank["Days Held"] = NEVER_RETURNED;
+    for (const [header, key] of Object.entries(ROUND_COLUMNS)) {
+      if (server[header] === null && r._blank?.[key]) blank[header] = r._blank[key];
+    }
+    const dueHeader = sourceHeaders.find((h) => DUE_HEADER.test(h));
+    if (dueHeader && received && !Object.hasOwn(r, "nyaReviewDue")) blank[dueHeader] = NO_SERVER_DUE;
     const values = sourceHeaders.map((header) => {
       if (DUE_HEADER.test(header)) return server.due;
       if (team.has(header)) {
@@ -112,16 +156,17 @@ const isDateHeader = (h) => h === "Rec'd" || h === "Due (ACC)" || h === "Returne
 
 /**
  * The Submittals sheet workbook of `rows` (submittal view rows). `meta`: {ExcelJS, columns (the
- * view's NYA columns), exportedAt, today ("YYYY-MM-DD", Pacific; default: exportedAt's), group}.
- * Header notes say each blank column and why, and the review days used.
+ * view's NYA columns), exportedAt, today ("YYYY-MM-DD", Pacific; default: exportedAt's), group,
+ * reviewDays (the rows' `meta.reviewBusinessDays`)}. Header notes say each blank column and
+ * why, the NYA review time used and that a version is a revision.
  */
 export function buildSubmittalLog(rows, layout, meta = {}) {
-  const { ExcelJS, columns = null, exportedAt = new Date(), group = null } = meta;
+  const { ExcelJS, columns = null, exportedAt = new Date(), group = null, reviewDays = null } = meta;
   const today = meta.today ?? pacificDay(exportedAt);
   const built = Array.isArray(meta.built) ? meta.built : buildSubmittalLogRows(rows, { layout, columns, today });
   const sourceHeaders = layout?.headers?.length ? layout.headers : SUBMITTAL_LOG_HEADERS;
-  const headers = submittalLogHeaders(layout);
-  const days = reviewDaysOf(layout);
+  const headers = submittalLogHeaders(layout, reviewDays);
+  const days = reviewDaysOf(layout, reviewDays);
   const blank = blankColumns(built, sourceHeaders);
   const fromLayout = layoutNotes(layout);
   for (const [h, why] of fromLayout.blank) if (!blank.has(h)) blank.set(h, why);
@@ -141,7 +186,10 @@ export function buildSubmittalLog(rows, layout, meta = {}) {
     const lines = [
       blank.has(source) ? `Left blank: ${blank.get(source)}.` : "",
       ...(fromLayout.headerNotes.get(source) || []),
-      DUE_HEADER.test(source) ? `Rec'd + ${days} days (this project's review days); OVERDUE when not returned by then.` : "",
+      DUE_HEADER.test(source)
+        ? `Rec'd + ${days} business days (Mon-Fri, no holidays; this project's NYA review time); OVERDUE when not returned by then. Earlier revisions are never OVERDUE.`
+        : "",
+      source === "version" ? VERSION_NOTE : "",
     ].filter(Boolean);
     if (lines.length) ws.getRow(1).getCell(i + 1).note = lines.join("\n");
   });
@@ -156,12 +204,15 @@ export function buildSubmittalLog(rows, layout, meta = {}) {
 
 const TIMEOUT_MS = 15000;
 
-/** The view's rows the log reads, for the shown group; mapped NYA columns with whole Notes. */
+/**
+ * The view's rows the log reads, for the shown group; mapped NYA columns with whole Notes ->
+ * {items, reviewDays} (`meta.reviewBusinessDays` of the same build, null from an older server).
+ */
 export async function fetchSubmittalLogRows(api, { viewId, q = "", group = null, nyaKeys = [] }) {
   let url = rowsRequestUrl({ view: viewId, q, fieldKeys: [...SUBMITTAL_LOG_FIELDS, ...nyaKeys], group });
   if (nyaKeys.length) url += `${url.includes("?") ? "&" : "?"}nyaFull=true`;
   const res = await api.get(url, { timeoutMs: TIMEOUT_MS });
-  return res?.items || [];
+  return { items: res?.items || [], reviewDays: res?.meta?.reviewBusinessDays ?? null };
 }
 
 /** The warning for blank columns ("" when none): columns grouped by reason. */
@@ -180,7 +231,7 @@ function blankMessage(blank, name) {
 export async function exportSubmittalLog({ api, data, meta, group = null, layout, columns = null, people = undefined, loadExcel, save, now = () => new Date(), warn }) {
   const view = meta?.view || data?.view || "";
   const name = layout?.name || "Submittals log";
-  const [items, { default: ExcelJS }] = await Promise.all([
+  const [{ items, reviewDays }, { default: ExcelJS }] = await Promise.all([
     fetchSubmittalLogRows(api, { viewId: meta?.viewId, q: meta?.q || "", group, nyaKeys: mappedKeys(layout) }),
     loadExcel(),
   ]);
@@ -188,7 +239,7 @@ export async function exportSubmittalLog({ api, data, meta, group = null, layout
   const exportedAt = now();
   const today = pacificDay(exportedAt);
   const built = buildSubmittalLogRows(items, { layout, columns, today, people });
-  const wb = buildSubmittalLog(items, layout, { ExcelJS, columns, exportedAt, today, group, built });
+  const wb = buildSubmittalLog(items, layout, { ExcelJS, columns, exportedAt, today, group, built, reviewDays });
   save(await wb.xlsx.writeBuffer(), exportFileName("Submittals_Log", view, group, formatFileStamp(exportedAt)));
   const sourceHeaders = layout?.headers?.length ? layout.headers : SUBMITTAL_LOG_HEADERS;
   const blank = blankColumns(built, sourceHeaders);

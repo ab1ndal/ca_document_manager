@@ -616,3 +616,82 @@ def test_try_submittal_days_held_counts_to_today(senv):
         "condition": scond({"field": "daysHeld", "op": "more_than", "value": 0})})
     assert r.status_code == 200, r.text
     assert r.json()["count"] == 1, r.json()
+
+
+def test_rederive_counts_keep_revision_rows():
+    import backend.app_conditions as ac
+
+    out = ac._rederive_counts({"marked": 1, "revisionRows": 7, "items": 3})
+    assert out == {"marked": 1, "unmarked": 0, "regrouped": 0, "rescoped": 0,
+                   "revisionRows": 7, "revisionsMarked": 0, "revisionsUnmarked": 0}
+
+
+def test_try_kind_counts_revision_rows(senv):
+    """Scope counts submittals (a second revision adds none); filter / base count the revision
+    rows NYA took part in; examples name each row by its key and revision label."""
+    nya = task("user", NYA_U, "completed")
+    seed(senv, [rec("1", revision=2, ball=[("user", NYA_U)], received=T0),
+                rec("2", revision=1, ball=[("user", NYA_U)], received=T0)],
+         revisions={"1": (rev(1, [nya]), rev(2, [task("user", NYA_U, "in_progress")])),
+                    "2": (rev(1, [task("user", NYA_U, "in_progress")]),)})
+    every = scond({"all": []})
+    r = senv.http.post(f"{BASE}/conditions/try", headers=PM_AUTH, json={
+        "kind": "submittal", "target": "scope", "condition": every})
+    assert r.status_code == 200, r.text
+    assert r.json()["count"] == 2
+    r = senv.http.post(f"{BASE}/conditions/try", headers=AUTH, json={
+        "kind": "submittal", "target": "filter", "condition": every})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["count"] == 3, body
+    keys = [e["id"] for e in body["examples"]]
+    assert len(keys) == len(set(keys)) == 3
+    from backend.submittal_revisions import row_key
+    assert set(keys) == {row_key("1", 1), row_key("1", 2), row_key("2", 1)}
+    assert {e["revisionLabel"] for e in body["examples"]} == {
+        "S-1 rev 1", "S-1 rev 2", "S-2 rev 1"}
+
+
+# ====================================================================== NYA review time
+
+def _review_days(env, headers=PM_AUTH, query=SUB):
+    return env.http.get(f"{BASE}/settings/review-days?{query}", headers=headers)
+
+
+def _put_review_days(env, value, headers=PM_AUTH, query=SUB):
+    return env.http.put(f"{BASE}/settings/review-days?{query}", headers=headers,
+                        json={"reviewBusinessDays": value})
+
+
+def test_review_days_get_default_21(senv):
+    r = _review_days(senv, headers=AUTH)
+    assert (r.status_code, r.json()) == (200, {"reviewBusinessDays": 21})
+    assert _review_days(senv, query="kind=rfi").status_code == 404
+    senv.store.set_item_kinds(P, ["rfi"], BY)
+    assert _review_days(senv).status_code == 404
+
+
+def test_review_days_put_validates(senv):
+    for bad in (0, 91, 2.5, "x", True, None):
+        r = _put_review_days(senv, bad)
+        assert (r.status_code, r.json()["error"]) == (422, "bad_review_days"), bad
+    assert _put_review_days(senv, 15, headers=AUTH).status_code == 403  # staff
+    r = _put_review_days(senv, 15)
+    assert (r.status_code, r.json()) == (200, {"reviewBusinessDays": 15})
+    assert senv.store.get_config(P, "review_business_days:submittal") == 15
+    [a] = [x for x in senv.store.list_audit(P, limit=100)
+           if x["action"] == "review_business_days_set"]
+    assert a["detail"] == {"from": 21, "to": 15, "itemKind": "submittal"}
+    assert _put_review_days(senv, 15).status_code == 200  # the same value: no second audit
+    assert len([x for x in senv.store.list_audit(P, limit=100)
+                if x["action"] == "review_business_days_set"]) == 1
+    assert _review_days(senv).json() == {"reviewBusinessDays": 15}
+    assert _put_review_days(senv, 15, query="kind=rfi").status_code == 404
+
+
+def test_review_days_put_keeps_rfi_generation(senv):
+    gen = senv.store.view_generation(P)
+    sgen = senv.store.view_generation(P, "submittal")
+    assert _put_review_days(senv, 10).status_code == 200
+    assert senv.store.view_generation(P) == gen
+    assert senv.store.view_generation(P, "submittal") != sgen

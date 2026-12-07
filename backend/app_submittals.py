@@ -3,8 +3,8 @@
 - `GET /find?number=` (`view`): live, numbered, not ignored submittals by typed number,
   `{"items": [{id, number, title, state, group, match}]}` (`ViewService.find_items`); empty,
   too long or odd text -> 400 bad_number.
-- `GET /{sid}` (`view`): the detail panel (`ViewService.item_detail`; store only, never the
-  source): unknown, other-project, deleted, ignored (void, draft) or refused items -> 404; an
+- `GET /{sid}?view=` (`view`): the detail panel (`ViewService.item_detail`; store only, never
+  the source; `view`: the open view, which `revisionRows[].listed` is judged against): unknown, other-project, deleted, ignored (void, draft) or refused items -> 404; an
   allow-listed payload (`submittal_rows.detail`: names, never ids, never the raw payload).
 - `GET /{sid}/attachments` (`export`): the stored files `{ref, name, category, revision}`
   (`submittal_rows.shown_files`; None = not read yet). `ref` is opaque (by file name), never the
@@ -29,10 +29,10 @@ import logging
 import time
 from typing import Callable
 
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, Query, Request
 from pydantic import BaseModel, Field
 
-from backend import attachments, item_kinds
+from backend import attachments, item_kinds, submittal_revisions
 from backend.access import allowed
 from backend.acc.client import RATE_PAUSE, SUBMITTALS_RATE_PAUSE, safe_filename
 from backend.api_deps import ProjectCtx, json_response, project_access
@@ -84,13 +84,25 @@ def _refused(e: SourceError, ctx: ProjectCtx):
     return _error("download_unavailable", 409, ctx, e)
 
 
-def _live_item(store, pid: str, sid: str):
-    """A stored, live, not ignored submittal of `pid` (the store reads by project), else
-    NotFound: the same items the detail route serves."""
+def _live_item(store, pid: str, key: str):
+    """`(item, submittal id, revision or None)` of a stored, live, not ignored submittal of
+    `pid` (the store reads by project), else NotFound: the same items the detail route
+    serves. `key`: a table row key (`submittal_revisions.row_key`) or a bare submittal id;
+    a malformed key, or a revision without a row -> NotFound. A row key follows its row's own
+    ignore rule (an earlier revision of a draft item stays served, as in the detail route)."""
+    try:
+        sid, rev = submittal_revisions.parse_row_key(key) if key else ("", None)
+    except ValueError:
+        raise NotFound() from None
+    if rev is not None:
+        row = store.get_submittal_row(pid, key)
+        if row is None or row.item.deleted_at is not None or row.rev_ignored:
+            raise NotFound()
+        return row.item, sid, rev
     item = store.get_submittal(pid, sid) if sid else None
     if item is None or item.deleted_at is not None or item.ignored:
         raise NotFound()
-    return item
+    return item, sid, rev
 
 
 def _listing(source, sid: str) -> list[dict]:
@@ -131,19 +143,40 @@ def add_submittal_routes(app: FastAPI, *, audit_download: Callable[..., None],
             return _error("bad_number", 400)
 
     @app.get(f"{base}/{{sid}}")
-    def submittal_detail(sid: str, ctx: ProjectCtx = Depends(project_access("view"))):
+    def submittal_detail(request: Request, sid: str,
+                         view: str | None = Query(None, max_length=64),
+                         ctx: ProjectCtx = Depends(project_access("view"))):
+        """`view` (optional): the submittal view the panel is open in; `revisionRows[].listed`
+        then says whether that view lists each row (`listed_in_view`: scope, filter, base),
+        so "Open rev N" and the carry-forward source match what the server accepts. An
+        unknown, unseen or other-kind view -> listed by mark and group only."""
+        from backend.app_conditions import stored_view  # route-time: no import cycle
+
         kr = ctx.kind_runtime(KIND)
-        return json_response(kr.views.item_detail(sid, project=ctx.project))
+        saved = None
+        if view:
+            try:
+                saved = stored_view(store_of(request), ctx.pid, view, ctx.user)
+            except NotFound:
+                saved = None
+            if saved is not None and (saved.get("item_kind") or "rfi") != KIND:
+                saved = None
+        return json_response(kr.views.item_detail(sid, project=ctx.project, view=saved))
 
     @app.get(f"{base}/{{sid}}/attachments")
     def submittal_attachments(request: Request, sid: str,
                               ctx: ProjectCtx = Depends(project_access("export"))):
         ctx.kind_runtime(KIND)
         store = store_of(request)
-        _live_item(store, ctx.pid, sid)
-        files = (store.get_submittal_derived(ctx.pid, sid) or {}).get("files")
-        return json_response({"files": shown_files(files) if isinstance(files, list)
-                              else None})
+        _, item_id, rev = _live_item(store, ctx.pid, sid)
+        files = (store.get_submittal_derived(ctx.pid, item_id) or {}).get("files")
+        if not isinstance(files, list):
+            return json_response({"files": None})
+        shown = shown_files(files)
+        if rev is not None:  # opened from a revision row: that revision's files flagged
+            for f in shown:
+                f["thisRevision"] = f.get("revision") == rev
+        return json_response({"files": shown})
 
     @app.post(f"{base}/{{sid}}/attachments/zip")
     def submittal_attachments_zip(request: Request, sid: str,
@@ -151,7 +184,8 @@ def add_submittal_routes(app: FastAPI, *, audit_download: Callable[..., None],
                                   ctx: ProjectCtx = Depends(project_access("export"))):
         kr = ctx.kind_runtime(KIND)
         store = store_of(request)
-        item = _live_item(store, ctx.pid, sid)
+        key = sid  # the row key as given (audited); the files are the submittal's
+        item, sid, _ = _live_item(store, ctx.pid, key)
         folder = safe_filename(item.number) if (item.number or "").strip() else FOLDER_FALLBACK
         # full, or ACC paused: 503 busy at once; held until the body is sent
         release = attachments.take_download_slot(pause_left=download_pause_left)
@@ -173,7 +207,7 @@ def add_submittal_routes(app: FastAPI, *, audit_download: Callable[..., None],
             out, _ = attachments.build_zip(
                 None, files, folder, report=report, deadline=deadline,
                 source=_file_source(kr.source, sid, ctx.runtime.client))
-            audit_download(store, ctx.pid, ctx.user.upn, sid, "zip",
+            audit_download(store, ctx.pid, ctx.user.upn, key, "zip",
                            [files[i]["name"] for i in report["included"]],
                            failed=len(report["failed"]) + len(report["late"]),
                            item_kind=KIND)
@@ -190,7 +224,8 @@ def add_submittal_routes(app: FastAPI, *, audit_download: Callable[..., None],
                                   ctx: ProjectCtx = Depends(project_access("export"))):
         kr = ctx.kind_runtime(KIND)
         store = store_of(request)
-        _live_item(store, ctx.pid, sid)
+        key = sid
+        _, sid, _ = _live_item(store, ctx.pid, key)
         release = attachments.take_download_slot(pause_left=download_pause_left)
         deadline = time.monotonic() + attachments.FILE_DEADLINE_SECONDS
         try:
@@ -201,7 +236,7 @@ def add_submittal_routes(app: FastAPI, *, audit_download: Callable[..., None],
             out = attachments.download_one(
                 None, file, deadline=deadline,
                 source=_file_source(kr.source, sid, ctx.runtime.client))
-            audit_download(store, ctx.pid, ctx.user.upn, sid, "file", [file["shown"]],
+            audit_download(store, ctx.pid, ctx.user.upn, key, "file", [file["shown"]],
                            item_kind=KIND)
             return file_response(out, "application/octet-stream", file["shown"], release)
         except SourceError as e:

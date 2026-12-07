@@ -1,7 +1,7 @@
 // Inline editing of NYA cells: the words and the pure pieces the table, the hook and the page share.
 import { personRefusal } from "./personPicker.js";
 import { displayInternal, sameInternalValue } from "@/lib/internalColumns";
-import { DEFAULT_KIND, kindUi } from "@/lib/itemKinds";
+import { DEFAULT_KIND, kindUi, numberLabel } from "@/lib/itemKinds";
 import { finishedLine, refusedToast } from "@/lib/cellLocks";
 
 /** The table's help line while NYA cells are editable, in the kind's words. */
@@ -114,7 +114,8 @@ export function changeTime(iso, now = new Date()) {
 
 const ident = (row, kind) => {
   const ui = kindUi(kind);
-  return row?.[ui.numberKey] ? `${ui.noun} ${row[ui.numberKey]}` : `this ${ui.countOne}`;
+  const label = numberLabel(row, ui);
+  return label ? `${ui.noun} ${label}` : `this ${ui.countOne}`;
 };
 
 /**

@@ -30,7 +30,7 @@ export default function GroupSwitch({ value, counts, onChange, disabled = false 
         role="radiogroup"
         aria-labelledby={labelId}
         onKeyDown={onKeyDown}
-        title={`Counts are ${ui.countMany} NYA took part in`}
+        title={ui.countsTitle}
         className="inline-flex flex-wrap gap-0.5 rounded-lg border border-slate-200 bg-slate-100/70 p-0.5"
       >
         {GROUPS.map(({ key, label }) => {

@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, ContextManager, Iterable, Protocol, runtime_checkable
 
-from backend import item_kinds, submittal_rules
+from backend import item_kinds, submittal_revisions, submittal_rules
 from backend.rfi_columns import extract_columns  # noqa: F401 - re-exported
 from backend.rfi_rules import (  # noqa: F401 - re-exported: backend.store.X keeps working
     OPEN_STATUSES,
@@ -133,7 +133,8 @@ PROJECT_DATA_TABLES = ("app_config", "review_decisions", "rfis", "sync_state", "
 # `register_existing` reports today's table set (submittals only exist after a project row
 # does, so registering never finds any), and unregister keeps them like `rfis`.
 SUBMITTAL_DATA_TABLES = ("submittals", "submittal_derived", "submittal_crawl",
-                         "submittal_lookups", "submittal_sync_state", "item_kind_state")
+                         "submittal_lookups", "submittal_sync_state", "item_kind_state",
+                         "submittal_revisions")
 # The connection row (`acc_credentials`/`acc_identity`) of the single pre-projects install,
 # until `register_existing` relabels it to the project's id.
 LEGACY_CONNECTION_ID = "global"
@@ -499,6 +500,8 @@ class SubmittalUpsert:
     took_part: bool
     view_group: int | None
     seen_by: list[str] = field(default_factory=list)
+    # the item's revision rows (`submittal_revisions.derive_revisions`); empty: none written
+    revisions: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -514,6 +517,8 @@ class SubmittalDerivation:
     received_at: datetime | None
     responded_at: datetime | None
     unmark: bool = False
+    # the item's revision rows (`submittal_revisions.derive_revisions`); empty: none written
+    revisions: tuple = ()
 
 
 # `submittal_lookups` lists (no "parties" list: the NYA-parties picker reads stored parties)
@@ -620,6 +625,33 @@ class SubmittalRow:
     responded_at: datetime | None
     files_count: int
     file_names: tuple[str, ...]
+    # One table row per revision (migration 26, `submittal_revisions`): the row key and the
+    # revision row's own values; `received_at` / `responded_at` above are the revision row's.
+    # No defaults: a table-row read always sets them. Item-level reads (`item_rows_live`)
+    # build rows with `item_level` (empty `row_key`, `revision_no` None), which the table-row
+    # path never receives (`views._SubmittalItem` refuses an empty key).
+    row_key: str
+    revision_no: int | None
+    is_current: bool
+    rev_nya_first_seen_at: datetime | None
+    rev_view_group: int | None
+    rev_first_seen_at: datetime | None
+
+    @classmethod
+    def item_level(cls, item: StoredSubmittal, parties: list[dict],
+                   revisions: list[dict] | None, received_at: datetime | None,
+                   responded_at: datetime | None, files_count: int,
+                   file_names: tuple[str, ...]) -> "SubmittalRow":
+        """One row per submittal (no revision row: the item's own derived values)."""
+        return cls(item, parties, revisions, received_at, responded_at, files_count,
+                   file_names, "", None, True, None, None, None)
+
+    @property
+    def rev_ignored(self) -> bool:
+        """This table row is ignored (`submittal_revisions.row_ignored`): void or refused
+        items blank every row, a draft item its current row only."""
+        return submittal_revisions.row_ignored(
+            self.item.state, self.item.inaccessible_at is not None, self.is_current)
 
 
 def submittal_view_data(data: dict) -> dict:
@@ -641,7 +673,7 @@ def submittal_file_names(files) -> tuple[int, tuple[str, ...]]:
 
 # `item_health(project_id, "submittal")` keys (counts)
 SUBMITTAL_HEALTH_KEYS = ("detail_unread", "detail_failing", "files_failing", "gone",
-                         "inaccessible")
+                         "inaccessible", "revision_rows_missing")
 # app_config keys without a `:submittal` suffix that are submittal view inputs too (moved
 # into the submittal context part of `view_generation`; none in this release)
 SUBMITTAL_SHARED_CONFIG_KEYS: tuple[str, ...] = ()
@@ -700,10 +732,13 @@ def files_sig_current(stored: str | None, revision, source_updated_at) -> bool:
 
 
 def rank_submittal_matches(rows: Iterable["StoredSubmittal"], text: str,
-                           limit: int = FIND_LIMIT) -> list["StoredSubmittal"]:
+                           limit: int = FIND_LIMIT, *,
+                           keep: Iterable[str] = ()) -> list["StoredSubmittal"]:
     """Live, not ignored, numbered items matching `text`: exact number first, then number
     prefix, then title contains (case-folded); within each by number, then id. Unnumbered
-    items are never found (they have no number to link)."""
+    items are never found (they have no number to link). `keep`: ids of items with a marked
+    earlier revision row, found while draft (`submittal_revisions.item_hidden`)."""
+    keep = frozenset(keep)
     q = (text or "").strip().lower()
     if not q:
         return []
@@ -718,7 +753,9 @@ def rank_submittal_matches(rows: Iterable["StoredSubmittal"], text: str,
             return 2
         return None
 
-    hits = [(r, s) for s in rows if s.number and s.deleted_at is None and not s.ignored
+    hits = [(r, s) for s in rows if s.number and s.deleted_at is None
+            and not submittal_revisions.item_hidden(s.state, s.inaccessible_at is not None,
+                                                    s.id in keep)
             for r in [rank(s)] if r is not None]
     hits.sort(key=lambda h: (h[0], h[1].number, h[1].id))
     return [s for _, s in hits[:max(0, int(limit))]]
@@ -1876,11 +1913,13 @@ class Store(Protocol):
                            audit: dict, lease_id: str | None = None,
                            session_id: str | None = None,
                            ignore_locks: bool = False,
-                           allow_inactive: bool = False) -> dict:
+                           allow_inactive: bool = False, strict: bool = False) -> dict:
         """One cell, compare-and-set (`internal_columns.plan_value`, re-validated against
         the column as locked): unknown column -> KeyError; archived ->
         ValueError("archived"); InvalidValue; InternalValueConflict(current). A value equal
-        to the stored one is a success with no write. Audit `internal_value_set`
+        to the stored one is a success with no write, unless `strict` (carry-forward: only
+        cells this call wrote are undone): then a version other than `expected_version` is
+        a conflict even when the value already matches. Audit `internal_value_set`
         {**audit, before, after, version}. -> {value, version, updatedAt, updatedBy,
         updatedByName}.
         Cell locks (migration 24), unless `ignore_locks` (the kill switch): a live lock of
@@ -2384,17 +2423,30 @@ class Store(Protocol):
                              parties: list[dict], received_at: datetime | None,
                              responded_at: datetime | None, took_part: bool,
                              view_group: int | None, sig: str, now: datetime,  # noqa: F811
-                             seen_by: list[str] | None = None) -> bool:
+                             seen_by: list[str] | None = None,
+                             revision_rows: tuple = ()) -> bool:
         """A detail read: view inputs (revisions, parties, dates, mark with source "detail",
         group, 403 mark cleared, `has_detail`) written only when they differ; True then. The
         bookkeeping (`detail_sig`, read + attempt stamps, error cleared) goes to
-        `submittal_crawl`. Unknown item -> KeyError."""
+        `submittal_crawl`. `revision_rows` (`RevisionDerivation`s) are written in the same
+        transaction (migration 26: the mark COALESCEd, keys unioned, a planned undo applied
+        only by compare-and-set on the stored keys). Unknown item -> KeyError."""
         ...
 
     def set_submittal_detail_error(self, project_id: str, sid: str, error: str, *,
-                                   inaccessible: bool, now: datetime) -> None:
+                                   inaccessible: bool, now: datetime,
+                                   revision_rows: tuple = ()) -> None:
         """Stamp the attempt and the error (`submittal_crawl`); `inaccessible` (403) also
-        marks the item ignored (`inaccessible_at`, group None), once."""
+        marks the item ignored (`inaccessible_at`, group None), once. `revision_rows` are
+        written in the same transaction (a stored item only)."""
+        ...
+
+    def submittal_revision_marks(self, project_id: str, ids
+                                 ) -> dict[str, dict[int, dict]]:
+        """`{id: {revision: {"nya_first_seen_at", "nya_seen_by", "is_current",
+        "view_group", "received_at", "responded_at"}}}` of the stored revision rows of `ids`
+        (one read; an item without rows is absent). Plans revision writes; never decides a
+        clear."""
         ...
 
     def submittal_detail_unattempted(self, project_id: str, *, limit: int) -> list[str]:
@@ -2432,28 +2484,40 @@ class Store(Protocol):
     def get_submittal(self, project_id: str, sid: str) -> StoredSubmittal | None: ...
 
     def get_submittal_row(self, project_id: str, sid: str) -> SubmittalRow | None:
-        """The item as `item_rows_versioned` returns it (same join, same `source.raw`
-        stripping, same row builder), deleted or not; None when unknown or another
-        project's. The decision and internal-column paths read through it."""
+        """One table row as `item_rows_versioned` returns it (same join, same `source.raw`
+        stripping, same row builder), deleted or not. `sid`: a row key
+        (`submittal_revisions.row_key`) -> that revision row; a bare submittal id -> the
+        current revision row, else (no revision row) the item-level row
+        (`SubmittalRow.item_level`). None when unknown or another project's; a malformed key
+        -> ValueError. The decision and internal-column paths read through it."""
+        ...
+
+    def item_rows_live(self, project_id: str, kind: str) -> list:
+        """One item-level row per live item of `kind` (submittal: `SubmittalRow.item_level`,
+        the item's own derived values, items without a revision row included), id order.
+        Try it's scope, party facts and live value lists read it; never a table row."""
         ...
 
     # kind-addressed view reads (Task 3). For kind "rfi" each returns today's method's result
     # unchanged (RFI callers keep calling today's names); unknown kind -> ValueError.
     def item_versions(self, project_id: str, kind: str) -> dict[str, str]:
-        """`rfi_versions` per kind. Submittal: live item id -> version of its `submittals`
-        and `submittal_derived` rows (never `submittal_crawl`: stamps move no version)."""
+        """`rfi_versions` per kind. Submittal: live row key (one per revision row) -> version
+        of its `submittals`, `submittal_derived` and `submittal_revisions` rows (never
+        `submittal_crawl`: stamps move no version)."""
         ...
 
     def item_rows_versioned(self, project_id: str, kind: str, ids
                             ) -> dict[str, tuple[str, StoredRfi | SubmittalRow, bool]]:
         """`rfi_rows_versioned` per kind. Submittal: one joined read per chunk returning
-        `SubmittalRow`s (record without `source.raw` + derived values)."""
+        `SubmittalRow`s (record without `source.raw` + derived values), one per revision
+        row, keyed by row key (`ids` are row keys; a bare id matches nothing)."""
         ...
 
     def item_view_rows(self, project_id: str, kind: str, group: int | None
                        ) -> list[StoredRfi | SubmittalRow]:
-        """`view_rows` per kind. Submittal: live, in-scope, NYA-marked, not ignored items
-        with `view_group = group` (None = the three groups), ordered by id (byte order)."""
+        """`view_rows` per kind. Submittal: revision rows of live, in-scope items, the row
+        NYA-marked, not ignored (`rev_ignored`), with its `view_group = group` (None = the
+        three groups), ordered by row key (byte order)."""
         ...
 
     def item_group_counts(self, project_id: str, kind: str) -> dict[int, int]:
@@ -2461,7 +2525,7 @@ class Store(Protocol):
         ...
 
     def item_scope_ids(self, project_id: str, kind: str) -> set[str]:
-        """`scope_ids` per kind (live in-scope ids)."""
+        """`scope_ids` per kind (live in-scope ids; submittal ids, never row keys)."""
         ...
 
     def item_health(self, project_id: str, kind: str) -> dict:

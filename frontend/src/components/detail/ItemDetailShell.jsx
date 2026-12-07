@@ -7,7 +7,7 @@ import Toaster from "@/components/Toaster";
 import { useReturnFocus } from "@/hooks/useReturnFocus";
 import { useDetailCache, useNeighbourPrefetch } from "@/hooks/useDetailPrefetch";
 import { NotFoundError, isAbortError } from "@/lib/api";
-import { DEFAULT_KIND, kindUi } from "@/lib/itemKinds";
+import { DEFAULT_KIND, kindUi, numberLabel } from "@/lib/itemKinds";
 import { neighbors, reviewState } from "@/lib/rfiDetail";
 
 export const DETAIL_TIMEOUT_MS = 8000;
@@ -66,7 +66,7 @@ function ReviewBar({ ui, placement, onDecide, canDecide, allowDecide, pending })
   if (!state) return null;
   const row = placement.row;
   const busy = !!pending?.[row.id];
-  const ident = row[ui.numberKey] || `this ${ui.countOne}`;
+  const ident = numberLabel(row, ui) || `this ${ui.countOne}`;
   // RFI views are increments; other kinds' saved views are just views
   const scope = ui.kind === DEFAULT_KIND ? "increment" : "view";
   const off = !canDecide || busy;
@@ -137,7 +137,7 @@ function NotInViewBar({ view }) {
  * - `header({item, detail, row})` -> `{label, badges, title, note}` (badges: nodes);
  * - `loadErrorText(error)`: a failed read in words;
  * - `Body`: the sections under the header (`{item, detail, row, error, loading, itemId, api,
- *   lookups, canDownload, nyaFields}`).
+ *   lookups, canDownload, nyaFields}` plus the kind's own `bodyProps`).
  * Shows the row it was opened from at once, then the stored detail. `list` = the rows it was
  * opened from, in display order, for Previous / Next. Esc / Close return focus to what opened
  * it. `placement` ({bucket, row} in the loaded view, or null) adds the review bar: why the item
@@ -152,7 +152,7 @@ function NotInViewBar({ view }) {
 export default function ItemDetailShell({
   kind = DEFAULT_KIND, spec, open, itemId, openSeq = 0, row, list, onNavigate, onClose, api, lookups, canDownload,
   placement, onDecide, canDecide = false, allowDecide = false, pending = {},
-  toasts = [], onDismissToast, focusFallbacks, notInView = null, nyaFields = null,
+  toasts = [], onDismissToast, focusFallbacks, notInView = null, nyaFields = null, bodyProps = null,
 }) {
   const ui = kindUi(kind);
   const detailCache = useDetailCache(api, open);
@@ -251,6 +251,7 @@ export default function ItemDetailShell({
               lookups={lookups}
               canDownload={canDownload}
               nyaFields={nyaFields}
+              {...(bodyProps || {})}
             />
           </div>
 

@@ -266,6 +266,12 @@ columns (e.g. responsible engineer) -> response written, reviewed, uploaded to A
 - [ ] **(you)** Try the setup page "Fields" section on calog (rename/hide/import preview).
 
 ## Goal 3 — Submittals
+- [ ] **One row per revision** (plan `docs/superpowers/plans/2026-12-06-submittals-per-revision.md`, migration 26,
+  branch `feat/submittals-rev`, built 2026-12-06, not merged): revision rows, per-revision NYA values /
+  decisions / dates, NYA review time in business days (setup, default 21), carry-forward, log export per
+  revision, `reconcile-log --kind submittal`. Runbook `docs/runbooks/submittals-per-revision.md`.
+  Blocked on the live probe: UCSF local-DB checks (Task 3 Step 6), the RFI snapshot rerun with submittals and
+  the reconcile against NYA's log (Task 8 Steps 4-5), which state ACC gives a new revision.
 - [ ] Not started. Grouped by increment like RFIs, same filters; ACC Submittals API readable (UCSF:
   2,968 items, 275 packages, 437 specs); columns from the INC 3 log's Submittals sheet.
 

@@ -227,6 +227,7 @@ AUDIT_LABELS: dict[str, str] = {
     "highlight_source_set": "Highlight source changed",
     "log_layouts_set": "Log layouts changed",
     "log_review_days_set": "Log review days changed",
+    "review_business_days_set": "NYA review time changed",
     # Fields
     "field_updated": "Field changed",
     "option_updated": "Field option changed",
@@ -337,7 +338,7 @@ AUDIT_GROUPS: dict[str, tuple[str, ...]] = {
         "highlight_rule_updated", "highlight_rule_enabled", "highlight_rule_disabled",
         "highlight_rule_deleted", "highlight_rule_reordered", "highlight_rules_migrated",
         "highlight_source_set", "log_layouts_set", "submittal_scope_updated",
-        "nya_parties_updated", "log_review_days_set"),
+        "nya_parties_updated", "log_review_days_set", "review_business_days_set"),
     "Fields": (
         "field_updated", "option_updated", "internal_column_created", "internal_column_updated",
         "internal_column_archived", "internal_column_restored", "internal_column_converted",
@@ -474,6 +475,15 @@ def _submittal(d: dict, names: AuditNames, key: str = "rfi",
                fallback: str | None = None) -> str:
     sid = d.get(key)
     num = names.submittal_numbers.get(sid) if isinstance(sid, str) and sid else None
+    if num and isinstance(sid, str):
+        # a table row key (one revision row): "Submittal 03 30 00-12 rev 2", never the key
+        from backend.submittal_revisions import parse_row_key, submittal_revision_label
+        try:
+            _, rev = parse_row_key(sid)
+        except ValueError:
+            rev = None
+        if rev is not None:
+            num = submittal_revision_label(num, rev)
     num = num or (fallback if _s(fallback) else None)
     return f"Submittal {num}" if num else "a submittal no longer stored"
 
@@ -589,6 +599,10 @@ def _summary(action: str, d: dict, names: AuditNames) -> str | None:  # noqa: C9
                 "highlight_source_set": "Changed where highlights come from"}[action]
     if action == "log_review_days_set":
         return "Changed the log review days"
+    if action == "review_business_days_set":
+        return (f"NYA review time changed: {d.get('from')} -> {d.get('to')} business days"
+                if d.get("from") is not None and d.get("to") is not None
+                else "Changed the NYA review time")
     if action == "submittal_scope_updated":
         return "Changed the submittal scope"
     if action == "nya_parties_updated":

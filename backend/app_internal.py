@@ -14,6 +14,11 @@ plan Task 5). All routes under `/api/projects/{pid}`, `view` first (`project_acc
 - `PUT /views/{view}/internal-values` (`edit_internal`): one cell, compare-and-set. With
   live updates on, a live NYA cell edit lock of someone else refuses it (423 `locked`, the
   holder by name); the caller's own lock (`lease`, else `session`) is released by the save.
+- `POST /views/{view}/internal-values/carry-forward` (`edit_internal`, submittal views): copy
+  the NYA values of the previous listed revision row of the same submittal into the empty
+  cells of a revision row (never over a value, never into a locked cell; each copied cell
+  audited `internal_value_set` with `copiedFrom`); `.../carry-forward/undo` clears exactly the
+  cells it copied, at their versions (a cell changed since is kept).
 - `POST /views/{view}/internal-columns/copy` / `.../preset`: column definitions from other views
   / a log layout, in one view write.
 - `GET|PUT /log-layouts?kind=`, `GET /views/{view}/log-layouts`: the project's log formats, per
@@ -26,7 +31,9 @@ plan Task 5). All routes under `/api/projects/{pid}`, `view` first (`project_acc
   column.
 - `GET|PUT /log-review-days?kind=`: the "Due (+N days)" days of the kind's layouts
   (`log_review_days`, `{layout id: 1..90}`; default 21), `edit_settings`, audited
-  `log_review_days_set`.
+  `log_review_days_set`. The submittal layout has none: its due date is the project's NYA
+  review time in business days (`/settings/review-days?kind=submittal`), which
+  `GET /views/{view}/log-layouts` answers as `reviewBusinessDays` on a submittal layout.
 
 Item kinds (submittals plan, Task 10): a column belongs to one kind (`itemKind`, default
 "rfi"; a kind the project has not switched on -> 404 `kind_not_enabled`, an unknown one ->
@@ -56,7 +63,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from backend import cell_locks as cl
 from backend import internal_columns as ic
-from backend import item_kinds
+from backend import item_kinds, submittal_revisions
 from backend import log_layouts as LL
 from backend import people_tally
 from backend import person_convert as pconv
@@ -137,7 +144,7 @@ class VersionBody(_Body):
 
 
 class ValueBody(_Body):
-    rfiId: str = Field(min_length=1, max_length=64)
+    rfiId: str = Field(min_length=1, max_length=96)
     columnId: str = Field(pattern=_ID)
     value: Any = None
     expectedVersion: StrictInt | None = Field(None, ge=1)
@@ -147,6 +154,22 @@ class ValueBody(_Body):
     session: str | None = Field(None, max_length=64)
     # Person columns: adding someone inactive / left NYA (needs manage_members; audited)
     allowInactive: bool = False
+
+
+class CarryBody(_Body):
+    itemId: str = Field(min_length=1, max_length=96)
+    session: str | None = Field(None, max_length=64)
+
+
+class CarriedCell(_Body):
+    column: str = Field(pattern=_ID)
+    version: StrictInt = Field(ge=1)
+
+
+class UndoCarryBody(_Body):
+    itemId: str = Field(min_length=1, max_length=96)
+    cells: list[CarriedCell] = Field(min_length=1, max_length=500)
+    session: str | None = Field(None, max_length=64)
 
 
 class CopyBody(_Body):
@@ -252,15 +275,70 @@ def _view_kind(view: dict) -> str:
     return view.get("item_kind") or "rfi"
 
 
+def _row_label(number: str | None, item_id: str) -> str:
+    """A submittal table row's name: "03 30 00-12 rev 2" for a row key (never the key), the
+    bare number for a bare id ("" when none)."""
+    try:
+        _, rev = submittal_revisions.parse_row_key(item_id)
+    except ValueError:
+        rev = None
+    if rev is None:
+        return number or ""
+    return submittal_revisions.submittal_revision_label(number, rev)
+
+
 def _item_number(store, pid: str, kind: str, item_id: str) -> tuple[bool, str | None]:
-    """(the item is stored and live, its number) of an RFI or another kind's item."""
+    """(the item is stored and live, its number) of an RFI or another kind's item. A
+    submittal table row: its revision label ("03 30 00-12 rev 2"), so audits name the row;
+    a malformed key is not stored."""
     if kind == "rfi":
         rfi = store.get_rfi(pid, item_id)
         return rfi is not None, ((rfi.data or {}).get("customIdentifier")
                                  if rfi is not None else None)
-    row = store.get_submittal_row(pid, item_id)
-    return (row is not None and row.item.deleted_at is None,
-            row.item.number if row is not None else None)
+    try:
+        row = store.get_submittal_row(pid, item_id)
+    except ValueError:
+        return False, None
+    if row is None:
+        return False, None
+    number = (submittal_revisions.submittal_revision_label(row.item.number, row.revision_no)
+              if row.row_key else row.item.number)
+    return row.item.deleted_at is None, number
+
+
+def _with_revision_row(store, pid: str, cells: list[dict]) -> list[dict]:
+    """The submittal cells keyed by an existing revision row (a value keyed by a bare id,
+    written before migration 26, is kept in place but never listed)."""
+    keys = {}
+    for cell in cells:
+        try:
+            sid, rev = submittal_revisions.parse_row_key(cell["rfiId"])
+        except ValueError:
+            continue
+        if rev is not None:
+            keys[cell["rfiId"]] = (sid, rev)
+    marks = store.submittal_revision_marks(pid, {sid for sid, _ in keys.values()})
+    return [c for c in cells if c["rfiId"] in keys
+            and keys[c["rfiId"]][1] in (marks.get(keys[c["rfiId"]][0]) or {})]
+
+
+def _empty_value(value) -> bool:
+    """An NYA cell with nothing in it (never written, cleared, or an empty text / team)."""
+    return value is None or value == "" or value == [] or value == {}
+
+
+def _carry_source(store, ctx: ProjectCtx, saved: dict, item_id: str) -> str:
+    """The row key carry-forward copies from: the highest revision below `item_id`'s that the
+    view lists (not necessarily the one just before). None listed -> 409
+    `no_previous_revision`."""
+    sid, rev = submittal_revisions.parse_row_key(item_id)
+    marks = store.submittal_revision_marks(ctx.pid, [sid]).get(sid) or {}
+    views = _views_of(ctx, "submittal")
+    for r in sorted((r for r in marks if r < rev), reverse=True):
+        key = submittal_revisions.row_key(sid, r)
+        if views.listed_in_view(saved, key):
+            return key
+    raise CellTargetRefused("no_previous_revision", 409)
 
 
 def _owning_view(column: dict, views: dict[str, dict]) -> dict | None:
@@ -312,17 +390,19 @@ def _check_definition_rights(store, ctx: ProjectCtx, column: dict) -> None:
         raise Forbidden()
 
 
-def _listed_keys(view: dict) -> list[str]:
-    """The `nya:` keys the view's saved columns list, shown or hidden, in order."""
-    return [c["key"] for c in view_columns(view.get("columns")) if ic.parse_key(c["key"])]
+def _listed_keys(view: dict, *, shown_only: bool = False) -> list[str]:
+    """The `nya:` keys the view's saved columns list, shown or hidden (`shown_only`: the
+    enabled ones, as the table and panel show them), in order."""
+    return [c["key"] for c in view_columns(view.get("columns")) if ic.parse_key(c["key"])
+            and (not shown_only or c["enabled"])]
 
 
-def _listable_on(store, pid: str, view: dict) -> list[dict]:
-    """The live columns of the view's kind the view lists (enabled or not) and may list, in
-    its order."""
+def _listable_on(store, pid: str, view: dict, *, shown_only: bool = False) -> list[dict]:
+    """The live columns of the view's kind the view lists (enabled or not; `shown_only`:
+    enabled) and may list, in its order."""
     by_key = {c["key"]: c for c in store.list_internal_columns(pid, kind=_view_kind(view))}
     out = []
-    for key in _listed_keys(view):
+    for key in _listed_keys(view, shown_only=shown_only):
         col = by_key.get(key)
         if col is not None and ic.may_list(col, view):
             out.append(col)
@@ -672,6 +752,8 @@ def add_internal_routes(app: FastAPI) -> None:
         view = (_owning_view(column, _views_by_id(store, ctx.pid, _kinds(ctx)))
                 if column["scope"] == "view" else None)
         cells = store.internal_column_values(ctx.pid, col_id)
+        if ic.kind_of(column) == "submittal":
+            cells = _with_revision_row(store, ctx.pid, cells)
         people = _people(store, ctx.pid, [(column, c["value"]) for c in cells])
         values = []
         if ic.kind_of(column) == "rfi":
@@ -691,7 +773,7 @@ def add_internal_routes(app: FastAPI) -> None:
             heads = store.submittal_heads(ctx.pid, [c["rfiId"] for c in cells])
             for cell in cells:
                 number, title = heads.get(cell["rfiId"], (None, None))
-                values.append({"itemNumber": number or "",
+                values.append({"itemNumber": _row_label(number, cell["rfiId"]),
                                "title": title or "",
                                "viewName": view["name"] if view is not None else None,
                                "value": cell["value"],
@@ -819,7 +901,7 @@ def add_internal_routes(app: FastAPI) -> None:
 
     @app.get(f"{base}/views/{{view}}/internal-values")
     def detail_values(request: Request, view: str, rfi_id: str = Query(alias="rfiId",
-                                                                         max_length=64),
+                                                                         max_length=96),
                       ctx: ProjectCtx = Depends(project_access("view"))):
         store = store_of(request)
         saved = _visible_view(store, ctx, view)
@@ -882,6 +964,121 @@ def add_internal_routes(app: FastAPI) -> None:
         out = _cell_json(cell)
         return json_response({**out, "internalPeople": _people(store, ctx.pid,
                                                                 [(column, out["value"])])})
+
+    # ------------------------------------------------------------ carry-forward
+
+    def _carry_target(request: Request, ctx: ProjectCtx, view: str, item_id: str, *,
+                      shown_only: bool):
+        """(store, view, item number, columns) of a carry-forward on a submittal view's
+        revision row; an RFI view -> 404, a bare id or an unlisted row -> 409 `not_in_view`.
+        `shown_only`: the columns the view shows (a copy never fills a hidden cell)."""
+        store = store_of(request)
+        saved = _visible_view(store, ctx, view)
+        if _view_kind(saved) != "submittal":
+            raise NotFound()
+        _, number = _check_cell_target(store, ctx, saved, None, item_id)
+        return store, saved, number, _listable_on(store, ctx.pid, saved,
+                                                  shown_only=shown_only)
+
+    @app.post(f"{base}/views/{{view}}/internal-values/carry-forward",
+              dependencies=[Depends(_capped)])
+    def carry_forward(request: Request, view: str, body: CarryBody,
+                      ctx: ProjectCtx = Depends(project_access("edit_internal"))):
+        """Copy the previous listed revision row's NYA values into this row's empty cells.
+        -> `{copied: [{column, version}], skippedFilled, skippedLocked, fromRevision}` (and
+        `skippedInvalid` when a value no longer fits its column). Numbers only: the words are
+        the UI's."""
+        session = _session_of(body.session)
+        store, saved, number, columns = _carry_target(request, ctx, view, body.itemId,
+                                                      shown_only=True)
+        source = _carry_source(store, ctx, saved, body.itemId)
+        _, from_rev = submittal_revisions.parse_row_key(source)
+        ids = [c["id"] for c in columns]
+        src = store.get_internal_cell(ctx.pid, ids, source) if ids else {}
+        dst = store.get_internal_cell(ctx.pid, ids, body.itemId) if ids else {}
+        copied: list[dict] = []
+        filled = locked = invalid = 0
+        for column in columns:
+            value = (src.get(column["id"]) or {}).get("value")
+            if _empty_value(value):
+                continue
+            target = dst.get(column["id"]) or {}
+            if not _empty_value(target.get("value")):
+                filled += 1
+                continue
+            try:  # as the PUT route: a value that no longer fits (a retired choice) is skipped
+                ic.validate_value(column, value)
+            except ic.InvalidValue:
+                invalid += 1
+                continue
+            audit = {**_audit_target(saved, column, "submittal", body.itemId, number),
+                     "copiedFrom": source}
+            try:
+                # strict: a cell someone filled meanwhile, even with the same value, is a
+                # conflict, so Undo only ever clears what this copy wrote
+                cell = store.set_internal_value(
+                    ctx.pid, column_id=column["id"], rfi_id=body.itemId, value=value,
+                    expected_version=target.get("version"), by=_by(ctx),
+                    by_name=ctx.user.name, audit=audit, session_id=session,
+                    ignore_locks=not live_on(request), strict=True)
+            except InternalValueConflict:  # written meanwhile: never overwritten
+                filled += 1
+                continue
+            except CellLocked:  # someone edits it (locked before or during the copy)
+                locked += 1
+                continue
+            except (ic.InvalidValue, UnknownPerson, PersonNotAssignable, KeyError,
+                    ValueError):  # the value no longer fits the column (or it went away)
+                invalid += 1
+                continue
+            copied.append({"column": column["id"], "version": cell.get("version")})
+        if copied:
+            forget_internal_stamp(ctx.pid)
+        out = {"copied": copied, "skippedFilled": filled, "skippedLocked": locked,
+               "fromRevision": from_rev}
+        if invalid:
+            out["skippedInvalid"] = invalid
+        return json_response(out)
+
+    @app.post(f"{base}/views/{{view}}/internal-values/carry-forward/undo",
+              dependencies=[Depends(_capped)])
+    def undo_carry_forward(request: Request, view: str, body: UndoCarryBody,
+                           ctx: ProjectCtx = Depends(project_access("edit_internal"))):
+        """Clear the cells a carry-forward copied, each only at the version it wrote (a cell
+        changed since is kept and counted). -> `{cleared: [{column, version}],
+        skippedChanged, skippedLocked}`."""
+        session = _session_of(body.session)
+        store, saved, number, columns = _carry_target(request, ctx, view, body.itemId,
+                                                      shown_only=False)
+        by_id = {c["id"]: c for c in columns}
+        cleared: list[dict] = []
+        changed = locked = 0
+        for want in body.cells:
+            column = by_id.get(want.column)
+            if column is None:  # no longer listed on the view: left alone
+                changed += 1
+                continue
+            audit = {**_audit_target(saved, column, "submittal", body.itemId, number),
+                     "undoCarryForward": True}
+            try:
+                cell = store.set_internal_value(
+                    ctx.pid, column_id=column["id"], rfi_id=body.itemId, value=None,
+                    expected_version=want.version, by=_by(ctx), by_name=ctx.user.name,
+                    audit=audit, session_id=session, ignore_locks=not live_on(request))
+            except InternalValueConflict:
+                changed += 1
+                continue
+            except CellLocked:
+                locked += 1
+                continue
+            except (KeyError, ValueError):
+                changed += 1
+                continue
+            cleared.append({"column": column["id"], "version": cell.get("version")})
+        if cleared:
+            forget_internal_stamp(ctx.pid)
+        return json_response({"cleared": cleared, "skippedChanged": changed,
+                              "skippedLocked": locked})
 
     # ------------------------------------------------------------ Text -> Person
 
@@ -1063,6 +1260,10 @@ def add_internal_routes(app: FastAPI) -> None:
         days = (store.get_config(ctx.pid, LL.REVIEW_DAYS_KEY)
                 if any(lay.review_days_default is not None for lay in layouts) else None)
         live = store.list_internal_columns(ctx.pid, kind=kind)  # the view's kind only
+        business = None
+        if kind == "submittal":
+            from backend.submittal_revisions import REVIEW_DAYS_KEY, review_days
+            business = review_days(store.get_config(ctx.pid, REVIEW_DAYS_KEY))
         out = []
         for lay in layouts:
             match = LL.match_log_columns(lay, listed)
@@ -1077,5 +1278,7 @@ def add_internal_routes(app: FastAPI) -> None:
                         "presetColumns": preset,
                         # only a layout with a "Due (+N days)" column (the RFI answer as before)
                         **({"reviewDays": LL.review_days(days, lay.id)}
-                           if lay.review_days_default is not None else {})})
+                           if lay.review_days_default is not None else {}),
+                        # a submittal layout: the project's NYA review time (business days)
+                        **({"reviewBusinessDays": business} if business is not None else {})})
         return json_response({"layouts": out})

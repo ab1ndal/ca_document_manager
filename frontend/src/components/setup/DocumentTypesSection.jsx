@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { Block, ConfirmDialog, Note, Section } from "@/components/setup/parts";
 import { DEFAULT_KIND, SUBMITTAL, kindUi } from "@/lib/itemKinds";
@@ -11,12 +12,17 @@ import {
   SUBMITTAL_SETTINGS_TIMEOUT_MS,
   describeItemKindsError,
   describeNyaPartiesError,
+  describeReviewTimeError,
   nyaPartiesConfirmText,
   nyaPartiesSavedText,
   partyContext,
+  REVIEW_TIME_WORDS,
+  reviewTimeSavedText,
 } from "@/lib/setup";
+import { parseReviewDays } from "@/lib/logLayouts";
 
 const PARTIES_PATH = `/settings/nya-parties?kind=${SUBMITTAL}`;
+const REVIEW_DAYS_PATH = `/settings/review-days?kind=${SUBMITTAL}`;
 const LOAD_TIMEOUT_MS = 15000;
 
 /**
@@ -189,6 +195,129 @@ export function NyaPartiesPicker({ api, companyKnown: knownFromEnable = null, on
 }
 
 /**
+ * "NYA review time" (PM, Admin): the business days (Mon-Fri, no holidays) after "Received by
+ * NYA" when NYA's review of a submittal revision is due. Due dates are computed when rows are
+ * read, so a save rewrites nothing and reaches everyone at their next load.
+ */
+export function NyaReviewTime({ api, onToast }) {
+  const [saved, setSaved] = useState(null); // the stored number
+  const [text, setText] = useState("");
+  const [loadError, setLoadError] = useState("");
+  const [saveError, setSaveError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const reqRef = useRef(0);
+  const inputId = useId();
+  const helpId = useId();
+
+  const load = useCallback(() => {
+    const req = ++reqRef.current;
+    setLoadError("");
+    return api.get(REVIEW_DAYS_PATH, { timeoutMs: LOAD_TIMEOUT_MS }).then(
+      (res) => {
+        if (req !== reqRef.current) return;
+        const n = res?.reviewBusinessDays;
+        if (!Number.isInteger(n)) {
+          setLoadError(REVIEW_TIME_WORDS.loadFailed);
+          return;
+        }
+        setSaved(n);
+        setText(String(n));
+      },
+      () => {
+        if (req === reqRef.current) setLoadError(REVIEW_TIME_WORDS.loadFailed);
+      }
+    );
+  }, [api]);
+  useEffect(() => {
+    load();
+    return () => {
+      reqRef.current += 1;
+    };
+  }, [load]);
+
+  const parsed = parseReviewDays(text);
+  const dirty = saved !== null && parsed !== saved;
+
+  const save = async () => {
+    if (parsed === null) return;
+    setBusy(true);
+    setSaveError("");
+    try {
+      const out = await api.put(REVIEW_DAYS_PATH, { reviewBusinessDays: parsed }, { timeoutMs: LOAD_TIMEOUT_MS });
+      const n = Number.isInteger(out?.reviewBusinessDays) ? out.reviewBusinessDays : parsed;
+      setSaved(n);
+      setText(String(n));
+      onToast?.(reviewTimeSavedText(n), "success");
+    } catch (err) {
+      setSaveError(describeReviewTimeError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Block title={REVIEW_TIME_WORDS.title} description={REVIEW_TIME_WORDS.description}>
+      {loadError ? (
+        <Note tone="error">
+          {loadError}{" "}
+          <button type="button" className="font-medium underline underline-offset-2" onClick={load}>
+            Try again
+          </button>
+        </Note>
+      ) : saved === null ? (
+        <div className="h-8 w-48 animate-pulse rounded bg-slate-100 motion-reduce:animate-none" aria-busy="true" aria-label="Loading the NYA review time" />
+      ) : (
+        <form
+          className="flex flex-col gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (dirty && parsed !== null && !busy) save();
+          }}
+        >
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <label htmlFor={inputId} className="sr-only">
+              {REVIEW_TIME_WORDS.title}
+            </label>
+            <Input
+              id={inputId}
+              type="number"
+              inputMode="numeric"
+              min={1}
+              max={90}
+              step={1}
+              className="h-8 w-20 tabular-nums"
+              value={text}
+              disabled={busy}
+              aria-invalid={parsed === null || undefined}
+              aria-describedby={helpId}
+              onChange={(e) => setText(e.target.value)}
+            />
+            <span className="text-sm text-slate-700" aria-hidden="true">{REVIEW_TIME_WORDS.suffix}</span>
+          </div>
+          <p id={helpId} className={`text-xs text-pretty ${parsed === null ? "text-rose-700" : "text-slate-500"}`}>
+            {parsed === null ? REVIEW_TIME_WORDS.invalid : REVIEW_TIME_WORDS.help}
+          </p>
+          {saveError ? <Note tone="error">{saveError}</Note> : null}
+          {dirty ? (
+            <div className="flex items-center gap-2">
+              <Button type="submit" size="sm" disabled={parsed === null || busy} aria-busy={busy || undefined}>
+                {busy ? <Loader2 className="animate-spin motion-reduce:animate-none" aria-hidden="true" /> : null}
+                {REVIEW_TIME_WORDS.save}
+              </Button>
+              {!busy ? (
+                <Button type="button" size="sm" variant="ghost" onClick={() => setText(String(saved))}>
+                  Discard changes
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+        </form>
+      )}
+    </Block>
+  );
+}
+
+/**
  * "Document types": RFIs (always on) and Submittals (a switch for Admins, `manage_project`).
  * Turning Submittals on runs the server's read check first ("Checking ACC access..."); a refusal
  * is said in words. While the first read runs, its progress is said here (the header switch
@@ -259,7 +388,10 @@ export default function DocumentTypesSection({ api, project, canManage, canEditS
           ) : null}
         </div>
         {on && canEditSettings ? (
-          <NyaPartiesPicker api={api} companyKnown={result ? result.companyKnown !== false : null} onToast={onToast} />
+          <div className="flex flex-col">
+            <NyaPartiesPicker api={api} companyKnown={result ? result.companyKnown !== false : null} onToast={onToast} />
+            <NyaReviewTime api={api} onToast={onToast} />
+          </div>
         ) : null}
       </div>
       <ConfirmDialog

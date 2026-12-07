@@ -84,13 +84,13 @@ _SSE_HEADERS = {"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": 
 # ====================================================================== bodies
 
 class LockBody(ai._Body):
-    itemId: str = Field(min_length=1, max_length=64)
+    itemId: str = Field(min_length=1, max_length=96)
     columnId: str = Field(pattern=ai._ID)
     session: str = Field(max_length=64)
 
 
 class LeaseBody(ai._Body):
-    itemId: str = Field(min_length=1, max_length=64)
+    itemId: str = Field(min_length=1, max_length=96)
     columnId: str = Field(pattern=ai._ID)
     lease: str = Field(min_length=1, max_length=64)
 

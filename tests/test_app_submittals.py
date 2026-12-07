@@ -19,6 +19,7 @@ from backend import sync_submittals as ss
 from backend import views as views_mod
 from backend import internal_columns as ic
 from backend.sources.submittals import SourceError, SubmittalFile
+from backend.submittal_revisions import row_key
 from backend.sync import NO_PICK_CHECK
 from tests import fixtures as fx
 from tests.test_app import (ADMIN_AUTH, AUTH, BASE, OUTSIDER_AUTH, PM_AUTH, P)
@@ -30,6 +31,8 @@ BY = "admin@nya.com"
 SID = "5b1d0c9e-1111-4a4a-8c8c-000000000001"     # with NYA, title tag INC 3 -> included
 SID2 = "5b1d0c9e-1111-4a4a-8c8c-000000000002"    # with NYA, tag only in the description
 SID3 = "5b1d0c9e-1111-4a4a-8c8c-000000000003"    # someone else's (never with NYA)
+# their table rows (one per revision; the seeded records are at revision 1)
+KEY, KEY2, KEY3 = (row_key(s, 1) for s in (SID, SID2, SID3))
 ATT1, ATT2 = "f0a1b2c3-9999-4e4e-aaaa-0000000000a1", "f0a1b2c3-9999-4e4e-aaaa-0000000000a2"
 URL = "https://oss-signed.example-bucket.s3.amazonaws.com/{ref}?X-Amz-Signature=secret"
 BODIES = {ATT1: b"%PDF shop drawings", ATT2: b"%PDF calcs"}
@@ -152,13 +155,14 @@ def row_of(body, sid):
 def test_find_submittals_route(senv):
     r = senv.http.get(f"{BASE}/submittals/find?number=00280", headers=AUTH)
     assert r.status_code == 200, r.text
-    assert r.json() == {"items": [{"id": SID, "number": "00280",
+    assert r.json() == {"items": [{"id": KEY, "number": "00280", "revision": 1,
+                                   "revisionLabel": "00280 rev 1",
                                    "title": "INC3 - Steel shop drawings", "state": "In review",
                                    "group": "with_nya", "match": "exact"}]}
     # someone else's item is found too (the find is not a view), with no group
     [other] = senv.http.get(f"{BASE}/submittals/find?number=00282",
                             headers=AUTH).json()["items"]
-    assert other["id"] == SID3 and other["group"] is None
+    assert other["id"] == KEY3 and other["group"] is None
     for bad in ("", "x" * 101):
         r = senv.http.get(f"{BASE}/submittals/find?number={bad}", headers=AUTH)
         assert (r.status_code, r.json()["error"]) == (400, "bad_number")
@@ -174,7 +178,7 @@ def test_find_skips_ignored_and_unnumbered(clock):
                rec(SID3, ball=[("user", NYA_U)], number="00291")], revisions={},
          seed_views=False)
     got = env.http.get(f"{BASE}/submittals/find?number=0029", headers=AUTH).json()["items"]
-    assert [i["id"] for i in got] == [SID3]
+    assert [i["id"] for i in got] == [KEY3]
 
 
 def test_submittal_detail_route_no_ids(senv):
@@ -191,8 +195,8 @@ def test_submittal_detail_route_no_ids(senv):
     raw_ids = (NYA_U, OTHER_U, "C1", "C-NYA", ATT1, ATT2, "t-user", "t-company", "st-1")
     for payload in (body, files, found):
         for path, text in strings(payload):
-            if path and path[-1] == "id" and text == SID:
-                continue  # the item's own id: what the detail and download routes take
+            if path and path[-1] in ("id", "submittalId") and text in (SID, KEY):
+                continue  # the row's / item's own id: what the detail and download routes take
             assert SID not in text, (path, text)
             assert not any(raw in text for raw in raw_ids if len(raw) > 2), (path, text)
             assert text not in ("C1",), (path, text)
@@ -351,17 +355,17 @@ def test_submittal_zip_not_gzipped(senv):
 def test_decide_on_submittal_view(senv):
     body = rows(senv)
     assert body["hasReview"] is True
-    assert [r["id"] for r in body["items"]] == [SID]
-    row = row_of(body, SID2)
+    assert [r["id"] for r in body["items"]] == [KEY]
+    row = row_of(body, KEY2)
     assert row in body["review"]
     gen_rfi = senv.store.view_generation(P)
     gen_sub = senv.store.view_generation(P, "submittal")
-    decide = {"rfiId": SID2, "decision": "accepted", "expectedVersion": None,
+    decide = {"rfiId": KEY2, "decision": "accepted", "expectedVersion": None,
               "signature": row["signature"]}
     r = senv.http.post(f"{BASE}/views/sub-inc-3/decisions", headers=AUTH, json=decide)
     assert r.status_code == 200, r.text
     assert r.json()["bucket"] == "items"
-    d = senv.store.get_view_decision(P, "sub-inc-3", SID2)
+    d = senv.store.get_view_decision(P, "sub-inc-3", KEY2)
     assert d is not None and d.decision == "accepted"
     assert senv.store.view_generation(P) == gen_rfi
     assert senv.store.view_generation(P, "submittal") != gen_sub
@@ -371,39 +375,44 @@ def test_decide_on_submittal_view(senv):
     r = senv.http.post(f"{BASE}/views/sub-inc-3/decisions", headers=AUTH,
                        json={**decide, "rfiId": R1})
     assert r.status_code == 409, r.text
+    # a bare submittal id never decides (one decision per revision row)
+    r = senv.http.post(f"{BASE}/views/sub-inc-3/decisions", headers=AUTH,
+                       json={**decide, "rfiId": SID2, "expectedVersion": d.version})
+    assert r.status_code == 409, r.text
+    assert senv.store.get_view_decision(P, "sub-inc-3", SID2) is None
 
 
 def test_submittal_decision_read_your_writes(senv, monkeypatch):
     monkeypatch.setattr(views_mod, "GENERATION_TTL_SECONDS", 1.0)
     first = senv.http.get(f"{BASE}/views/sub-inc-3?kind=submittal&group=all", headers=AUTH)
     assert first.status_code == 200, first.text
-    row = row_of(first.json(), SID2)
+    row = row_of(first.json(), KEY2)
     assert row["decision"] is None
     r = senv.http.post(f"{BASE}/views/sub-inc-3/decisions", headers=AUTH,
-                       json={"rfiId": SID2, "decision": "rejected", "expectedVersion": None,
+                       json={"rfiId": KEY2, "decision": "rejected", "expectedVersion": None,
                              "signature": row["signature"]})
     assert r.status_code == 200, r.text
     again = senv.http.get(f"{BASE}/views/sub-inc-3?kind=submittal&group=all", headers=AUTH)
     after = again.json()
-    assert [x["id"] for x in after["rejected"]] == [SID2]
-    assert row_of(after, SID2)["decision"] == "rejected"
+    assert [x["id"] for x in after["rejected"]] == [KEY2]
+    assert row_of(after, KEY2)["decision"] == "rejected"
     # the by-name route without the kind stays on RFIs (no submittal view by that name)
     assert senv.http.get(f"{BASE}/views/sub-inc-3", headers=AUTH).status_code == 404
 
 
 def test_submittal_decision_audit_kind(senv):
-    row = row_of(rows(senv), SID2)
+    row = row_of(rows(senv), KEY2)
     r = senv.http.post(f"{BASE}/views/sub-inc-3/decisions", headers=AUTH,
-                       json={"rfiId": SID2, "decision": "accepted", "expectedVersion": None,
+                       json={"rfiId": KEY2, "decision": "accepted", "expectedVersion": None,
                              "signature": row["signature"]})
     assert r.status_code == 200, r.text
     [audit] = audits(senv, "decision_set")
-    assert audit["detail"] == {"view": "sub-inc-3", "rfi": SID2, "from": None,
+    assert audit["detail"] == {"view": "sub-inc-3", "rfi": KEY2, "from": None,
                                "to": "accepted", "itemKind": "submittal"}
     entries = senv.http.get("/api/admin/audit?action=decision_set",
                             headers=ADMIN_AUTH).json()["entries"]
     view_name = senv.store.get_view_def(P, "sub-inc-3")["name"]
-    assert entries[0]["summary"].startswith("Accepted Submittal 00281 in ")
+    assert entries[0]["summary"].startswith("Accepted Submittal 00281 rev 1 in ")
     assert view_name in entries[0]["summary"]
     # an RFI decision's detail is today's (no itemKind)
     rfi_rows = senv.http.get(f"{BASE}/views/inc-3/rows?group=all", headers=AUTH).json()
@@ -432,7 +441,7 @@ def list_on(env, view_id, *keys):
     return env.store.update_view(P, view_id, {"columns": cols}, v["version"], BY)
 
 
-def put(env, value, *, view="sub-inc-3", item=SID, column="engr", expected=None,
+def put(env, value, *, view="sub-inc-3", item=KEY, column="engr", expected=None,
         headers=AUTH):
     return env.http.put(f"{BASE}/views/{view}/internal-values", headers=headers, json={
         "rfiId": item, "columnId": column, "value": value, "expectedVersion": expected})
@@ -458,18 +467,19 @@ def test_internal_column_on_submittal_view(senv):
     w = put(senv, "AB")
     assert w.status_code == 200, w.text
     body = rows(senv, fields="title,nya:engr")
-    assert row_of(body, SID)["nya:engr"] == "AB"
+    assert row_of(body, KEY)["nya:engr"] == "AB"
     assert "internalStamp" in body
-    d = senv.http.get(f"{BASE}/views/sub-inc-3/internal-values?rfiId={SID}", headers=AUTH)
+    d = senv.http.get(f"{BASE}/views/sub-inc-3/internal-values?rfiId={KEY}", headers=AUTH)
     assert d.status_code == 200, d.text
     assert [(f["key"], f["value"]) for f in d.json()["fields"]] == [("nya:engr", "AB")]
     [audit] = audits(senv, "internal_value_set")
     assert audit["detail"]["itemKind"] == "submittal"
-    assert audit["detail"]["itemNumber"] == "00280" and audit["detail"]["rfi"] == SID
+    assert audit["detail"]["itemNumber"] == "00280 rev 1" and audit["detail"]["rfi"] == KEY
     assert "rfiNumber" not in audit["detail"]
     entries = senv.http.get("/api/admin/audit?action=internal_value_set",
                             headers=ADMIN_AUTH).json()["entries"]
-    assert entries[0]["summary"].startswith('Set NYA column "Engr" on Submittal 00280')
+    assert entries[0]["summary"].startswith(
+        'Set NYA column "Engr" on Submittal 00280 rev 1')
     # the RFI side never lists it
     rfi_cols = senv.http.get(f"{BASE}/internal-columns", headers=AUTH).json()["columns"]
     assert "nya:engr" not in [c["key"] for c in rfi_cols]
@@ -478,10 +488,11 @@ def test_internal_column_on_submittal_view(senv):
     assert [c["key"] for c in sub_cols] == ["nya:engr"]
     # an RFI id on the submittal column -> 404; an item the view does not list -> 409
     assert put(senv, "CD", item=R1).status_code == 404
-    assert put(senv, "CD", item=SID3).status_code == 409
+    assert put(senv, "CD", item=KEY3).status_code == 409
+    assert put(senv, "CD", item=SID).status_code == 409  # a bare id is no table row
     # the admin's value list names the submittal
     vals = senv.http.get(f"{BASE}/internal-columns/engr/values", headers=PM_AUTH).json()
-    assert [(v["itemNumber"], v["value"]) for v in vals["values"]] == [("00280", "AB")]
+    assert [(v["itemNumber"], v["value"]) for v in vals["values"]] == [("00280 rev 1", "AB")]
     assert "rfiNumber" not in vals["values"][0]
     # the refresh carries the submittal NYA stamp too
     ref = senv.http.post(f"{BASE}/views/refresh?kind=submittal", headers=AUTH).json()
@@ -502,9 +513,9 @@ def test_internal_column_on_derived_filtered_view(senv):
     assert c.json()["column"]["itemKind"] == "submittal"  # the owning view's kind
     list_on(senv, vid, "nya:hot")
     assert put(senv, "yes", view=vid, column="hot").status_code == 200
-    d = senv.http.get(f"{BASE}/views/{vid}/internal-values?rfiId={SID}", headers=AUTH)
+    d = senv.http.get(f"{BASE}/views/{vid}/internal-values?rfiId={KEY}", headers=AUTH)
     assert d.json()["fields"][0]["value"] == "yes"
-    r = put(senv, "no", view=vid, column="hot", item=SID3)  # ball with someone else
+    r = put(senv, "no", view=vid, column="hot", item=KEY3)  # ball with someone else
     assert (r.status_code, r.json()["error"]) == (409, "not_in_view")
 
 
@@ -616,3 +627,330 @@ def test_export_audit_submittal_needs_the_kind_on(clock):
     r = env.http.post(f"{BASE}/audit/export", headers=AUTH,
                       json={"kind": "excel", "view": "x", "rows": 1, "itemKind": "submittal"})
     assert r.status_code == 404 and r.json()["error"] == "kind_not_enabled"
+
+
+# ====================================================================== per revision rows
+
+def _two_revisions(clock):
+    """SID at revision 2 (NYA on both rounds), a file per revision."""
+    env = _env(clock)
+    files = {SID: (sfile(ATT1, "Shop drawings.pdf", revision=1),
+                   sfile(ATT2, "Calcs.pdf", "submission", revision=2))}
+    boot(env, [rec(SID, revision=2, ball=[("user", NYA_U)], number="00280",
+                   title="INC3 - Steel shop drawings")],
+         revisions={SID: (rev(1, [task("user", NYA_U, "completed")]),
+                          rev(2, [task("user", NYA_U, "in_progress")]))},
+         files=files)
+    return env
+
+
+def test_detail_route_accepts_row_key(clock):
+    env = _two_revisions(clock)
+    for key, focus in ((row_key(SID, 1), 1), (row_key(SID, 2), 2), (SID, 2)):
+        r = env.http.get(f"{BASE}/submittals/{key}", headers=AUTH)
+        assert r.status_code == 200, (key, r.text)
+        body = r.json()
+        assert (body["focusRevision"], body["currentRevision"]) == (focus, 2), key
+        assert [x["revision"] for x in body["revisionRows"]] == [1, 2]
+        assert {x["id"] for x in body["revisionRows"]} == {row_key(SID, 1), row_key(SID, 2)}
+        assert body["involvement"] is not None
+        flagged = {f["name"] for f in body["files"] if f.get("thisRevision")}
+        assert flagged == {"Shop drawings.pdf" if focus == 1 else "Calcs.pdf"}, key
+
+
+def test_attachments_route_accepts_row_key(clock):
+    env = _two_revisions(clock)
+    r = env.http.get(f"{BASE}/submittals/{row_key(SID, 1)}/attachments", headers=AUTH)
+    assert r.status_code == 200, r.text
+    files = r.json()["files"]
+    # the item's files, the focus revision's flagged
+    assert [(f["name"], f["thisRevision"]) for f in files] == [
+        ("Shop drawings.pdf", True), ("Calcs.pdf", False)]
+    bare = env.http.get(f"{BASE}/submittals/{SID}/attachments", headers=AUTH).json()["files"]
+    assert [f["name"] for f in bare] == ["Shop drawings.pdf", "Calcs.pdf"]
+    assert all("thisRevision" not in f for f in bare)
+
+
+def test_malformed_row_key_404(clock):
+    env = _two_revisions(clock)
+    for key in (f"{SID}~x", f"~1", f"{SID}~", f"{SID}~-1", row_key(SID, 7)):
+        for path in (f"/submittals/{key}", f"/submittals/{key}/attachments"):
+            r = env.http.get(f"{BASE}{path}", headers=AUTH)
+            assert r.status_code == 404, (key, path, r.text)
+        r = env.http.post(f"{BASE}/submittals/{key}/attachments/zip", headers=AUTH)
+        assert r.status_code == 404, (key, r.text)
+
+
+# ====================================================================== NYA values per revision
+
+def _carry_env(clock, *, notes=True):
+    """SID at revision 2 (both rows listed in sub-inc-3), project columns Engr (+ Notes)."""
+    env = _two_revisions(clock)
+    assert create(env, itemKind="submittal").status_code == 201
+    keys = ["nya:engr"]
+    if notes:
+        assert create(env, name="Notes", itemKind="submittal").status_code == 201
+        keys.append("nya:notes")
+    list_on(env, "sub-inc-3", *keys)
+    return env
+
+
+def carry(env, item, view="sub-inc-3", headers=AUTH):
+    return env.http.post(f"{BASE}/views/{view}/internal-values/carry-forward",
+                         headers=headers, json={"itemId": item})
+
+
+def undo(env, item, cells, view="sub-inc-3"):
+    return env.http.post(f"{BASE}/views/{view}/internal-values/carry-forward/undo",
+                         headers=AUTH, json={"itemId": item, "cells": cells})
+
+
+def cell_of(env, item, column):
+    return env.store.get_internal_cell(P, [column], item).get(column) or {}
+
+
+def test_internal_value_per_revision_row(clock):
+    env = _carry_env(clock, notes=False)
+    k1, k2 = row_key(SID, 1), row_key(SID, 2)
+    since = clock()
+    assert put(env, "AB", item=k1).status_code == 200
+    assert put(env, "CD", item=k2).status_code == 200
+    body = rows(env, fields="title,nya:engr")
+    assert (row_of(body, k1)["nya:engr"], row_of(body, k2)["nya:engr"]) == ("AB", "CD")
+    got = env.store.internal_changes_since(P, ["engr"], since, 100, None)
+    assert {(c["itemId"], c["value"]) for c in got} == {(k1, "AB"), (k2, "CD")}
+
+
+def test_internal_value_bare_id_refused(clock):
+    env = _carry_env(clock, notes=False)
+    r = put(env, "AB", item=SID)
+    assert (r.status_code, r.json()["error"]) == (409, "not_in_view")
+
+
+def test_internal_values_list_names_revision(clock):
+    env = _carry_env(clock, notes=False)
+    assert put(env, "AB", item=row_key(SID, 1)).status_code == 200
+    r = env.http.get(f"{BASE}/internal-columns/engr/values", headers=PM_AUTH)
+    assert r.status_code == 200, r.text
+    [v] = r.json()["values"]
+    assert v["itemNumber"] == "00280 rev 1"
+
+
+def test_carry_forward_copies_into_empty_cells(clock, monkeypatch):
+    env = _carry_env(clock)
+    k1, k2 = row_key(SID, 1), row_key(SID, 2)
+    assert put(env, "AB", item=k1).status_code == 200
+    assert put(env, "x", item=k1, column="notes").status_code == 200
+    assert put(env, "y", item=k2, column="notes").status_code == 200
+    forgets = []
+    import backend.app_internal as ai
+    real = ai.forget_internal_stamp
+    monkeypatch.setattr(ai, "forget_internal_stamp", lambda pid: (forgets.append(pid),
+                                                                  real(pid)))
+    r = carry(env, k2)
+    assert r.status_code == 200, r.text
+    engr = cell_of(env, k2, "engr")
+    assert r.json() == {"copied": [{"column": "engr", "version": engr["version"]}],
+                        "skippedFilled": 1, "skippedLocked": 0, "fromRevision": 1}
+    assert forgets == [P]
+    assert engr["value"] == "AB" and cell_of(env, k2, "notes")["value"] == "y"
+    copied = [a for a in audits(env, "internal_value_set") if a["detail"].get("copiedFrom")]
+    assert [(a["detail"]["rfi"], a["detail"]["copiedFrom"], a["detail"]["itemNumber"])
+            for a in copied] == [(k2, k1, "00280 rev 2")]
+
+
+def test_carry_forward_into_cleared_cell(clock):
+    env = _carry_env(clock, notes=False)
+    k1, k2 = row_key(SID, 1), row_key(SID, 2)
+    assert put(env, "AB", item=k1).status_code == 200
+    w = put(env, "zz", item=k2)
+    c = put(env, None, item=k2, expected=w.json()["version"])
+    assert c.status_code == 200, c.text
+    r = carry(env, k2)
+    assert r.status_code == 200, r.text
+    assert [x["column"] for x in r.json()["copied"]] == ["engr"]
+    assert r.json()["skippedFilled"] == 0
+    assert cell_of(env, k2, "engr")["value"] == "AB"
+
+
+def test_carry_forward_skips_locked_cell(clock):
+    env = _carry_env(clock, notes=False)
+    k1, k2 = row_key(SID, 1), row_key(SID, 2)
+    assert put(env, "AB", item=k1).status_code == 200
+    got = env.http.post(f"{BASE}/views/sub-inc-3/cell-locks", headers=PM_AUTH, json={
+        "itemId": k2, "columnId": "engr", "session": "sessionBBBBBBBBBBBB2"})
+    assert got.status_code == 200, got.text
+    r = carry(env, k2)
+    assert r.status_code == 200, r.text
+    assert (r.json()["copied"], r.json()["skippedLocked"]) == ([], 1)
+    assert cell_of(env, k2, "engr").get("value") is None
+
+
+def test_carry_forward_lock_race(clock, monkeypatch):
+    from backend.errors import CellLocked
+    env = _carry_env(clock, notes=False)
+    k1, k2 = row_key(SID, 1), row_key(SID, 2)
+    assert put(env, "AB", item=k1).status_code == 200
+
+    def locked(*a, **kw):  # the lock taken between the read and the write
+        raise CellLocked({"holderName": "Pat"})
+    monkeypatch.setattr(env.store, "set_internal_value", locked)
+    r = carry(env, k2)
+    assert r.status_code == 200, r.text
+    assert (r.json()["copied"], r.json()["skippedLocked"]) == ([], 1)
+
+
+def test_carry_forward_needs_previous_listed_row(clock):
+    env = _carry_env(clock, notes=False)
+    r = carry(env, row_key(SID, 1))  # the first row: nothing before it
+    assert (r.status_code, r.json()["error"]) == (409, "no_previous_revision")
+    assert (carry(env, SID).status_code, carry(env, SID).json()["error"]) == (409, "not_in_view")
+
+
+def test_carry_forward_skips_unlisted_revision(clock):
+    """The source is the highest listed revision below, not necessarily the one before."""
+    env = _env(clock)
+    boot(env, [rec(SID, revision=3, ball=[("user", NYA_U)], number="00280",
+                   title="INC3 - Steel shop drawings")],
+         revisions={SID: (rev(1, [task("user", NYA_U, "completed")]),
+                          rev(2, [task("user", OTHER_U, "completed")]),
+                          rev(3, [task("user", NYA_U, "in_progress")]))})
+    assert create(env, itemKind="submittal").status_code == 201
+    list_on(env, "sub-inc-3", "nya:engr")
+    body = rows(env)
+    listed = {x["id"] for b in ("items", "review", "rejected") for x in body[b]}
+    assert listed == {row_key(SID, 1), row_key(SID, 3)}
+    assert put(env, "AB", item=row_key(SID, 1)).status_code == 200
+    r = carry(env, row_key(SID, 3))
+    assert r.status_code == 200, r.text
+    assert r.json()["fromRevision"] == 1 and len(r.json()["copied"]) == 1
+
+
+def test_carry_forward_undo(clock):
+    env = _carry_env(clock)
+    k1, k2 = row_key(SID, 1), row_key(SID, 2)
+    assert put(env, "AB", item=k1).status_code == 200
+    assert put(env, "x", item=k1, column="notes").status_code == 200
+    copied = carry(env, k2).json()["copied"]
+    assert {c["column"] for c in copied} == {"engr", "notes"}
+    notes = next(c for c in copied if c["column"] == "notes")
+    assert put(env, "mine", item=k2, column="notes",
+               expected=notes["version"]).status_code == 200  # changed since the copy
+    r = undo(env, k2, copied)
+    assert r.status_code == 200, r.text
+    assert [c["column"] for c in r.json()["cleared"]] == ["engr"]
+    assert (r.json()["skippedChanged"], r.json()["skippedLocked"]) == (1, 0)
+    assert cell_of(env, k2, "engr")["value"] is None
+    assert cell_of(env, k2, "notes")["value"] == "mine"
+
+
+def test_carry_forward_rfi_view_404(clock):
+    env = _carry_env(clock, notes=False)
+    assert carry(env, row_key(SID, 2), view="inc-3").status_code == 404
+    assert undo(env, row_key(SID, 2), [{"column": "engr", "version": 1}],
+                view="inc-3").status_code == 404
+
+
+# ====================================================================== review fixes
+
+def test_carry_forward_same_value_race_not_undone(clock, monkeypatch):
+    """Someone fills the empty target with the same value between the read and the copy:
+    their write is never claimed as the copy's (so Undo can never clear it)."""
+    env = _carry_env(clock, notes=False)
+    k1, k2 = row_key(SID, 1), row_key(SID, 2)
+    assert put(env, "AB", item=k1).status_code == 200
+    real = env.store.set_internal_value
+
+    def raced(*a, **kw):
+        real(P, column_id="engr", rfi_id=k2, value="AB", expected_version=None, by="other",
+             by_name="Pat", audit={}, ignore_locks=True)
+        monkeypatch.setattr(env.store, "set_internal_value", real)
+        return real(*a, **kw)
+    monkeypatch.setattr(env.store, "set_internal_value", raced)
+    r = carry(env, k2)
+    assert r.status_code == 200, r.text
+    assert (r.json()["copied"], r.json()["skippedFilled"]) == ([], 1)
+    assert cell_of(env, k2, "engr")["value"] == "AB"
+
+
+def test_carry_forward_skips_hidden_columns(clock):
+    """Only the columns the view shows are copied (a hidden cell is never filled)."""
+    env = _carry_env(clock)
+    k1, k2 = row_key(SID, 1), row_key(SID, 2)
+    assert put(env, "AB", item=k1).status_code == 200
+    assert put(env, "x", item=k1, column="notes").status_code == 200
+
+    def hide(key):
+        v = env.store.get_view_def(P, "sub-inc-3")
+        cols = [{**c, "enabled": False} if c.get("key") == key else c for c in v["columns"]]
+        env.store.update_view(P, "sub-inc-3", {"columns": cols}, v["version"], BY)
+
+    hide("nya:notes")
+    r = carry(env, k2)
+    assert r.status_code == 200, r.text
+    copied = r.json()["copied"]
+    assert [c["column"] for c in copied] == ["engr"]
+    assert cell_of(env, k2, "notes").get("value") is None
+    hide("nya:engr")  # Undo still reaches a column hidden after the copy
+    assert [c["column"] for c in undo(env, k2, copied).json()["cleared"]] == ["engr"]
+
+
+def test_noncanonical_row_key_refused(clock):
+    """A key such as SID~02 names no row: never an alias of SID~2."""
+    env = _carry_env(clock, notes=False)
+    alias = f"{SID}~02"
+    r = put(env, "AB", item=alias)
+    assert r.status_code in (404, 409), r.text
+    assert cell_of(env, row_key(SID, 2), "engr").get("value") is None
+    assert cell_of(env, alias, "engr").get("value") is None
+    assert env.http.get(f"{BASE}/submittals/{alias}", headers=AUTH).status_code == 404
+    got = env.http.post(f"{BASE}/views/sub-inc-3/cell-locks", headers=AUTH, json={
+        "itemId": alias, "columnId": "engr", "session": "sessionAAAAAAAAAAAA1"})
+    assert got.status_code != 200, got.text
+
+
+def test_bare_id_values_never_read(clock):
+    """A value keyed by the bare submittal id (written before migration 26) is kept in place
+    but never surfaces: not in live catch-up, not in the column values list."""
+    env = _carry_env(clock, notes=False)
+    since = clock()
+    env.store.set_internal_value(P, column_id="engr", rfi_id=SID, value="OLD",
+                                 expected_version=None, by=BY, by_name="Old", audit={},
+                                 ignore_locks=True)
+    assert put(env, "AB", item=row_key(SID, 1)).status_code == 200
+    got = env.store.internal_changes_since(P, ["engr"], since, 100, None)
+    assert [c["itemId"] for c in got] == [row_key(SID, 1)]
+    assert env.store.internal_cells(P, [("engr", SID)], None) == {}
+    r = env.http.get(f"{BASE}/internal-columns/engr/values", headers=PM_AUTH)
+    assert [v["itemNumber"] for v in r.json()["values"]] == ["00280 rev 1"]
+    assert cell_of(env, SID, "engr")["value"] == "OLD"  # kept, never deleted
+
+
+def test_detail_listed_per_view(clock, monkeypatch):
+    """With ?view= each revision row is listed only when that view lists it (scope, filter,
+    base), as the carry-forward source; without it, mark and group only."""
+    from backend.views import ViewService
+    env = _two_revisions(clock)
+    k1 = row_key(SID, 1)
+    real = ViewService.listed_in_view
+    monkeypatch.setattr(ViewService, "listed_in_view",
+                        lambda self, view, key: key != k1 and real(self, view, key))
+    url = f"{BASE}/submittals/{row_key(SID, 2)}"
+    plain = env.http.get(url, headers=AUTH).json()["revisionRows"]
+    assert [x["listed"] for x in plain] == [True, True]
+    per_view = env.http.get(f"{url}?view=sub-inc-3", headers=AUTH)
+    assert per_view.status_code == 200, per_view.text
+    assert [x["listed"] for x in per_view.json()["revisionRows"]] == [False, True]
+    # an unknown view: judged by mark and group only, never an error
+    other = env.http.get(f"{url}?view=nope", headers=AUTH).json()["revisionRows"]
+    assert [x["listed"] for x in other] == [True, True]
+
+
+def test_view_search_by_revision_label(clock):
+    env = _two_revisions(clock)
+
+    def ids(body):
+        return {x["id"] for b in ("items", "review", "rejected") for x in body[b]}
+    assert ids(rows(env, q="00280")) == {row_key(SID, 1), row_key(SID, 2)}
+    assert ids(rows(env, q="00280 rev 1")) == {row_key(SID, 1)}
+    assert ids(rows(env, q="00280 REV 2")) == {row_key(SID, 2)}

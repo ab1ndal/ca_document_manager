@@ -18,17 +18,20 @@ review rounds and files for the detail panel.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Iterable, Mapping
 
-from backend import attachments, submittal_fields, submittal_parties
+from backend import attachments, submittal_fields, submittal_parties, submittal_revisions
+from backend.business_days import add_business_days
 from backend.store import SubmittalRow
 from backend.submittal_rules import STATE_WORDS, NyaParties, matches
 
-__all__ = ["SubmittalNames", "engine_data", "days_held", "nya_due_date", "build_row",
+__all__ = ["SubmittalNames", "engine_data", "days_held", "nya_due_date", "nya_review_due",
+           "SUPERSEDED_BLANK_KEYS", "SUPERSEDED_BLANK_REASON", "build_row",
            "pick_fields", "detail", "ROW_META", "names_key", "state_word", "party_facts",
            "row_facts", "shown_files", "file_word"]
 
@@ -56,6 +59,8 @@ class SubmittalNames:
     unnamed: Mapping[tuple[str, str], int] = field(default_factory=dict)
     nya: NyaParties = frozenset()
     today: date | None = None
+    # the project's NYA review time in business days (`submittal_revisions.review_days`)
+    review_days: int = submittal_revisions.REVIEW_DAYS_DEFAULT
 
     def name(self, kind: str | None, pid: str | None) -> str | None:
         """The party's name; an unnamed one -> "Unnamed company N"; no id -> None."""
@@ -64,7 +69,8 @@ class SubmittalNames:
         known = self.payload.get((kind, pid))
         if known:
             return known
-        table = {"user": self.people, "company": self.companies, "role": self.roles}.get(kind)
+        table = (self.people if kind == "user" else self.companies if kind == "company"
+                 else self.roles if kind == "role" else None)
         got = table.get(pid) if table is not None else None
         if got:
             return got
@@ -91,7 +97,8 @@ class SubmittalNames:
     @classmethod
     def from_facts(cls, *, people: Mapping[str, str] | None = None,
                    lookups: Mapping | None = None, facts: Iterable[tuple] = (),
-                   nya: NyaParties = frozenset(), today: date | None = None
+                   nya: NyaParties = frozenset(), today: date | None = None,
+                   review_days: int = submittal_revisions.REVIEW_DAYS_DEFAULT
                    ) -> "SubmittalNames":
         """`build` from party facts (`party_facts`: `(kind, id, payload name or None)`), so a
         caller can keep each row's facts across builds (`ViewService` keeps them per row
@@ -114,7 +121,8 @@ class SubmittalNames:
                               and not tables[kind].get(pid))
             for n, pid in enumerate(nameless, start=1):
                 unnamed[(kind, pid)] = n
-        return cls(people, companies, roles, payload, unnamed, frozenset(nya), today)
+        return cls(people, companies, roles, payload, unnamed, frozenset(nya), today,
+                   int(review_days))
 
     @classmethod
     def from_store(cls, store, project_id: str, *, parties: Iterable[dict] | None = None,
@@ -174,11 +182,15 @@ def _date(value) -> date | None:
     return pt_date(value)
 
 
-def days_held(received, responded, today: date | None) -> int | None:
+def days_held(received, responded, today: date | None, *,
+              superseded: bool = False) -> int | None:
     """Responded (or today, Pacific date) minus Received, in calendar days (the log's
-    `=I-F`); None without Received (or without a today to count to)."""
+    `=I-F`); None without Received (or without a today to count to). A superseded revision
+    without Responded is None (it can't still be held)."""
     start = _date(received)
     if start is None:
+        return None
+    if superseded and _date(responded) is None:
         return None
     end = _date(responded) or today
     if end is None:
@@ -205,6 +217,47 @@ def nya_due_date(revisions, current: int | None, nya: NyaParties) -> str | None:
             if d is not None:
                 dues.append(d)
     return min(dues).isoformat() if dues else None
+
+
+@functools.lru_cache(maxsize=1 << 14)
+def nya_review_due(received, n: int) -> str | None:
+    """Received by NYA (Pacific date) + `n` business days (Mon-Fri, no holidays), ISO date;
+    None without Received."""
+    start = _date(received)
+    return add_business_days(start, int(n)).isoformat() if start is not None else None
+
+
+# Keys of the open review round that an earlier revision row leaves blank (ACC keeps them only
+# for the current round; a past row never carries the current round's value), and the reason
+# the table and exports show for each (`_blank`)
+SUPERSEDED_BLANK_KEYS = ("responseComment", "sentToReviewAt", "statusLabel", "respondedAt",
+                         "dueDate", "managerDueDate", "submitterDueDate", "response",
+                         "receivedFromSubmitter", "returnedAt")
+SUPERSEDED_BLANK_REASON = "earlier revision: ACC keeps this only for the current review round"
+# per-revision values the detail read stores (`revisions[r]`)
+_REVISION_KEYS = ("response", "receivedFromSubmitter", "returnedAt")
+_ROUND_KEYS = ("responseComment", "sentToReviewAt", "statusLabel", "respondedAt", "dueDate",
+               "managerDueDate", "submitterDueDate")
+
+
+def row_revision(row: SubmittalRow) -> int | None:
+    """The revision of a table row (`revision_no`); an item-level row: the item's."""
+    return row.revision_no if row.revision_no is not None else row.item.revision
+
+
+def superseded(row: SubmittalRow) -> bool:
+    """An earlier revision row (not the current one); item-level rows never are."""
+    return row.revision_no is not None and not row.is_current
+
+
+def current_revision_of(row: SubmittalRow) -> int:
+    """The item's current revision (`submittal_revisions.current_revision`: the source's)."""
+    return submittal_revisions.current_revision(row.item.revision, row.revisions)[0]
+
+
+def _revision_dict(revisions, r) -> dict | None:
+    return next((rev for rev in revisions or () if isinstance(rev, dict)
+                 and rev.get("number") == r), None)
 
 
 def _iso(value) -> str | None:
@@ -234,14 +287,36 @@ def engine_data(row: SubmittalRow, names: SubmittalNames) -> dict:
         data[key] = _names(data.get(key), names)
     for key in _ONE_PARTY_KEYS:
         data[key] = names.party_name(data.get(key))
-    current = item.revision
+    current = row_revision(row)
+    past = superseded(row)
+    if row.revision_no is not None:
+        # the revision overlay (plan Definitions): this row's own round values; an earlier
+        # row never carries the current round's
+        data["revision"] = current
+        rev = _revision_dict(row.revisions, current)
+        for key in _REVISION_KEYS:
+            got = (rev or {}).get(key)
+            if got is not None:
+                data[key] = got
+            elif past:
+                data[key] = None
+        if past:
+            data["state"] = "superseded"
+            for key in _ROUND_KEYS:
+                data[key] = None
+            data["ballInCourt"] = []
+    on_current = not past
     reviewers = [p for p in row.parties or [] if p.get("role") == "reviewer"
-                 and (current is None or p.get("revision") == current)]
+                 and (current is None or p.get("revision") == current
+                      or (on_current and row.revision_no is not None
+                          and p.get("revision") is None))]
     data["reviewers"] = _names(reviewers, names)
     data["receivedByNyaAt"] = _iso(row.received_at)
     data["respondedByNyaAt"] = _iso(row.responded_at)
-    data["daysHeld"] = days_held(row.received_at, row.responded_at, names.today)
+    data["daysHeld"] = days_held(row.received_at, row.responded_at, names.today,
+                                 superseded=past)
     data["nyaDueDate"] = nya_due_date(row.revisions, current, names.nya)
+    data["nyaReviewDue"] = nya_review_due(row.received_at, names.review_days)
     data["attachmentsCount"] = int(row.files_count or 0)
     return data
 
@@ -250,7 +325,10 @@ def engine_data(row: SubmittalRow, names: SubmittalNames) -> dict:
 
 # keys every picked row carries (the RFI `fields.ROW_META` with the submittal number / state)
 ROW_META = ("id", "number", "title", "state", "matchedBy", "reason", "signature", "decision",
-            "decisionVersion", "decisionStale", "newState", "flags")
+            "decisionVersion", "decisionStale", "newState", "flags", "revision", "submittalId",
+            "revisionLabel", "isCurrentRevision", "currentRevision")
+# row meta kept only when set (an earlier revision row's blank keys and why)
+BLANK_META = "_blank"
 _PARTYLIST_KEYS = ("ballInCourt", "watchers")
 UNNAMED_TYPE = "Unnamed type"
 UNNAMED_RESPONSE = "Unnamed response"
@@ -300,7 +378,7 @@ def names_key(names: SubmittalNames) -> str:
         return sorted([str(k), str(v)] for k, v in (m or {}).items())
     raw = json.dumps([items(names.people), items(names.companies), items(names.roles),
                       items(names.payload), items(names.unnamed),
-                      sorted([list(p) for p in names.nya])],
+                      sorted([list(p) for p in names.nya]), int(names.review_days)],
                      separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
@@ -353,7 +431,7 @@ def _reviewers(row: SubmittalRow, names: SubmittalNames, lookups: Mapping) -> li
     """`[{name, isNya, response, open}]`: the review tasks of the current revision (in step
     order), else (review rounds not read) the stored reviewer parties of the current
     revision."""
-    current = row.item.revision
+    current = row_revision(row)
     out: list[dict] = []
     rev = _current_revision(row.revisions, current)
     if rev is not None:
@@ -369,9 +447,11 @@ def _reviewers(row: SubmittalRow, names: SubmittalNames, lookups: Mapping) -> li
                 if entry not in out:
                     out.append(entry)
         return out
+    loose = row.revision_no is not None and not superseded(row)
     for p in row.parties or []:
-        if p.get("role") != "reviewer" or (current is not None
-                                           and p.get("revision") != current):
+        if p.get("role") != "reviewer" or (
+                current is not None and p.get("revision") != current
+                and not (loose and p.get("revision") is None)):
             continue
         name = names.party_name(p)
         entry = {"name": name, "isNya": matches(p, names.nya), "response": None,
@@ -397,16 +477,29 @@ def build_row(row: SubmittalRow, ctx: Mapping, fields="*", *, data: dict | None 
     out: dict = {}
     for f in submittal_fields.BUILTIN_FIELDS:
         out[f["key"]] = data.get(f["key"])
-    out["id"] = item.id
+    past = superseded(row)
+    revision = row_revision(row)
+    out["id"] = row.row_key or item.id
+    out["submittalId"] = item.id
     out["number"] = item.number
     out["title"] = item.title if item.title is not None else rec.get("title")
-    out["state"] = state_word(item.state)
-    out["revision"] = item.revision
+    out["state"] = state_word(data.get("state") if row.revision_no is not None else item.state)
+    out["revision"] = revision
+    out["revisionLabel"] = (submittal_revisions.submittal_revision_label(item.number, revision)
+                            if revision is not None else None)
+    out["isCurrentRevision"] = not past
+    out["currentRevision"] = current_revision_of(row)
     out["type"] = _type_word(rec.get("type"), lookups)
-    out["response"] = _response_word(rec.get("response"), lookups)
+    out["response"] = _response_word(data.get("response"), lookups)
+    out["responseComment"] = data.get("responseComment")
     for key in _PARTYLIST_KEYS:
-        out[key] = _party_list(rec.get(key), names)
+        out[key] = [] if past and key == "ballInCourt" else _party_list(rec.get(key), names)
     out["reviewers"] = _reviewers(row, names, lookups)
+    if past:
+        blank = {k: SUPERSEDED_BLANK_REASON for k in SUPERSEDED_BLANK_KEYS
+                 if data.get(k) in (None, "")}
+        if blank:
+            out[BLANK_META] = blank
     highlights = ctx.get("highlights")
     out["flags"] = highlights.row(data) if highlights is not None else []
     return pick_fields(out, fields)
@@ -424,15 +517,20 @@ def pick_fields(row: dict, fields) -> dict:
     out = {k: row.get(k) for k in wanted}
     for k in ROW_META:
         out[k] = row.get(k)
+    if row.get(BLANK_META):
+        out[BLANK_META] = row[BLANK_META]
     return out
 
 
-def detail(row: SubmittalRow, ctx: Mapping, files: list | None) -> dict:
+def detail(row: SubmittalRow, ctx: Mapping, files: list | None, *,
+           focus: int | None = None) -> dict:
     """The detail panel's payload: the full row, the source's own status word, every
     revision (oldest first) with its steps and tasks (names, never ids) and the files
     (`shown_files`: `{ref, name, category, revision}`; `ref` is the opaque download
-    reference, never shown, never the source's file id).
+    reference, never shown, never the source's file id; the files of the `focus` revision
+    (default: the row's) flagged `thisRevision`), plus `focusRevision` / `currentRevision`.
     `revisions` / `files` None = not read yet ([] = read, none)."""
+    focus = row_revision(row) if focus is None else focus
     names: SubmittalNames = ctx["names"]
     lookups = ctx.get("lookups") or {}
     revisions = []
@@ -456,10 +554,18 @@ def detail(row: SubmittalRow, ctx: Mapping, files: list | None) -> dict:
                           "response": _response_word(rev.get("response"), lookups),
                           "receivedFromSubmitter": rev.get("receivedFromSubmitter"),
                           "returnedAt": rev.get("returnedAt"), "steps": steps})
+    shown = None
+    if files is not None:
+        shown = shown_files(files)
+        for f in shown:
+            f["thisRevision"] = focus is not None and f.get("revision") == focus
     return {
         "submittal": build_row(row, ctx, "*"),
-        "statusLabel": (row.item.data or {}).get("statusLabel") or None,
+        "statusLabel": (None if superseded(row)
+                        else (row.item.data or {}).get("statusLabel") or None),
         "revisions": revisions if row.revisions is not None else None,
-        "files": shown_files(files) if files is not None else None,
+        "files": shown,
         "hasDetail": row.item.has_detail,
+        "focusRevision": focus,
+        "currentRevision": current_revision_of(row),
     }

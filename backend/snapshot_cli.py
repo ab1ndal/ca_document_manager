@@ -1236,6 +1236,41 @@ def _reconcile_log(project_id: str, xlsx: str, sheet: str) -> int:
     return 1 if got["unexplained"] else 0
 
 
+def _reconcile_log_submittals(project_id: str, xlsx: str, sheet: str) -> int:
+    """`reconcile-log --kind submittal`: each (number, version) pair of the log's submittal
+    sheet in the All group (as a revision row) or explained; exit 1 on an unexplained or
+    unreadable-version pair, 2 on a missing file / sheet / header or an unknown project."""
+    from backend import log_reconcile
+
+    path = Path(xlsx)
+    if not path.is_file():
+        print(f"no file {xlsx!r}", file=sys.stderr)
+        return 2
+    try:
+        pairs = log_reconcile.read_log_pairs(path, sheet)
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        return 2
+    pool = None
+    try:
+        store, pool = _store_from_env()
+        if store.get_project(project_id) is None:
+            print(f"project {project_id!r} not found", file=sys.stderr)
+            return 2
+        got = log_reconcile.reconcile_submittals(store, project_id, pairs)
+    finally:
+        if pool is not None:
+            pool.close()
+    words = log_reconcile.SUB_WORDS
+    print(f"log pairs: {len(pairs)}")
+    for cls in log_reconcile.SUB_CLASSES:
+        print(f"{words[cls]}: {len(got[cls])}")
+    for cls in log_reconcile.SUB_CLASSES:
+        if cls != "in_all" and got[cls]:
+            print(f"{words[cls]}: {', '.join(got[cls])}")
+    return 1 if any(got[c] for c in log_reconcile.SUB_FAILING) else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m backend.snapshot_cli",
@@ -1257,14 +1292,21 @@ def main(argv: list[str] | None = None) -> int:
     mv.add_argument("after")
     mv.add_argument("--allow", action="append", metavar="FROM->TO",
                     help="an expected move (repeatable; default review->items)")
-    rec = sub.add_parser("reconcile-log", help="check every RFI number of NYA's Excel log "
-                                               "against the All group (exit 1 if unexplained)")
+    rec = sub.add_parser("reconcile-log", help="check every RFI number (or submittal "
+                                               "revision) of NYA's Excel log against the "
+                                               "All group (exit 1 if unexplained)")
     rec.add_argument("--project", required=True, help="the project id")
     rec.add_argument("--xlsx", required=True, help="the Excel log")
-    rec.add_argument("--sheet", default="RFIs", help="the RFI sheet (default RFIs)")
+    rec.add_argument("--kind", choices=("rfi", "submittal"), default="rfi",
+                     help="the log's document kind (default rfi)")
+    rec.add_argument("--sheet", default=None,
+                     help="the sheet (default RFIs, or Submittals with --kind submittal)")
     args = parser.parse_args(argv)
     if args.cmd == "reconcile-log":
-        return _reconcile_log(args.project, args.xlsx, args.sheet)
+        if args.kind == "submittal":
+            return _reconcile_log_submittals(args.project, args.xlsx,
+                                             args.sheet or "Submittals")
+        return _reconcile_log(args.project, args.xlsx, args.sheet or "RFIs")
     if args.cmd == "gate":
         return _gate(args.before, args.after)
     if args.cmd == "moves":

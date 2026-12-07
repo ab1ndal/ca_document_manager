@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
-import { DEFAULT_KIND, kindParam, kindUi, normalizeKind } from "@/lib/itemKinds";
+import { DEFAULT_KIND, kindParam, kindUi, normalizeKind, numberLabel } from "@/lib/itemKinds";
 import { viewReducer, initialViewState } from "@/lib/viewState";
 import { saveView, readView } from "@/lib/viewCache";
 import {
@@ -364,7 +364,7 @@ export function useView(api, { projectId, onToast, kind = DEFAULT_KIND } = {}) {
           toast(`This ${ui.countOne} no longer belongs in this view — removed from the list.`, "info");
           return;
         }
-        const number = row[ui.numberKey];
+        const number = numberLabel(row, ui);
         const ident = number ? `${ui.noun} ${number}` : `The ${ui.countOne}`;
         if (decision) {
           const said = decision === "accepted" ? `${ident} accepted.` : `${ident} rejected for everyone.`;
@@ -394,8 +394,8 @@ export function useView(api, { projectId, onToast, kind = DEFAULT_KIND } = {}) {
         dispatch({ type: "decide/settled", rfiId: row.id, row: original, bucket: originalBucket ?? null, viewGen });
         toast(
           e instanceof TimeoutError
-            ? `Saving the decision for ${row[ui.numberKey] || `this ${ui.countOne}`} timed out — please try again.`
-            : `Couldn't save the decision for ${row[ui.numberKey] || `this ${ui.countOne}`} — please try again.`,
+            ? `Saving the decision for ${numberLabel(row, ui) || `this ${ui.countOne}`} timed out — please try again.`
+            : `Couldn't save the decision for ${numberLabel(row, ui) || `this ${ui.countOne}`} — please try again.`,
           "error"
         );
       }

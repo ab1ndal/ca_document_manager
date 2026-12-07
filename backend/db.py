@@ -1208,6 +1208,32 @@ def member_person_id(project_id: str, key: str) -> str:
     return hashlib.md5(f"{project_id}/{key}".encode()).hexdigest()[:12]
 
 
+# Migration 26: one row per submittal revision (docs/superpowers/plans/2026-12-06-submittals-per-revision.md).
+# New table only (expand). The per-revision view inputs: the sticky NYA mark and its keys, the current
+# flag, group, Received / Responded by NYA. row_key = id || '~' || revision is the table row's identity
+# in view_decisions, internal_values, cell_locks and live events (all text, unchanged). Rows are never
+# deleted. lock_timeout as migration 22. No REFERENCES (as 22/23).
+_MIGRATION_SUBMITTAL_REVISIONS = """SET LOCAL lock_timeout = '5s';
+CREATE TABLE submittal_revisions (
+    project_id        text NOT NULL,
+    id                text NOT NULL,
+    revision          int  NOT NULL CHECK (revision >= 0),
+    row_key           text GENERATED ALWAYS AS (id || '~' || revision::text) STORED,
+    is_current        boolean NOT NULL DEFAULT false,
+    received_at       timestamptz,
+    responded_at      timestamptz,
+    nya_first_seen_at timestamptz,
+    nya_seen_by       jsonb,
+    view_group        smallint,
+    first_seen_at     timestamptz NOT NULL,
+    PRIMARY KEY (project_id, id, revision)
+);
+CREATE UNIQUE INDEX submittal_revisions_key ON submittal_revisions (project_id, row_key);
+CREATE INDEX submittal_revisions_group ON submittal_revisions (project_id, view_group)
+    WHERE nya_first_seen_at IS NOT NULL;
+"""
+
+
 # (version, sql). Append only; never edit an applied migration.
 MIGRATIONS: list[tuple[int, str]] = [
     (1, _MIGRATION_1),
@@ -1235,6 +1261,7 @@ MIGRATIONS: list[tuple[int, str]] = [
     (23, _MIGRATION_SUBMITTAL_FILES_ATTEMPTS),
     (24, _MIGRATION_CELL_LOCKS),
     (25, _MIGRATION_PEOPLE_DIRECTORY),
+    (26, _MIGRATION_SUBMITTAL_REVISIONS),
 ]
 
 DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",
@@ -1245,7 +1272,8 @@ DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",
                "internal_columns", "internal_values", "sync_runs", "submittals",
                "submittal_derived", "submittal_crawl", "submittal_lookups",
                "submittal_sync_state", "item_kind_state", "cell_locks", "firm_people",
-               "firm_initials", "firm_directory_sync", "directory_people", "directory_initials")
+               "firm_initials", "firm_directory_sync", "directory_people", "directory_initials",
+               "submittal_revisions")
 
 
 def migrate(pool: ConnectionPool) -> list[int]:

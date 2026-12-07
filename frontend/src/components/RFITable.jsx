@@ -19,7 +19,7 @@ import { cellLockOf, cutEditable, fromEditor, internalColumn, internalEditable }
 import TakeOverDialog from "@/components/internal/TakeOverDialog.jsx";
 import IdleCountdown from "@/components/internal/IdleCountdown.jsx";
 import { useItemKind } from "@/hooks/useItemKind";
-import { DEFAULT_KIND, kindUi, rowTint } from "@/lib/itemKinds";
+import { DEFAULT_KIND, isSuperseded, kindUi, numberLabel, rowTint } from "@/lib/itemKinds";
 
 ModuleRegistry.registerModules([AllCommunityModule]);
 const STATUS_KEYS = new Set(["status", "previousStatus"]);
@@ -35,9 +35,19 @@ const CLAMP = { 2: "line-clamp-2", 4: "line-clamp-4" };
 
 /**
  * Plain value cell. `clamp` limits long text to N lines (full text on hover); `tooltip`
- * returns hover text for the raw value (e.g. the full PT date-time behind a date).
+ * returns hover text for the raw value (e.g. the full PT date-time behind a date). A value the
+ * row leaves blank on purpose (`_blank[key]`: an earlier revision's open-round field) shows a
+ * muted "—" that says why on hover, never an unexplained gap.
  */
-const TextCell = ({ value, valueFormatted, clamp, tooltip }) => {
+const TextCell = ({ value, valueFormatted, clamp, tooltip, data, colDef }) => {
+  const why = isEmpty(value) ? data?._blank?.[colDef?.field] : null;
+  if (why) {
+    return (
+      <div className="text-slate-600" title={`Blank: ${why}`}>
+        —<span className="sr-only"> (blank: {why})</span>
+      </div>
+    );
+  }
   const text = valueFormatted ?? (isEmpty(value) ? "-" : String(value));
   const hover = tooltip ? tooltip(value) : clamp ? text : "";
   const title = hover && (clamp || hover !== text) && text !== "-" ? hover : undefined;
@@ -52,11 +62,30 @@ const TextCell = ({ value, valueFormatted, clamp, tooltip }) => {
  * The item's number (the kind's `numberKey`; "No number", muted, for an unnumbered submittal),
  * plus a "Back with NYA" pill (in words, never colour alone) when an RFI is a new round of one
  * NYA answered before (`_backWithNya` = the date it came back; never set on submittals).
+ * A submittal revision row adds a quiet " rev N" (same face, muted, tabular numerals) and, on
+ * an earlier revision, a muted second line naming the current one.
  */
 export const RfiNumberCell = (props) => {
   const ui = useItemKind();
   const back = props.data?._backWithNya;
   const unnumbered = ui.kind !== DEFAULT_KIND && isEmpty(props.value);
+  const rev = ui.kind !== DEFAULT_KIND ? props.data?.revision : null;
+  if (Number.isInteger(rev)) {
+    const current = props.data?.currentRevision;
+    return (
+      <div title={numberLabel(props.data, ui)}>
+        <div>
+          {unnumbered ? <span className="text-slate-500">{ui.noNumber}</span> : <span>{props.valueFormatted ?? String(props.value)}</span>}
+          <span className="whitespace-nowrap text-slate-600 tabular-nums"> rev {rev}</span>
+        </div>
+        {isSuperseded(props.data) ? (
+          <div className="text-xs leading-4 text-slate-600">
+            {Number.isInteger(current) ? `Superseded by rev ${current}` : "Superseded"}
+          </div>
+        ) : null}
+      </div>
+    );
+  }
   return (
     <div>
       {unnumbered ? <div className="text-slate-500">{ui.noNumber}</div> : <TextCell {...props} />}
@@ -82,7 +111,7 @@ export const DownloadCell = (props) => {
   const ui = useItemKind();
   const hasFiles = ui.kind === DEFAULT_KIND ? !!props.value : Number(props.value) > 0;
   const itemId = props.data?.id;
-  const number = props.data?.[ui.numberKey] || "";
+  const number = numberLabel(props.data, ui);
   const shownNumber = number || ui.noun;
   const { api, onToast, canDownload } = props.context || {};
   const [loading, setLoading] = useState(false);
@@ -221,6 +250,9 @@ const ResponsesCell = (props) => {
 
 // Stable row identity: background reloads update rows in place (scroll/selection kept).
 const getRowId = (p) => String(p.data.id);
+// An earlier submittal revision: its record cells are muted (index.css `row-superseded`); NYA
+// cells keep full contrast, so they never look read-only.
+const getRowClass = (p) => (isSuperseded(p.data) ? "row-superseded" : undefined);
 
 const newStateText = (v) => (v === "new" ? "New" : v === "updated" ? "Updated" : "");
 
@@ -792,6 +824,7 @@ const RFITable = ({
           theme={themeQuartz}
           rowSelection={ROW_SELECTION}
           getRowStyle={getRowStyle}
+          getRowClass={getRowClass}
           onGridReady={handleGridReady}
           onRowClicked={onOpenRfi ? handleRowClicked : undefined}
           onCellKeyDown={handleCellKeyDown}

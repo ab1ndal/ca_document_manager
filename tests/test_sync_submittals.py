@@ -1114,3 +1114,370 @@ def test_files_failures_rotate_behind_untried(store, clock):
     clock.advance(minutes=1)
     store.set_submittal_files(P, "0001", [], sig, error="failed", now=clock())
     assert store.submittal_files_due(P, limit=3) == ["0002", "0000", "0001"]
+
+
+# ====================================================================== revision rows (migration 26)
+
+def revs(store, sid):
+    return store.submittal_revision_marks(P, [sid]).get(sid, {})
+
+
+def nya_task(status="in_progress", **kw):
+    return task("user", NYA_U, status, **kw)
+
+
+def test_list_sync_creates_current_row(store, clock):
+    env(store)
+    src = FakeSource([rec("1", revision=0), rec("2", revision=1), rec("3", revision=2)])
+    assert sync(src, store, clock)["status"] == "ok"
+    for sid, n in (("1", 0), ("2", 1), ("3", 2)):
+        rows = revs(store, sid)
+        assert list(rows) == [n] and rows[n]["is_current"]
+
+
+def test_revision_bump_new_row_old_row_closed(store, clock):
+    env(store)
+    src = FakeSource([rec("1", revision=0)], revisions={"1": (rev(0, [nya_task()]),)})
+    assert sync(src, store, clock)["status"] == "ok"
+    r0 = revs(store, "1")[0]
+    assert r0["nya_first_seen_at"] is not None and r0["view_group"] == 1
+    clock.advance(hours=1)
+    src.records["1"] = rec("1", revision=1, ball=[("user", NYA_U)], updated=clock())
+    src.revs["1"] = (rev(0, [nya_task("completed")]), rev(1))
+    assert sync(src, store, clock)["status"] == "ok"
+    rows = revs(store, "1")
+    assert rows[0]["view_group"] == 3 and not rows[0]["is_current"]
+    assert rows[0]["nya_first_seen_at"] == r0["nya_first_seen_at"]
+    assert rows[1]["view_group"] == 1 and rows[1]["is_current"]
+    assert rows[1]["nya_first_seen_at"] is not None
+
+
+def test_detail_read_adds_past_revisions(store, clock):
+    env(store)
+    src = FakeSource([rec("1", revision=2)], revisions={"1": (
+        rev(0, [nya_task("completed")]), rev(1, [task("user", OTHER_U)]),
+        rev(2, [nya_task()]))})
+    assert sync(src, store, clock)["status"] == "ok"
+    rows = revs(store, "1")
+    assert sorted(rows) == [0, 1, 2]
+    assert rows[0]["nya_first_seen_at"] is not None
+    assert rows[2]["nya_first_seen_at"] is not None
+    assert rows[1]["nya_first_seen_at"] is None
+    assert [n for n, r in rows.items() if r["is_current"]] == [2]
+
+
+def test_revision_missing_warns(store, clock):
+    env(store)
+    src = FakeSource([rec("1", revision=None)])
+    res = sync(src, store, clock)
+    assert res["status"] == "warning" and "revision_missing" in res["warnings"]
+    assert res["counts"]["revision_missing"] >= 1
+    assert list(revs(store, "1")) == [0]
+
+
+def test_revision_ahead_warns(store, clock):
+    env(store)
+    src = FakeSource([rec("1", revision=2)],
+                     revisions={"1": tuple(rev(n) for n in range(4))})
+    res = sync(src, store, clock)
+    assert "revision_ahead" in res["warnings"]
+    rows = revs(store, "1")
+    assert [n for n, r in rows.items() if r["is_current"]] == [3]
+
+
+def test_vanished_revision_keeps_row_and_warns(store, clock):
+    env(store)
+    src = FakeSource([rec("1", revision=3)], revisions={"1": (
+        rev(0), rev(1), rev(2), rev(3, [nya_task()]))})
+    assert sync(src, store, clock)["status"] == "ok"
+    assert revs(store, "1")[3]["nya_first_seen_at"] is not None
+    clock.advance(hours=1)
+    src.records["1"] = rec("1", revision=2, updated=clock())
+    src.revs["1"] = (rev(0), rev(1), rev(2))
+    res = sync(src, store, clock)
+    assert "revision_vanished:3" in res["warnings"]
+    rows = revs(store, "1")
+    assert rows[3]["is_current"] is False and rows[3]["view_group"] == 3
+    assert rows[3]["nya_first_seen_at"] is not None
+    assert [n for n, r in rows.items() if r["is_current"]] == [2]
+
+
+def test_unread_detail_bump_no_vanished_warning(store, clock):
+    env(store)
+    src = FakeSource([rec("1", revision=0, ball=[("user", NYA_U)])])
+    assert sync(src, store, clock, detail_cap=0)["status"] == "ok"
+    assert revs(store, "1")[0]["nya_first_seen_at"] is not None
+    clock.advance(hours=1)
+    src.records["1"] = rec("1", revision=1, ball=[("user", OTHER_U)], updated=clock())
+    res = sync(src, store, clock, mode="incremental", open_pass=False, detail_cap=0)
+    assert res["status"] == "ok", res
+    assert not any(w.startswith("revision_vanished") for w in res["warnings"])
+    rows = revs(store, "1")
+    assert rows[0]["is_current"] is False and rows[0]["view_group"] == 3
+    assert rows[0]["nya_first_seen_at"] is not None
+    assert rows[1]["is_current"] is True
+
+
+def test_draft_new_revision_keeps_earlier_rows(store, clock):
+    env(store)
+    src = FakeSource([rec("1", revision=0)], revisions={"1": (rev(0, [nya_task()]),)})
+    assert sync(src, store, clock)["status"] == "ok"
+    clock.advance(hours=1)
+    src.records["1"] = rec("1", revision=1, state="draft", updated=clock())
+    src.revs["1"] = (rev(0, [nya_task("completed")]), rev(1))
+    assert sync(src, store, clock)["status"] == "ok"
+    rows = revs(store, "1")
+    assert rows[0]["view_group"] == 3 and rows[0]["nya_first_seen_at"] is not None
+    assert rows[1]["view_group"] is None
+    if hasattr(store, "_sub_revs"):
+        assert store._sub_revs[(P, "1", 0)]["received_at"] == T0
+
+
+def test_void_writes_revision_groups(memory_store, clock):
+    store = memory_store
+    env(store)
+    src = FakeSource([rec("1", revision=1, ball=[("user", NYA_U)])],
+                     revisions={"1": (rev(0, [nya_task("completed")]), rev(1))})
+    assert sync(src, store, clock)["status"] == "ok"
+    assert {r["view_group"] for r in revs(store, "1").values()} == {1, 3}
+    src.hidden = {"1"}
+    src.by_id = {"1": rec("1", revision=1, state="void")}
+    clock.advance(hours=1)
+    assert sync(src, store, clock)["status"] == "ok"
+    rows = revs(store, "1")
+    assert [r["view_group"] for r in rows.values()] == [None, None]
+    assert all(r["nya_first_seen_at"] is not None for r in rows.values())
+
+
+def test_detail_void_writes_revision_groups(memory_store, clock):
+    store = memory_store
+    env(store)
+    crawl = ss.DetailCrawl(None, store, P, ss.NyaContext(
+        frozenset({("user", NYA_U)}), frozenset({("user", NYA_U)}), frozenset(),
+        ss.all_in_scope), clock, guard=lambda: None)
+    src = FakeSource([rec("1", revision=0, ball=[("user", NYA_U)])])
+    assert sync(src, store, clock)["status"] == "ok"
+    crawl._upsert_void(rec("1", revision=0, state="void"), store.get_submittal(P, "1"),
+                       revs(store, "1"))
+    assert [r["view_group"] for r in revs(store, "1").values()] == [None]
+
+
+def test_inaccessible_writes_revision_groups(memory_store, clock):
+    store = memory_store
+    env(store)
+    src = FakeSource([rec("1", revision=0, ball=[("user", NYA_U)])])
+    assert sync(src, store, clock)["status"] == "ok"
+    assert revs(store, "1")[0]["view_group"] == 1
+    clock.advance(hours=1)
+    src.records["1"] = rec("1", revision=0, ball=[("user", NYA_U)], updated=clock())
+    src.revs["1"] = SourceError("forbidden", status=403)
+    assert sync(src, store, clock)["status"] == "ok"
+    r0 = revs(store, "1")[0]
+    assert r0["view_group"] is None and r0["nya_first_seen_at"] is not None
+
+
+def _drop_revision_rows(store):
+    if hasattr(store, "_sub_revs"):
+        store._sub_revs.clear()
+    else:
+        with store._pool.connection() as conn:
+            conn.execute("DELETE FROM submittal_revisions WHERE project_id = %s", (P,))
+
+
+def test_missing_revision_rows_repaired(store, clock):
+    env(store)
+    src = FakeSource([rec("1", revision=0, ball=[("user", NYA_U)])])
+    assert sync(src, store, clock)["status"] == "ok"
+    _drop_revision_rows(store)  # as written before migration 26
+    assert store.item_health(P, "submittal")["revision_rows_missing"] == 1
+    src.hidden = {"1"}  # not listed: only the repair re-derivation writes the row
+    src.by_id = {"1": None}
+    res = sync(src, store, clock, mode="incremental", open_pass=False, by_id_cap=0)
+    assert res["counts"].get("rederived", 0) == 1
+    assert store.item_health(P, "submittal")["revision_rows_missing"] == 0
+    assert revs(store, "1")[0]["nya_first_seen_at"] is not None
+
+
+def test_source_id_with_tilde_refused(store, clock):
+    env(store)
+    src = FakeSource([rec("a~1"), rec("b")])
+    res = sync(src, store, clock)
+    assert res["status"] == "warning" and "bad_source_id" in res["warnings"]
+    assert res["counts"]["bad_source_id"] == 1
+    assert store.get_submittal(P, "a~1") is None and store.get_submittal(P, "b") is not None
+
+
+def test_rederive_writes_revision_rows(store, clock):
+    env(store)
+    src = FakeSource([rec("1", revision=1, state="closed")],
+                     revisions={"1": (rev(0, [task("company", "C1")]), rev(1))})
+    assert sync(src, store, clock)["status"] == "ok"
+    assert revs(store, "1")[0]["nya_first_seen_at"] is None
+    nya = frozenset({("user", NYA_U), ("company", "C1")})
+    out = ss.rederive_submittals(store, P, nya=nya, setup_parties=frozenset({("company", "C1")}),
+                                 scope_pred=ss.all_in_scope, now=clock)
+    assert out["revisionRows"] == 2
+    rows = revs(store, "1")
+    assert rows[0]["nya_first_seen_at"] is not None
+    assert rows[0]["nya_seen_by"] == ["setup:company:C1"]
+    assert rows[1]["nya_first_seen_at"] is None
+
+
+def test_setup_undo_per_revision(store, clock):
+    env(store)
+    s1, s2 = ("user", "S1"), ("user", "S2")
+    r0 = dataclasses.replace(rev(0), manager=Party(*s1))
+    src = FakeSource([rec("1", revision=1, ball=[("user", OTHER_U)])],
+                     revisions={"1": (r0, rev(1, [task(*s2, "in_progress")]))})
+    assert sync(src, store, clock)["status"] == "ok"
+    me = ("user", NYA_U)
+
+    def rederive(setup, removed=()):
+        return ss.rederive_submittals(
+            store, P, nya=frozenset({me, *setup}), setup_parties=frozenset(setup),
+            scope_pred=ss.all_in_scope, now=clock, removed_setup=frozenset(removed))
+
+    rederive({s1, s2})
+    rows = revs(store, "1")
+    assert rows[0]["nya_seen_by"] == ["setup:user:S1"]  # rev 0's manager only
+    assert rows[1]["nya_seen_by"] == ["setup:user:S2"]
+    # removing S2 clears rev 1 only
+    rederive({s1}, removed={s2})
+    rows = revs(store, "1")
+    assert rows[1]["nya_first_seen_at"] is None and rows[1]["nya_seen_by"] == []
+    assert rows[0]["nya_first_seen_at"] is not None
+    # removing S1 clears rev 0 (marked only as rev 0's manager) and leaves rev 1 alone
+    rederive({s1, s2})
+    assert revs(store, "1")[1]["nya_first_seen_at"] is not None
+    rederive({s2}, removed={s1})
+    rows = revs(store, "1")
+    assert rows[0]["nya_first_seen_at"] is None and rows[0]["nya_seen_by"] == []
+    assert rows[1]["nya_first_seen_at"] is not None
+
+
+def test_dry_run_counts_revision_rows(store, clock):
+    from backend.conditions import project as cproject
+
+    env(store)
+    src = FakeSource([rec("1", revision=1)], revisions={"1": (rev(0), rev(1))})
+    assert sync(src, store, clock)["status"] == "ok"
+    out = ss.rederive_submittals(store, P, nya=frozenset({("user", NYA_U)}),
+                                 setup_parties=frozenset(), scope_pred=ss.all_in_scope,
+                                 now=clock, dry_run=True)
+    assert set(out) == {"marked", "unmarked", "regrouped", "rescoped", "unchanged", "items",
+                        "revisionRows", "revisionsMarked", "revisionsUnmarked"}
+    assert out["revisionRows"] == 2 and out["items"] == 1
+    counts = cproject.apply_submittal_rules(store, P, now=clock, dry_run=True)
+    assert counts["revisionRows"] == 2
+
+
+def test_item_mark_is_any_revision(store, clock):
+    env(store)
+    src = FakeSource([rec("1", revision=1)],
+                     revisions={"1": (rev(0, [nya_task("completed")]), rev(1))})
+    assert sync(src, store, clock)["status"] == "ok"
+    assert marked(store, "1")  # the item-level mark: any revision took part
+    rows = revs(store, "1")
+    assert rows[0]["nya_first_seen_at"] is not None and rows[1]["nya_first_seen_at"] is None
+
+
+# ---------------------------------------------------------------- review fixes (draft bump)
+
+def _draft_bump(store, clock):
+    """Item 1: NYA in rev 0 (detail never read), then ACC opens rev 1 in Draft, list only.
+    Item 2: a draft NYA never took part in."""
+    env(store)
+    src = FakeSource([rec("1", revision=0, ball=[("user", NYA_U)]),
+                      rec("2", revision=0, state="draft")])
+    assert sync(src, store, clock, detail_cap=0, files_cap=0)["status"] == "ok"
+    clock.advance(hours=1)
+    src.records["1"] = rec("1", revision=1, state="draft", updated=clock())
+    res = sync(src, store, clock, mode="incremental", open_pass=False, detail_cap=0,
+               files_cap=0, open_slice=0)
+    assert res["status"] in ("ok", "warning"), res
+    rows = revs(store, "1")
+    assert rows[0]["view_group"] == 3 and rows[0]["nya_first_seen_at"] is not None
+    assert rows[1]["view_group"] is None
+
+
+def test_draft_bump_earlier_row_still_crawled(store, clock):
+    """A draft current revision hides its own row only: the item stays due for its detail
+    and files read and counts as unread, so the listed rev 0 row gets its response."""
+    _draft_bump(store, clock)
+    assert store.submittal_detail_due(P, limit=10, open_slice=0, now=clock()) == ["1"]
+    assert store.submittal_files_due(P, limit=10) == ["1"]
+    assert store.item_health(P, "submittal")["detail_unread"] == 1
+
+
+def test_draft_bump_earlier_row_found(store, clock):
+    from backend.views import ViewService
+    _draft_bump(store, clock)
+    assert [s.id for s in store.find_submittals_by_number(P, "S-1")] == ["1"]
+    assert store.find_submittals_by_number(P, "S-2") == []
+    [hit] = ViewService(store, P, kind="submittal").find_items("S-1")
+    assert (hit["id"], hit["revision"], hit["group"]) == ("1~0", 0, "closed")
+
+
+def test_health_counts_revision_only_mark(store, clock):
+    """NYA managed rev 0 only (the item mark stays empty): the row is listed, so its item
+    going from ACC is still a coverage notice."""
+    env(store)
+    r0 = dataclasses.replace(rev(0), manager=Party("user", NYA_U))
+    r1 = dataclasses.replace(rev(1), manager=Party("user", OTHER_U))
+    src = FakeSource([rec("1", revision=1, ball=[("user", OTHER_U)],
+                          manager=("user", OTHER_U))], revisions={"1": (r0, r1)})
+    assert sync(src, store, clock)["status"] in ("ok", "warning")
+    assert revs(store, "1")[0]["nya_first_seen_at"] is not None
+    assert derived(store, "1").get("nya_first_seen_at") is None
+    store.mark_submittals_deleted(P, ["1"], now=clock())
+    assert store.item_health(P, "submittal")["gone"] == 1
+
+
+def test_bump_before_detail_keeps_old_row_dates(store, clock):
+    """NYA manages rev 0 (Received from the record, detail unread); ACC bumps to rev 1: the
+    rev 0 row keeps its Received date until the detail gives rev 0 itself."""
+    env(store)
+    src = FakeSource([rec("1", revision=0, manager=("user", NYA_U), received=T0)])
+    assert sync(src, store, clock, detail_cap=0, files_cap=0)["status"] == "ok"
+    assert _rev_dates(store, "1")[0][0] == T0
+    clock.advance(hours=1)
+    src.records["1"] = rec("1", revision=1, manager=("user", OTHER_U), updated=clock(),
+                           received=clock())
+    res = sync(src, store, clock, mode="incremental", open_pass=False, detail_cap=0,
+               files_cap=0, open_slice=0)
+    assert res["status"] in ("ok", "warning"), res
+    assert _rev_dates(store, "1")[0][0] == T0
+
+
+def _rev_dates(store, sid):
+    return {n: (m["received_at"], m["responded_at"]) for n, m in revs(store, sid).items()}
+
+
+def test_setup_undo_counts_revision_rows(store, clock):
+    """The NYA-parties preview and save count the revision rows they mark and unmark (the
+    table lists rows), the same numbers both ways."""
+    env(store)
+    s1 = ("user", "S1")
+    r0 = dataclasses.replace(rev(0), manager=Party(*s1))
+    src = FakeSource([rec("1", revision=1, ball=[("user", OTHER_U)])],
+                     revisions={"1": (r0, rev(1))})
+    assert sync(src, store, clock)["status"] == "ok"
+    me = ("user", NYA_U)
+
+    def rederive(setup, removed=(), dry_run=False):
+        return ss.rederive_submittals(
+            store, P, nya=frozenset({me, *setup}), setup_parties=frozenset(setup),
+            scope_pred=ss.all_in_scope, now=clock, removed_setup=frozenset(removed),
+            dry_run=dry_run)
+
+    preview = rederive({s1}, dry_run=True)
+    assert (preview["revisionsMarked"], preview["revisionsUnmarked"]) == (1, 0)
+    saved = rederive({s1})
+    assert (saved["revisionsMarked"], saved["revisionsUnmarked"]) == (1, 0)
+    # S1 managed a past revision only: the item-level mark never moved
+    assert (saved["marked"], saved["unmarked"]) == (0, 0)
+    preview = rederive(set(), removed={s1}, dry_run=True)
+    assert (preview["revisionsMarked"], preview["revisionsUnmarked"]) == (0, 1)
+    saved = rederive(set(), removed={s1})
+    assert (saved["revisionsMarked"], saved["revisionsUnmarked"]) == (0, 1)
+    assert revs(store, "1")[0]["nya_first_seen_at"] is None

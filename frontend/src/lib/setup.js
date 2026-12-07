@@ -100,14 +100,26 @@ export const NYA_PARTIES_WORDS = {
 };
 
 const submittals = (n) => `${Number(n ?? 0).toLocaleString("en-US")} ${Number(n) === 1 ? "submittal" : "submittals"}`;
+const revisionRows = (n) => `${Number(n ?? 0).toLocaleString("en-US")} ${Number(n) === 1 ? "submittal revision" : "submittal revisions"}`;
+
+// The table lists one row per revision, so the counts are the revision rows' when the server
+// sends them (`revisionsMarked` / `revisionsUnmarked`), else the submittals' (older answers).
+const markCounts = (out) =>
+  Number.isFinite(out?.revisionsMarked)
+    ? { marked: revisionRows(out.revisionsMarked), unmarked: Number(out.revisionsUnmarked ?? 0) }
+    : { marked: submittals(out?.marked ?? 0), unmarked: Number(out?.unmarked ?? 0) };
 
 /** The confirmation before a save: what the preview counted. */
-export const nyaPartiesConfirmText = ({ marked = 0, unmarked = 0 } = {}) =>
-  `This marks ${submittals(marked)} as NYA's (${Number(unmarked ?? 0).toLocaleString("en-US")} unmarked). Save?`;
+export const nyaPartiesConfirmText = (out = {}) => {
+  const c = markCounts(out || {});
+  return `This marks ${c.marked} as NYA's (${c.unmarked.toLocaleString("en-US")} unmarked). Save?`;
+};
 
 /** After a save: what it changed. */
-export const nyaPartiesSavedText = ({ marked = 0, unmarked = 0 } = {}) =>
-  `Saved. ${submittals(marked)} newly marked as NYA's, ${Number(unmarked ?? 0).toLocaleString("en-US")} unmarked.`;
+export const nyaPartiesSavedText = (out = {}) => {
+  const c = markCounts(out || {});
+  return `Saved. ${c.marked} newly marked as NYA's, ${c.unmarked.toLocaleString("en-US")} unmarked.`;
+};
 
 /** A failed NYA-parties preview or save in words; `saving` = a save (a timeout may have saved). */
 export function describeNyaPartiesError(err, { saving = false } = {}) {
@@ -117,6 +129,30 @@ export function describeNyaPartiesError(err, { saving = false } = {}) {
   if (code === "stale_settings") return NYA_PARTIES_WORDS.staleSettings;
   if (err instanceof TimeoutError) return saving ? NYA_PARTIES_WORDS.timeout : NYA_PARTIES_WORDS.previewTimeout;
   return describeSetupError(err, saving ? "Couldn't save NYA's company or role. Try again." : "Couldn't count what this changes. Try again.");
+}
+
+// The NYA review time (PM, Admin; submittals): business days after "Received by NYA" for the
+// "NYA review due" date. Computed when rows are read, so a save rewrites nothing.
+export const REVIEW_TIME_WORDS = {
+  title: "NYA review time",
+  description: "When NYA's review of a submittal revision is due.",
+  label: "Business days",
+  suffix: "business days (Mon-Fri)",
+  help: "Due date = Received by NYA + this many business days. Holidays are not skipped.",
+  invalid: "Enter a whole number of business days from 1 to 90.",
+  save: "Save review time",
+  loadFailed: "Couldn't load the NYA review time.",
+  saveFailed: "Couldn't save the NYA review time. Try again.",
+};
+
+/** After a save: the new time and who it reaches. */
+export const reviewTimeSavedText = (n) =>
+  `NYA review time saved: ${n} business ${Number(n) === 1 ? "day" : "days"}. Everyone on this project sees the new due dates.`;
+
+/** A failed review-time save in words (never the code). */
+export function describeReviewTimeError(err) {
+  if (err?.body?.error === "bad_review_days") return REVIEW_TIME_WORDS.invalid;
+  return describeSetupError(err, REVIEW_TIME_WORDS.saveFailed);
 }
 
 /** The "Seen with … · e.g. …" line under a picker option (names and numbers only). */

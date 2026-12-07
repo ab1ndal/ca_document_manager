@@ -5,6 +5,10 @@ import { paletteEntry } from "./highlightPalette.js";
 import { reasonLabel, statusLabel } from "./labels.js";
 import { describeSyncError } from "./setup.js";
 import { exportGroupLabel, exportGroupSlug } from "./viewGroups.js";
+import { DEFAULT_KIND, kindUi, numberLabel } from "./itemKinds.js";
+
+/** The header note of a column some row leaves blank on purpose (row `_blank`). */
+export const EARLIER_BLANK_NOTE = "Blank on earlier revisions: ACC keeps this only for the current review round.";
 
 const safeName = (s) => String(s || "view").replace(/[^A-Za-z0-9_-]+/g, "_");
 
@@ -65,7 +69,10 @@ const highlightFill = (row, defs) => {
  * data: view response; fields: [{key,label,type,enabled,order}];
  * meta: {view, q, exportedAt, group, highlights?}; `group` names the shown group in About
  * ("Show: <label>"), absent when the response has no groups; `highlights` (names): the rows were
- * narrowed to these highlights (About "Filtered"). Each sheet: {name, columns:[{header,key,type}], rows}.
+ * narrowed to these highlights (About "Filtered"); `kind` (default RFIs): a submittal sheet's
+ * number column reads "03 30 00-12 rev 2" (`numberLabel`), so two revision rows never read
+ * alike. Each sheet: {name, columns:[{header,key,type,note?}], rows}; a column some row leaves
+ * blank on purpose (`_blank[key]`) carries a header `note` saying why.
  */
 export function buildSheets(data, fields, meta = {}) {
   const enabled = (fields || [])
@@ -86,9 +93,12 @@ export function buildSheets(data, fields, meta = {}) {
   const flagDefs = Array.isArray(data?.flagDefs) ? data.flagDefs : [];
   const flagCols = flagDefs.length ? [{ key: "__flags", header: "Highlights", type: "string", fillKey: "__flagFill" }] : [];
   const stateLabel = (r) => (r.newState === "new" ? "New" : r.newState === "updated" ? "Updated" : "");
+  const ui = kindUi(meta.kind);
+  const named = ui.kind !== DEFAULT_KIND ? (r) => ({ [ui.numberKey]: numberLabel(r, ui) || r[ui.numberKey] }) : () => ({});
   // Raw enums become the same readable labels the table shows.
   const toRow = (r) => ({
     ...r,
+    ...named(r),
     newState: stateLabel(r),
     status: statusLabel(r.status),
     previousStatus: statusLabel(r.previousStatus),
@@ -97,19 +107,29 @@ export function buildSheets(data, fields, meta = {}) {
     __flagFill: highlightFill(r, flagDefs),
   });
 
+  // a column some row leaves blank on purpose (an earlier revision's open-round field) says so
+  const noted = (columns, rows) =>
+    columns.map((c) =>
+      rows.some((r) => (r?.[c.key] === null || r?.[c.key] === undefined || r?.[c.key] === "") && r?._blank?.[c.key])
+        ? { ...c, note: EARLIER_BLANK_NOTE }
+        : c
+    );
+
+  const includedRows = (data?.items || []).map(toRow);
   const included = {
     name: "Included",
-    columns: [...fieldCols, ...flagCols, stateCol],
-    rows: (data?.items || []).map(toRow),
+    columns: noted([...fieldCols, ...flagCols, stateCol], includedRows),
+    rows: includedRows,
   };
   const sheets = [included];
 
   const review = data?.review || [];
   if (review.length > 0) {
+    const reviewRows = review.map(toRow);
     sheets.push({
       name: "Needs review",
-      columns: [...fieldCols, ...flagCols, { key: "reason", header: "Reason", type: "string" }, stateCol],
-      rows: review.map(toRow),
+      columns: noted([...fieldCols, ...flagCols, { key: "reason", header: "Reason", type: "string" }, stateCol], reviewRows),
+      rows: reviewRows,
     });
   }
 

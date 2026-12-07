@@ -67,3 +67,39 @@ describe("whole Notes for the export", () => {
     expect(decodeURIComponent(url)).toContain("nya:n");
   });
 });
+
+describe("buildViewWorkbook for submittal revision rows", () => {
+  const subFields = [
+    { key: "number", label: "Number", type: "string", enabled: true, order: 1 },
+    { key: "title", label: "Title", type: "string", enabled: true, order: 2 },
+    { key: "statusLabel", label: "Source status", type: "string", enabled: true, order: 3 },
+  ];
+  const REASON = "earlier revision: ACC keeps this only for the current review round";
+  const sub = {
+    items: [
+      { id: "s1~1", submittalId: "s1", number: "03 30 00-12", revision: 1, isCurrentRevision: true, title: "Rebar", statusLabel: "Open" },
+      { id: "s1~0", submittalId: "s1", number: "03 30 00-12", revision: 0, isCurrentRevision: false, title: "Rebar", statusLabel: null, _blank: { statusLabel: REASON } },
+    ],
+  };
+  const cellsOf = (ws) => {
+    const out = [];
+    ws.eachRow((r) => r.eachCell((c) => out.push(String(c.value ?? ""))));
+    return out;
+  };
+
+  it("two revision rows of one submittal read apart; no ~ in any cell; the blank column says why", () => {
+    const wb = buildViewWorkbook(ExcelJS, sub, subFields, {}, { view: "All submittals", kind: "submittal" }, new Date("2026-12-06T12:00:00Z"));
+    const ws = wb.getWorksheet("Included");
+    expect([ws.getRow(2).getCell(1).value, ws.getRow(3).getCell(1).value]).toEqual(["03 30 00-12 rev 1", "03 30 00-12 rev 0"]);
+    for (const name of ["Included", "About"]) expect(cellsOf(wb.getWorksheet(name)).some((v) => v.includes("~"))).toBe(false);
+    expect(String(ws.getRow(1).getCell(3).note)).toBe("Blank on earlier revisions: ACC keeps this only for the current review round.");
+    expect(ws.getRow(1).getCell(2).note).toBeUndefined();
+  });
+
+  it("a view with no earlier revision row has no such note; RFIs keep their number", () => {
+    const wb = buildViewWorkbook(ExcelJS, { items: [sub.items[0]] }, subFields, {}, { view: "All submittals", kind: "submittal" }, new Date());
+    expect(wb.getWorksheet("Included").getRow(1).getCell(3).note).toBeUndefined();
+    const rfi = buildViewWorkbook(ExcelJS, data, fields, {}, { view: "INC 3" }, new Date());
+    expect(rfi.getWorksheet("Included").getRow(2).getCell(1).value).toBe("0001");
+  });
+});

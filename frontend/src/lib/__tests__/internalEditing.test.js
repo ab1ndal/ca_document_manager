@@ -54,3 +54,15 @@ describe("settledProblems", () => {
     expect(await settledProblems(null, async () => {}, () => ({}))).toEqual([]);
   });
 });
+
+describe("a submittal revision row's save errors name the revision", () => {
+  it("classifySaveError: Submittal 03 30 00-12 rev 1", async () => {
+    const { classifySaveError: classify } = await import("../internalEditing.js");
+    const row = { id: "s1~1", number: "03 30 00-12", revision: 1 };
+    const out = classify({ status: 500, body: {} }, { name: "Engr" }, row, "submittal");
+    expect(out.toast).toBe("Couldn't save Engr for Submittal 03 30 00-12 rev 1.");
+    expect(out.toast).not.toContain("~");
+    const archived = classify({ status: 409, body: { error: "column_archived" } }, { name: "Engr" }, row, "submittal");
+    expect(archived.toast).toBe("This column was archived; your value for Submittal 03 30 00-12 rev 1 is kept.");
+  });
+});

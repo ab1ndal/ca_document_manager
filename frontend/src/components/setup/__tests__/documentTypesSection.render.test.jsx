@@ -171,3 +171,67 @@ describe("DocumentTypesSection: NYA's company or role", () => {
     expect(container.textContent).not.toMatch(/not saved/);
   });
 });
+
+describe("DocumentTypesSection: NYA review time", () => {
+  const routed = (days, put) =>
+    apiWith({
+      get: (path) => (path.startsWith("/settings/review-days") ? Promise.resolve({ reviewBusinessDays: days }) : Promise.resolve(PARTIES)),
+      put,
+    });
+
+  it("shows the stored business days with the help line, under the NYA parties picker", async () => {
+    const api = routed(21);
+    show(ON, api);
+    const input = await screen.findByRole("spinbutton", { name: "NYA review time" });
+    expect(input.value).toBe("21");
+    expect(api.get).toHaveBeenCalledWith("/settings/review-days?kind=submittal", expect.anything());
+    expect(screen.getByText("business days (Mon-Fri)")).toBeTruthy();
+    expect(screen.getByText("Due date = Received by NYA + this many business days. Holidays are not skipped.")).toBeTruthy();
+    // nothing to save until it changes
+    expect(screen.queryByRole("button", { name: "Save review time" })).toBeNull();
+  });
+
+  it("saves a new value and says who it reaches", async () => {
+    const api = routed(21, () => Promise.resolve({ reviewBusinessDays: 15 }));
+    const { onToast } = show(ON, api);
+    fireEvent.change(await screen.findByRole("spinbutton", { name: "NYA review time" }), { target: { value: "15" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save review time" }));
+    await waitFor(() =>
+      expect(api.put).toHaveBeenCalledWith("/settings/review-days?kind=submittal", { reviewBusinessDays: 15 }, expect.anything())
+    );
+    await waitFor(() =>
+      expect(onToast).toHaveBeenCalledWith(
+        "NYA review time saved: 15 business days. Everyone on this project sees the new due dates.",
+        "success"
+      )
+    );
+    expect(screen.queryByRole("button", { name: "Save review time" })).toBeNull();
+  });
+
+  it("refuses a value outside 1-90 before sending, and says a server refusal in words", async () => {
+    const api = routed(21, () => Promise.reject(Object.assign(new Error("422"), { status: 422, body: { error: "bad_review_days" } })));
+    const { container } = show(ON, api);
+    const input = await screen.findByRole("spinbutton", { name: "NYA review time" });
+    fireEvent.change(input, { target: { value: "91" } });
+    expect(screen.getByText("Enter a whole number of business days from 1 to 90.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Save review time" }).disabled).toBe(true);
+    fireEvent.change(input, { target: { value: "30" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save review time" }));
+    expect(await screen.findByText("Enter a whole number of business days from 1 to 90.")).toBeTruthy();
+    expect(container.textContent).not.toMatch(/bad_review_days/);
+  });
+
+  it("a failed load says so with Try again", async () => {
+    const api = apiWith({
+      get: (path) => (path.startsWith("/settings/review-days") ? Promise.reject(new Error("down")) : Promise.resolve(PARTIES)),
+    });
+    show(ON, api);
+    expect(await screen.findByText("Couldn't load the NYA review time.")).toBeTruthy();
+  });
+
+  it("is not shown without edit_settings", () => {
+    const api = routed(21);
+    show(ON, api, { canEditSettings: false });
+    expect(screen.queryByText("NYA review time")).toBeNull();
+  });
+});

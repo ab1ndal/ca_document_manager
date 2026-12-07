@@ -6,11 +6,12 @@ import { Badge, NewStateBadge } from "@/components/Badges";
 import { reasonLabel, statusLabel } from "@/lib/labels";
 import { REVIEW_HEADING_ID } from "@/lib/focus";
 import { useItemKind } from "@/hooks/useItemKind";
-import { DEFAULT_KIND } from "@/lib/itemKinds";
+import { DEFAULT_KIND, numberLabel } from "@/lib/itemKinds";
 
-// The row's number in the page kind's words ("05887"; without one: "RFI" / "No number").
-const numberOf = (row, ui) => row[ui.numberKey] || (ui.kind === DEFAULT_KIND ? ui.noun : ui.noNumber);
-const identOf = (row, ui) => row[ui.numberKey] || `this ${ui.countOne}`;
+// The row's name in the page kind's words ("05887", "03 30 00-12 rev 1"; without a number:
+// "RFI" / "No number").
+const numberOf = (row, ui) => numberLabel(row, ui) || (ui.kind === DEFAULT_KIND ? ui.noun : ui.noNumber);
+const identOf = (row, ui) => numberLabel(row, ui) || `this ${ui.countOne}`;
 
 function RowSummary({ row, onOpen }) {
   const ui = useItemKind();
