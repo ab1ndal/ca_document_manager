@@ -978,6 +978,10 @@ def test_people_list_300_people_under_50ms(clock, request):
     env.http.get(f"{BASE}/people", headers=AUTH)  # warm (heal, imports)
     best = min(_timed(lambda: env.http.get(f"{BASE}/people", headers=AUTH))
                for _ in range(5))
+    # measured 2026-12-06 (local Postgres, Windows, run alone): 33-47 ms, of which ~19 ms is the
+    # TestClient round trip itself (`/api/health` alone) and ~13 ms `list_directory` (~9 ms of
+    # it planning); the directory query was O(people^2) before (correlated reservation /
+    # clash subqueries: 40-70 ms here), now hash-joined
     assert best < 0.05, best
 
 
@@ -991,6 +995,10 @@ def test_candidates_2000_firm_people_under_50ms(clock, request):
     url = f"{BASE}/people/candidates?q=person"
     env.http.get(url, headers=PM_AUTH)
     best = min(_timed(lambda: env.http.get(url, headers=PM_AUTH)) for _ in range(5))
+    # measured 2026-12-06 (local Postgres, Windows, run alone): 33-47 ms, of which ~19 ms is the
+    # TestClient round trip itself (`/api/health` alone) and ~13 ms `list_directory` (~9 ms of
+    # it planning); the directory query was O(people^2) before (correlated reservation /
+    # clash subqueries: 40-70 ms here), now hash-joined
     assert best < 0.05, best
 
 

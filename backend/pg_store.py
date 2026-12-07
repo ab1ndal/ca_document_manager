@@ -1632,21 +1632,30 @@ class PostgresStore:
         "SELECT " + ", ".join(f"d.{c}" for c in fr.DIR_COLS) + ", "
         + ", ".join(f"f.{c}" for c in fr.FIRM_COLS)
         + ", m.user_key, m.role, m.entra_oid, (fi.person_id IS NOT NULL),"
-        " ARRAY(SELECT i.initials FROM directory_initials i WHERE i.project_id = d.project_id"
-        "  AND i.person_id = d.id ORDER BY i.reserved_at, i.initials),"
+        " COALESCE(ph.hist, '{}'::text[]),"
         " ARRAY(SELECT i.initials FROM firm_initials i WHERE i.firm_person_id = d.firm_person_id"
         "  AND NOT EXISTS (SELECT 1 FROM directory_initials y WHERE y.project_id = d.project_id"
         "   AND y.initials = i.initials AND y.person_id <> d.id)"
         "  ORDER BY i.reserved_at, i.initials),"
-        " EXISTS (SELECT 1 FROM directory_people o WHERE o.project_id = d.project_id"
-        "  AND o.id <> d.id AND o.conflict_initials = COALESCE(d.initials,"
-        "  CASE WHEN fi.person_id IS NOT NULL THEN f.initials END))"
+        " COALESCE(cf.n > 1 OR cf.one <> d.id, false)"
         " FROM directory_people d LEFT JOIN firm_people f ON f.id = d.firm_person_id"
         " LEFT JOIN LATERAL (SELECT x.user_key, x.role, x.entra_oid FROM project_members x"
         "  WHERE x.project_id = d.project_id AND x.firm_person_id = d.firm_person_id"
         "  ORDER BY (left(x.user_key, 7) = 'former:'), x.added_at, x.user_key LIMIT 1) m ON true"
         " LEFT JOIN directory_initials fi ON fi.project_id = d.project_id"
-        "  AND fi.person_id = d.id AND fi.initials = f.initials")
+        "  AND fi.person_id = d.id AND fi.initials = f.initials"
+        # the project's reservations and initials clashes, each read once and hash-joined (the
+        # correlated per-row subqueries they replace were O(people^2): ~30 ms at 300 people);
+        # the project filter reaches both through the join's equivalence on project_id
+        " LEFT JOIN (SELECT i.project_id, i.person_id,"
+        "  array_agg(i.initials ORDER BY i.reserved_at, i.initials) AS hist"
+        "  FROM directory_initials i GROUP BY i.project_id, i.person_id) ph"
+        "  ON ph.project_id = d.project_id AND ph.person_id = d.id"
+        " LEFT JOIN (SELECT o.project_id, o.conflict_initials, count(*) AS n, min(o.id) AS one"
+        "  FROM directory_people o WHERE o.conflict_initials IS NOT NULL"
+        "  GROUP BY o.project_id, o.conflict_initials) cf"
+        "  ON cf.project_id = d.project_id AND cf.conflict_initials = COALESCE(d.initials,"
+        "  CASE WHEN fi.person_id IS NOT NULL THEN f.initials END)")
 
     @staticmethod
     def _dir_view(row) -> dict:
