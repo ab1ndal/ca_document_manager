@@ -8,14 +8,15 @@ Deploy branch: `main` (PR -> merge = deploy).
 
 Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs the user
 
-## RESUME HERE (2026-12-07 ~15:00 PT)
+## RESUME HERE (2026-12-07 ~16:30 PT)
 
-Live: everything built (PRs #4-#22; migrations up to 26; healthy). Submittals live but **switched off**
+Live: everything built (PRs #4-#26; migrations up to 26; healthy, build `f771d79`). Submittals live but **switched off**
 (probe #19 done: 2,969 items, 0 duplicates). UCSF project id `b473ef72-b524-429c-bb7e-a657af7433ea`.
 
 Next, in order:
-- [~] **#24** `fix/flaky-grid-tests`: NYA editor no longer closed by late grid updates + flaky grid tests.
-  CI green, mergeable; Codex review running -> merge (frontend deploy, low risk).
+- [x] #24 NYA editor no longer closed by late grid updates (incl. Tab after names arrive) + flaky grid
+  tests. #26 INC 3 log Engr fills from "Engineer assigned". Both live.
+- [x] Live: "Engineer assigned" shown on INC 1-6 (audited `view_updated`); private "INC 5 copy" deleted.
 - [x] Local ACC disconnected on `cadocmgr_dev` (tokens gone, identity marked disconnected).
 - [ ] Build **#53**: co-reviewer RFI NYA already answered, still open -> "Open, with others" (out of
   "With NYA now"). Prove which RFIs move (snapshot `moves`) before switching.
@@ -27,7 +28,11 @@ Next, in order:
   `test_member_access_under_3ms_p95` (3.1-3.4 ms solo).
 
 ## Needs you
-- [ ] **(you)** Submittals switch-on (Task 14): base column list per view.
+- [ ] **(you)** Submittals switch-on: Project setup -> Document types -> Submittals on; Log formats ->
+  Submittals log on. Then (Claude, live, from a deployed-`main` worktree) `conditions_cli
+  seed-submittal-views --project <ucsf> --confirm --by <upn>`; header switch shows once the first
+  detail crawl is done (`sync_submittals --backfill-detail` with OK to finish sooner). Base columns
+  per view: later.
 - [ ] **(you)** #55: name NYA's earlier ACC account(s); then build "their answers count as NYA's"
   (dashboard + "Responded by NYA").
 - [ ] **(you)** IT: Graph `User.Read.All` for the API's managed identity (`docs/runbooks/firm-directory.md`
@@ -78,8 +83,8 @@ response written, reviewed, uploaded to ACC. Goal: no copy step.
   conflict); untouched cells take the newer Excel value; the same file twice changes nothing; an
   explicit "log done" ends the imports. UCSF "Engr" -> project Person column "Engineer assigned"
   (initials -> people). **(you)** list UCSF's NYA columns first (answer 27).
-- [~] "Engineer assigned" (project Person column, one team per RFI across views): INC 3 log export
-  maps Engr to it (`feat/engr-engineer-assigned`). **(you)** turn it on in each view's Table columns.
+- [x] "Engineer assigned" (project Person column, one team per RFI across views) on INC 1-6; the INC 3
+  log export maps Engr to it (only on views that show it).
 - [ ] NYA review status (drafting -> in review -> uploaded).
 - [ ] **Archive a log**: leaves the main picker, read-only, exportable, PM/Admin un-archive, audited;
   RFI list frozen (a new match shows PM/Admin a notice).
