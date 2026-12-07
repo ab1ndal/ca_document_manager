@@ -24,7 +24,7 @@ from fastapi import Depends, FastAPI, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from backend import admin_portal as ap
-from backend import item_kinds, obs
+from backend import firm_refresh, item_kinds, obs
 from backend import views as views_mod
 from backend.acc import stats as acc_stats
 from backend.access import Access
@@ -138,6 +138,20 @@ def live_health(app) -> dict:
             "notifyQueueUsage": db.get("notifyQueueUsage")}
 
 
+def firm_directory_health(app) -> dict:
+    """`firmDirectory` of admin health: the NYA list's Entra refresh (codes and numbers only;
+    `stale` = Graph on and no success for 36 h). A failing read -> `{source, error}`."""
+    source = getattr(app.state.settings, "firm_directory_source", "off")
+    store = app.state.store
+    try:
+        state = store.firm_refresh_state()
+    except Exception:  # noqa: BLE001 - one part never fails the health answer
+        log.exception("admin health: firm refresh state unavailable")
+        return {"source": source, "error": "unavailable"}
+    now = store.now() if hasattr(store, "now") else datetime.now(ZoneInfo("UTC"))
+    return firm_refresh.health(state, source=source, now=now)
+
+
 def add_admin_routes(app: FastAPI) -> None:
     add_portal_routes(app)  # the admin portal (overview, coverage, actions, audit, ...)
     @app.get("/api/admin/health")
@@ -153,7 +167,8 @@ def add_admin_routes(app: FastAPI) -> None:
                      "highlightSource": p.get("highlight_source") or "legacy"}
                     for p, ident, syncable in syncable_health(store)]
         return {"version": APP_VERSION, "db": True, "projects": projects,
-                "live": live_health(request.app)}
+                "live": live_health(request.app),
+                "firmDirectory": firm_directory_health(request.app)}
 
     @app.get("/api/admin/metrics")
     async def admin_metrics(request: Request, user: User = Depends(require_admin)):
@@ -385,9 +400,13 @@ def _audit_query(request: Request) -> tuple[AuditQuery, dict]:
     by = qp.get("by") or None
     since, until = _parse_dt(qp.get("since"), "since"), _parse_dt(qp.get("until"), "until")
     cursor = qp.get("cursor")
+    # `person`: one NYA-list person's firm-wide rows (the People tab's "Recent changes");
+    # only with project=firm (a directory id is project-scoped)
+    person = (qp.get("person") or None) if project == "firm" else None
     q = AuditQuery(project_id=None if project in (None, "firm") else project,
                    firm_only=project == "firm", actions=actions, by=by, since=since,
-                   until=until, before=decode_cursor(cursor) if cursor else None)
+                   until=until, before=decode_cursor(cursor) if cursor else None,
+                   person=person)
     filters = {"project": project, "actions": list(actions), "by": by,
                "since": qp.get("since") or None, "until": qp.get("until") or None}
     return q, filters
@@ -441,9 +460,16 @@ def resolve_names(store, ids: dict, projects: dict[str, dict]) -> ap.AuditNames:
     kept apart (`AuditNames.per_project`), resolved per entry's project."""
     project_names = {p: v.get("name") for p, v in projects.items()}
     per_project = {}
+    firm_people: dict[str, str] = {}
     for pid, want in ids.items():
         if pid is None:
+            if want.get("people"):  # firm-wide rows name NYA-list people (R2.7 S4)
+                firm_people = dict(store.firm_labels(want["people"]))
             continue
+        people = {}
+        if want.get("people"):
+            people = {k: v["label"] for k, v in store.directory_labels(pid, want["people"]).items()
+                      if v.get("label")}
         rfis, views, fields, options, field_options, subs = {}, {}, {}, {}, {}, {}
         if want.get("submittals"):  # decisions on submittal views (itemKind "submittal")
             subs = {k: v for k, v in store.submittal_numbers(pid, want["submittals"]).items()
@@ -467,7 +493,10 @@ def resolve_names(store, ids: dict, projects: dict[str, dict]) -> ap.AuditNames:
                 del options[oid]
         per_project[pid] = ap.AuditNames(projects=project_names, rfis=rfis, views=views,
                                          fields=fields, options=options,
-                                         field_options=field_options, submittal_numbers=subs)
+                                         field_options=field_options, submittal_numbers=subs,
+                                         people=people)
+    if firm_people:
+        per_project[None] = ap.AuditNames(projects=project_names, people=firm_people)
     return ap.AuditNames(projects=project_names, per_project=per_project)
 
 
@@ -499,7 +528,7 @@ _GROUP_OF = {a: g for g, acts in ap.AUDIT_GROUPS.items() for a in acts}
 
 
 class _PmCache:
-    """Each project's PM names (display name, else e-mail; never an oid), cached
+    """Each project's active PM names (display name, else e-mail; never an oid), cached
     `FACETS_TTL_SECONDS` per process (the facets' pattern)."""
 
     def __init__(self):
@@ -513,8 +542,12 @@ class _PmCache:
             e = self._items.get(key)
             if e is not None and now - e[0] < FACETS_TTL_SECONDS:
                 return e[1]
-        names = sorted({(m.get("name") or m.get("email") or "").strip()
-                        for m in store.list_members(pid) if m.get("role") == "pm"} - {""})
+        # the project's current PMs: active staff of its directory (project-inactive,
+        # firm-inactive and former people are not listed)
+        names = sorted({(p.get("name") or p.get("email") or p.get("memberEmail") or "").strip()
+                        for p in store.list_directory(pid)
+                        if p.get("kind") == "staff" and p.get("role") == "pm"
+                        and p.get("status") == "active"} - {""})
         with self._mu:
             self._items[key] = (now, names)
         return names

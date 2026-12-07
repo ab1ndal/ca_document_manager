@@ -60,7 +60,7 @@ const addDays = (date, n) => new Date(date.getTime() + n * 86_400_000);
  * uses (the sheet's `TODAY()`); `layout.mapping` fills the team columns from the view's NYA
  * columns (`columns`, by key).
  */
-export function buildSubmittalLogRows(rows, { layout = null, columns = null, today } = {}) {
+export function buildSubmittalLogRows(rows, { layout = null, columns = null, today, people = undefined } = {}) {
   const sourceHeaders = layout?.headers?.length ? layout.headers : SUBMITTAL_LOG_HEADERS;
   const team = new Set([...(layout?.team || []), ...(layout?.overridable || [])]);
   const byKey = new Map((columns || []).map((c) => [c.key, c]));
@@ -93,7 +93,7 @@ export function buildSubmittalLogRows(rows, { layout = null, columns = null, tod
       if (team.has(header)) {
         const key = layout?.mapping?.[header]?.key;
         const column = key ? byKey.get(key) : null;
-        return column ? teamCellValue(column, header, r[key]) : null;
+        return column ? teamCellValue(column, header, r[key], people) : null;
       }
       return Object.hasOwn(server, header) ? server[header] : null;
     });
@@ -177,7 +177,7 @@ function blankMessage(blank, name) {
  * workbook, then `save(buffer, fileName)`. Returns the rows exported (0 = nothing saved).
  * `warn`: the blank columns, in words.
  */
-export async function exportSubmittalLog({ api, data, meta, group = null, layout, columns = null, loadExcel, save, now = () => new Date(), warn }) {
+export async function exportSubmittalLog({ api, data, meta, group = null, layout, columns = null, people = undefined, loadExcel, save, now = () => new Date(), warn }) {
   const view = meta?.view || data?.view || "";
   const name = layout?.name || "Submittals log";
   const [items, { default: ExcelJS }] = await Promise.all([
@@ -187,7 +187,7 @@ export async function exportSubmittalLog({ api, data, meta, group = null, layout
   if (!items.length) return 0;
   const exportedAt = now();
   const today = pacificDay(exportedAt);
-  const built = buildSubmittalLogRows(items, { layout, columns, today });
+  const built = buildSubmittalLogRows(items, { layout, columns, today, people });
   const wb = buildSubmittalLog(items, layout, { ExcelJS, columns, exportedAt, today, group, built });
   save(await wb.xlsx.writeBuffer(), exportFileName("Submittals_Log", view, group, formatFileStamp(exportedAt)));
   const sourceHeaders = layout?.headers?.length ? layout.headers : SUBMITTAL_LOG_HEADERS;

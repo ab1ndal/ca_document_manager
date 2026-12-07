@@ -20,10 +20,12 @@ of the **deployed** `v2` code unless a runbook says otherwise.
 | `backend.catalog_cli seed-legacy / discover / names-from-history` | field catalog names | DB (+ ACC for `names-from-history`) |
 | `backend.tokens_cli genkey / reseal [--dry-run]` | new `TOKEN_ENC_KEYS` key; re-encrypt stored ACC tokens | DB only |
 | `backend.projects_cli register-existing / unregister-existing` | register the pre-projects project | DB only |
+| `backend.people_cli firm-refresh [--csv] / graph-check / firm-review-export / firm-review / firm-list / firm-status / import / reserve-from-audit` | the NYA list (Entra or users CSV, offline prune, statuses) and a project's people from a file (writes only with `--confirm`) | DB (+ Microsoft Graph for `firm-refresh` without `--csv` and `graph-check`) |
 
 Exit codes, in general: 0 = done, 1 = run again or a check failed, 2 = refused (unknown project,
 wrong mode, invalid input).
 
 Runbooks that use them: [restore](runbooks/restore.md), [rollback](runbooks/rollback.md),
-[closed-RFIs rollout](runbooks/2026-12-02-closed-rfis-rollout.md), key rotation in
+[closed-RFIs rollout](runbooks/2026-12-02-closed-rfis-rollout.md),
+[NYA list](runbooks/firm-directory.md), key rotation in
 [deploy/azure.md](deploy/azure.md#rotating-token_enc_keys).

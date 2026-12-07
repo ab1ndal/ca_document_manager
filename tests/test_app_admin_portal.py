@@ -275,7 +275,9 @@ def test_audit_search_filters_and_cursor(env, clock):
         cur = nxt["next"]
     assert len(seen) == 5 and len(set(seen)) == 5
     firm = env.http.get(AUD, params={"project": "firm"}, headers=ADMIN_AUTH).json()
-    assert [x["action"] for x in firm["entries"]] == ["audit_exported"]
+    # setup's two members were added to the NYA list too (`firm_person_added`, Task 3)
+    assert [x["action"] for x in firm["entries"]] == [
+        "audit_exported", "firm_person_added", "firm_person_added"]
     assert firm["entries"][0]["project"] is None
 
 
@@ -501,3 +503,21 @@ def test_server_stats_names_projects(env, clock):
     assert calls and all("project" not in c for c in calls)
     assert any(c["projectName"] == "Test project" for c in calls)
     assert "groups" in body["caches"] and "views" in body["process"]
+
+
+def test_audit_firm_person_filter_names_the_current_label(env):
+    """The NYA people tab's "Recent changes" (people-directory Task 8b): one person's firm-wide
+    rows, worded with their current label (an override renames the history), never an id."""
+    firm = env.store.list_firm_people()
+    fid = firm[0]["id"]
+    env.store.set_firm_person(fid, expected_version=firm[0]["version"], by="admin@nya.com",
+                              name_override="Former employee 12")
+    body = env.http.get(AUD, params={"project": "firm", "person": fid},
+                        headers=ADMIN_AUTH).json()
+    actions = [e["action"] for e in body["entries"]]
+    assert actions[0] == "firm_person_renamed" and "firm_person_added" in actions
+    assert all("Former employee 12" in e["summary"] for e in body["entries"])
+    assert fid not in json.dumps(body["entries"])
+    # `person` applies only to firm-wide rows
+    every = env.http.get(AUD, params={"person": fid}, headers=ADMIN_AUTH).json()
+    assert len(every["entries"]) > len(body["entries"])

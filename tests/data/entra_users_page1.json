@@ -1,0 +1,19 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#users(id,displayName,givenName,surname,userPrincipalName,mail,accountEnabled,userType,jobTitle,department,createdDateTime)",
+  "@odata.nextLink": "https://graph.microsoft.com/v1.0/users?$select=id,displayName,givenName,surname,userPrincipalName,mail,accountEnabled,userType,jobTitle,department,createdDateTime&$top=999&$skiptoken=RFNwdAIAAQAAAB86QWRhLkV4YW1wbGVAZXhhbXBsZS10ZXN0LmNvbQ",
+  "value": [
+    {"id": "0A1B2C3D-0000-4000-8000-000000000001", "displayName": "Ada Example", "givenName": "Ada",
+     "surname": "Example", "userPrincipalName": "Ada.Example@Example-Test.com",
+     "mail": "Ada.Example@Example-Test.com", "accountEnabled": true, "userType": "Member",
+     "jobTitle": "Engineer", "department": "Structures", "createdDateTime": "2019-03-04T05:06:07Z"},
+    {"id": "0a1b2c3d-0000-4000-8000-000000000002", "displayName": "Conference Room 3",
+     "givenName": null, "surname": null, "userPrincipalName": "room3@example-test.com",
+     "mail": "room3@example-test.com", "accountEnabled": true, "userType": "Member",
+     "jobTitle": null, "department": null, "createdDateTime": "2018-01-01T00:00:00Z"},
+    {"id": "0a1b2c3d-0000-4000-8000-000000000003", "displayName": "Ada Other",
+     "givenName": "Ada", "surname": "Other",
+     "userPrincipalName": "ada_other.com#EXT#@exampletest.onmicrosoft.com",
+     "mail": "ada@other.com", "accountEnabled": true, "userType": "Guest",
+     "jobTitle": null, "department": null, "createdDateTime": "2021-01-01T00:00:00Z"}
+  ]
+}

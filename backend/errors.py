@@ -14,6 +14,11 @@ class NotFound(Exception):
     """404."""
 
 
+class LeftCompany(Exception):
+    """403 {"error": "left_company"}: the signed-in person is marked "Left NYA" on the firm
+    list (every route but the project ones, which answer 404, and the public three)."""
+
+
 class AccAuthExpired(Exception):
     """409 {"error": "acc_disconnected"}: the ACC connection must be re-established by an admin."""
 
@@ -28,12 +33,15 @@ class AccError(Exception):
 
 
 class Conflict(Exception):
-    """409 {"error": "conflict", "row": Row | null, "bucket": str | null}."""
+    """409 {"error": "conflict", "row": Row | null, "bucket": str | null, "internalPeople"}
+    (`people`: the labels of the Person ids on `row`, `{}` when none)."""
 
-    def __init__(self, row: dict | None = None, bucket: str | None = None):
+    def __init__(self, row: dict | None = None, bucket: str | None = None,
+                 people: dict | None = None):
         super().__init__("conflict")
         self.row = row
         self.bucket = bucket
+        self.people = people or {}
 
 
 class ServiceUnavailable(Exception):

@@ -203,6 +203,12 @@ export function createApi(getToken) {
       const { body, ...rest } = opts;
       return send(path, body === undefined ? {} : jsonInit(body), rest, (res) => res.blob());
     },
+    /**
+     * POST a raw body (a File / Blob / string) with its own Content-Type, never multipart: the
+     * NYA list's users-file import reads the bytes as they are (people-directory R2.7 S5).
+     */
+    postRaw: (path, body, contentType, opts) =>
+      send(path, { method: "POST", headers: { "Content-Type": contentType }, body }, opts, (res) => res.json()),
     /** POST a FormData (file upload). No Content-Type: the browser sets the multipart boundary. */
     postForm: (path, formData, opts) =>
       send(path, { method: "POST", body: formData }, opts, (res) => res.json()),
@@ -235,12 +241,13 @@ export function createApi(getToken) {
 }
 
 /** Project-relative: use with `api.forProject(id)`. */
-/** GET /dashboard path (project-relative): `view` left out for project scope. */
-export function dashboardUrl(viewId, weeks = 26, detail = false) {
+/** GET /dashboard path (project-relative): `view` left out for project scope, `person` (a Person column id) when picked. */
+export function dashboardUrl(viewId, weeks = 26, detail = false, person = null) {
   const p = new URLSearchParams();
   if (viewId) p.set("view", viewId);
   p.set("weeks", String(weeks));
   if (detail) p.set("detail", "1");
+  if (person) p.set("person", person);
   return `/dashboard?${p.toString()}`;
 }
 
@@ -292,6 +299,25 @@ export const restoreInternalColumn = (api, id, version, opts) =>
 export const internalColumnValues = (api, id, opts) =>
   api.get(`/internal-columns/${encodeURIComponent(id)}/values`, opts);
 
+/**
+ * The old Text values of a converted Person column for the RFIs it has no team for (the INC 3
+ * log's "Engr" until a team is assigned): {texts: {rfiId: [{viewName, text, thisView}]}}.
+ */
+export const convertedTexts = (api, columnId, viewId, opts) =>
+  api.get(`/internal-columns/${encodeURIComponent(columnId)}/converted-texts?view=${encodeURIComponent(viewId)}`, opts);
+
+/**
+ * The "Engr" tally strip's counts over the view's "With NYA now" group:
+ * {person?, status?, groupTotal, today, warnings, internalPeople}, or {preparing: true} (202)
+ * while the group is still being built.
+ */
+export const columnTally = (api, viewId, { person = "", status = "" } = {}, opts) => {
+  const p = new URLSearchParams();
+  if (person) p.set("person", person);
+  if (status) p.set("status", status);
+  return api.get(`${viewPath(viewId)}/column-tally?${p.toString()}`, opts);
+};
+
 /** -> {created, skipped, view}. */
 export const copyInternalColumns = (api, viewId, { sourceIds, version, columns }, opts) =>
   api.post(`${viewPath(viewId)}/internal-columns/copy`, { sourceIds, version, columns }, opts);
@@ -321,14 +347,17 @@ export const logReviewDays = (api, kind, opts) => api.get(`/log-review-days${kin
 export const setLogReviewDays = (api, kind, days, opts) => api.put(`/log-review-days${kindQuery(kind)}`, days, opts);
 
 /**
- * One cell, compare-and-set: {rfiId, columnId, value, expectedVersion[, lease, session]} ->
- * {value, version, updatedAt, updatedBy}. `lease` / `session` (the caller's cell edit lock) are
- * sent only when given; 423 (someone else is editing the cell) -> LockedError.
+ * One cell, compare-and-set: {rfiId, columnId, value, expectedVersion[, lease, session,
+ * allowInactive]} -> {value, version, updatedAt, updatedBy, internalPeople}. `lease` / `session`
+ * (the caller's cell edit lock) are sent only when given; 423 (someone else is editing the cell)
+ * -> LockedError. `allowInactive` (Person; a PM / Admin who asked to show inactive people) lets
+ * the save add someone inactive or left NYA (the server records it).
  */
-export function setInternalValue(api, viewId, { rfiId, columnId, value, expectedVersion, lease, session }, opts) {
+export function setInternalValue(api, viewId, { rfiId, columnId, value, expectedVersion, lease, session, allowInactive }, opts) {
   const body = { rfiId, columnId, value, expectedVersion };
   if (lease) body.lease = lease;
   if (session) body.session = session;
+  if (allowInactive) body.allowInactive = true;
   return api.put(`${viewPath(viewId)}/internal-values`, body, opts);
 }
 
@@ -384,3 +413,80 @@ export const cellLocks = (api, viewId, session, opts) =>
 /** The absolute URL of the view's live stream for this tab (`since` is added by the reader). */
 export const liveUrl = (api, viewId, session) =>
   api.url(`${viewPath(viewId)}/live?session=${encodeURIComponent(session)}`);
+
+/**
+ * POST /internal-columns/convert-to-person {columnIds, versions, valuesHash?, confirm}: the
+ * preview (confirm false, writes nothing) or the conversion (people-directory Task 5b).
+ */
+export const convertColumnsToPerson = (api, body, opts) =>
+  api.post("/internal-columns/convert-to-person", body, opts);
+
+// ---------------------------------------------------------------- people (project directory)
+// Project-relative (`api` = api.forProject(id)), except the NYA-list calls (`api` = the root api).
+
+/**
+ * GET /people -> {people, canSeeInactive, canManage}: every person of the project, every status
+ * (a caller without manage_members gets {id, kind, name, initials, company, status} only).
+ */
+export const listPeople = (api, opts) => api.get("/people", opts);
+
+/**
+ * POST /people -> the person. {kind: "staff", firmPersonId, role, initials?, reactivate?} (from the
+ * NYA list) | {kind: "outside_person" | "company", name, company?, email?, initials?,
+ * confirmDuplicate?}.
+ */
+export const addPerson = (api, body, opts) => api.post("/people", body, opts);
+export const addProjectPerson = addPerson;
+
+/** PATCH /people/{id} {version, name?, company?, email?, initials?} -> the person (staff: initials only). */
+export const updatePerson = (api, id, body, opts) => api.patch(`/people/${encodeURIComponent(id)}`, body, opts);
+
+/** "Mark inactive on this project" / "Make active again" (compare-and-set on `version`) -> the person. */
+export const setPersonActive = (api, id, active, version, opts) =>
+  api.post(`/people/${encodeURIComponent(id)}/${active ? "active" : "inactive"}`, { version: version ?? null }, opts);
+
+/** GET /people/candidates?q= -> {kept, new, truncated}: NYA staff a PM can add. */
+export const peopleCandidates = (api, q, opts) =>
+  api.get(`/people/candidates?q=${encodeURIComponent(q ?? "")}`, opts);
+
+/** The NYA list (firm Admins; root api): GET /api/firm/people -> {people, refresh, ...}. */
+export const listFirmPeople = (api, opts) => api.get("/api/firm/people", opts);
+
+/** A firm person's NYA status ("active" | "inactive" | "left"), compare-and-set (root api). */
+export const setFirmStatus = (api, id, status, version, opts) =>
+  api.post(`/api/firm/people/${encodeURIComponent(id)}/status`, { status, version: version ?? null }, opts);
+
+const firmPath = (id) => `/api/firm/people/${encodeURIComponent(id)}`;
+
+/** Keep / Not NYA staff / Back to review for many people at once: {changes: [{id, state, version}]} -> {people}. */
+export const reviewFirmPeople = (api, changes, opts) => api.post("/api/firm/people/review", { changes }, opts);
+
+/** "Add a person" (someone not in Entra yet): {email, name, initials?} -> the person. */
+export const addFirmPerson = (api, body, opts) => api.post("/api/firm/people", body, opts);
+
+/** Name shown in the app ("" clears the override) and NYA-wide initials: {version, name?, initials?}. */
+export const updateFirmPerson = (api, id, body, opts) => api.patch(firmPath(id), body, opts);
+
+/** "Same person" / "New person" for a possible Entra link: decision "same" | "new". */
+export const linkFirmPerson = (api, id, decision, version, opts) =>
+  api.post(`${firmPath(id)}/link`, { decision, version: version ?? null }, opts);
+
+/** Start an Entra refresh (202 {started}); 409 refresh_running / graph_off. */
+export const startFirmRefresh = (api, opts) => api.post("/api/firm/people/refresh", {}, opts);
+
+/** The refresh state (polled while one runs). */
+export const firmRefreshState = (api, opts) => api.get("/api/firm/people/refresh", opts);
+
+/** The Entra users file as the raw body: confirm false = preview (writes nothing), true = import. */
+export const importFirmCsv = (api, file, confirm, opts) =>
+  api.postRaw(`/api/firm/people/import-csv?confirm=${confirm ? 1 : 0}`, file, "text/csv", { timeoutMs: 60000, ...opts });
+
+/** One NYA-list person's recent firm-wide activity (the admin audit route, newest first). */
+export const firmPersonAudit = (api, id, opts) =>
+  api.get(`/api/admin/audit?project=firm&person=${encodeURIComponent(id)}&limit=20`, opts);
+
+/**
+ * A 404 from a route an older API does not have (FastAPI's own `{detail}` answer), not the app's
+ * `{error: "not_found"}` (an unknown project or person).
+ */
+export const isMissingRoute = (e) => isNotFound(e) && !e?.body?.error;

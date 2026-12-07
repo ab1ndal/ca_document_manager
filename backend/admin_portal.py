@@ -58,6 +58,7 @@ SETTINGS_ALLOWED: tuple[str, ...] = (
     "incrementalSyncHoursPt", "fullSyncHoursPt", "maxConcurrentSyncs",
     "viewPrewarm", "prewarmPoolSize", "groupBuildWaitSeconds",
     "fieldCatalogSourceIgnored",
+    "firmDirectorySource", "firmDirectoryRefreshHourPt", "firmEmailDomains",
 )
 
 
@@ -99,6 +100,9 @@ def settings_overview(settings: Settings, *, app_version: str, scheduler: dict |
         "prewarmPoolSize": int(prewarm_pool_size),
         "groupBuildWaitSeconds": float(group_build_wait),
         "fieldCatalogSourceIgnored": bool(catalog_source_env_set),
+        "firmDirectorySource": getattr(settings, "firm_directory_source", "off"),
+        "firmDirectoryRefreshHourPt": int(getattr(settings, "firm_directory_refresh_hour", 5)),
+        "firmEmailDomains": sorted(getattr(settings, "firm_email_domains", ()) or ()),
     }
     return {k: out[k] for k in SETTINGS_ALLOWED}
 
@@ -230,7 +234,9 @@ AUDIT_LABELS: dict[str, str] = {
     "internal_column_updated": "NYA column changed",
     "internal_column_archived": "NYA column archived",
     "internal_column_restored": "NYA column restored",
+    "internal_column_converted": "NYA Text columns converted to Person",
     "internal_value_set": "NYA value set",
+    "inactive_person_assigned": "Inactive person assigned",
     "cell_lock_taken_over": "NYA cell edit taken over",
     # Members and access
     "member_added": "Member added",
@@ -238,11 +244,38 @@ AUDIT_LABELS: dict[str, str] = {
     "role_changed": "Role changed",
     "member_initials_set": "Initials set",
     "member_name_filled": "Member name filled in",
+    # the project directory (Task 3)
+    "person_added": "Person added to the project",
+    "person_updated": "Person changed",
+    "person_initials_set": "Project initials changed",
+    "person_initials_override": "Project-only initials set",
+    "person_inactivated": "Person marked inactive",
+    "person_reactivated": "Person active again",
+    "member_key_retired": "Former holder's sign-in email released",
     "project_created": "Project created",
     "project_updated": "Project changed",
     "project_registered": "Project registered",
     "project_unregistered": "Project unregistered",
     "item_kinds_set": "Document types changed",
+    # the NYA list (migration 25)
+    "firm_person_imported": "Added to the NYA list from Microsoft Entra",
+    "firm_person_added": "Added to the NYA list",
+    "firm_person_linked": "NYA list entry linked to Microsoft Entra",
+    "firm_person_relinked": "NYA list entry re-linked to Microsoft Entra",
+    "firm_person_link_refused": "Kept apart from a new Microsoft Entra account",
+    "firm_person_entra_updated": "Details updated from Microsoft Entra",
+    "firm_person_entra_disabled": "Entra account disabled",
+    "firm_person_entra_enabled": "Entra account enabled again",
+    "firm_person_missing_in_entra": "Not in Microsoft Entra any more",
+    "firm_person_back_in_entra": "Back in Microsoft Entra",
+    "firm_person_kept": "Confirmed as NYA staff",
+    "firm_person_left_out": "Marked not NYA staff",
+    "firm_person_back_to_review": "Back to review",
+    "firm_person_status_set": "NYA status changed",
+    "firm_person_renamed": "Name changed on the NYA list",
+    "firm_person_initials_set": "NYA initials changed",
+    "firm_directory_refreshed": "NYA list refreshed",
+    "firm_person_assigned_unreviewed": "Assigned before review on the NYA list",
     # Connection and sync
     "connected": "ACC connected",
     "disconnected": "ACC disconnected",
@@ -259,6 +292,42 @@ AUDIT_LABELS: dict[str, str] = {
     "audit_exported": "Activity log exported",
 }
 
+# People audit rows carry ids only (`person`: a directory id on project rows, a firm person id
+# on firm-wide rows; R2.7 S4): the summary names the person's *current* label, resolved when
+# the log is read (`AuditNames.people`), so a name override also changes what the log shows.
+# An id that no longer resolves reads "a person no longer listed"; never the id.
+_PERSON_SUMMARY = {
+    "person_added": "Added {who}",
+    "person_updated": "Changed the details of {who}",
+    "person_initials_set": "Changed the initials of {who}",
+    "person_initials_override": "Set project-only initials for {who}",
+    "person_inactivated": "Marked {who} inactive",
+    "person_reactivated": "Made {who} active again",
+}
+_FIRM_SUMMARY = {
+    "firm_person_imported": "Added {who} to the NYA list from Microsoft Entra",
+    "firm_person_linked": "Linked {who} to their Microsoft Entra account",
+    "firm_person_relinked": "Re-linked {who} to their Microsoft Entra account",
+    "firm_person_link_refused": "Kept {who} apart from a new Microsoft Entra account",
+    "firm_person_entra_disabled": "The Entra account of {who} was disabled",
+    "firm_person_entra_enabled": "The Entra account of {who} was enabled again",
+    "firm_person_missing_in_entra": "{who} is not in Microsoft Entra any more",
+    "firm_person_back_in_entra": "{who} is back in Microsoft Entra",
+    "firm_person_kept": "Confirmed {who} as NYA staff",
+    "firm_person_left_out": "Marked {who} as not NYA staff",
+    "firm_person_back_to_review": "Moved {who} back to review",
+    "firm_person_renamed": "Changed the name shown for {who}",
+}
+NO_LONGER_LISTED = "a person no longer listed"
+_FIRM_STATUS_WORDS = {"active": "Active", "inactive": "Inactive at NYA", "left": "Left NYA"}
+_ENTRA_FIELD_WORDS = {"display_name": "name", "given_name": "first name", "surname": "last name",
+                      "upn": "sign-in name", "mail": "email", "email": "email",
+                      "job_title": "job title", "department": "department"}
+_REFRESH_COUNT_WORDS = (("adds", "new"), ("updates", "updated"), ("disabled", "now disabled"),
+                        ("enabled", "enabled again"), ("missing", "not in Entra any more"),
+                        ("back", "back in Entra"), ("links", "linked"),
+                        ("linkCandidates", "to check"))
+
 AUDIT_GROUPS: dict[str, tuple[str, ...]] = {
     "Decisions": ("decision_set",),
     "Views and rules": (
@@ -271,11 +340,19 @@ AUDIT_GROUPS: dict[str, tuple[str, ...]] = {
         "nya_parties_updated", "log_review_days_set"),
     "Fields": (
         "field_updated", "option_updated", "internal_column_created", "internal_column_updated",
-        "internal_column_archived", "internal_column_restored", "internal_value_set",
-        "cell_lock_taken_over"),
+        "internal_column_archived", "internal_column_restored", "internal_column_converted",
+        "internal_value_set", "inactive_person_assigned", "cell_lock_taken_over"),
     "Members and access": (
         "member_added", "member_removed", "role_changed", "member_initials_set",
-        "member_name_filled"),
+        "member_name_filled", "firm_person_imported", "firm_person_added",
+        "firm_person_linked", "firm_person_relinked", "firm_person_link_refused",
+        "firm_person_entra_updated", "firm_person_entra_disabled", "firm_person_entra_enabled",
+        "firm_person_missing_in_entra", "firm_person_back_in_entra", "firm_person_kept",
+        "firm_person_left_out", "firm_person_back_to_review", "firm_person_status_set",
+        "firm_person_renamed", "firm_person_initials_set", "firm_directory_refreshed",
+        "firm_person_assigned_unreviewed", "person_added", "person_updated",
+        "person_initials_set", "person_initials_override", "person_inactivated",
+        "person_reactivated", "member_key_retired"),
     "Connection and sync": (
         "connected", "disconnected", "connect_failed", "connection_user_set",
         "connection_user_cleared", "platform_project_set", "sync_requested",
@@ -290,8 +367,10 @@ AUDIT_GROUPS: dict[str, tuple[str, ...]] = {
 # rfi / rfiId / itemId -> RFI number (a submittal number when `itemKind` is "submittal":
 # itemKind only says which), view -> view name + visibility, key -> field name (field_updated /
 # option_updated only), option -> option name
+# person -> the person's current label (directory id on project rows, firm id on firm-wide
+# rows), project -> project name (`firm_person_assigned_unreviewed`)
 AUDIT_REF_KEYS: tuple[str, ...] = ("rfi", "rfiId", "view", "key", "option", "itemKind",
-                                   "itemId")
+                                   "itemId", "person", "project")
 _FIELD_KEY_ACTIONS = frozenset({"field_updated", "option_updated"})
 GENERIC_SUMMARY = "Details are in the export"
 FIRM_WIDE = "Firm-wide"
@@ -312,7 +391,8 @@ class AuditNames:
     `rfis`: RFI id -> number (`custom_identifier`); `views`: view id -> (name, visibility);
     `fields`: field key -> name; `options`: option id -> name; `projects`: id -> name;
     `field_options`: (field key, option id) -> name (preferred over `options`);
-    `submittal_numbers`: submittal id -> number (decisions with `itemKind` "submittal").
+    `submittal_numbers`: submittal id -> number (decisions with `itemKind` "submittal");
+    `people`: person id -> current label (directory ids per project, firm ids firm-wide).
     Ids are project-scoped: `per_project` (project id -> its own AuditNames) is used, when
     set, for each entry's project (`for_project`)."""
     projects: Mapping[str, str] = field(default_factory=dict)
@@ -322,13 +402,15 @@ class AuditNames:
     options: Mapping[str, str] = field(default_factory=dict)
     field_options: Mapping[tuple[str, str], str] = field(default_factory=dict)
     submittal_numbers: Mapping[str, str] = field(default_factory=dict)
+    people: Mapping[str, str] = field(default_factory=dict)
     per_project: Mapping[str | None, "AuditNames"] = field(default_factory=dict)
 
     def for_project(self, pid) -> "AuditNames":
         """The names of project `pid`'s ids (self when nothing is per project)."""
         if not self.per_project:
             return self
-        return self.per_project.get(pid) or AuditNames(projects=self.projects)
+        return self.per_project.get(pid) or AuditNames(
+            projects=self.projects, people=self.people if pid is None else {})
 
 
 def _detail(entry: dict) -> dict:
@@ -341,7 +423,8 @@ def _detail(entry: dict) -> dict:
 def audit_ids(entries: Iterable[dict]) -> dict[str | None, dict[str, set[str]]]:
     """Per project id (None = firm-wide rows; only projects with something to resolve appear):
     `{"rfis", "views", "fields", "options"}` id sets to resolve (plus `"submittals"` when an
-    entry's `itemKind` is "submittal": its `rfi` id is a submittal id), read only from
+    entry's `itemKind` is "submittal": its `rfi` id is a submittal id, and `"people"` when it
+    names a `person`: firm ids under None, directory ids under their project), read only from
     `AUDIT_REF_KEYS`. Works on full entries (`detail`) and export refs (`refs`) alike."""
     out: dict = {}
     for entry in entries:
@@ -360,6 +443,8 @@ def audit_ids(entries: Iterable[dict]) -> dict[str | None, dict[str, set[str]]]:
                 found["fields"].add(d["key"])
         if isinstance(d.get("option"), str) and d["option"]:
             found["options"].add(d["option"])
+        if isinstance(d.get("person"), str) and d["person"]:
+            found["people"] = {d["person"]}
         if not any(found.values()):
             continue
         pid = entry.get("projectId", entry.get("project_id"))
@@ -544,6 +629,12 @@ def _summary(action: str, d: dict, names: AuditNames) -> str | None:  # noqa: C9
         text = _named_change("option", d.get("before"), d.get("after"),
                              f'"{name}"' if name else "an option")
         return f"{text} of field {_field_name(d, names)}"
+    if action == "internal_column_converted":
+        n = len(d.get("from") or [])
+        sources = f"{n} Text columns" if n != 1 else "a Text column"
+        teams = d.get("matched")
+        count = f" ({teams} teams)" if isinstance(teams, int) else ""
+        return f"Converted {sources} {_quoted(d.get('name'))} into a Person column{count}"
     if action.startswith("internal_column"):
         if action == "internal_column_updated":
             return _named_change("NYA column", d.get("before"), d.get("after"))
@@ -554,6 +645,16 @@ def _summary(action: str, d: dict, names: AuditNames) -> str | None:  # noqa: C9
         where = f" in {_view(d, names)}" if d.get("view") else ""
         number = d.get("itemNumber") if d.get("itemKind") else d.get("rfiNumber")
         return (f"Set NYA column {_quoted(d.get('columnName'))} on "
+                f"{_item(d, names, fallback=number)}{where}")
+    if action == "inactive_person_assigned":
+        where = f" in {_view(d, names)}" if d.get("view") else ""
+        number = d.get("itemNumber") if d.get("itemKind") else d.get("rfiNumber")
+        label = _person(d, names, "")
+        if d.get("status") == "former":
+            who = f"{label}, who left NYA," if label else "someone who left NYA"
+        else:
+            who = f"{label}, marked inactive," if label else "someone marked inactive"
+        return (f"Assigned {who} in NYA column {_quoted(d.get('columnName'))} on "
                 f"{_item(d, names, fallback=number)}{where}")
     if action == "cell_lock_taken_over":
         where = f" in {_view(d, names)}" if d.get("view") else ""
@@ -567,7 +668,8 @@ def _summary(action: str, d: dict, names: AuditNames) -> str | None:  # noqa: C9
         return f"Read {count} of NYA column {_quoted(d.get('columnName'))}"
     if action in ("member_added", "member_removed", "role_changed", "member_initials_set",
                   "member_name_filled"):
-        who = _s(d.get("email")) or "a member"
+        # older rows carry the email; newer ones a person id only (Task 3)
+        who = _s(d.get("email")) or _person(d, names, "a member")
         if action == "member_added":
             return f"Added {who} as {_role(d.get('role'))}"
         if action == "member_removed":
@@ -577,6 +679,20 @@ def _summary(action: str, d: dict, names: AuditNames) -> str | None:  # noqa: C9
         if action == "member_initials_set":
             return f"Set the initials of {who} to {_s(d.get('to')) or 'none'}"
         return f"Filled in the name of {who}"
+    if action in _PERSON_SUMMARY:
+        label = _person(d, names, "")
+        if label and label != NO_LONGER_LISTED:
+            return _PERSON_SUMMARY[action].format(who=label)
+        noun = {"company": "a company", "outside_person": "an outside person"}.get(
+            d.get("kind"), "a member")
+        initials = _s(d.get("initials"))
+        text = _PERSON_SUMMARY[action].format(who=noun)
+        return f"{text} ({initials})" if initials and action != "person_updated" else text
+    if action == "member_key_retired":
+        return "Released the sign-in email of a former member"
+    firm = _firm_summary(action, d, names)
+    if firm:
+        return firm
     if action == "connected":
         return f"Connected ACC as {_s(d.get('name')) or 'an unnamed account'}"
     if action == "disconnected":
@@ -621,6 +737,68 @@ def _summary(action: str, d: dict, names: AuditNames) -> str | None:  # noqa: C9
         n = d.get("rows")
         return f"Exported {n} activity log entries" if isinstance(n, int) \
             else "Exported the activity log"
+    return None
+
+
+def _person(d: dict, names: AuditNames, missing: str = NO_LONGER_LISTED) -> str:
+    """The current label of the row's `person`; NO_LONGER_LISTED for an id that does not
+    resolve; `missing` when the row names nobody."""
+    pid = d.get("person")
+    if not isinstance(pid, str) or not pid:
+        return missing
+    return _s(names.people.get(pid)) or NO_LONGER_LISTED
+
+
+def _cap(text: str) -> str:
+    return text[:1].upper() + text[1:]
+
+
+def _count(value) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _refresh_summary(d: dict) -> str:
+    head = ("Imported the Entra users file into the NYA list" if d.get("source") == "csv"
+            else "Refreshed the NYA list from Microsoft Entra")
+    counts = d.get("counts") if isinstance(d.get("counts"), dict) else {}
+    parts = [f"{_count(counts.get(k))} {w}" for k, w in _REFRESH_COUNT_WORDS
+             if _count(counts.get(k)) > 0]
+    return f"{head}: {', '.join(parts)}" if parts else f"{head}: no changes"
+
+
+def _firm_summary(action: str, d: dict, names: AuditNames) -> str | None:
+    """The NYA list's firm-wide rows (`{person: <firm id>, ...}`)."""
+    if action == "firm_directory_refreshed":
+        return _refresh_summary(d)
+    if not action.startswith("firm_person_"):
+        return None
+    who = _person(d, names)
+    if action in _FIRM_SUMMARY:
+        return _cap(_FIRM_SUMMARY[action].format(who=who))
+    if action == "firm_person_added":
+        via = {"member": " from a project's members", "sign_in": " at sign-in"}.get(
+            d.get("via"), "")
+        return f"Added {who} to the NYA list{via}"
+    if action == "firm_person_entra_updated":
+        fields = d.get("fields") if isinstance(d.get("fields"), list) else []
+        words = sorted({_ENTRA_FIELD_WORDS[f] for f in fields
+                        if isinstance(f, str) and f in _ENTRA_FIELD_WORDS})
+        detail = f" ({', '.join(words)})" if words else ""
+        return f"Updated {who} from Microsoft Entra{detail}"
+    if action == "firm_person_status_set":
+        frm = _FIRM_STATUS_WORDS.get(d.get("from"), "another status")
+        to = _FIRM_STATUS_WORDS.get(d.get("to"), "another status")
+        n = _count(d.get("projects"))
+        on = f" (on {n} project{'' if n == 1 else 's'})" if n > 0 else ""
+        return f"Changed {who} from {frm} to {to}{on}"
+    if action == "firm_person_initials_set":
+        return (f"Changed the NYA initials of {who} from {_s(d.get('from')) or 'none'} to "
+                f"{_s(d.get('to')) or 'none'}")
+    if action == "firm_person_assigned_unreviewed":
+        pid = d.get("project")
+        project = _s(names.projects.get(pid)) if isinstance(pid, str) and pid else ""
+        where = f" to {project}" if project else " to a project"
+        return f"Assigned {who}{where} before review on the NYA list"
     return None
 
 

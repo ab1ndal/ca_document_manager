@@ -4,6 +4,7 @@ import { Card, CardHeader, CardContent } from "@/components/ui/card";
 import { AlertTriangle, ChevronLeft, ChevronRight, CloudOff, Columns3, Eye, LayoutList, RefreshCw, Wrench } from "lucide-react";
 import FiltersPanel from "@/components/filters/FiltersPanel";
 import RFITable from "@/components/RFITable";
+import PersonTally from "@/components/internal/PersonTally";
 import ExportButton from "@/components/ExportButton";
 import ConfigTab from "@/components/ConfigTab";
 import ReviewPanel from "@/components/ReviewPanel";
@@ -43,6 +44,8 @@ import { useCellLock, useEditSession } from "@/hooks/useCellLock";
 import { projectKey } from "@/lib/viewCache";
 import { can, isProjectGoneError } from "@/lib/projects";
 import { useView } from "@/hooks/useView";
+import { usePeople } from "@/hooks/usePeople";
+import { peopleMap } from "@/lib/people";
 import { findPlacement } from "@/lib/rfiDetail";
 import { readItemParam, writeItemParam } from "@/lib/findItem";
 import { REVIEW_HEADING_ID } from "@/lib/focus";
@@ -182,7 +185,7 @@ export default function MainPage({
   const allowSettings = can(project, "edit_settings");
   const allowFullSync = can(project, "connect");
 
-  const { toasts, toast, dismissToast } = useToast({ initialNotice, durationMs: toastMsByKind });
+  const { toasts, toast, dismissToast, holdToast } = useToast({ initialNotice, durationMs: toastMsByKind });
 
   // Saved views, always asked by id: the cached listing first, then GET /views. A failed GET
   // keeps the cached copy and says so (a 404 / 403 = the project went away, never "no views").
@@ -695,6 +698,12 @@ export default function MainPage({
     window.history.replaceState({}, "", `${pathname}${search}#fields`);
     onOpenSetup();
   };
+  // Project setup scrolled to the archived NYA columns (after a Text -> Person convert).
+  const openSetupArchived = () => {
+    const { pathname, search } = window.location;
+    window.history.replaceState({}, "", `${pathname}${search}#archived-columns`);
+    onOpenSetup();
+  };
 
   // ------------------------------------------------------------------ derived view state
 
@@ -785,6 +794,44 @@ export default function MainPage({
     const byKey = new Map((fieldSource?.internal || []).map((c) => [c.key, c]));
     return (selectedView?.columns || []).map((c) => byKey.get(c?.key)).filter((c) => c && !c.archivedAt);
   }, [fieldSource, selectedView]);
+  // Person labels: the view's map (every answer's `internalPeople`, merged by the view state),
+  // filled in from the project's people list for ids no answer named yet (a teammate's live
+  // value). The list is read only while the view lists a Person column, in memory only.
+  const viewHasPerson = viewNyaColumns.some((c) => c.type === "person");
+  const people = usePeople(viewHasPerson ? api : null, { canManage: can(project, "manage_members") });
+  const directoryLabels = useMemo(() => peopleMap(people.people || []), [people.people]);
+  const viewPeople = data?.internalPeople;
+  const tablePeople = useMemo(() => ({ ...directoryLabels, ...(viewPeople || {}) }), [directoryLabels, viewPeople]);
+  const exportLookups = useMemo(() => ({ ...lookups, internalPeople: tablePeople }), [lookups, tablePeople]);
+  // A refresh answer's people stamp moved (a rename, initials, a status): read the people list
+  // again and re-resolve the labels the view holds (no row reload).
+  const peopleStampRef = useRef(null);
+  const { mergePeople } = v;
+  const reloadPeople = people.reload;
+  // the Person picker's people (grid editor and detail panel): the project's list, in memory
+  const canManagePeople = can(project, "manage_members");
+  const personPicker = useMemo(
+    () => ({
+      people: people.people,
+      canSeeInactive: !!people.canSeeInactive,
+      canManage: canManagePeople,
+      loading: !!people.loading,
+      error: people.error ?? null,
+      reload: reloadPeople,
+      onOpenSetup: canManagePeople && onOpenSetup ? onOpenSetup : null,
+    }),
+    [people.people, people.canSeeInactive, people.loading, people.error, reloadPeople, canManagePeople, onOpenSetup]
+  );
+  useEffect(() => {
+    const stamp = v.peopleStamp;
+    if (stamp == null) return;
+    const before = peopleStampRef.current;
+    peopleStampRef.current = stamp;
+    if (before == null || before === stamp || !viewHasPerson) return;
+    reloadPeople().then((list) => {
+      if (Array.isArray(list)) mergePeople(peopleMap(list));
+    });
+  }, [v.peopleStamp, viewHasPerson, reloadPeople, mergePeople]);
   // A cut note: its whole text is read into the row, then the editor opens on it (never on the
   // preview). The effect below opens it once the row with the whole text is in the table.
   const pendingCutRef = useRef(null);
@@ -800,6 +847,31 @@ export default function MainPage({
     [v, toast, kind]
   );
   const [backOnly, setBackOnly] = useState(false);
+  // the "Engr" tally strip (RFI views, "With NYA now" only): its table filter, cleared on a
+  // view or group change; it re-reads its counts with every rows answer and after a value save
+  const [tallyFilter, setTallyFilter] = useState(null);
+  const showTally = isRfi && group === DEFAULT_GROUP && !!selectedView;
+  useEffect(() => setTallyFilter(null), [viewId, group, projectId]);
+  // a fresh rows answer or a saved value (both replace `data`; never the cached copy) moves it,
+  // once per burst (300 ms)
+  const [tallyRefresh, setTallyRefresh] = useState(0);
+  useEffect(() => {
+    if (!data || v.fromCache) return undefined;
+    const t = setTimeout(() => setTallyRefresh((n) => n + 1), 300);
+    return () => clearTimeout(t);
+  }, [data, v.fromCache]);
+  // the strip counts included + needs review: its filter narrows both lists
+  const tallyIds = useMemo(
+    () => (showTally && tallyFilter ? new Set(tallyFilter.ids.map(String)) : null),
+    [showTally, tallyFilter]
+  );
+  const inTally = useCallback((rows) => (tallyIds ? (rows || []).filter((r) => tallyIds.has(String(r?.id))) : rows), [tallyIds]);
+  // what the filtered table (with "Back with NYA") and the review list show: the announced count
+  const tallyShown = useMemo(() => {
+    if (!tallyIds) return null;
+    const table = tableRows.filter((r) => tallyIds.has(String(r?.id)) && (!backOnly || r?._backWithNya)).length;
+    return table + (isInc ? (data?.review || []).filter((r) => tallyIds.has(String(r?.id))).length : 0);
+  }, [tallyIds, tableRows, backOnly, isInc, data]);
   // "Back with NYA" is off for submittals in this release (always blank): no chip
   const backCount = useMemo(() => (isRfi ? tableRows.filter((r) => r?._backWithNya).length : 0), [tableRows, isRfi]);
   useEffect(() => {
@@ -820,8 +892,9 @@ export default function MainPage({
   }, [tableRows]);
   const handleEditInternal = useCallback(
     // `lockOpts` = this tab's reservation of the cell ({lease, session}): the save frees it
-    (row, column, value, lockOpts) => v.setInternal(row, column, value, { onArchived: reloadFields, ...(lockOpts || {}) }),
-    [v.setInternal, reloadFields] // eslint-disable-line react-hooks/exhaustive-deps
+    (row, column, value, lockOpts) =>
+      v.setInternal(row, column, value, { onArchived: reloadFields, onPersonRefused: reloadPeople, ...(lockOpts || {}) }),
+    [v.setInternal, reloadFields, reloadPeople] // eslint-disable-line react-hooks/exhaustive-deps
   );
 
   // ------------------------------------------------------------------ live updates
@@ -1291,7 +1364,7 @@ export default function MainPage({
                       <ExportButton
                         data={data}
                         fields={tableFields}
-                        lookups={lookups}
+                        lookups={exportLookups}
                         meta={{ view: shownView, q: searchedText, viewId: data?.viewId ?? selectedView?.id }}
                         group={exportGroup}
                         api={api}
@@ -1376,9 +1449,9 @@ export default function MainPage({
                   <ReviewPanel
                     open={reviewOpen}
                     onOpenChange={changeReviewOpen}
-                    review={data.review}
-                    accepted={acceptedRows}
-                    rejected={data.rejected}
+                    review={inTally(data.review)}
+                    accepted={inTally(acceptedRows)}
+                    rejected={inTally(data.rejected)}
                     onDecide={v.decide}
                     canDecide={canDecide}
                     allowDecide={allowDecide}
@@ -1436,9 +1509,24 @@ export default function MainPage({
                       </Button>
                     </div>
                   ) : null}
+                  {showTally ? (
+                    <PersonTally
+                      api={api}
+                      projectId={projectId}
+                      viewId={viewId}
+                      viewCreatedAt={selectedView?.createdAt ?? null}
+                      columns={fieldSource?.internal}
+                      refreshKey={tallyRefresh}
+                      filter={tallyFilter}
+                      onFilter={setTallyFilter}
+                      shown={tallyShown}
+                      noun={ui.countMany}
+                    />
+                  ) : null}
                   <RFITable
                     data={tableRows}
                     backOnly={backOnly}
+                    idFilter={showTally && tallyFilter ? tallyFilter.ids : null}
                     onEditCut={handleEditCut}
                     onGridReadyApi={(gridApi) => {
                       tableApiRef.current = gridApi;
@@ -1462,6 +1550,8 @@ export default function MainPage({
                     flagDefs={flagDefs}
                     fields={tableFields}
                     lookups={lookups}
+                    internalPeople={tablePeople}
+                    personPicker={personPicker}
                     api={api}
                     onToast={toast}
                     canDownload={allowExport}
@@ -1526,6 +1616,7 @@ export default function MainPage({
                   baseVersion,
                   baseValue,
                   onArchived: reloadFields,
+                  onPersonRefused: reloadPeople,
                   ...(lockOpts || {}),
                 })
               }
@@ -1538,6 +1629,9 @@ export default function MainPage({
               onTakeOver={takeOverCell}
               lockEditing={cellLock.editing}
               announcement={announcement}
+              internalPeople={tablePeople}
+              personPicker={personPicker}
+              onPeople={mergePeople}
               onDiscard={(column) => v.discardInternal(openRfi.id, column.key)}
             />
           ) : null
@@ -1596,6 +1690,8 @@ export default function MainPage({
             onOpenSetupFields={canOpenSetup ? openSetupFields : null}
             focusFallbacks={columnsFocusFallbacks}
             canSettings={allowSettings}
+            canManageMembers={can(project, "manage_members")}
+            onOpenArchived={canOpenSetup ? openSetupArchived : null}
             views={listing?.views}
             onInternalColumns={mergeInternalColumns}
           />
@@ -1621,7 +1717,7 @@ export default function MainPage({
           p?.proceed();
         }}
       />
-      {openRfi ? null : <Toaster toasts={toasts} onDismiss={dismissToast} />}
+      {openRfi ? null : <Toaster toasts={toasts} onDismiss={dismissToast} onHold={holdToast} />}
     </div>
   );
 }

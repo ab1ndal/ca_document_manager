@@ -129,3 +129,24 @@ def test_waiting_since_estimated_rules():
     late = r + INSERT_SETTLE_GAP + timedelta(hours=1)
     assert waiting_since_estimated(late, late, None, r)                          # onboarding
     assert waiting_since_estimated(stored, stored, None, None)                   # no received
+
+
+# ---------------------------------------------------------------- people-directory Task 9b
+
+def test_nya_answered_since_none_user_false():
+    from backend.nya_ball import nya_answered_since
+
+    data = {"responses": [resp(NYA, day(1))]}
+    assert not nya_answered_since(data, None, None)
+    assert not nya_answered_since(data, day(0), "")
+
+
+def test_nya_answered_since_at_or_after():
+    from backend.nya_ball import nya_answered_since
+
+    data = {"responses": [resp(OTHER_USER_ID, day(3)), resp(NYA, day(1))]}
+    assert nya_answered_since(data, None, NYA)
+    assert nya_answered_since(data, day(1), NYA)                 # at: counts
+    assert not nya_answered_since(data, day(1) + timedelta(seconds=1), NYA)
+    assert not nya_answered_since(data, day(0), OTHER_USER_ID + "x")
+    assert not nya_answered_since({}, None, NYA)

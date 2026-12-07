@@ -10,7 +10,14 @@ export const DEFAULT_WEEKS = 26;
 export const DASH = "—";
 export const PROJECT_SCOPE_NAME = "All RFIs NYA took part in";
 export const SCOPE_GONE_NOTICE = "That view is not available; showing all RFIs NYA took part in.";
-export const NO_ENGINEER_TEXT = "Open RFIs per engineer will appear once the people directory is set up.";
+// "Open RFIs per engineer" (people-directory Task 9c): a project-wide Person column's teams
+export const ENGINEER_TITLE = "Open RFIs per engineer";
+export const ENGINEER_PROMPT = "Add a project-wide Person column to see open RFIs per engineer.";
+export const ENGINEER_NONE = "No project-wide Person column yet.";
+export const ENGINEER_FOOTNOTE = "An RFI with two engineers counts for both.";
+export const ENGINEER_NO_SHEET = "Open RFIs per engineer: not exported (this project has no project-wide Person column).";
+export const personGoneNotice = (first) =>
+  first ? `That Person column is no longer available; showing ${first}.` : "That Person column is no longer available.";
 export const CAVEAT =
   "Business days: Monday to Friday; holidays not excluded. Due dates are ACC's current due date.";
 export const WAITING_CAVEAT =
@@ -40,12 +47,18 @@ export const ROLE_WORDS = { assignee: "Assignee", co_reviewer: "Co-reviewer", bo
 export function readDashboardParams(search = window.location.search) {
   const p = new URLSearchParams(search);
   const weeks = Number(p.get("weeks"));
-  return { scope: p.get("scope") || null, weeks: WEEK_CHOICES.includes(weeks) ? weeks : DEFAULT_WEEKS };
+  return {
+    scope: p.get("scope") || null,
+    weeks: WEEK_CHOICES.includes(weeks) ? weeks : DEFAULT_WEEKS,
+    person: p.get("person") || null,
+  };
 }
 
-/** Scope / weeks into the URL (defaults dropped), no history entry. `null` arguments drop both. */
-export function writeDashboardParams({ scope = null, weeks = DEFAULT_WEEKS } = {}) {
+/** Scope / weeks / person column into the URL (defaults dropped), no history entry. */
+export function writeDashboardParams({ scope = null, weeks = DEFAULT_WEEKS, person = null } = {}) {
   const url = new URL(window.location.href);
+  if (person) url.searchParams.set("person", person);
+  else url.searchParams.delete("person");
   if (scope) url.searchParams.set("scope", scope);
   else url.searchParams.delete("scope");
   if (weeks && weeks !== DEFAULT_WEEKS) url.searchParams.set("weeks", String(weeks));
@@ -55,9 +68,10 @@ export function writeDashboardParams({ scope = null, weeks = DEFAULT_WEEKS } = {
 
 export function clearDashboardParams() {
   const url = new URL(window.location.href);
-  if (!url.searchParams.has("scope") && !url.searchParams.has("weeks")) return;
+  if (!["scope", "weeks", "person"].some((k) => url.searchParams.has(k))) return;
   url.searchParams.delete("scope");
   url.searchParams.delete("weeks");
+  url.searchParams.delete("person");
   window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
 }
 
@@ -118,6 +132,28 @@ export function onTimeLine(onTime) {
   return `${onTime.onTime} of ${total} answered by the ACC due date${tail}`;
 }
 
+/**
+ * The "Open RFIs per engineer" rows: one per person (label with its status words, never an id),
+ * then "No engineer assigned", then the total (each RFI once). [] without a Person column.
+ */
+export function engineerRows(byEngineer) {
+  if (!byEngineer?.column) return [];
+  const row = (r, kind) => ({
+    kind,
+    label: r.label,
+    initials: r.initials || "",
+    awaitingNya: r.awaitingNya ?? 0,
+    overdue: r.overdue ?? 0,
+    dueSoon: r.dueSoon ?? 0,
+    oldestAgeDays: r.oldestAgeDays ?? null,
+    lead: kind === "person" ? r.lead ?? 0 : null,
+  });
+  const out = (byEngineer.rows || []).map((r) => row(r, "person"));
+  if (byEngineer.unassigned) out.push(row(byEngineer.unassigned, "unassigned"));
+  if (byEngineer.total) out.push(row({ ...byEngineer.total, label: "Total (each RFI once)" }, "total"));
+  return out;
+}
+
 const SUMMARY_COLS = [
   { key: "item", header: "Item", type: "string" },
   { key: "value", header: "Value", type: "string" },
@@ -157,6 +193,8 @@ export function buildDashboardSheets(data, meta = {}) {
     ["Oldest waiting", formatDays(now.oldestAgeDays)],
     ...(w.answered == null ? [["Response numbers", "Not shown: NYA's answers can't be attributed (see warnings)"]] : []),
     ...dataQualityLines(data?.dataQuality).map((l) => ["Data quality", `${l.text}: ${l.count}`]),
+    ...(data?.byEngineer && !data.byEngineer.column ? [["Note", ENGINEER_NO_SHEET]] : []),
+    ...(engineerRows(data?.byEngineer).length ? [["Note", ENGINEER_FOOTNOTE]] : []),
     ["Note", CAVEAT],
   ];
   const sheets = [{ name: "Summary", columns: SUMMARY_COLS, rows: summary.map(([item, value]) => ({ item, value })) }];
@@ -212,6 +250,22 @@ export function buildDashboardSheets(data, meta = {}) {
     ],
     rows: data?.byAssignee?.rows || [],
   });
+  const engineers = engineerRows(data?.byEngineer);
+  if (engineers.length) {
+    sheets.push({
+      name: ENGINEER_TITLE,
+      columns: [
+        { key: "label", header: `Engineer (${data.byEngineer.column.name || "Person column"})`, type: "string" },
+        { key: "initials", header: "Initials", type: "string" },
+        { key: "awaitingNya", header: "Awaiting NYA", type: "int" },
+        { key: "overdue", header: "Overdue", type: "int" },
+        { key: "dueSoon", header: "Due in the next 5 business days", type: "int" },
+        { key: "oldestAgeDays", header: "Oldest waiting (business days)", type: "int" },
+        { key: "lead", header: "Lead on", type: "int" },
+      ],
+      rows: engineers,
+    });
+  }
   if (data?.byInitials) {
     sheets.push({
       name: "By response initials",

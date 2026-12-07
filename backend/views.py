@@ -31,8 +31,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
-from backend import (highlights, inc3_log, item_kinds, nya_ball, obs, submittal_parties,
-                     submittal_rows, submittal_rules)
+from backend import (highlights, inc3_log, item_kinds, nya_ball, obs, people_tally,
+                     submittal_parties, submittal_rows, submittal_rules)
 from backend.internal_columns import NOTES_PREVIEW, parse_key, split_fields
 from backend.internal_overlay import overlay
 from backend.attachments import display_files
@@ -756,6 +756,16 @@ class _Placed:
     bucket: str
     row: dict
     order: Any = None  # another kind's sort key (RFIs sort on the row's RFI number)
+
+
+@dataclass(frozen=True, slots=True)
+class GroupItems:
+    """`ViewService.group_items`: the group's listed RFIs (`people_tally.TallyItem`), how the
+    group was found (hit | incremental | full), its warnings and the state context."""
+    items: list
+    built: str
+    warnings: list[str]
+    ball: Any = None  # `people_tally.Ball`: the NYA accounts and conditions_since of the build
 
 
 @dataclass
@@ -2712,6 +2722,64 @@ class ViewService:
             out += (ctx["names_key"],)
         return out
 
+    def _group_cache_key(self, view: dict, user, group: str | None, fields, saved_query: bool,
+                         gen: str | None) -> tuple | None:
+        """The `GROUP_CACHE` key of a group build (`fields` already without `nya:` keys);
+        None when not cacheable (no generation or no group)."""
+        if gen is None or group is None:
+            return None
+        return (id(self._cache_store), self.project_id, view["id"], group,
+                fields if not isinstance(fields, list) else tuple(fields), saved_query,
+                bool(getattr(user, "is_admin", False)), self._ctx_key(gen, "group"))
+
+    def group_items(self, view: dict, user, group: str = DEFAULT_GROUP) -> GroupItems | None:
+        """The listed RFIs (included + needs review, never rejected) of a saved view's group,
+        exactly as the table shows them: the group is built (or found) through
+        `_group_result` with the rows route's arguments (no terms, the saved query, the
+        view's enabled columns as `fields`), so an open table makes this a cache hit. Each
+        item is the `StoredRfi` of the row snapshot the group was built from, with the
+        "Received by NYA" the column shows (one derived read). `built`: hit | incremental |
+        full. None ("Preparing") while another build of the group is still running after
+        `GROUP_BUILD_WAIT_SECONDS`: never counted from another row set. RFI views only
+        (ValueError("rfi_only"))."""
+        if self.kind != RFI:
+            raise ValueError("rfi_only")
+        group = _group_key(group)
+        gen = self._generation()  # first: see get_view_rows
+        project = self.store.get_project(self.project_id) or {}
+        fields, _ = split_fields(self._parse_fields(column_keys(view.get("columns")) or None))
+        key = self._group_cache_key(view, user, group, fields, True, gen)
+        if GROUP_CACHE.get(key) is None and GROUP_CACHE.building(key):
+            deadline = time.monotonic() + GROUP_BUILD_WAIT_SECONDS
+            while GROUP_CACHE.building(key) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            if GROUP_CACHE.get(key) is None and GROUP_CACHE.building(key):
+                return None
+        built, fresh, _ = self._group_result(view, user, [], fields, saved_query=True,
+                                             project=project, group=group, gen=gen)
+        how = "hit" if not fresh else "incremental" if built.reused else "full"
+        ids = [p.row.get("id") for p in built.placed if p.bucket in ("items", "review")]
+        _, cctx = self._cached_ctx(gen, "conditions", lambda: (
+            self._conditions_ctx(project=project, gen=gen)))
+        rows, _, _, _ = self._group_rows(cctx, user, group, project, gen)
+        by_id = {r.data.get("id"): r for r in rows}
+        missing = [i for i in ids if i not in by_id]
+        if missing:  # the snapshot and the group disagree: say so, never count other rows
+            log.warning("view %s group %s: %d listed RFI(s) not in the row snapshot",
+                        view["id"], group, len(missing))
+        listed = [i for i in ids if i in by_id]
+        derived = self.store.get_rfi_derived(self.project_id, listed) if listed else {}
+        spec = built.ctx.get("received")
+        items = [people_tally.TallyItem(
+            by_id[i], self.shown_received(by_id[i].data, derived.get(i) or {}, spec))
+            for i in listed]
+        user_id = built.ctx.get("user_id")
+        ball = people_tally.Ball(
+            user_id=user_id, conditions_since=built.ctx.get("conditions_since"),
+            earlier_accounts=frozenset(a for a in self.store.nya_seen_accounts(self.project_id)
+                                       if a and a != user_id))
+        return GroupItems(items, how, list(built.warnings), ball)
+
     def _group_result(self, view: dict, user, terms: list[str], fields, *, saved_query: bool,
                       project: dict | None, group: str | None,
                       gen: str | None, foreground: bool = True
@@ -2726,11 +2794,7 @@ class ViewService:
         `FOREGROUND_BUILDS`. `nya:` keys of `fields` are dropped first (internal column
         values are overlaid per request, never built or cached)."""
         fields, _ = split_fields(fields)
-        key = None
-        if gen is not None and group is not None:
-            key = (id(self._cache_store), self.project_id, view["id"], group,
-                   fields if not isinstance(fields, list) else tuple(fields), saved_query,
-                   bool(getattr(user, "is_admin", False)), self._ctx_key(gen, "group"))
+        key = self._group_cache_key(view, user, group, fields, saved_query, gen)
         built = GROUP_CACHE.get(key) if key is not None else None
         if built is not None:
             return built, False, True
@@ -2871,8 +2935,10 @@ class ViewService:
             internal["internalColumnsStamp"] = self.store.internal_columns_stamp(
                 self.project_id, self.kind)
             t_ov = time.perf_counter()
-            overlay(self.store, self.project_id, view, out, nya_keys,
-                    preview=None if nya_full else NOTES_PREVIEW)
+            # Person labels of the ids these rows carry (`{}` when none; absent = no keys)
+            internal["internalPeople"] = overlay(
+                self.store, self.project_id, view, out, nya_keys,
+                preview=None if nya_full else NOTES_PREVIEW)
             overlay_ms = (time.perf_counter() - t_ov) * 1000.0
 
         sync = self._sync_warnings(warnings, user, ctx, built.pending)
@@ -3117,10 +3183,10 @@ class ViewService:
                                           expected_version, signature, evaluate,
                                           f"{user.oid}|{user.upn}", kind=self.kind)
         except Conflict:
-            row, bucket = self._current_view(plan, item_id, user, ctx, in_scope)
-            raise Conflict(row, bucket) from None
-        row, bucket = self._current_view(plan, item_id, user, ctx, in_scope)
-        return {"row": row, "bucket": bucket}
+            row, bucket, people = self._current_view(plan, item_id, user, ctx, in_scope)
+            raise Conflict(row, bucket, people) from None
+        row, bucket, people = self._current_view(plan, item_id, user, ctx, in_scope)
+        return {"row": row, "bucket": bucket, "internalPeople": people}
 
     def _decide_view(self, view: dict, rfi_id: str, decision: str | None,
                      expected_version: int | None, signature: str, user) -> dict:
@@ -3152,63 +3218,67 @@ class ViewService:
                                           expected_version, signature, evaluate,
                                           f"{user.oid}|{user.upn}")
         except Conflict:
-            row, bucket = self._current_view(plan, rfi_id, user, ctx, in_scope)
-            raise Conflict(row, bucket) from None
-        row, bucket = self._current_view(plan, rfi_id, user, ctx, in_scope)
-        return {"row": row, "bucket": bucket}
+            row, bucket, people = self._current_view(plan, rfi_id, user, ctx, in_scope)
+            raise Conflict(row, bucket, people) from None
+        row, bucket, people = self._current_view(plan, rfi_id, user, ctx, in_scope)
+        return {"row": row, "bucket": bucket, "internalPeople": people}
 
     def _current_view(self, plan: _ViewPlan, rfi_id: str, user, ctx: dict,
-                      in_scope: Callable[[dict], bool]) -> tuple[dict | None, str | None]:
+                      in_scope: Callable[[dict], bool]
+                      ) -> tuple[dict | None, str | None, dict[str, dict]]:
         """The current full row and bucket of one RFI in a saved view, or (None, None) (also
-        for an RFI NYA never took part in: not listed in any group). Another kind:
-        `_kind_current_view`."""
+        for an RFI NYA never took part in: not listed in any group), plus the response's
+        `internalPeople` (the overlay's labels of the Person ids on the row; `{}` when
+        none). Another kind: `_kind_current_view`."""
         if self.kind != RFI:
             return self._kind_current_view(plan, rfi_id, user, ctx, in_scope)
         rfi = self.store.get_rfi(self.project_id, rfi_id)
         if (rfi is None or rfi.deleted_at is not None or rfi.nya_first_seen_at is None
                 or not in_scope(rfi.data)):
-            return None, None
+            return None, None, {}
         if plan.filter is not None and not plan.filter.matches(rfi.data):
-            return None, None
+            return None, None, {}
         view_id = plan.view["id"]
         decisions = self.store.get_view_decisions(self.project_id, view_id)
         bucket, meta = self._place(rfi, plan, decisions)
         if bucket is None:
-            return None, None
+            return None, None, {}
         last = self.store.get_last_seen(self.project_id, user.oid, view_id)
         derived = self._derived([rfi], "*")
         row = self._row(rfi, meta, self._new_state(rfi, last), "*", ctx, derived)
         keys = [k for k in column_keys(plan.view.get("columns")) if parse_key(k)]
-        if keys:  # plain values: both callers encode with jsonable_encoder
-            overlay(self.store, self.project_id, plan.view, {bucket: [row]}, keys, raw=False)
-        return row, bucket
+        # plain values: both callers encode with jsonable_encoder
+        people = (overlay(self.store, self.project_id, plan.view, {bucket: [row]}, keys,
+                          raw=False) if keys else {})
+        return row, bucket, people
 
     def _kind_current_view(self, plan: _ViewPlan, item_id: str, user, ctx: dict,
                            in_scope: Callable[[Any], bool]
-                           ) -> tuple[dict | None, str | None]:
+                           ) -> tuple[dict | None, str | None, dict[str, dict]]:
         """`_current_view` of another kind, from `Store.get_submittal_row` (one joined read;
         never the bare record) evaluated on its engine data."""
         row = self.store.get_submittal_row(self.project_id, item_id)
         if row is None:
-            return None, None
+            return None, None, {}
         item = row.item
         if (item.deleted_at is not None or item.nya_first_seen_at is None or item.ignored
                 or not in_scope(item)):
-            return None, None
+            return None, None, {}
         sub = _SubmittalItem(row, ctx["names"])
         if plan.filter is not None and not plan.filter.matches(sub.data):
-            return None, None
+            return None, None, {}
         view_id = plan.view["id"]
         decisions = self.store.get_view_decisions(self.project_id, view_id)
         bucket, meta = self._place(sub, plan, decisions)
         if bucket is None:
-            return None, None
+            return None, None, {}
         last = self.store.get_last_seen(self.project_id, user.oid, view_id)
         out = self._row(sub, meta, self._new_state(sub, last), "*", ctx)
         keys = [k for k in column_keys(plan.view.get("columns")) if parse_key(k)]
-        if keys:  # plain values: both callers encode with jsonable_encoder
-            overlay(self.store, self.project_id, plan.view, {bucket: [out]}, keys, raw=False)
-        return out, bucket
+        # plain values: both callers encode with jsonable_encoder
+        people = (overlay(self.store, self.project_id, plan.view, {bucket: [out]}, keys,
+                          raw=False) if keys else {})
+        return out, bucket, people
 
     def _kind_listed_in_view(self, view: dict, item_id: str) -> bool:
         """`listed_in_view` of another kind: the item's row (`get_submittal_row`), the cached

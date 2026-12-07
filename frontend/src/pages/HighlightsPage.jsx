@@ -75,7 +75,7 @@ export default function HighlightsPage({
   const [confirm, setConfirm] = useState(null); // {kind: "delete", row} | {kind: "discard", then}
   const [deleting, setDeleting] = useState(false);
   const [announce, setAnnounce] = useState("");
-  const { toasts, toast, dismissToast } = useToast();
+  const { toasts, toast, dismissToast, holdToast } = useToast();
   const nameRef = useRef(null);
   const openerRef = useRef(null);
   const lastOpenerRef = useRef(null); // focus target when a dialog closes over a closed editor
@@ -589,7 +589,7 @@ export default function HighlightsPage({
       >
         <p>The rule you are editing has changes that are not saved.</p>
       </ConfirmDialog>
-      <Toaster toasts={toasts} onDismiss={dismissToast} />
+      <Toaster toasts={toasts} onDismiss={dismissToast} onHold={holdToast} />
     </div>
   );
 }

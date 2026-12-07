@@ -21,16 +21,27 @@ import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 from backend import cell_locks as cl
+from backend import db
+from backend import firm_rules as fr
+from backend import people_directory as pd
 from backend import internal_columns as ic
+from backend import person_convert as pconv
 from backend.errors import (AccAuthExpired, AccError, CellLocked, Conflict, Forbidden,
                             RulesChanged,
                             StaleCatalog, StaleInternalColumn, StaleRule, StaleSettings,
                             StaleView, TooManyLocks, ViewHasInternalColumns)
-from backend.initials import INITIALS_TAKEN, check_initials, unique_initials
+from backend.initials import check_initials, unique_initials
 from backend.history import log_is_current
 from backend.rfi_columns import extract_columns, parse_ts
 from backend.secrets_box import SecretBox, TokenCryptoError, generate_key
 from backend.store import (
+    FIRM_LEASE_SECONDS,
+    FIRM_REFRESH_OUTCOMES,
+    FIRM_REFRESH_SOURCES,
+    FirmStatusRefused,
+    InitialsTaken,
+    PersonConflict,
+    StalePerson,
     SUBMITTAL_HEALTH_KEYS,
     SUBMITTAL_SHARED_CONFIG_KEYS,
     SubmittalRow,
@@ -289,6 +300,14 @@ class InMemoryStore:
         self._sub_sync: dict[tuple[str, str], dict] = {}
         self._kind_state: dict[tuple[str, str], dict] = {}
         self._row_generation = 0  # its rows part (RFI rows, derived rows, view decisions)
+        # NYA firm list + project directory (migration 25): firm person id -> row (column
+        # names); firm initials -> reservation; the refresh lease row (None = no row, as after
+        # TRUNCATE); (pid, directory id) -> row; (pid, initials) -> reservation
+        self._firm: dict[str, dict] = {}
+        self._firm_initials: dict[str, dict] = {}
+        self._firm_sync: dict | None = None
+        self._directory: dict[tuple[str, str], dict] = {}
+        self._dir_initials: dict[tuple[str, str], dict] = {}
 
     # ------------------------------------------------------------ credentials
 
@@ -525,6 +544,8 @@ class InMemoryStore:
                                        if k[0] == project_id),
                 "internal_columns": len(self._internal_cols.get(project_id, {})),
                 "internal_values": sum(1 for k in self._internal_vals if k[0] == project_id),
+                "directory_initials": sum(1 for k in self._dir_initials if k[0] == project_id),
+                "directory_people": sum(1 for k in self._directory if k[0] == project_id),
             }
             assert tuple(counts) == PROJECT_DATA_TABLES
             return counts
@@ -560,6 +581,8 @@ class InMemoryStore:
             self._need_project(project_id)
             if any(pid == project_id for (pid, _) in self._members):
                 raise ValueError(f"project {project_id!r} has members")
+            if any(pid == project_id for (pid, _) in self._directory):
+                raise ValueError(f"project {project_id!r} has people")
             if set(self._projects) != {project_id}:
                 raise ValueError("another project exists")
             if any(c["archivedAt"] is None for c in self._icol_list(project_id)):
@@ -689,125 +712,1358 @@ class InMemoryStore:
                 self._clear_connection_user(project_id, by)
             return copy.deepcopy(p)
 
+    # ------------------------------------------------------------ members on the firm list
+    # (Task 3.) Mirrors pg_store: a member = a project_members row linked to a firm person,
+    # whose assignment is a staff directory row. `_people_tx` is the transaction: a raise
+    # restores the people tables and the audit log, as a Postgres rollback would.
+
+    @contextmanager
+    def _people_tx(self):
+        with self._lock:
+            saved = copy.deepcopy((self._members, self._directory, self._dir_initials,
+                                   self._firm, self._firm_initials))
+            n_audit, seq = len(self._audit), self._audit_seq
+            try:
+                yield
+            except BaseException:
+                (self._members, self._directory, self._dir_initials, self._firm,
+                 self._firm_initials) = saved
+                del self._audit[n_audit:]
+                self._audit_seq = seq
+                raise
+
     @staticmethod
-    def _member_view(m) -> dict:
-        return {"email": m["user_key"], "name": m["display_name"] or "",
-                "initials": m["initials"] or "", "role": m["role"],
-                "status": "Active" if m["entra_oid"] else "Invited",
-                "addedAt": m["added_at"].isoformat(), "addedBy": m["added_by"]}
+    def _member_rank(m) -> tuple:
+        return (not fr.addressable(m["user_key"]), m["added_at"], m["user_key"])
+
+    def _members_of(self, project_id, firm_person_id) -> list[dict]:
+        return sorted((m for (pid, _), m in self._members.items()
+                       if pid == project_id and m.get("firm_person_id") == firm_person_id),
+                      key=self._member_rank)
+
+    def _primary_member(self, project_id, firm_person_id) -> dict | None:
+        ms = self._members_of(project_id, firm_person_id) if firm_person_id else []
+        return ms[0] if ms else None
+
+    def _staff_row(self, project_id, firm_person_id) -> dict | None:
+        return next((d for (pid, _), d in self._directory.items()
+                     if pid == project_id and d["kind"] == "staff"
+                     and d["firm_person_id"] == firm_person_id), None)
+
+    def _reserved_for(self, project_id, value, did) -> bool:
+        return bool(value) and self._dir_initials.get((project_id, value), {}).get(
+            "person_id") == did
+
+    def _dir_out(self, d) -> dict:
+        pid, did = d["project_id"], d["id"]
+        f = self._firm.get(d["firm_person_id"]) if d["firm_person_id"] else None
+        m = self._primary_member(pid, d["firm_person_id"]) if f else None
+        reserved = bool(f and self._reserved_for(pid, f["initials"], did))
+        phist = [k for (p, k), v in sorted(self._dir_initials.items(),
+                                           key=lambda kv: (kv[1]["reserved_at"], kv[0][1]))
+                 if p == pid and v["person_id"] == did]
+        # firm aliases another person of the project holds there name that person here
+        fhist = [k for k in (self._firm_history(f["id"]) if f else [])
+                 if self._dir_initials.get((pid, k), {}).get("person_id", did) == did]
+        shown = fr.effective_initials(d, f, reserved)
+        holder = bool(shown) and any(o["conflict_initials"] == shown
+                                     for (p, _), o in self._directory.items()
+                                     if p == pid and o["id"] != did)
+        member = ({"user_key": m["user_key"], "role": m["role"], "entra_oid": m["entra_oid"]}
+                  if m is not None else None)
+        return fr.directory_view(d, f, member, firm_reserved=reserved,
+                                 history=[*phist, *fhist], holder_conflict=holder)
+
+    def _dir_one(self, project_id, person_id) -> dict:
+        d = self._directory.get((project_id, person_id))
+        if d is None:
+            raise KeyError(person_id)
+        return self._dir_out(d)
+
+    def _member_out(self, project_id, m) -> dict:
+        fid = m.get("firm_person_id")
+        f = self._firm.get(fid) if fid else None
+        d = self._staff_row(project_id, fid) if fid else None
+        return fr.member_view(m, f, d, self._dir_out(d)["initials"] if d else "")
 
     def list_members(self, project_id) -> list[dict]:
         with self._lock:
             rows = [m for (pid, _), m in self._members.items() if pid == project_id]
-            return [self._member_view(m) for m in sorted(rows, key=lambda m: m["user_key"])]
+            return [self._member_out(project_id, m)
+                    for m in sorted(rows, key=lambda m: m["user_key"])]
 
-    def _taken_initials(self, project_id, except_key) -> list[str]:
-        return [m["initials"] for (pid, k), m in self._members.items()
-                if pid == project_id and k != except_key and m["initials"]]
+    def _member_by_email(self, project_id, key) -> dict | None:
+        cands = []
+        for (pid, k), m in self._members.items():
+            if pid != project_id:
+                continue
+            f = self._firm.get(m.get("firm_person_id")) if m.get("firm_person_id") else None
+            if k == key or (f is not None and key in (f["upn"], f["email"])):
+                cands.append(m)
+        cands.sort(key=lambda m: (m["user_key"] != key, *self._member_rank(m)))
+        return cands[0] if cands else None
 
-    def _derive_initials(self, project_id, m) -> str:
-        """Give `m` initials from its stored name when it has none; the new value or ""."""
-        if m["initials"] or not m["display_name"]:
+    # --- the directory heal
+
+    def _settle_due(self, project_id) -> list[dict]:
+        out = []
+        for (pid, did), d in sorted(self._directory.items(),
+                                    key=lambda kv: (kv[1]["created_at"], kv[0][1])):
+            if pid != project_id or d["kind"] != "staff" or d["initials"]:
+                continue
+            f = self._firm[d["firm_person_id"]]
+            stored = next((m["initials"].upper() for m in self._members_of(pid, f["id"])
+                           if m["initials"]), None)
+            if d["conflict_initials"]:
+                if not stored and f["initials"]:
+                    out.append({"d": d, "f": f, "stored": None})
+                continue
+            want = fr.wanted_initials(stored, f["initials"])
+            if want is None:
+                continue
+            if want != f["initials"] or not self._reserved_for(pid, f["initials"], did):
+                out.append({"d": d, "f": f, "stored": stored})
+        return out
+
+    def _heal_due(self, project_id) -> bool:
+        ms = [m for (pid, _), m in self._members.items() if pid == project_id]
+        if any(not m.get("firm_person_id") for m in ms):
+            return True
+        if any(self._staff_row(project_id, m["firm_person_id"]) is None for m in ms):
+            return True
+        return bool(self._settle_due(project_id))
+
+    def _heal_if_due(self, project_id) -> bool:
+        if not self._heal_due(project_id):
+            return False
+        self._ensure_member_rows(project_id, by=fr.HEAL_BY)
+        return True
+
+    def _find_firm_row(self, oid, keys) -> dict | None:
+        rows = [self._firm[i] for i in sorted(self._firm)]
+        if oid:
+            hit = next((r for r in rows if r["entra_oid"] == oid), None)
+            if hit is not None:
+                return hit
+            cands = [r for r in rows if keys & {r["upn"], r["email"]} and not r["entra_oid"]
+                     and r["firm_status"] != "left" and r["review_state"] != "excluded"
+                     and not r["link_blocked"]]
+        else:
+            cands = [r for r in rows if keys & {r["upn"], r["email"]} and not r["link_blocked"]]
+        hit = fr.pick_match(cands, with_oid=bool(oid)) if keys else None
+        return self._firm[hit] if hit else None
+
+    def _ensure_member_rows(self, project_id, *, by, oid="", key=None) -> None:
+        for m in sorted((m for (pid, _), m in self._members.items()
+                         if pid == project_id and not m.get("firm_person_id")),
+                        key=lambda m: (m["added_at"], m["user_key"])):
+            moid = (m["entra_oid"] or "").strip().lower()
+            use = moid or (oid if m["user_key"] == key else "")
+            emails = {m["user_key"].lower()} if fr.addressable(m["user_key"]) else set()
+            hit = self._find_firm_row(use, emails)
+            if hit is not None:
+                if moid and not hit["entra_oid"] and not any(
+                        r["entra_oid"] == moid for r in self._firm.values()):
+                    hit.update(entra_oid=moid, oid_source="member")
+                    self._audit_add(None, by, "firm_person_linked",
+                                    {"person": hit["id"], "via": "member"})
+                m["firm_person_id"] = hit["id"]
+            else:
+                m["firm_person_id"] = self._create_member_firm(m, moid, by=by)
+        for m in sorted((m for (pid, _), m in self._members.items()
+                         if pid == project_id and m.get("firm_person_id")),
+                        key=lambda m: (m["firm_person_id"], *self._member_rank(m))):
+            if self._staff_row(project_id, m["firm_person_id"]) is None:
+                self._insert_staff_row(project_id, m["firm_person_id"], by=by,
+                                       preferred_id=db.member_person_id(project_id,
+                                                                        m["user_key"]),
+                                       created_at=m["added_at"], created_by=m["added_by"])
+        self._settle(project_id, by=by)
+
+    def _create_member_firm(self, m, moid, *, by) -> str:
+        key = m["user_key"]
+        email = key.lower() if "@" in key and fr.addressable(key) else None
+        fid = db.firm_backfill_id(oid=moid) if moid else db.firm_backfill_id(key=key.lower())
+        if moid:
+            held = next((i for i, r in self._firm.items() if r["entra_oid"] == moid), None)
+            if held:
+                return held
+        values = {"upn": email, "email": email, "display_name": m["display_name"] or None,
+                  "source": "member", "created_at": m["added_at"], "created_by": m["added_by"]}
+        if moid:
+            values.update(entra_oid=moid, oid_source="member")
+        new_id = self._new_firm(by, review_state="kept", person_id=fid, **values)
+        self._audit_add(None, by, "firm_person_added", {"person": new_id, "via": "member"})
+        return new_id
+
+    def _insert_staff_row(self, project_id, firm_person_id, *, by, preferred_id=None,
+                          created_at=None, created_by=None) -> str:
+        have = self._staff_row(project_id, firm_person_id)
+        if have is not None:
+            return have["id"]
+        did = preferred_id
+        while not did or (project_id, did) in self._directory:
+            did = secrets.token_hex(6)
+        now = self.now()
+        self._directory[(project_id, did)] = {
+            "project_id": project_id, "id": did, "kind": "staff",
+            "firm_person_id": firm_person_id, "name": None, "company": None, "email": None,
+            "initials": None, "conflict_initials": None, "inactive_at": None,
+            "inactive_by": None, "version": 1, "created_at": created_at or now,
+            "created_by": created_by or by, "updated_at": now, "updated_by": by}
+        return did
+
+    def _reserve(self, project_id, value, did, by) -> bool:
+        r = self._dir_initials.setdefault((project_id, value), {
+            "person_id": did, "reserved_at": self.now(), "reserved_by": by})
+        return r["person_id"] == did
+
+    def _project_taken(self, project_id) -> set[str]:
+        return {k for (pid, k) in self._dir_initials if pid == project_id}
+
+    def _project_holder(self, project_id, value) -> InitialsTaken:
+        did = self._dir_initials[(project_id, value)]["person_id"]
+        d = dict(self._directory[(project_id, did)])
+        d["initials"] = d["initials"] or value
+        return InitialsTaken(self._dir_label(d), self._projects[project_id]["name"])
+
+    def _mirror(self, project_id, firm_person_id, value) -> None:
+        if not value:
+            return
+        m = self._primary_member(project_id, firm_person_id)
+        if m is None or m["initials"] == value:
+            return
+        if any((o["initials"] or "").upper() == value for (pid, k), o in self._members.items()
+               if pid == project_id and k != m["user_key"]):
+            fr.LOG.warning("people: member initials mirror skipped (1 row)")
+            return
+        m["initials"] = value
+
+    def _flag_conflict(self, d, want) -> None:
+        if d["conflict_initials"] == want:
+            return  # already flagged: one WARNING per value
+        d["conflict_initials"] = want
+        fr.LOG.warning("people: initials clash in a project (1 row); listed under"
+                       " initials needed")
+
+    def _settle(self, project_id, *, by) -> None:
+        for item in self._settle_due(project_id):
+            d, f, stored = item["d"], item["f"], item["stored"]
+            did, finit = d["id"], f["initials"]
+            want = fr.wanted_initials(stored, finit)
+            if stored:
+                if fr.fits_reservation(want) and self._reserve(project_id, want, did, by):
+                    d.update(initials=want if want != finit else None, conflict_initials=None)
+                    self._mirror(project_id, f["id"], want)
+                else:
+                    self._flag_conflict(d, want)
+            elif self._reserve(project_id, finit, did, by):
+                d["conflict_initials"] = None
+                self._mirror(project_id, f["id"], finit)
+            else:
+                value = unique_initials(pd.firm_name(f), self._project_taken(project_id))
+                if not value or not self._reserve(project_id, value, did, by):
+                    self._flag_conflict(d, finit)
+                    continue
+                d.update(initials=value, conflict_initials=None)
+                self._audit_add(project_id, by, "person_initials_override",
+                                {"person": did, "kind": "staff", "initials": value})
+                self._mirror(project_id, f["id"], value)
+
+    # --- the project directory
+
+    def list_directory(self, project_id) -> list[dict]:
+        with self._people_tx():
+            self._heal_if_due(project_id)
+            return fr.directory_sorted([self._dir_out(d) for (pid, _), d in
+                                        self._directory.items() if pid == project_id])
+
+    def directory_person(self, project_id, person_id) -> dict | None:
+        with self._lock:
+            d = self._directory.get((project_id, person_id))
+            return self._dir_out(d) if d else None
+
+    def directory_labels(self, project_id, ids) -> dict[str, dict]:
+        with self._lock:
+            out = {}
+            for i in sorted({str(i) for i in ids or () if i}):
+                d = self._directory.get((project_id, i))
+                if d is not None:
+                    out[i] = fr.label_entry(self._dir_out(d))
+            return out
+
+    def people_stamp(self, project_id) -> str:
+        with self._lock:
+            return fr.content_stamp([
+                sorted((k, sorted(v.items())) for k, v in self._directory.items()
+                       if k[0] == project_id),
+                sorted(k for k in self._dir_initials if k[0] == project_id),
+                sorted((i, sorted((c, str(x)) for c, x in r.items()))
+                       for i, r in self._firm.items())])
+
+    def _check_dir_version(self, d, expected_version) -> None:
+        if expected_version is not None and int(d["version"]) != int(expected_version):
+            raise StalePerson(self._dir_out(d))
+
+    def _bump_dir(self, d, by, **values) -> None:
+        d.update(values)
+        d.update(version=d["version"] + 1, updated_at=self.now(), updated_by=by)
+
+    def _need_dir(self, project_id, person_id) -> dict:
+        d = self._directory.get((project_id, person_id))
+        if d is None:
+            raise KeyError(person_id)
+        return d
+
+    def add_directory_person(self, project_id, kind, *, name, company=None, email=None,
+                             initials=None, by, confirm_duplicate=False) -> dict:
+        clean = pd.check_person_input(kind, name=name, company=company, email=email,
+                                      initials=initials)
+        with self._people_tx():
+            self._need_project(project_id)
+            rows = [d for (pid, _), d in self._directory.items() if pid == project_id]
+            if len(rows) >= pd.MAX_PEOPLE_PER_PROJECT:
+                raise PersonConflict("directory_full")
+            if not confirm_duplicate:
+                dup = pd.find_duplicate([self._dir_out(d) for d in rows], clean["name"],
+                                        clean["company"])
+                if dup is not None:
+                    raise PersonConflict("person_exists", dup)
+            taken = self._project_taken(project_id)
+            if clean["initials"] and clean["initials"] in taken:
+                raise self._project_holder(project_id, clean["initials"])
+            value = pd.pick_initials(kind, clean["name"], taken, clean["initials"])
+            did = secrets.token_hex(6)
+            while (project_id, did) in self._directory:
+                did = secrets.token_hex(6)
+            now = self.now()
+            self._directory[(project_id, did)] = {
+                "project_id": project_id, "id": did, "kind": kind, "firm_person_id": None,
+                "name": clean["name"], "company": clean["company"], "email": clean["email"],
+                "initials": value, "conflict_initials": None, "inactive_at": None,
+                "inactive_by": None, "version": 1, "created_at": now, "created_by": by,
+                "updated_at": now, "updated_by": by}
+            self._reserve(project_id, value, did, by)
+            self._audit_add(project_id, by, "person_added",
+                            {"person": did, "kind": kind, "initials": value})
+            return self._dir_one(project_id, did)
+
+    def update_directory_person(self, project_id, person_id, *, expected_version, by,
+                                name=None, company=None, email=None) -> dict:
+        with self._people_tx():
+            d = self._need_dir(project_id, person_id)
+            if d["kind"] == "staff":
+                raise pd.PersonInputError("staff_fields_on_firm_list")
+            self._check_dir_version(d, expected_version)
+            clean = pd.check_person_input(
+                d["kind"], name=d["name"] if name is None else name,
+                company=d["company"] if company is None else company,
+                email=d["email"] if email is None else email)
+            changed = {k: clean[k] for k in ("name", "company", "email") if clean[k] != d[k]}
+            if changed:
+                self._bump_dir(d, by, **changed)
+                self._audit_add(project_id, by, "person_updated",
+                                {"person": person_id, "kind": d["kind"],
+                                 "fields": sorted(changed)})
+            return self._dir_out(d)
+
+    def set_directory_initials(self, project_id, person_id, initials, *, expected_version,
+                               by) -> dict:
+        with self._people_tx():
+            d = self._need_dir(project_id, person_id)
+            self._check_dir_version(d, expected_version)
+            if d["kind"] == "staff":
+                typed = (initials or "").strip()
+                self._set_staff_override(project_id, d,
+                                         check_initials(typed) if typed else None, by)
+                return self._dir_out(d)
+            value = pd.check_typed_initials(d["kind"], initials)
+            if value != d["initials"]:
+                if not self._reserve(project_id, value, person_id, by):
+                    raise self._project_holder(project_id, value)
+                before = d["initials"]
+                self._bump_dir(d, by, initials=value)
+                self._audit_add(project_id, by, "person_initials_set",
+                                {"person": person_id, "kind": d["kind"], "from": before,
+                                 "to": value})
+            return self._dir_out(d)
+
+    def _set_staff_override(self, project_id, d, value, by) -> bool:
+        f = self._firm[d["firm_person_id"]]
+        finit, did = f["initials"], d["id"]
+        if value is None or value == finit:
+            target = None
+            if finit and not self._reserve(project_id, finit, did, by):
+                raise self._project_holder(project_id, finit)
+        else:
+            held = self._dir_initials.get((project_id, value))
+            if held is not None and held["person_id"] != did:
+                raise self._project_holder(project_id, value)
+            firm = self._firm_initials.get(value)
+            if firm is not None and firm["firm_person_id"] != f["id"]:
+                raise InitialsTaken(fr.firm_label(self._firm[firm["firm_person_id"]]))
+            self._reserve(project_id, value, did, by)
+            target = value
+        if d["initials"] == target and not d["conflict_initials"]:
+            return False
+        self._bump_dir(d, by, initials=target, conflict_initials=None)
+        shown = target or finit or ""
+        self._mirror(project_id, f["id"], shown)
+        self._audit_add(project_id, by, "person_initials_override",
+                        {"person": did, "kind": "staff", "initials": shown})
+        return True
+
+    def _set_active(self, project_id, person_id, active, expected_version, by) -> None:
+        d = self._need_dir(project_id, person_id)
+        self._check_dir_version(d, expected_version)
+        if (d["inactive_at"] is None) == bool(active):
+            return
+        now = self.now()
+        self._bump_dir(d, by, inactive_at=None if active else now,
+                       inactive_by=None if active else by)
+        self._audit_add(project_id, by, "person_reactivated" if active else "person_inactivated",
+                        {"person": person_id, "kind": d["kind"],
+                         "initials": self._dir_out(d)["initials"]})
+
+    def set_directory_active(self, project_id, person_id, active, *, expected_version,
+                             by) -> dict:
+        with self._people_tx():
+            self._set_active(project_id, person_id, active, expected_version, by)
+            return self._dir_one(project_id, person_id)
+
+    # --- assignment
+
+    def _retire_key(self, project_id, user_key, firm_person_id, by) -> None:
+        did = self._insert_staff_row(project_id, firm_person_id, by=by)
+        m = self._members.pop((project_id, user_key))
+        m["user_key"] = fr.former_key(did)
+        self._members[(project_id, m["user_key"])] = m
+        self._audit_add(project_id, by, "member_key_retired", {"person": did})
+
+    def _retire_blocked_keys(self, firm_person_id, by) -> None:
+        f = self._firm[firm_person_id]
+        for (pid, key), m in sorted(self._members.items()):
+            if m.get("firm_person_id") == firm_person_id and fr.addressable(key) \
+                    and key.lower() in (f["upn"], f["email"]):
+                self._retire_key(pid, key, firm_person_id, by)
+
+    def _insert_member(self, project_id, r, role, by) -> str:
+        key = r["upn"] or r["email"]
+        if not key:
+            raise PersonConflict("person_no_email", self._firm_out(r["id"]))
+        held = self._members.get((project_id, key))
+        if held is not None and held.get("firm_person_id") in (None, r["id"]):
+            held.update(firm_person_id=r["id"], role=role)
+            return key
+        if held is not None:
+            self._retire_key(project_id, key, held["firm_person_id"], by)
+        self._members[(project_id, key)] = {
+            "user_key": key, "entra_oid": None,
+            "display_name": pd.firm_name(r) or None, "initials": None, "role": role,
+            "added_at": self.now(), "added_by": by, "firm_person_id": r["id"]}
+        return key
+
+    def _derive_override(self, project_id, d, r, by) -> str:
+        value = unique_initials(pd.firm_name(r),
+                                self._project_taken(project_id) | set(self._firm_initials))
+        if not value or not self._reserve(project_id, value, d["id"], by):
             return ""
-        value = unique_initials(m["display_name"],
-                                self._taken_initials(project_id, m["user_key"]))
-        m["initials"] = value or None
+        d.update(initials=value, conflict_initials=None)
         return value
+
+    def _assign(self, project_id, firm_person_id, role, *, by, typed, reactivate,
+                derive_on_clash, inactive=False) -> str:
+        r = self._need_firm(firm_person_id)
+        refusal = fr.firm_refusal(r, inactive=inactive)
+        if refusal:
+            raise PersonConflict(refusal, self._firm_out(firm_person_id))
+        d = self._staff_row(project_id, firm_person_id)
+        if d is not None and inactive:
+            return d["id"]  # already listed: nothing changes
+        if d is not None:
+            did = d["id"]
+            if d["inactive_at"] is not None:
+                if not reactivate:
+                    raise PersonConflict("person_inactive", self._dir_out(d))
+                self._set_active(project_id, did, True, None, by)
+            m = self._primary_member(project_id, firm_person_id)
+            if m is None:
+                self._insert_member(project_id, r, role, by)
+            elif m["role"] != role:
+                before = m["role"]
+                m["role"] = role
+                self._audit_add(project_id, by, "role_changed",
+                                {"person": did, "from": before, "to": role})
+            if typed is not None:
+                self._set_staff_override(project_id, d, typed, by)
+            return did
+        if sum(1 for (pid, _) in self._directory if pid == project_id) \
+                >= pd.MAX_PEOPLE_PER_PROJECT:
+            raise PersonConflict("directory_full")
+        if typed is not None:
+            if (project_id, typed) in self._dir_initials:
+                raise self._project_holder(project_id, typed)
+            firm = self._firm_initials.get(typed)
+            if firm is not None and firm["firm_person_id"] != firm_person_id:
+                raise InitialsTaken(fr.firm_label(self._firm[firm["firm_person_id"]]))
+        did = self._insert_staff_row(project_id, firm_person_id, by=by)
+        d = self._directory[(project_id, did)]
+        self._insert_member(project_id, r, role, by)
+        override = ""
+        if typed is not None:
+            self._reserve(project_id, typed, did, by)
+            d["initials"] = typed
+            override = typed
+        if r["review_state"] == "new":
+            self._audit_add(None, by, "firm_person_assigned_unreviewed",
+                            {"person": firm_person_id, "project": project_id})
+            if not override and not r["initials"]:
+                override = self._derive_override(project_id, d, r, by)
+        elif not r["initials"]:
+            staff = self._staff_of(firm_person_id)
+            value = fr.derive_firm_initials(
+                r, self._taken_for_firm(firm_person_id, staff),
+                [] if typed else [x["initials"] for x in staff if x["initials"]])
+            if value:
+                self._set_firm_initials_row(firm_person_id, value, staff, by)
+        if not override and r["initials"] \
+                and not self._reserve(project_id, r["initials"], did, by):
+            if not derive_on_clash:
+                raise self._project_holder(project_id, r["initials"])
+            override = self._derive_override(project_id, d, r, by)
+            if not override:
+                self._flag_conflict(d, r["initials"])
+        shown = self._dir_out(d)["initials"]
+        self._mirror(project_id, firm_person_id, shown)
+        detail = {"person": did, "role": role}
+        if shown:
+            detail["initials"] = shown
+        self._audit_add(project_id, by, "member_added", detail)
+        if override:
+            self._audit_add(project_id, by, "person_initials_override",
+                            {"person": did, "kind": "staff", "initials": override})
+        if inactive:
+            self._set_active(project_id, did, False, None, by)
+        return did
+
+    def assign_firm_person(self, project_id, firm_person_id, role, *, by, initials=None,
+                           reactivate=False, inactive=False) -> dict:
+        check_role(role)
+        if inactive and reactivate:
+            raise ValueError("inactive and reactivate are exclusive")
+        typed = check_initials(initials) if initials not in (None, "") else None
+        with self._people_tx():
+            self._need_project(project_id)
+            self._heal_if_due(project_id)
+            did = self._assign(project_id, firm_person_id, role, by=by, typed=typed,
+                               reactivate=reactivate, derive_on_clash=False,
+                               inactive=inactive)
+            return self._dir_one(project_id, did)
+
+    def upsert_member(self, project_id, email, role, by, name="", *,
+                      create_firm_person=False) -> dict:
+        check_role(role)
+        key = check_email(email)
+        name = check_member_name(name)
+        with self._people_tx():
+            self._need_project(project_id)
+            self._heal_if_due(project_id)
+            hit = self._member_by_email(project_id, key)
+            if hit is not None:
+                if not fr.addressable(hit["user_key"]):
+                    raise PersonConflict("member_not_addressable")
+                fid = hit["firm_person_id"]
+            else:
+                found = self._find_firm_row("", {key})
+                if found is not None:
+                    fid = found["id"]
+                elif create_firm_person:
+                    fid = self._new_firm(by, review_state="kept", email=key,
+                                         display_name=name or None, source="manual")
+                    self._audit_add(None, by, "firm_person_added", {"person": fid})
+                else:
+                    raise PersonConflict("not_in_firm_list")
+            self._assign(project_id, fid, role, by=by, typed=None, reactivate=False,
+                         derive_on_clash=True)
+            m = self._primary_member(project_id, fid)
+            if name:
+                self._fill_name(project_id, m, name, by)
+            return self._member_out(project_id, m)
 
     def _fill_name(self, project_id, m, name, by) -> dict:
         name_set = bool(name) and not m["display_name"]
         if name_set:
             m["display_name"] = name
-        initials = self._derive_initials(project_id, m)
-        out = {"email": m["user_key"], "nameSet": name_set, "initials": initials}
-        if name_set or initials:
+        fid = m["firm_person_id"]
+        r = self._firm[fid]
+        if not pd.firm_name(r) and m["display_name"]:
+            r["display_name"] = m["display_name"]
+        did = self._insert_staff_row(project_id, fid, by=by)
+        d = self._directory[(project_id, did)]
+        before = self._dir_out(d)["initials"]
+        if not r["initials"] and r["review_state"] == "kept":
+            staff = self._staff_of(fid)
+            value = fr.derive_firm_initials(r, self._taken_for_firm(fid, staff),
+                                            [x["initials"] for x in staff if x["initials"]])
+            if value:
+                self._set_firm_initials_row(fid, value, staff, by)
+        self._settle(project_id, by=by)
+        if not r["initials"] and not self._dir_out(d)["initials"]:
+            value = self._derive_override(project_id, d, r, by)
+            if value:
+                self._audit_add(project_id, by, "person_initials_override",
+                                {"person": did, "kind": "staff", "initials": value})
+        after = self._dir_out(d)["initials"]
+        if after:
+            self._mirror(project_id, fid, after)
+        out = {"email": m["user_key"], "nameSet": name_set,
+               "initials": after if after != before else ""}
+        if name_set or out["initials"]:
             self._audit_add(project_id, by, "member_name_filled", out)
         return out
-
-    def upsert_member(self, project_id, email, role, by, name="") -> dict:
-        check_role(role)
-        key = check_email(email)
-        name = check_member_name(name)
-        with self._lock:
-            self._need_project(project_id)
-            m = self._members.get((project_id, key))
-            if m is None:
-                m = {"user_key": key, "entra_oid": None, "display_name": name or None,
-                     "initials": None, "role": role, "added_at": self.now(), "added_by": by}
-                initials = self._derive_initials(project_id, m)
-                self._members[(project_id, key)] = m
-                detail = {"email": key, "role": role}
-                if initials:
-                    detail["initials"] = initials
-                self._audit_add(project_id, by, "member_added", detail)
-            else:
-                if m["role"] != role:
-                    self._audit_add(project_id, by, "role_changed",
-                                    {"email": key, "from": m["role"], "to": role})
-                    m["role"] = role
-                if name:
-                    self._fill_name(project_id, m, name, by)
-            return self._member_view(m)
 
     def set_member_initials(self, project_id, email, initials, by) -> dict:
         value = check_initials(initials)
         key = (email or "").strip().lower()
-        with self._lock:
+        with self._people_tx():
             self._need_project(project_id)
-            m = self._members.get((project_id, key))
+            self._heal_if_due(project_id)
+            m = self._member_by_email(project_id, key)
             if m is None:
                 raise KeyError(key)
-            if value in {t.upper() for t in self._taken_initials(project_id, key)}:
-                raise ValueError(INITIALS_TAKEN)
-            if m["initials"] != value:
-                self._audit_add(project_id, by, "member_initials_set",
-                                {"email": key, "from": m["initials"] or "", "to": value})
-                m["initials"] = value
-            return self._member_view(m)
+            if not fr.addressable(m["user_key"]):
+                raise PersonConflict("member_not_addressable")
+            did = self._insert_staff_row(project_id, m["firm_person_id"], by=by)
+            self._set_staff_override(project_id, self._directory[(project_id, did)], value, by)
+            return self._member_out(project_id, m)
 
     def fill_member_name(self, project_id, email, name, by) -> dict:
         name = check_member_name(name)
         key = (email or "").strip().lower()
-        with self._lock:
-            m = self._members.get((project_id, key))
+        with self._people_tx():
+            self._heal_if_due(project_id)
+            m = self._member_by_email(project_id, key)
             if m is None:
                 raise KeyError(key)
             return self._fill_name(project_id, m, name, by)
 
     def remove_member(self, project_id, email, by) -> bool:
         key = (email or "").strip().lower()
-        with self._lock:
-            m = self._members.pop((project_id, key), None)
+        with self._people_tx():
+            self._heal_if_due(project_id)
+            m = self._member_by_email(project_id, key)
             if m is None:
                 return False
-            self._audit_add(project_id, by, "member_removed", {"email": key, "role": m["role"]})
+            if not fr.addressable(m["user_key"]):
+                raise PersonConflict("member_not_addressable")
+            did = self._insert_staff_row(project_id, m["firm_person_id"], by=by)
+            self._set_active(project_id, did, False, None, by)
             return True
 
-    def member_role(self, project_id, oid, emails, display_name="") -> str | None:
+    # --- sign-in
+
+    def _access_match(self, oid, keys):
+        """(`me`, left, matches(member), rank(member)): pg_store's `_ACCESS_CTE` rules."""
+        me = next((r for r in self._firm.values() if oid and r["entra_oid"] == oid), None)
+        if me is not None:
+            left, eml = me["firm_status"] == "left", []
+        else:
+            eml = [r for r in self._firm.values() if not r["link_blocked"] and (
+                (not r["entra_oid"] and keys & {r["upn"], r["email"]})
+                or (oid and r["oid_source"] == "csv" and r["upn"] in keys))]
+            left = any(r["firm_status"] == "left" for r in eml)
+        eml_ok = {r["id"] for r in eml
+                  if r["firm_status"] != "left" and r["review_state"] != "excluded"}
+
+        def m_oid(m):
+            return (m["entra_oid"] or "").strip().lower()
+
+        def no_oid(m):
+            return not m_oid(m) or m_oid(m) == oid
+
+        def matches(m):
+            fid = m.get("firm_person_id")
+            if oid and m_oid(m) == oid:
+                return True
+            if me is not None and fid == me["id"]:
+                return True
+            if fid is None and m["user_key"] in keys and no_oid(m):
+                return True
+            if me is None and no_oid(m) and fid is not None:
+                if fid in eml_ok:
+                    return True
+                g = self._firm.get(fid)
+                return bool(m["user_key"] in keys and g and not g["entra_oid"]
+                            and not g["link_blocked"] and g["review_state"] != "excluded"
+                            and g["firm_status"] != "left")
+            return False
+
+        def rank(m):
+            return (not (oid and m_oid(m) == oid),
+                    not (me is not None and m.get("firm_person_id") == me["id"]), m["user_key"])
+
+        return me, left, matches, rank
+
+    def _active_role(self, project_id, m, left) -> str | None:
+        fid = m.get("firm_person_id")
+        f = self._firm.get(fid) if fid else None
+        d = self._staff_row(project_id, fid) if fid else None
+        if left or (d is not None and d["inactive_at"] is not None) \
+                or (f is not None and f["firm_status"] in ("inactive", "left")):
+            return None
+        return m["role"]
+
+    def member_access(self, project_id, oid, emails, display_name="") -> tuple:
+        oid = (oid or "").strip().lower()
         keys = set(normalize_emails(emails))
-        with self._lock:
-            rows = [m for (pid, _), m in self._members.items() if pid == project_id]
-            hit = next((m for m in rows if oid and m["entra_oid"] == oid), None)
-            if hit is not None:
-                return hit["role"]
-            # An email only counts while the row is unlinked (or linked to this same oid).
-            hit = next((m for m in sorted(rows, key=lambda m: m["user_key"])
-                        if m["user_key"] in keys and m["entra_oid"] in (None, oid)), None)
-            if hit is None:
-                return None
-            if oid and hit["entra_oid"] is None:
-                hit["entra_oid"] = oid
-            if display_name and not hit["display_name"]:
-                hit["display_name"] = display_name
-                self._derive_initials(project_id, hit)
-            return hit["role"]
+        with self._people_tx():
+            me, left, matches, rank = self._access_match(oid, keys)
+            rows = sorted((m for (pid, _), m in self._members.items()
+                           if pid == project_id and matches(m)), key=rank)
+            if not rows:
+                return None, left
+            m = rows[0]
+            role = self._active_role(project_id, m, left)
+            if not left:
+                fid = m.get("firm_person_id")
+                need_oid = bool(oid) and (m["entra_oid"] or "").strip().lower() != oid
+                need_name = bool(display_name) and not m["display_name"]
+                if need_oid or need_name or fid is None \
+                        or self._staff_row(project_id, fid) is None:
+                    self._sign_in_fill(project_id, m, oid, me["id"] if me else None,
+                                       display_name if need_name else "", need_oid)
+            return role, left
+
+    def member_role(self, project_id, oid, emails, display_name="") -> str | None:
+        return self.member_access(project_id, oid, emails, display_name)[0]
+
+    def _sign_in_fill(self, project_id, m, oid, me_id, name, need_oid) -> None:
+        if not m.get("firm_person_id") \
+                or self._staff_row(project_id, m["firm_person_id"]) is None:
+            self._ensure_member_rows(project_id, by=fr.HEAL_BY, oid=oid, key=m["user_key"])
+        fid = m["firm_person_id"]
+        if need_oid and oid:
+            r = self._firm[fid]
+            bound = r["entra_oid"] == oid
+            taken = any(o["entra_oid"] == oid for o in self._firm.values())
+            if not bound and me_id is None and not r["entra_oid"] \
+                    and not fr.firm_refusal(r) and not r["link_blocked"] and not taken:
+                r.update(entra_oid=oid, oid_source="token", link_candidate_oid=None)
+                self._audit_add(None, m["user_key"], "firm_person_linked",
+                                {"person": fid, "via": "sign_in"})
+                bound = True
+            elif not bound and me_id is None and r["oid_source"] == "csv" \
+                    and not r["link_blocked"] and not taken:
+                r.update(entra_oid=oid, oid_source="token")
+                fr.LOG.warning("people: sign-in re-linked a list entry imported from a"
+                               " users file (1 row)")
+                self._audit_add(None, m["user_key"], "firm_person_relinked",
+                                {"person": fid, "via": "sign_in"})
+                bound = True
+            if bound and not m["entra_oid"]:
+                m["entra_oid"] = oid
+        if name:
+            self._fill_name(project_id, m, name, m["user_key"])
 
     def memberships(self, oid, emails) -> dict[str, str]:
+        oid = (oid or "").strip().lower()
         keys = set(normalize_emails(emails))
         with self._lock:
-            return {pid: m["role"] for (pid, _), m in self._members.items()
-                    if (oid and m["entra_oid"] == oid)
-                    or (m["user_key"] in keys and m["entra_oid"] in (None, oid))}
+            me, left, matches, rank = self._access_match(oid, keys)
+            best: dict[str, dict] = {}
+            for (pid, _), m in self._members.items():
+                if matches(m) and (pid not in best or rank(m) < rank(best[pid])):
+                    best[pid] = m
+            if left and best:
+                return {}
+            out = {}
+            for pid, m in best.items():
+                role = self._active_role(pid, m, False)
+                if role is not None:
+                    out[pid] = role
+            return out
+
+    def firm_left(self, oid, emails) -> bool:
+        oid = (oid or "").strip().lower()
+        with self._lock:
+            return self._access_match(oid, set(normalize_emails(emails)))[1]
+
+    # ------------------------------------------------------------ NYA firm list (migration 25)
+    # Mirrors pg_store: the RLock is the transaction (checks run before any write, so a refusal
+    # writes nothing); the lease is judged by the injected clock.
+
+    def _firm_history(self, person_id) -> list[str]:
+        held = [(v["reserved_at"], k) for k, v in self._firm_initials.items()
+                if v["firm_person_id"] == person_id]
+        return [k for _, k in sorted(held)]
+
+    def _firm_projects_of(self, person_id) -> list[dict]:
+        f = self._firm[person_id]
+        out = []
+        for (pid, _), d in self._directory.items():
+            if d["kind"] != "staff" or d["firm_person_id"] != person_id:
+                continue
+            members = sorted((m for (mp, _), m in self._members.items()
+                              if mp == pid and m.get("firm_person_id") == person_id),
+                             key=lambda m: m["added_at"])
+            out.append(fr.project_entry(pid, self._projects[pid]["name"],
+                                        members[0]["role"] if members else None,
+                                        d["inactive_at"], f["firm_status"]))
+        return sorted(out, key=lambda p: (p["name"].casefold(), p["projectId"]))
+
+    def _firm_out(self, person_id, domains=frozenset()) -> dict:
+        r = self._firm[person_id]
+        return fr.firm_view(r, self._firm_history(person_id), self._firm_projects_of(person_id),
+                            domains)
+
+    def _need_firm(self, person_id) -> dict:
+        if person_id not in self._firm:
+            raise KeyError(person_id)
+        return self._firm[person_id]
+
+    def list_firm_people(self, *, domains=frozenset()) -> list[dict]:
+        with self._lock:
+            return fr.sort_people([self._firm_out(i, domains) for i in sorted(self._firm)])
+
+    def firm_person(self, person_id, *, domains=frozenset()) -> dict | None:
+        with self._lock:
+            return self._firm_out(person_id, domains) if person_id in self._firm else None
+
+    def firm_labels(self, ids) -> dict[str, str]:
+        with self._lock:
+            return {i: fr.firm_label(self._firm[i]) for i in {str(x) for x in ids or () if x}
+                    if i in self._firm}
+
+    def firm_candidates(self, project_id) -> list[dict]:
+        with self._lock:
+            out = []
+            for r in self._firm.values():
+                if r["firm_status"] != "active" or r["review_state"] == "excluded":
+                    continue
+                d = self._staff_row(project_id, r["id"])
+                if d is not None and d["inactive_at"] is None:
+                    continue
+                out.append(fr.candidate_view(r, d is not None))
+            return fr.candidates_sorted(out)
+
+    def find_firm_person(self, *, oid="", emails=()) -> dict | None:
+        oid = (oid or "").strip().lower()
+        keys = set(normalize_emails(emails))
+        with self._lock:
+            hit = self._find_firm_row(oid, keys)
+            return self._firm_out(hit["id"]) if hit else None
+
+    def firm_refresh_rows(self) -> list:
+        with self._lock:
+            return [fr.firm_row(self._firm[i]) for i in sorted(self._firm)]
+
+    def firm_initials_taken(self) -> set[str]:
+        with self._lock:
+            return set(self._firm_initials)
+
+    def people_backfill_gaps(self) -> dict:
+        with self._lock:
+            members = list(self._members.items())
+            staff = {(pid, d["firm_person_id"]) for (pid, _), d in self._directory.items()
+                     if d["kind"] == "staff"}
+            unlinked = sum(1 for _, m in members if not m.get("firm_person_id"))
+            no_row = sum(1 for (pid, _), m in members if m.get("firm_person_id")
+                         and (pid, m["firm_person_id"]) not in staff)
+            not_reserved = 0
+            for (pid, did), d in self._directory.items():
+                if d["kind"] != "staff":
+                    continue
+                f = self._firm[d["firm_person_id"]]
+                if d["conflict_initials"] or (
+                        not d["initials"] and f["initials"]
+                        and self._dir_initials.get((pid, f["initials"]), {}).get("person_id")
+                        != did):
+                    not_reserved += 1
+            return {"unlinked": unlinked, "noDirectoryRow": no_row,
+                    "initialsNotReserved": not_reserved}
+
+    # --- refresh
+
+    def _lease_live(self) -> bool:
+        s = self._firm_sync
+        return bool(s and s.get("lease_holder") and s.get("lease_until")
+                    and s["lease_until"] > self.now())
+
+    def apply_firm_refresh(self, plan, *, holder, source, by) -> dict:
+        if source not in FIRM_REFRESH_SOURCES:
+            raise ValueError(f"unknown refresh source {source!r}")
+        with self._lock:
+            if not self._lease_live() or self._firm_sync["lease_holder"] != holder:
+                return {"status": "lease_lost"}
+            counts = self._apply_plan(plan, source=source, by=by)
+            return {"status": "applied", "counts": counts, "warnings": list(plan.warnings)}
+
+    def _apply_plan(self, plan, *, source, by) -> dict:
+        now = self.now()
+        counts = dict.fromkeys(fr.WRITE_COUNTS, 0)
+        oid_source = fr.OID_SOURCE[source]
+        held = {r["entra_oid"] for r in self._firm.values() if r["entra_oid"]}
+
+        def audit(action, person, **extra):
+            self._audit_add(None, by, action, {"person": person, **extra})
+
+        for rid, u in plan.links:
+            r = self._firm.get(rid)
+            if r and not r["entra_oid"] and not r["link_blocked"] and u.oid not in held:
+                r.update(entra_oid=u.oid, oid_source=oid_source, link_candidate_oid=None)
+                held.add(u.oid)
+                counts["links"] += 1
+                audit("firm_person_linked", rid)
+        for rid, u in plan.relinks:
+            r = self._firm.get(rid)
+            if r and r["oid_source"] == "csv" and r["entra_oid"] != u.oid and u.oid not in held:
+                r.update(entra_oid=u.oid, oid_source="graph")
+                held.add(u.oid)
+                counts["relinks"] += 1
+                audit("firm_person_relinked", rid)
+        for rid, changes in plan.updates:
+            r = self._firm.get(rid)
+            values = fr.entra_values(changes)
+            if r and values and any(r[c] != v for c, v in values.items()):
+                r.update(values, entra_changed_at=now)
+                counts["updates"] += 1
+                audit("firm_person_entra_updated", rid, fields=sorted(changes))
+        changed = set()
+        for rid, state in plan.states.items():
+            r = self._firm.get(rid)
+            if r and r["entra_state"] != state:
+                r.update(entra_state=state, entra_changed_at=now)
+                changed.add(rid)
+        for event, action in fr.STATE_AUDIT:
+            for rid in getattr(plan, event):
+                if rid in changed:
+                    counts[event] += 1
+                    audit(action, rid)
+        for rid, oid in plan.link_candidates:
+            r = self._firm.get(rid)
+            if r and not r["entra_oid"] and r["link_candidate_oid"] != oid:
+                r["link_candidate_oid"] = oid
+                counts["linkCandidates"] += 1
+        for rid, _oid in plan.blocks:
+            r = self._firm.get(rid)
+            if r and not r["link_blocked"]:
+                r.update(link_blocked=True, link_candidate_oid=None)
+                counts["blocks"] += 1
+                audit("firm_person_link_refused", rid)
+                self._retire_blocked_keys(rid, by)
+        for u in plan.adds:
+            if u.oid in held:
+                continue
+            new_id = self._new_firm(by, review_state="new", **fr.new_person_values(u),
+                                    oid_source=oid_source, source=source, entra_seen_at=now,
+                                    entra_changed_at=now)
+            held.add(u.oid)
+            counts["adds"] += 1
+            audit("firm_person_imported", new_id)
+        cutoff = fr.seen_cutoff(now)
+        seen = set(plan.seen_oids)
+        for r in self._firm.values():
+            if r["entra_oid"] in seen and (r["entra_seen_at"] is None
+                                           or r["entra_seen_at"] < cutoff):
+                r["entra_seen_at"] = now
+        self._audit_add(None, by, "firm_directory_refreshed",
+                        {"source": source, "counts": counts, "warnings": list(plan.warnings)})
+        return counts
+
+    def _new_firm(self, by, *, review_state, person_id=None, **values) -> str:
+        now = self.now()
+        row = dict.fromkeys(fr.FIRM_COLS)
+        row.update(link_blocked=False, review_state=review_state, firm_status="active",
+                   entra_state="unknown", version=1, created_at=now, created_by=by,
+                   updated_at=now, updated_by=by)
+        row.update(values)
+        new_id = person_id or secrets.token_hex(6)
+        while new_id in self._firm:
+            new_id = secrets.token_hex(6)
+        row["id"] = new_id
+        self._firm[new_id] = row
+        return new_id
+
+    # --- lease
+
+    def claim_firm_refresh(self, holder, *, lease_seconds=FIRM_LEASE_SECONDS, trigger) -> bool:
+        with self._lock:
+            s = self._firm_sync
+            now = self.now()
+            if s is not None and s.get("lease_until") is not None and s["lease_until"] >= now:
+                return False
+            s = self._firm_sync = {**self._firm_sync_blank(), **(s or {})}
+            s.update(lease_holder=holder, lease_until=now + timedelta(seconds=int(lease_seconds)),
+                     last_trigger=trigger, last_started_at=now)
+            return True
+
+    @staticmethod
+    def _firm_sync_blank() -> dict:
+        return {"lease_holder": None, "lease_until": None, "last_trigger": None,
+                "last_started_at": None, "last_finished_at": None, "last_status": None,
+                "last_error": None, "last_counts": {}, "last_success_at": None}
+
+    def renew_firm_refresh(self, holder, lease_seconds=FIRM_LEASE_SECONDS) -> bool:
+        with self._lock:
+            if not self._lease_live() or self._firm_sync["lease_holder"] != holder:
+                return False
+            self._firm_sync["lease_until"] = self.now() + timedelta(seconds=int(lease_seconds))
+            return True
+
+    def finish_firm_refresh(self, holder, *, status, counts, error=None) -> bool:
+        if status not in FIRM_REFRESH_OUTCOMES:
+            raise ValueError(f"unknown refresh status {status!r}")
+        with self._lock:
+            s = self._firm_sync
+            if s is None or s.get("lease_holder") != holder:
+                return False
+            now = self.now()
+            s.update(lease_holder=None, lease_until=None, last_finished_at=now,
+                     last_status=status, last_error=error,
+                     last_counts=copy.deepcopy(counts or {}))
+            if status in ("ok", "warning"):
+                s["last_success_at"] = now
+            return True
+
+    def record_firm_refresh_outcome(self, status, error=None) -> None:
+        if status not in FIRM_REFRESH_OUTCOMES:
+            raise ValueError(f"unknown refresh status {status!r}")
+        with self._lock:
+            s = self._firm_sync = {**self._firm_sync_blank(), **(self._firm_sync or {})}
+            s.update(last_finished_at=self.now(), last_status=status, last_error=error)
+
+    def firm_refresh_state(self) -> dict:
+        with self._lock:
+            return fr.refresh_state_view(copy.deepcopy(self._firm_sync), self._lease_live())
+
+    # --- Admin edits
+
+    def _check_version(self, r, expected_version) -> None:
+        if expected_version is not None and int(r["version"]) != int(expected_version):
+            raise StalePerson(self._firm_out(r["id"]))
+
+    def _bump_firm(self, r, by, **values) -> None:
+        r.update(values)
+        r.update(version=r["version"] + 1, updated_at=self.now(), updated_by=by)
+
+    def _staff_of(self, person_id) -> list[dict]:
+        rows = [d for d in self._directory.values()
+                if d["kind"] == "staff" and d["firm_person_id"] == person_id]
+        return sorted(rows, key=lambda d: (d["created_at"], d["project_id"]))
+
+    def _dir_label(self, d) -> str:
+        firm = self._firm.get(d["firm_person_id"]) if d["firm_person_id"] else None
+        return fr.directory_label(d, firm)
+
+    def _initials_holder(self, value, person_id, staff) -> InitialsTaken | None:
+        held = self._firm_initials.get(value)
+        if held and held["firm_person_id"] != person_id:
+            return InitialsTaken(fr.firm_label(self._firm[held["firm_person_id"]]))
+        mine = {(d["project_id"], d["id"]) for d in staff if not d["initials"]}
+        hits = []
+        for pid, _ in sorted(mine):
+            r = self._dir_initials.get((pid, value))
+            if r and (pid, r["person_id"]) not in mine:
+                hits.append((self._projects[pid]["name"], pid, r["person_id"]))
+        if not hits:
+            return None
+        pname, pid, did = sorted(hits)[0]
+        d = dict(self._directory[(pid, did)])
+        d["initials"] = d["initials"] or value
+        return InitialsTaken(self._dir_label(d), pname)
+
+    def _taken_for_firm(self, person_id, staff) -> set[str]:
+        taken = {k for k, v in self._firm_initials.items() if v["firm_person_id"] != person_id}
+        mine = {(d["project_id"], d["id"]) for d in staff if not d["initials"]}
+        pids = {p for p, _ in mine}
+        taken.update(k for (pid, k), v in self._dir_initials.items()
+                     if pid in pids and (pid, v["person_id"]) not in mine)
+        return taken
+
+    def _set_firm_initials_row(self, person_id, value, staff, by) -> None:
+        now = self.now()
+        held = self._firm_initials.setdefault(value, {"firm_person_id": person_id,
+                                                      "reserved_at": now, "reserved_by": by})
+        if held["firm_person_id"] != person_id:
+            raise RuntimeError("firm initials not reserved")
+        self._firm[person_id]["initials"] = value
+        for d in staff:
+            if d["initials"] and d["initials"] != value:
+                continue
+            pid = d["project_id"]
+            r = self._dir_initials.setdefault((pid, value), {"person_id": d["id"],
+                                                             "reserved_at": now,
+                                                             "reserved_by": by})
+            if r["person_id"] != d["id"]:
+                raise RuntimeError("project initials not reserved")
+            d["initials"] = None
+            d["conflict_initials"] = None
+            self._mirror(pid, person_id, value)
+
+    def set_firm_review(self, changes, *, by) -> list[dict]:
+        items = fr.check_review_changes(changes)
+        with self._lock:
+            for c in items:
+                self._need_firm(c["id"])
+            stale = [c["id"] for c in items if self._firm[c["id"]]["version"] != c["version"]]
+            if stale:
+                raise StalePerson([self._firm_out(i) for i in stale])
+            for c in items:
+                r = self._firm[c["id"]]
+                if c["state"] == "excluded" and r["review_state"] != "excluded" \
+                        and self._staff_of(c["id"]):
+                    raise PersonConflict("person_on_projects", self._firm_out(c["id"]))
+            for c in items:
+                r = self._firm[c["id"]]
+                if c["state"] == r["review_state"]:
+                    continue
+                detail = {}
+                self._bump_firm(r, by, review_state=c["state"])
+                if c["state"] == "kept" and not r["initials"]:
+                    staff = self._staff_of(c["id"])
+                    value = fr.derive_firm_initials(
+                        r, self._taken_for_firm(c["id"], staff),
+                        [d["initials"] for d in staff if d["initials"]])
+                    if value:
+                        self._set_firm_initials_row(c["id"], value, staff, by)
+                        detail["initials"] = value
+                self._audit_add(None, by, fr.REVIEW_AUDIT[c["state"]],
+                                {"person": c["id"], **detail})
+            return [self._firm_out(c["id"]) for c in items]
+
+    def set_firm_status(self, person_id, status, *, expected_version, by, guard=None) -> dict:
+        status = fr.check_firm_status(status)
+        with self._lock:
+            r = self._need_firm(person_id)
+            self._check_version(r, expected_version)
+            refused = fr.status_refusal([dict(f) for f in self._firm.values()], person_id,
+                                        status, guard)
+            if refused:
+                raise FirmStatusRefused(refused)
+            if r["firm_status"] != status:
+                before = r["firm_status"]
+                self._bump_firm(r, by, firm_status=status, status_at=self.now(), status_by=by)
+                self._audit_add(None, by, "firm_person_status_set",
+                                {"person": person_id, "from": before, "to": status,
+                                 "projects": len(self._staff_of(person_id))})
+            return self._firm_out(person_id)
+
+    def set_firm_person(self, person_id, *, expected_version, by, name_override=None,
+                        initials=None) -> dict:
+        name = fr.check_name_override(name_override) if name_override is not None else None
+        value = check_initials(initials) if initials is not None else None
+        with self._lock:
+            r = self._need_firm(person_id)
+            self._check_version(r, expected_version)
+            staff = self._staff_of(person_id)
+            if value is not None and value != r["initials"]:
+                taken = self._initials_holder(value, person_id, staff)
+                if taken is not None:
+                    raise taken
+            changed = False
+            if name_override is not None and name != r["name_override"]:
+                r["name_override"] = name
+                self._audit_add(None, by, "firm_person_renamed", {"person": person_id})
+                changed = True
+            if value is not None and value != r["initials"]:
+                before = r["initials"]
+                self._set_firm_initials_row(person_id, value, staff, by)
+                self._audit_add(None, by, "firm_person_initials_set",
+                                {"person": person_id, "from": before or "", "to": value})
+                changed = True
+            if changed:
+                self._bump_firm(r, by)
+            return self._firm_out(person_id)
+
+    def add_firm_person_manual(self, *, email, name, initials=None, by) -> dict:
+        key = check_email(email)
+        name = check_member_name(name)
+        if not name:
+            raise ValueError("name is required")
+        typed = check_initials(initials) if initials not in (None, "") else None
+        with self._lock:
+            same = [i for i in sorted(self._firm) if key in (self._firm[i]["upn"],
+                                                             self._firm[i]["email"])]
+            if same:
+                raise PersonConflict("person_exists", self._firm_out(same[0]))
+            if typed is not None:
+                held = self._initials_holder(typed, "", [])
+                if held is not None:
+                    raise held
+                value = typed
+            else:
+                value = fr.derive_firm_initials({"display_name": name},
+                                                self._taken_for_firm("", []))
+            new_id = self._new_firm(by, review_state="kept", email=key, display_name=name,
+                                    source="manual")
+            if value:
+                self._set_firm_initials_row(new_id, value, [], by)
+            self._audit_add(None, by, "firm_person_added", {"person": new_id})
+            return self._firm_out(new_id)
+
+    def resolve_firm_link(self, person_id, decision, *, expected_version, by) -> dict:
+        if decision not in ("same", "new"):
+            raise ValueError(f"unknown link decision {decision!r}")
+        with self._lock:
+            r = self._need_firm(person_id)
+            self._check_version(r, expected_version)
+            cand = r["link_candidate_oid"]
+            if not cand or r["entra_oid"]:
+                raise PersonConflict("no_link_candidate", self._firm_out(person_id))
+            if decision == "same":
+                if r["firm_status"] == "left":
+                    raise PersonConflict("person_left", self._firm_out(person_id))
+                other = next((i for i, o in self._firm.items() if o["entra_oid"] == cand), None)
+                if other:
+                    raise PersonConflict("oid_in_use", self._firm_out(other))
+                self._bump_firm(r, by, entra_oid=cand, oid_source="graph",
+                                link_candidate_oid=None)
+                self._audit_add(None, by, "firm_person_linked", {"person": person_id})
+            else:
+                self._bump_firm(r, by, link_blocked=True, link_candidate_oid=None)
+                self._audit_add(None, by, "firm_person_link_refused", {"person": person_id})
+                self._retire_blocked_keys(person_id, by)
+            return self._firm_out(person_id)
+
+    def _migrate_25(self) -> None:
+        """Migration 25's data steps (`db._BACKFILL_FIRM_PEOPLE`, `_BACKFILL_DIRECTORY`), as
+        the SQL does them (each statement sees the rows of the ones before it)."""
+        with self._lock:
+            now = self.now()
+            members = sorted(self._members.items(),
+                             key=lambda kv: (kv[1]["added_at"], kv[0][0], kv[0][1]))
+
+            def firm_row(fid, m, **extra):
+                row = dict.fromkeys(fr.FIRM_COLS)
+                row.update(id=fid, link_blocked=False, upn=m["user_key"].lower(),
+                           email=m["user_key"].lower(), display_name=m["display_name"] or None,
+                           review_state="kept", firm_status="active", source="member",
+                           entra_state="unknown", version=1, created_at=m["added_at"],
+                           created_by=m["added_by"], updated_at=now,
+                           updated_by="migration-25", **extra)
+                return row
+
+            # firm people by oid, then by never-signed-in email
+            by_oid: dict[str, list[dict]] = {}
+            for _, m in members:
+                if m.get("entra_oid"):
+                    by_oid.setdefault(m["entra_oid"].lower(), []).append(m)
+            held_oids = {r["entra_oid"] for r in self._firm.values()}
+            for oid in sorted(by_oid):
+                m = min(by_oid[oid], key=lambda m: (not m["display_name"], m["added_at"]))
+                fid = db.firm_backfill_id(oid=oid)
+                if fid not in self._firm and oid not in held_oids:
+                    self._firm[fid] = firm_row(fid, m, entra_oid=oid, oid_source="member")
+            known = {r["upn"] for r in self._firm.values()} | {
+                r["email"] for r in self._firm.values()}
+            by_key: dict[str, list[dict]] = {}
+            for _, m in members:
+                if not m.get("entra_oid") and m["user_key"].lower() not in known:
+                    by_key.setdefault(m["user_key"].lower(), []).append(m)
+            for key in sorted(by_key):
+                m = min(by_key[key], key=lambda m: (not m["display_name"], m["added_at"]))
+                fid = db.firm_backfill_id(key=key)
+                if fid not in self._firm:
+                    self._firm[fid] = firm_row(fid, m)
+            # link members: by oid, then oid-less by email (signed-in, newest, id)
+            for _, m in members:
+                if not m.get("firm_person_id") and m.get("entra_oid"):
+                    hit = next((i for i, r in self._firm.items()
+                                if r["entra_oid"] == m["entra_oid"].lower()), None)
+                    if hit:
+                        m["firm_person_id"] = hit
+            for _, m in members:
+                if m.get("firm_person_id") or m.get("entra_oid"):
+                    continue
+                key = m["user_key"].lower()
+                cands = [r for r in self._firm.values() if key in (r["upn"], r["email"])]
+                if cands:
+                    cands.sort(key=lambda r: r["id"])
+                    cands.sort(key=lambda r: r["created_at"], reverse=True)
+                    cands.sort(key=lambda r: r["entra_oid"] is None)
+                    m["firm_person_id"] = cands[0]["id"]
+            # firm initials: earliest valid member value per person, first come per value
+            earliest: dict[str, tuple] = {}
+            for (_pid, _), m in sorted(self._members.items(),
+                                      key=lambda kv: (kv[1]["added_at"], kv[0][0])):
+                fid, ini = m.get("firm_person_id"), m["initials"]
+                if fid and ini and len(ini) <= 4 and re.fullmatch(r"[A-Za-z0-9]+", ini) \
+                        and fid not in earliest:
+                    earliest[fid] = (ini.upper(), m["added_at"])
+            has = {v["firm_person_id"] for v in self._firm_initials.values()}
+            for fid, (ini, _at) in sorted(earliest.items(), key=lambda kv: (kv[1][0], kv[1][1],
+                                                                           kv[0])):
+                if fid not in has and ini not in self._firm_initials:
+                    self._firm_initials[ini] = {"firm_person_id": fid, "reserved_at": now,
+                                                "reserved_by": "migration-25"}
+                    has.add(fid)
+            for ini, v in sorted(self._firm_initials.items()):
+                f = self._firm[v["firm_person_id"]]
+                if f["initials"] is None:
+                    f["initials"] = ini
+            # (1) staff rows
+            for (pid, key), m in sorted(self._members.items(),
+                                        key=lambda kv: (kv[0][0], kv[1]["added_at"], kv[0][1])):
+                fid = m.get("firm_person_id")
+                if not fid:
+                    continue
+                did = db.member_person_id(pid, key)
+                if (pid, did) in self._directory or any(
+                        d["firm_person_id"] == fid for (p2, _), d in self._directory.items()
+                        if p2 == pid):
+                    continue
+                self._directory[(pid, did)] = {
+                    "project_id": pid, "id": did, "kind": "staff", "firm_person_id": fid,
+                    "name": None, "company": None, "email": None, "initials": None,
+                    "conflict_initials": None, "inactive_at": None, "inactive_by": None,
+                    "version": 1, "created_at": m["added_at"], "created_by": m["added_by"],
+                    "updated_at": now, "updated_by": "migration-25"}
+
+            def staff_row(pid, fid):
+                return next((d for (p2, _), d in self._directory.items()
+                             if p2 == pid and d["firm_person_id"] == fid), None)
+
+            # (2) members' own initials, earliest member first per value
+            wanted: dict[tuple[str, str], str] = {}
+            for (pid, _key), m in sorted(self._members.items(),
+                                        key=lambda kv: (kv[0][0], kv[1]["added_at"], kv[0][1])):
+                ini, d = m["initials"], staff_row(pid, m.get("firm_person_id"))
+                if ini and len(ini) <= 8 and d is not None:
+                    wanted.setdefault((pid, ini.upper()), d["id"])
+            for (pid, ini), did in sorted(wanted.items()):
+                if (pid, ini) in self._dir_initials:
+                    continue
+                self._dir_initials[(pid, ini)] = {"person_id": did, "reserved_at": now,
+                                                  "reserved_by": "migration-25"}
+                d = self._directory[(pid, did)]
+                if d["initials"] is None and ini != self._firm[d["firm_person_id"]]["initials"]:
+                    d["initials"] = ini
+            # (3) firm initials for rows of members without stored initials
+            for (pid, did), d in sorted(self._directory.items()):
+                f = self._firm.get(d["firm_person_id"]) if d["kind"] == "staff" else None
+                if f is None or d["initials"] or d["conflict_initials"] or not f["initials"]:
+                    continue
+                if any(p == pid and v["person_id"] == did
+                       for (p, _), v in self._dir_initials.items()):
+                    continue
+                if any(m["initials"] for (mp, _), m in self._members.items()
+                       if mp == pid and m.get("firm_person_id") == f["id"]):
+                    continue
+                self._dir_initials.setdefault((pid, f["initials"]), {
+                    "person_id": did, "reserved_at": now, "reserved_by": "migration-25"})
+            # (4) rows whose wanted value is not reserved for them
+            for (pid, did), d in sorted(self._directory.items()):
+                if d["kind"] != "staff" or d["initials"] or d["conflict_initials"]:
+                    continue
+                f = self._firm[d["firm_person_id"]]
+                ms = sorted((m for (mp, _), m in self._members.items()
+                             if mp == pid and m.get("firm_person_id") == f["id"]),
+                            key=lambda m: (not m["initials"], m["added_at"]))
+                if not ms:
+                    continue
+                want = ms[0]["initials"].upper() if ms[0]["initials"] else f["initials"]
+                if want and self._dir_initials.get((pid, want), {}).get("person_id") != did:
+                    d["conflict_initials"] = want
 
     def add_audit(self, project_id, by, action, detail) -> None:
         with self._lock:
@@ -831,6 +2087,9 @@ class InMemoryStore:
         if q.actions and a["action"] not in q.actions:
             return False
         if q.by is not None and a["by"] != q.by:
+            return False
+        if q.person is not None and (not isinstance(a["detail"], dict)
+                                     or a["detail"].get("person") != q.person):
             return False
         if q.since is not None and a["at"] < q.since:
             return False
@@ -1266,9 +2525,20 @@ class InMemoryStore:
             return {cid: ic.ColumnValues(listable[cid]["type"], cells, frozenset(truncated))
                     for cid, (cells, truncated) in found.items()}
 
+    def _team_people(self, project_id, ids) -> dict[str, dict]:
+        out = {}
+        for pid in sorted(set(ids)):
+            d = self._directory.get((project_id, pid))
+            if d is not None:
+                f = self._firm.get(d["firm_person_id"]) if d["firm_person_id"] else None
+                out[pid] = ic.team_person(
+                    d, f, firm_reserved=bool(f and self._reserved_for(project_id,
+                                                                      f["initials"], pid)))
+        return out
+
     def set_internal_value(self, project_id, *, column_id, rfi_id, value, expected_version,
                            by, by_name, audit, lease_id=None, session_id=None,
-                           ignore_locks=False) -> dict:
+                           ignore_locks=False, allow_inactive=False) -> dict:
         events: list[str] = []
         with self._lock:
             col = self._internal_cols.get(project_id, {}).get(column_id)
@@ -1276,6 +2546,8 @@ class InMemoryStore:
                 raise KeyError(column_id)
             if col["archivedAt"] is not None:
                 raise ValueError("archived")
+            team = ic.team_ids(col, value)
+            people = self._team_people(project_id, team) if team else {}
             key = (project_id, column_id, rfi_id)
             mine = None
             if not ignore_locks:
@@ -1291,6 +2563,8 @@ class InMemoryStore:
                 self._lock_saved(key, mine, stored["version"] if stored else None, events)
                 out = copy.deepcopy(ic.cell_out(stored))
             else:
+                added_inactive = ic.check_team(col, people, normalized, stored,
+                                               allow_inactive=allow_inactive)
                 new = {"value": normalized,
                        "version": (stored["version"] if stored else 0) + 1,
                        "updatedAt": self.now(), "updatedBy": by, "updatedByName": by_name}
@@ -1298,6 +2572,8 @@ class InMemoryStore:
                 self._audit_add(project_id, by, "internal_value_set", {
                     **audit, "before": stored["value"] if stored else None,
                     "after": normalized, "version": new["version"]})
+                for detail in ic.inactive_audits(audit, added_inactive):
+                    self._audit_add(project_id, by, "inactive_person_assigned", detail)
                 self._ibump(project_id, col.get("itemKind") or "rfi")
                 events.append(cl.cell_notify(project_id, column_id, rfi_id, new["version"]))
                 self._lock_saved(key, mine, new["version"], events)
@@ -1558,10 +2834,93 @@ class InMemoryStore:
         with self._lock:
             rows = [{"rfiId": rid, "value": copy.deepcopy(v["value"]),
                      "updatedAt": v["updatedAt"], "updatedBy": v["updatedBy"],
-                     "updatedByName": v["updatedByName"]}
+                     "updatedByName": v["updatedByName"], "version": v["version"]}
                     for (p, cid, rid), v in self._internal_vals.items()
                     if p == project_id and cid == col_id and v["value"] is not None]
             return sorted(rows, key=lambda r: r["rfiId"])
+
+    # ------------------------------------------------------------ Text -> Person (Task 5b)
+
+    def convert_internal_columns_to_person(self, project_id, col_ids, *, expected_versions,
+                                           expected_values_hash, by, by_name) -> dict:
+        ids = sorted({str(c) for c in col_ids})
+        events: list[str] = []
+        with self._lock:
+            self._need_project(project_id)
+            cols = self._icols(project_id)
+            views = self._project_views(project_id)
+            views_by_id = {v["id"]: v for v in views}
+            for cid in ids:
+                if cid not in cols:
+                    raise KeyError(cid)
+                if cols[cid]["version"] != expected_versions.get(cid):
+                    raise StaleInternalColumn(self._icol_out(project_id, cols[cid]))
+            columns = sorted(cols.values(), key=lambda c: (c["createdAt"], c["id"]))
+            sources = pconv.check_sources(columns, list(col_ids), views_by_id)
+            values = [{"columnId": cid, "itemId": rid, "value": copy.deepcopy(v["value"]),
+                       "version": v["version"]}
+                      for (p, cid, rid), v in self._internal_vals.items()
+                      if p == project_id and cid in ids and v["value"] is not None]
+            if len(values) > pconv.MAX_VALUES:
+                raise pconv.TooManyValues()
+            if pconv.values_hash(values) != expected_values_hash:
+                raise pconv.StalePreview()
+            people = [self._dir_out(d) for (pid, _), d in self._directory.items()
+                      if pid == project_id]
+            plan = pconv.plan_person_conversion(sources, values, people, views_by_id)
+            matched = {i: r["ids"] for i, r in plan["items"].items()
+                       if r["result"] == "matched"}
+            team = self._team_people(project_id, {p for t in matched.values() for p in t})
+            numbers = {}
+            for rid in plan["items"]:
+                row = self._rfis.get((project_id, rid))
+                if row is not None:
+                    numbers[rid] = self._frozen(project_id, rid, row).data.get(
+                        "customIdentifier")
+            now = self.now()
+            archived, column, origin = pconv.convert_rows(columns, sources, by=by,
+                                                          by_name=by_name, now=now)
+            for row in archived:
+                cols[row["id"]] = row
+                self._audit_add(project_id, by, "internal_column_archived",
+                                {"column": row["id"], "name": row["name"], "source": "convert"})
+                events.append(cl.columns_notify(project_id, row["scope"], row.get("viewId")))
+            cols[column["id"]] = column
+            self._audit_add(project_id, by, "internal_column_created",
+                            pconv.created_detail(column, origin, sources, views_by_id))
+            events.append(cl.columns_notify(project_id, "project", None))
+            for item_id in sorted(matched):
+                self._internal_vals[(project_id, column["id"], item_id)] = {
+                    "value": list(matched[item_id]), "version": 1, "updatedAt": now,
+                    "updatedBy": by, "updatedByName": by_name}
+            for action, detail in pconv.value_audits(column, matched, numbers, team):
+                self._audit_add(project_id, by, action, detail)
+            all_cols = pconv.columns_after(columns, archived, column)
+            updated = []
+            for cur, new_cols in pconv.views_to_update(views, sources, column):
+                row = plan_view_update(views, cur, {"columns": new_cols}, by, now)
+                row, _ = ic.plan_view_columns(row, all_cols)
+                self._views[project_id][row["id"]] = row
+                self._audit_view(project_id, by, "view_updated", row["id"], cur, row)
+                events.append(cl.view_notify(project_id, row["id"]))
+                updated.append(row["id"])
+            self._audit_add(project_id, by, "internal_column_converted",
+                            pconv.summary_audit(plan, sources, views_by_id, column, numbers))
+            self._ibump(project_id, "rfi")
+            self._icbump(project_id, "rfi")
+            if updated:
+                self._moved()  # views are a view input (Postgres: their xmin)
+            out = {"column": self._icol_out(project_id, column),
+                   "sources": [self._icol_out(project_id, c) for c in archived],
+                   "plan": copy.deepcopy(plan), "numbers": numbers, "views": updated}
+        self._emit(events)
+        return out
+
+    def internal_columns_converted(self, project_id) -> dict[str, list[dict]]:
+        with self._lock:
+            return pconv.converted_map(a["detail"] for a in self._audit
+                                       if a["project_id"] == project_id
+                                       and a["action"] == "internal_column_converted")
 
     def add_internal_columns(self, project_id, definitions, *, view_id, expected_version,
                              draft_columns, by, by_name):
@@ -3298,6 +4657,11 @@ class InMemoryStore:
 _GENERATION_NEUTRAL = frozenset({
     "raw_tokens", "connection_generation", "refresh_locked", "project_row_counts",
     "member_role", "memberships", "scope_ids", "scope_rows",
+    # members on the NYA firm list and the project directory (Task 3): never a view input
+    "member_access", "firm_left", "list_members", "upsert_member", "set_member_initials",
+    "fill_member_name", "remove_member", "assign_firm_person", "list_directory",
+    "directory_person", "directory_labels", "people_stamp", "add_directory_person",
+    "update_directory_person", "set_directory_initials", "set_directory_active",
     "view_rows", "view_group_counts", "view_health", "history_unread_ids", "rfi_marks",
     "detail_due", "nonterminal_without_detail", "open_without_detail",
     "candidate_ids", "open_candidates", "find_rfis_by_number", "all_ids",
@@ -3320,7 +4684,7 @@ _GENERATION_NEUTRAL = frozenset({
     # move it themselves when they also write a view)
     "internal_stamp", "count_internal_values", "internal_column_values",
     "update_internal_column", "set_internal_column_archived", "set_internal_value",
-    "views_owning_internal_columns",
+    "views_owning_internal_columns", "internal_columns_converted",
     # NYA cell edit locks + live reads (migration 24): never a view input
     "add_live_listener", "acquire_cell_lock", "renew_cell_lock", "release_cell_lock",
     "take_over_cell_lock", "release_session_locks", "internal_columns_stamp",
@@ -3336,6 +4700,12 @@ _GENERATION_NEUTRAL = frozenset({
     # kind-addressed reads (Task 3)
     "item_versions", "item_rows_versioned", "item_view_rows", "item_group_counts",
     "item_scope_ids", "item_health",
+    # NYA firm list (migration 25): never a view input
+    "firm_person", "find_firm_person", "firm_refresh_rows", "firm_initials_taken",
+    "people_backfill_gaps", "apply_firm_refresh", "claim_firm_refresh", "renew_firm_refresh",
+    "finish_firm_refresh", "record_firm_refresh_outcome", "firm_refresh_state",
+    "set_firm_review", "set_firm_status", "set_firm_person", "add_firm_person_manual",
+    "resolve_firm_link",
 })
 # Writes that move it themselves (`_moved`), only when they changed something: a repeated
 # identical write leaves it unchanged, as in Postgres (no new row version).
@@ -3344,6 +4714,8 @@ _GENERATION_SELF = frozenset({
     "set_attachment_names", "set_activity_log", "set_rfi_comments", "mark_history_stale",
     "set_received_v2", "record_discovered", "set_catalog_names", "upsert_search_rows",
     "upsert_detail_rows", "create_internal_column", "add_internal_columns",
+    # Text -> Person conversion (Task 5b): rewrites views only when one lists a source
+    "convert_internal_columns_to_person",
 })
 # Writes of RFI rows / view decisions only: they move the rows part, not the context part.
 _GENERATION_ROWS_ONLY = frozenset({"mark_deleted", "decide_view_atomic",

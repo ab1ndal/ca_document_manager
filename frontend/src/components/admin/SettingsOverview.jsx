@@ -30,6 +30,11 @@ const GROUPS = [
     ["Admins", (s) => list(s.firmAdmins)],
     ["Principals", (s) => list(s.firmPrincipals)],
   ]],
+  ["NYA list", [
+    ["Source", (s) => (s.firmDirectorySource === "graph" ? "Microsoft Entra (daily refresh)" : "Off (users file and manual adds)")],
+    ["Daily refresh at", (s) => (s.firmDirectoryRefreshHourPt == null ? "–" : `${String(s.firmDirectoryRefreshHourPt).padStart(2, "0")}:00 PT`)],
+    ["NYA email domains", (s) => list(s.firmEmailDomains)],
+  ]],
   ["Token encryption", [
     ["Keys configured", (s) => String(s.tokenEncryptionKeys ?? 0)],
     ["Plaintext tokens allowed", (s) => yesNo(s.tokenPlaintextAllowed)],

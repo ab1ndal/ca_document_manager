@@ -70,6 +70,14 @@ def with_nya_since(entry_at: datetime | None, received_at: datetime | None) -> d
     return max(entry_at, received_at)
 
 
+def nya_answered_since(data: dict, since: datetime | None, user_id: str | None) -> bool:
+    """NYA (`user_id`) wrote a response at/after `since` (any response when `since` is None);
+    always False without a `user_id` (nothing can be attributed)."""
+    if not user_id:
+        return False
+    return inc3_log.first_response_at(data, since, user_id) is not None
+
+
 def ball_state(data: dict, *, received_at: datetime | None, became_candidate_at: datetime | None,
                first_seen_at: datetime | None, conditions_since: datetime | None,
                user_id: str | None,

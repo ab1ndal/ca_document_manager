@@ -168,9 +168,18 @@ export function suggestProjectId(name) {
 
 export const sameEmail = (a, b) => String(a ?? "").trim().toLowerCase() === String(b ?? "").trim().toLowerCase();
 
-/** Whether `email` is the project's only PM (removing or demoting them leaves no PM). */
+/**
+ * Whether the project's status of a member / person is active: `projectStatus` (GET /members),
+ * else a directory person's `status`; the old members list (neither) counts as active.
+ */
+const activeOnProject = (m) => (m?.projectStatus ?? (m?.kind ? m.status : null) ?? "active") === "active";
+
+/**
+ * Whether `email` is the project's only active PM (marking them inactive or demoting them leaves
+ * no PM). Inactive PMs (on the project, at NYA, left NYA) never count.
+ */
 export function isLastPm(members, email) {
-  const pms = (members || []).filter((m) => m.role === "pm");
+  const pms = (members || []).filter((m) => m.role === "pm" && activeOnProject(m));
   return pms.length === 1 && sameEmail(pms[0].email, email);
 }
 
@@ -217,6 +226,21 @@ export function describeSyncError(code) {
 const CODE_MESSAGES = {
   project_exists: "A project with that ID already exists — choose another.",
   initials_taken: "Someone on this project already uses those initials — try another set.",
+  // people (project directory, the NYA list)
+  person_inactive: "That person was marked inactive. Pick someone else, or make them active again first.",
+  person_firm_inactive: "That person is inactive at NYA. An Admin can change that on the NYA list.",
+  person_former: "That person left NYA, so they can't be added to a project.",
+  person_left_out: "That person is marked as not NYA staff on the NYA list. An Admin can bring them back to review.",
+  person_exists: "That person is already on this project.",
+  cannot_mark_self: "You can't mark yourself inactive.",
+  directory_full: "This project already lists 2,000 people. Mark people inactive or ask an Admin.",
+  not_in_firm_list: "They're not in the NYA list yet. Ask an Admin to add them to the NYA list.",
+  staff_fields_on_firm_list: "NYA staff names and emails come from the NYA list. Ask an Admin to change them there.",
+  member_not_addressable: "This person's email now belongs to someone else. Change them in the project's People list.",
+  stale_person: "Someone changed these people meanwhile; check and try again.",
+  initials_required: "Enter initials: the name has no letters to make them from.",
+  bad_initials: "Use letters A to Z only.",
+  firm_person_required: "Pick someone from the NYA list.",
   platform_project_locked: LOCKED_NOTE,
   integration_required: INTEGRATION_REMINDER,
   acc_disconnected: "The ACC connection has expired — reconnect, then try again.",
@@ -267,4 +291,117 @@ export function isTransientError(err) {
  */
 export function showConditionSettings(canManageMembers) {
   return !!canManageMembers;
+}
+
+// ------------------------------------------------------------------ people (project directory)
+
+/** The People list's filters: Active (default) · Inactive & former · All. */
+export const PEOPLE_FILTERS = [
+  { value: "active", label: "Active" },
+  { value: "inactive", label: "Inactive & former" },
+  { value: "all", label: "All" },
+];
+
+/** A search box above the list only when it holds more than this many people. */
+export const PEOPLE_SEARCH_FROM = 20;
+
+const isActive = (p) => (p?.status || "active") === "active";
+const inFilter = (p, filter) => (filter === "all" ? true : filter === "inactive" ? !isActive(p) : isActive(p));
+
+/** {active, inactive, all}: how many people each filter shows. */
+export function peopleFilterCounts(people) {
+  const list = people || [];
+  const active = list.filter(isActive).length;
+  return { active, inactive: list.length - active, all: list.length };
+}
+
+/**
+ * The people one filter shows, in list order; `query` (already folded) matched against
+ * `searchKeyOf(p)` (lib/people.js `searchKey`: name, initials, company).
+ */
+export function filterPeople(people, filter, query, searchKeyOf) {
+  const q = String(query ?? "").trim();
+  return (people || []).filter((p) => inFilter(p, filter) && (!q || searchKeyOf(p).includes(q)));
+}
+
+/** The quiet tag of a row: "NYA · PM", "NYA · Staff", "Outside · Arup", "Outside", "Company". */
+export function personTag(p) {
+  if (p?.kind === "staff" || p?.kind === "member") return `NYA · ${p.role === "pm" ? "PM" : "Staff"}`;
+  if (p?.kind === "outside_person") return p.company ? `Outside · ${p.company}` : "Outside";
+  if (p?.kind === "company") return "Company";
+  return "";
+}
+
+const STATUS_WORDS = {
+  inactive: "Inactive on this project",
+  firm_inactive: "Inactive at NYA",
+  former: "Left NYA",
+};
+
+/** The status words of a row that is not active (managers see the three kinds apart); null when active. */
+export const personStatusWords = (p) => STATUS_WORDS[p?.status] ?? null;
+
+/** The name a sentence uses for a person: their name, else "This person" (never an email or id). */
+export const personName = (p) => String(p?.name ?? "").trim() || "This person";
+
+/** The confirm text of "Mark inactive on this project". */
+export function markInactiveText(p) {
+  const initials = p?.initials ? ` Initials ${p.initials} stay reserved for them.` : "";
+  return (
+    `${personName(p)} loses access to this project now. Their name and initials stay on every RFI ` +
+    `they're assigned to.${initials} You can make them active again any time.`
+  );
+}
+
+/** The toast after marking someone inactive: where they are now and the lasting way back (U11, U19). */
+export const markedInactiveToast = (p) =>
+  `${personName(p)} marked inactive. Make them active again any time under Inactive & former.`;
+
+/**
+ * The words of a refused people write: `initials_taken` names who holds them ("Reserved for
+ * Eric Snow (ES)."), a refusal that names a person says who; else the setup words.
+ */
+export function describePeopleError(err, fallback = "Couldn't save that change — please try again.") {
+  const body = err?.body || {};
+  if (body.error === "initials_taken") {
+    return body.holder ? `Reserved for ${body.holder}. Initials stay with one person for good.` : CODE_MESSAGES.initials_taken;
+  }
+  if (body.error === "person_exists" && body.person?.label) return `${body.person.label} is already on this project.`;
+  if (body.error === "person_inactive" && body.person?.label) {
+    return `${body.person.label} was marked inactive. Pick someone else, or ask a PM.`;
+  }
+  return describeSetupError(err, fallback);
+}
+
+/** null when `value` fits a company's initials (1-8 letters A-Z), else what to fix. */
+export function validateCompanyInitials(value) {
+  const v = normalizeInitials(value);
+  if (!v) return "Enter initials.";
+  if (!/^[A-Z]{1,8}$/.test(v)) return "Use 1 to 8 letters, A to Z.";
+  return null;
+}
+
+/** "8 NYA staff, 2 new in the NYA list" (the staff search's polite status line). */
+export function candidatesStatus(kept, fresh, truncated = false) {
+  const parts = [`${kept} NYA staff`];
+  if (fresh) parts.push(`${fresh} new in the NYA list`);
+  return parts.join(", ") + (truncated ? ". Type more to narrow the list." : ".");
+}
+
+/** The kinds "Add people" offers. */
+export const ADD_PEOPLE_KINDS = [
+  { value: "staff", label: "NYA staff", hint: "From the NYA list" },
+  { value: "outside_person", label: "Outside person", hint: "Consultant, contractor, client" },
+  { value: "company", label: "Company or group", hint: "Assigned as a whole" },
+];
+export const NOT_IN_LIST = "Not in the list? Ask an Admin to add them to the NYA list.";
+export const KEPT_GROUP = "NYA staff";
+export const NEW_GROUP = "New in the NYA list (not reviewed yet)";
+export const NEW_GROUP_NOTE = "Not reviewed yet. An Admin confirms new people.";
+
+/** Candidates (GET /people/candidates) as picker items: reviewed staff first, then new people. */
+export function candidateItems(res) {
+  const kept = (res?.kept || []).map((c) => ({ ...c, key: c.firmPersonId, group: KEPT_GROUP }));
+  const fresh = (res?.new || []).map((c) => ({ ...c, key: c.firmPersonId, group: NEW_GROUP, unreviewed: true }));
+  return [...kept, ...fresh];
 }

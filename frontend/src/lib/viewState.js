@@ -1,4 +1,17 @@
+import { mergePeopleMaps } from "./people.js";
+
 const BUCKETS = ["items", "review", "rejected"];
+
+/**
+ * The view's Person labels (`data.internalPeople`): one map per view, merged from every answer
+ * that carries one (rows, decision, NYA value PUT 200 / 409, detail read, the people list); a
+ * later entry for an id replaces the earlier one. `data` itself when nothing changes.
+ */
+function withPeople(data, people) {
+  if (!data || !people || typeof people !== "object") return data;
+  const merged = mergePeopleMaps(data.internalPeople, people);
+  return merged === data.internalPeople ? data : { ...data, internalPeople: merged };
+}
 
 export const initialViewState = {
   view: null,
@@ -242,7 +255,11 @@ export function viewReducer(state, action) {
       if (action.reqId !== state.reqId) return state;
       // live values that arrived during the load win over the (older) snapshot by version
       const buffer = state.liveBuffer || [];
-      const data = buffer.length ? applyCells(action.data, buffer).data : action.data;
+      const loaded = buffer.length ? applyCells(action.data, buffer).data : action.data;
+      // labels the earlier answers of this list brought stay known; the new answer's win
+      const data = loaded && state.data?.internalPeople && loaded !== state.data
+        ? { ...loaded, internalPeople: mergePeopleMaps(state.data.internalPeople, loaded.internalPeople) }
+        : loaded;
       return {
         ...state,
         loading: false,
@@ -276,7 +293,7 @@ export function viewReducer(state, action) {
       const id = action.row?.id ?? action.rfiId;
       const pending = withoutPending(state.pending, id);
       if (id == null) return { ...state, pending };
-      return { ...state, data: placeRow(state.data, id, action.row ?? null, action.bucket), pending };
+      return { ...state, data: withPeople(placeRow(state.data, id, action.row ?? null, action.bucket), action.people), pending };
     }
     case "decide/failed":
       if (action.viewGen !== state.viewGen) return state;
@@ -298,8 +315,10 @@ export function viewReducer(state, action) {
     case "internal/settled": {
       if (action.viewGen !== state.viewGen) return state;
       const k = editKey(action.rfiId, action.key);
-      const { value, version, updatedAt, updatedBy } = action.result || {};
-      const data = state.data ? patchInternal(state.data, action.rfiId, action.key, value ?? null, version ?? null, { clearEarlier: true }) : state.data;
+      const { value, version, updatedAt, updatedBy, internalPeople } = action.result || {};
+      const data = state.data
+        ? withPeople(patchInternal(state.data, action.rfiId, action.key, value ?? null, version ?? null, { clearEarlier: true }), internalPeople)
+        : state.data;
       if (isStale(state.edits[k], action)) {
         // an older save landed: the row shows the stored value, the newer edit stays pending
         return { ...state, data, lastChange: { ...state.lastChange, [k]: { updatedAt: updatedAt ?? null, updatedBy: updatedBy ?? null } } };
@@ -318,7 +337,8 @@ export function viewReducer(state, action) {
       const mine = state.edits[k];
       if (isStale(mine, action)) return state;
       const cur = action.current;
-      const data = cur && state.data ? patchInternal(state.data, action.rfiId, action.key, cur.value ?? null, cur.version ?? null) : state.data;
+      const patched = cur && state.data ? patchInternal(state.data, action.rfiId, action.key, cur.value ?? null, cur.version ?? null) : state.data;
+      const data = withPeople(patched, action.people);
       const edit = {
         ...(mine || { rfiId: action.rfiId, key: action.key, value: action.value, base: null }),
         status: "conflict",
@@ -337,8 +357,12 @@ export function viewReducer(state, action) {
     case "internal/full": {
       // The whole text of a cut Notes cell, read before editing it (the preview is never saved).
       if (action.viewGen !== state.viewGen || !state.data) return state;
-      return { ...state, data: patchInternal(state.data, action.rfiId, action.key, action.value ?? null, action.version ?? null) };
+      return { ...state, data: withPeople(patchInternal(state.data, action.rfiId, action.key, action.value ?? null, action.version ?? null), action.people) };
     }
+    case "people/merge":
+      // labels read elsewhere (a detail read, the project's people list after a people change)
+      if (action.view != null && action.view !== state.view) return state;
+      return state.data ? { ...state, data: withPeople(state.data, action.people) } : state;
     case "internal/discard":
       return { ...state, edits: withoutKey(state.edits, editKey(action.rfiId, action.key)) };
     case "internal/held": {

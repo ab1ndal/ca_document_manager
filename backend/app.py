@@ -20,7 +20,9 @@ Each project has a runtime (client, views, sync coordinator) in `app.state.regis
 project, or archived for a non-admin -> 404; known but not allowed -> 403. `/api/me`,
 `POST /api/projects` (admins), `/api/health` (unauthenticated, aggregate only),
 `/api/acc/connect/start` and `/callback` are global. Every member, connection, project and
-platform-project change is audited (`by` = the acting user's upn).
+platform-project change is audited (`by` = the acting user's upn). A person marked "Left NYA"
+on the firm list is refused everywhere but the public three (403 `left_company`; project
+routes 404). The people routes (project directory, NYA list) live in `backend.app_people`.
 
 The condition-builder routes (saved views, Try it, the editor schema, scope / received /
 tag-set settings) live in `backend.app_conditions` and are added by `_add_routes`.
@@ -56,7 +58,8 @@ from pydantic import BaseModel, Field
 
 from backend import attachments, db, item_kinds, live
 from backend.access import allowed, permissions, resolve_access
-from backend import obs
+from backend import firm_refresh, obs
+from backend.entra_directory import GraphDirectory
 from backend.acc import stats as acc_stats
 from backend.acc.client import authorize_url, safe_filename
 from backend.app_conditions import VIEW_DECISION_ERRORS, add_condition_routes, stored_view
@@ -70,6 +73,12 @@ from backend.app_fields import (  # noqa: F401 - IMPORT_* re-exported
 )
 from backend.app_highlights import add_highlight_routes
 from backend.app_internal import add_internal_routes
+from backend.app_people import (
+    add_people_exception_handlers,
+    add_people_routes,
+    conflict_response,
+    member_is_caller,
+)
 from backend.app_live import add_live_routes
 from backend.app_submittals import add_submittal_routes
 from backend.api_deps import (  # noqa: F401 - re-exported: backend.app.X keeps working
@@ -100,6 +109,7 @@ from backend.errors import (
     Conflict,
     DownloadTooLarge,
     Forbidden,
+    LeftCompany,
     LiveBusy,
     LiveOff,
     NotFound,
@@ -118,6 +128,7 @@ from backend.store import (
     CONNECTION_CHANGED,
     LEGACY_CONNECTION_ID,
     PLATFORM_PROJECT_LOCKED,
+    PersonConflict,
     SYNCABLE_STATUSES,
     check_project_name,
     error_text,
@@ -372,6 +383,10 @@ def _wire(app: FastAPI, store, sync_store, client_factory, now, prewarm_store=No
                                          sync_slots_by_kind=app.state.sync_slots_by_kind,
                                          prewarm_store=prewarm_store,
                                          grow_sync_pool=grow_sync_pool)
+    # the NYA list's Entra / CSV refresh: on the sync store (its own pool, never a request
+    # connection); Graph is read only with FIRM_DIRECTORY_SOURCE=graph (or the CLI)
+    app.state.firm_refresher = firm_refresh.FirmDirectoryRefresher(
+        sync_store, GraphDirectory, app.state.settings, now=now)
 
 
 def create_app(settings: Settings | None = None, store=None, client_factory=None,
@@ -447,6 +462,11 @@ def create_app(settings: Settings | None = None, store=None, client_factory=None
                                   max_concurrent=MAX_CONCURRENT_SYNCS, caps=SYNC_SLOTS)
             scheduler.start()
         app.state.scheduler = scheduler
+        # the daily NYA list refresh from Entra (FIRM_DIRECTORY_SOURCE=graph only; independent
+        # of SYNC_EVERY_SECONDS); each tick waits for the migrations
+        firm_loop = firm_refresh.start_loop(app.state.firm_refresher, app.state.sync_store,
+                                            settings, ready=lambda: app.state.db.ready)
+        app.state.firm_refresh_loop = firm_loop
         _prewarm_at_startup(app)
         stop_snapshot = obs.start_snapshot_logger()
         try:
@@ -455,6 +475,8 @@ def create_app(settings: Settings | None = None, store=None, client_factory=None
             stop_snapshot()
             if scheduler is not None:
                 scheduler.stop()
+            if firm_loop is not None:
+                firm_loop.stop()
             _stop_live(hub, listener)  # streams end, listener + worker stop: before the pools
             for p in (live_pool, prewarm_pool, sync_pool, pool):
                 if p is not None:
@@ -465,6 +487,8 @@ def create_app(settings: Settings | None = None, store=None, client_factory=None
     app.state.validator = validator
     app.state.store = None
     app.state.scheduler = None
+    app.state.firm_refresher = None
+    app.state.firm_refresh_loop = None
     app.state.db = DbState(None)
     app.state.pools = {}
     # live updates: a disabled hub (answers live_off) until the lifespan starts the real one
@@ -554,6 +578,8 @@ def _add_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(AuthRequired, handler(401, lambda e: {"error": "unauthenticated"},
                                                     {"WWW-Authenticate": "Bearer"}))
     app.add_exception_handler(Forbidden, handler(403, lambda e: {"error": "forbidden"}))
+    app.add_exception_handler(LeftCompany, handler(403, lambda e: {"error": "left_company"}))
+    add_people_exception_handlers(app)  # PersonConflict, InitialsTaken, StalePerson, ...
     app.add_exception_handler(NotFound, handler(404, lambda e: {"error": "not_found"}))
     app.add_exception_handler(KindRefused, lambda request, e: JSONResponse(
         {"error": e.code}, status_code=e.status))
@@ -588,9 +614,9 @@ def _add_exception_handlers(app: FastAPI) -> None:
                               handler(429, lambda e: {"error": "too_many_streams"}))
     app.add_exception_handler(TooManyLocks, handler(429, lambda e: {"error": "too_many_locks"}))
     app.add_exception_handler(BadSession, handler(400, lambda e: {"error": "bad_session"}))
-    app.add_exception_handler(Conflict, handler(409, lambda e: {"error": "conflict",
-                                                                "row": e.row,
-                                                                "bucket": e.bucket}))
+    app.add_exception_handler(Conflict, handler(409, lambda e: {
+        "error": "conflict", "row": e.row, "bucket": e.bucket,
+        "internalPeople": getattr(e, "people", None) or {}}))
 
     def db_down(request: Request, exc: Exception) -> JSONResponse:
         logger.warning("database unavailable on %s %s: %s", request.method, request.url.path, exc)
@@ -1026,14 +1052,16 @@ def _add_routes(app: FastAPI) -> None:
         st = request.app.state
         nonce = request.cookies.get(NONCE_COOKIE) or ""
         consumed = st.store.consume_oauth_state(state, nonce) if state and nonce else None
-        project_id, _admin_oid, admin_upn, admin_emails = consumed or (None, None, None, ())
+        project_id, admin_oid, admin_upn, admin_emails = consumed or (None, None, None, ())
         # the state's project is the only target; a state without a registered project (e.g.
         # one made for the legacy 'global' connection) is invalid
         project = (st.store.get_project(project_id)
                    if project_id and project_id != LEGACY_CONNECTION_ID else None)
-        # re-checked now: the initiating admin must still be an admin, the project not archived
+        # re-checked now: the initiating admin must still be an admin and not marked "Left
+        # NYA" on the firm list, the project not archived
         if (project is None or project["status"] == "archived"
-                or not _still_admin(st.settings, admin_upn, admin_emails)):
+                or not _still_admin(st.settings, admin_upn, admin_emails)
+                or st.store.firm_left(admin_oid or "", {admin_upn or "", *admin_emails})):
             return _html_error("This ACC sign-in link is invalid or has expired. "
                                "Start again from the app.")
 
@@ -1137,22 +1165,31 @@ def _add_routes(app: FastAPI) -> None:
     @app.post("/api/projects/{pid}/members")
     def add_member(request: Request, body: MemberBody,
                    ctx: ProjectCtx = Depends(project_access("manage_members"))):
+        """Kept for the old bundle (the new one uses `/people`): assigns someone on the NYA
+        list by email: not on the list -> 409 `not_in_firm_list`, unless an Admin adds them (a
+        manual firm person); left out / inactive NYA-wide / former / inactive here -> 409 with
+        that code and `person: {label, status}`."""
         try:
-            return request.app.state.store.upsert_member(ctx.pid, body.email, body.role,
-                                                         ctx.user.upn, name=body.name)
+            return request.app.state.store.upsert_member(
+                ctx.pid, body.email, body.role, ctx.user.upn, name=body.name,
+                create_firm_person=ctx.user.is_admin)
+        except PersonConflict as e:
+            return conflict_response(e)
         except ValueError as e:
             return _bad_request(str(e))
 
     @app.patch("/api/projects/{pid}/members/{email}")
     def set_member_initials(request: Request, email: str, body: MemberInitialsBody,
                             ctx: ProjectCtx = Depends(project_access("manage_members"))):
-        """Initials typed by a PM/Admin: 1-4 letters A-Z, unique in the project (409
-        `initials_taken`); audited `member_initials_set`."""
+        """Project-only initials typed by a PM/Admin: 1-4 letters A-Z, free in the project and
+        not another NYA person's (409 `initials_taken`); audited `person_initials_override`."""
         try:
             return request.app.state.store.set_member_initials(ctx.pid, email, body.initials,
                                                                ctx.user.upn)
         except KeyError:
             raise NotFound() from None
+        except PersonConflict as e:
+            return conflict_response(e)
         except ValueError as e:
             if str(e) == INITIALS_TAKEN:
                 return _error(INITIALS_TAKEN)
@@ -1161,9 +1198,15 @@ def _add_routes(app: FastAPI) -> None:
     @app.delete("/api/projects/{pid}/members/{email}")
     def remove_member(request: Request, email: str,
                       ctx: ProjectCtx = Depends(project_access("manage_members"))):
-        if not request.app.state.store.remove_member(ctx.pid, email, ctx.user.upn):
+        """Kept for the old bundle ("Remove member"): marks the person inactive on the project
+        (row, initials and history kept); never yourself unless an Admin (400
+        `cannot_mark_self`)."""
+        store = request.app.state.store
+        if not ctx.user.is_admin and member_is_caller(store, ctx.user, ctx.pid, email):
+            return _error("cannot_mark_self", 400)
+        if not store.remove_member(ctx.pid, email, ctx.user.upn):
             raise NotFound()
-        return {"removed": True}
+        return {"removed": True, "inactive": True}
 
     @app.get("/api/projects/{pid}/audit")
     def audit(request: Request, limit: int = Query(100, ge=1, le=500),
@@ -1186,7 +1229,7 @@ def _add_routes(app: FastAPI) -> None:
     # ------------------------------------------------------------ views
 
     @app.post("/api/projects/{pid}/views/refresh")
-    def views_refresh(kind: str | None = None,
+    def views_refresh(request: Request, kind: str | None = None,
                       ctx: ProjectCtx = Depends(project_access("view"))):
         """`?kind=` (default rfi; unknown 400 `invalid_kind`, not enabled 404
         `kind_not_enabled`): the kind's on-open delta."""
@@ -1199,6 +1242,10 @@ def _add_routes(app: FastAPI) -> None:
             out = {**out, "internalStamp": views.internal_stamp()}
         except Exception:  # noqa: BLE001 - the refresh answer never fails for it
             logger.warning("internal stamp read failed for %s", ctx.pid, exc_info=True)
+        try:  # people: open tabs re-read the people list when a name / status moved (C19)
+            out = {**out, "peopleStamp": request.app.state.store.people_stamp(ctx.pid)}
+        except Exception:  # noqa: BLE001 - the refresh answer never fails for it
+            logger.warning("people stamp read failed for %s", ctx.pid, exc_info=True)
         return out
 
     @app.get("/api/projects/{pid}/views/{view}")
@@ -1281,6 +1328,7 @@ def _add_routes(app: FastAPI) -> None:
     add_highlight_routes(app)  # /highlight-rules (/highlight-rules/order first)
     add_internal_routes(app)  # NYA internal columns, values, log layouts
     add_live_routes(app)  # NYA cell edit locks, the live stream of a view
+    add_people_routes(app)  # /people (project directory), /api/firm/people (the NYA list)
 
     # ------------------------------------------------------------ sync / health
 

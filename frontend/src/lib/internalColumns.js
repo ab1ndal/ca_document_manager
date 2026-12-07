@@ -3,6 +3,10 @@
 // Every word a reader sees comes from here: option labels, never option ids; dates MM/DD/YYYY.
 // Display, validation and sort mirror the server (`display_value`, `validate_value`,
 // `sort_key`) so the table, filters and export agree with what the server stores.
+// Person values are ordered lists of the project's directory ids (first = lead); every reader
+// resolves them through a `{id: {label, initials, status}}` map (a response's `internalPeople`),
+// never showing an id.
+import { MAX_TEAM, PERSON_ID_RE, personDisplay, personEntry, teamIds } from "./people.js";
 
 export const NYA_PREFIX = "nya:";
 export const NYA_CATEGORY = "nya";
@@ -12,7 +16,7 @@ const ID_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 
 /** The types a column can be created with, in words (Person is phase 2: not offered). */
-export const TYPE_WORDS = { text: "Text", notes: "Notes", date: "Date", choice: "Choice", yesno: "Yes/No", number: "Number" };
+export const TYPE_WORDS = { text: "Text", notes: "Notes", date: "Date", choice: "Choice", yesno: "Yes/No", number: "Number", person: "Person" };
 
 /** A choice cell whose column definition isn't loaded: never show the stored option id. */
 export const NOT_LOADED = "Not loaded";
@@ -61,11 +65,17 @@ const numberText = (v) => (typeof v === "number" ? String(v) : String(Number(v))
 /**
  * What a cell, filter or export shows for a stored value (null for blank). Choice: the option's
  * label ("(retired)" marked), "Unknown option" for an id the column doesn't have, "Not loaded"
- * when the options aren't known. Never an id.
+ * when the options aren't known. Person: each team member's label from `people` (the per-view
+ * `internalPeople` map) with " (inactive)" / " (left NYA)", joined with "; "; "Unknown person"
+ * for an id the map lacks. Other types ignore `people`. Never an id.
  */
-export function displayInternal(column, value) {
+export function displayInternal(column, value, people = undefined) {
   if (isBlank(value)) return null;
   const t = column?.type;
+  if (t === "person") {
+    const ids = teamIds(value);
+    return ids.length ? ids.map((id) => personDisplay(id, people)).join("; ") : null;
+  }
   if (t === "choice") {
     if (!Array.isArray(column.options)) return NOT_LOADED;
     const opt = optionOf(column, value);
@@ -81,8 +91,32 @@ export function displayInternal(column, value) {
   return String(value);
 }
 
-/** What a header filter matches: the shown text, "" for blank. */
-export const internalFilterText = (column, value) => displayInternal(column, value) ?? "";
+/**
+ * The team as the log writes it: initials joined with ", " ("AG, AZ"); someone without initials
+ * by their label, an id the map lacks "Unknown person" (server `display_initials`).
+ */
+export function displayInternalInitials(column, value, people = undefined) {
+  if (column?.type !== "person") return displayInternal(column, value, people);
+  const ids = teamIds(value);
+  if (!ids.length) return null;
+  return ids
+    .map((id) => {
+      const e = personEntry(id, people);
+      return String(e.initials || "").trim() || e.label;
+    })
+    .join(", ");
+}
+
+/**
+ * What a header filter matches: the shown text, "" for blank. A Person team: every member's label
+ * and initials, so the filter finds an RFI by any member, not only the lead.
+ */
+export function internalFilterText(column, value, people = undefined) {
+  const shown = displayInternal(column, value, people) ?? "";
+  if (column?.type !== "person" || !shown) return shown;
+  // a company named by its initials has a label without "(XX)": list every member's initials too
+  return `${shown} | ${displayInternalInitials(column, value, people)}`;
+}
 
 const MESSAGES = {
   bad_text: "Enter text.",
@@ -92,6 +126,10 @@ const MESSAGES = {
   bad_yesno: "Pick Yes or No.",
   unknown_option: "Pick one of the options.",
   retired_option: "That option is retired. Pick another one.",
+  bad_person: "Pick people from the list.",
+  unknown_person: "Pick people from the list.",
+  duplicate_person: "Each person can be on the team once.",
+  too_many_people: `A team can have up to ${MAX_TEAM} people.`,
 };
 
 const fail = (code, type) => ({
@@ -145,6 +183,14 @@ export function validateInternal(column, raw) {
     if (typeof raw !== "boolean") return fail("bad_yesno", t);
     return { ok: true, value: raw };
   }
+  if (t === "person") {
+    const ids = raw === "" ? [] : typeof raw === "string" ? [raw] : raw;
+    if (!Array.isArray(ids)) return fail("bad_person", t);
+    if (ids.some((v) => typeof v !== "string" || !PERSON_ID_RE.test(v))) return fail("unknown_person", t);
+    if (new Set(ids).size !== ids.length) return fail("duplicate_person", t);
+    if (ids.length > MAX_TEAM) return fail("too_many_people", t);
+    return { ok: true, value: ids.length ? [...ids] : null };
+  }
   if (t === "choice") {
     if (raw === "") return { ok: true, value: null };
     const opt = typeof raw === "string" ? optionOf(column, raw) : null;
@@ -155,17 +201,28 @@ export function validateInternal(column, raw) {
   return fail("unknown", t);
 }
 
-/** Stored-value equality (server `same_value`): a boolean never equals a number; blank = blank. */
+/**
+ * Stored-value equality (server `same_value`): a boolean never equals a number; blank = blank;
+ * a Person team equals the same ids in the same order (the lead matters).
+ */
 export function sameInternalValue(a, b) {
   if (isBlank(a) || isBlank(b)) return isBlank(a) && isBlank(b);
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((x, i) => x === b[i]);
+  }
   if (typeof a === "boolean" || typeof b === "boolean") return a === b;
   return typeof a === typeof b && a === b;
 }
 
-/** Sort key of a stored value (server `sort_key`); null = blank. */
-function sortKey(column, value) {
+/** Sort key of a stored value (server `sort_key`); null = blank. Person: the lead's label, then the team size. */
+function sortKey(column, value, people) {
   if (isBlank(value)) return null;
   const t = column?.type;
+  if (t === "person") {
+    const ids = teamIds(value);
+    if (!ids.length) return null;
+    return [0, personEntry(ids[0], people).label.toLocaleLowerCase(), ids.length];
+  }
   if (t === "choice") {
     const options = column.options || [];
     const pos = options.findIndex((o) => o?.id === value);
@@ -194,12 +251,15 @@ function compareKeys(a, b) {
 
 /**
  * AG Grid comparator `(a, b, nodeA, nodeB, isDescending)` sorting on what the cell shows (option
- * order, numbers numerically, Yes before No, text case-insensitively); blanks last both ways.
+ * order, numbers numerically, Yes before No, text case-insensitively, a Person team by its lead's
+ * label); blanks last both ways. `getPeople()` -> the current `internalPeople` map (read at sort
+ * time, so the column definition never depends on it).
  */
-export function internalComparator(column) {
+export function internalComparator(column, getPeople = undefined) {
   return (a, b, _na, _nb, isDescending) => {
-    const ka = sortKey(column, a);
-    const kb = sortKey(column, b);
+    const people = column?.type === "person" ? getPeople?.() : undefined;
+    const ka = sortKey(column, a, people);
+    const kb = sortKey(column, b, people);
     if (ka === null || kb === null) {
       if (ka === kb) return 0;
       const blankLast = ka === null ? 1 : -1;
@@ -238,10 +298,15 @@ export function mergeTeamValue(header, layout, teamDisplay, serverValue) {
 
 /**
  * An export cell: a real Date (UTC midnight; write it with numFmt "mm/dd/yyyy") for an NYA date,
- * else the shown text; "-" for blank, as every other export cell.
+ * a Person team as its labels ("Eleanor Siow (ES); Ana Zhou (AZ)", no status marker), else the
+ * shown text; "-" for blank, as every other export cell.
  */
-export function formatInternalForExport(column, value) {
+export function formatInternalForExport(column, value, people = undefined) {
   if (isBlank(value)) return "-";
+  if (column?.type === "person") {
+    const ids = teamIds(value);
+    return ids.length ? ids.map((id) => personEntry(id, people).label).join("; ") : "-";
+  }
   if (column?.type === "date" && typeof value === "string") {
     const m = DATE_RE.exec(value);
     if (m) return new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));

@@ -680,3 +680,30 @@ def test_refresh_without_cell_locks_table_is_fine(tmp_path):
     rc, out, connect, _, _ = _refresh(tmp_path)
     assert rc == 0, out
     assert not any("cell_locks" in q and q.startswith("DELETE") for _, q in connect.log)
+
+
+# ---------------------------------------------------------------------- firm list (migration 25)
+
+def test_refresh_scrubs_firm_employment_details_when_present(tmp_path):
+    """R2.7 S11: a local copy keeps the NYA list (left stays left: access tests stay real) but
+    not jobs, departments, who changed a status, or why someone is inactive."""
+    _write_envs(tmp_path)
+    connect = FakeConnect(tables={"acc_credentials", "oauth_states", "rfis", "firm_people",
+                                  "directory_people"})
+    rc, out, connect, _, _ = _refresh(tmp_path, connect=connect)
+    assert rc == 0, out
+    statements = [q for _, q in connect.log]
+    assert ldb.FIRM_SCRUB_SQL in statements
+    for part in ("public.firm_people", "job_title = NULL", "department = NULL",
+                 "status_by = NULL", "status_at = NULL", "entra_created_at = NULL",
+                 "WHEN firm_status = 'inactive' THEN 'active' ELSE firm_status END"):
+        assert part in ldb.FIRM_SCRUB_SQL, part
+    assert "firm_people: 7" in out and "directory_people: 7" in out
+    assert connect.conns[1].committed
+
+
+def test_refresh_without_firm_tables_is_fine(tmp_path):
+    _write_envs(tmp_path)
+    rc, out, connect, _, _ = _refresh(tmp_path)
+    assert rc == 0, out
+    assert ldb.FIRM_SCRUB_SQL not in [q for _, q in connect.log]

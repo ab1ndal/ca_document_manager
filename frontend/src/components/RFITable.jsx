@@ -236,7 +236,6 @@ function displayedRows(gridApi) {
   return rows;
 }
 
-const passesBackFilter = (node) => !!node.data?._backWithNya;
 
 /** Keys of two cell maps ("<itemId>|nya:<id>" -> anything) whose entries differ. */
 function changedKeys(prev, next) {
@@ -277,6 +276,12 @@ const escapeHtml = (s) =>
 
 // Single-row selection keeps the row highlighted while reading across wide rows; no checkbox
 // column (selection drives no action).
+const EMPTY_PEOPLE = Object.freeze({});
+/** {get, set}: the latest value, read later (an AG Grid comparator runs at sort time). */
+function latestReader() {
+  let value = EMPTY_PEOPLE;
+  return { get: () => value, set: (v) => { value = v; } };
+}
 const ROW_SELECTION = { mode: 'singleRow', checkboxes: false, enableClickSelection: true };
 
 const DEFAULT_COL_DEF = {
@@ -299,9 +304,9 @@ export function UnnamedHeader({ displayName }) {
 }
 
 /** Column sizing and rendering by field key/type: narrow fixed columns for short values. */
-function fieldColumn(field, lookups, canEditInternal, kind = DEFAULT_KIND) {
+function fieldColumn(field, lookups, canEditInternal, kind = DEFAULT_KIND, getPeople = undefined) {
   const ui = kindUi(kind);
-  if (field.internal && !field.notLoaded) return internalColumn(field, canEditInternal);
+  if (field.internal && !field.notLoaded) return internalColumn(field, canEditInternal, getPeople);
   const key = field.key;
   const t = fieldType(field);
   const display = (v) => formatCell(v, field, lookups);
@@ -365,6 +370,8 @@ const RFITable = ({
   onRetryInternal,
   onEditCut,
   backOnly = false,
+  // the tally strip's filter: only these row ids (null = every row)
+  idFilter = null,
   // live updates (plan 2026-12-06-cell-lock-live-updates.md): cells others edit, values that
   // just arrived, this tab's cell reservation and the table's one status line
   locks,
@@ -378,6 +385,11 @@ const RFITable = ({
   onFlashExpire,
   onReviewInternal,
   announcement,
+  // the view's Person labels ({id: {label, initials, status}}; people-directory Task 7)
+  internalPeople,
+  // the Person picker's people (people-directory Task 9): {people, canSeeInactive, canManage,
+  // loading, error, reload, onOpenSetup}
+  personPicker,
 }) => {
   const ui = useItemKind();
   const shownEmpty = emptyMessage ?? `No ${ui.countMany} in this list`;
@@ -389,6 +401,11 @@ const RFITable = ({
     backOnlyRef.current = backOnly;
     if (gridApi && !gridApi.isDestroyed()) gridApi.onFilterChanged();
   }, [gridApi, backOnly]);
+  const idSetRef = useRef(null);
+  useEffect(() => {
+    idSetRef.current = idFilter ? new Set(idFilter.map(String)) : null;
+    if (gridApi && !gridApi.isDestroyed()) gridApi.onFilterChanged();
+  }, [gridApi, idFilter]);
 
   const rootRef = useRef(null);
   const statusRef = useRef(null);
@@ -419,6 +436,15 @@ const RFITable = ({
   }, [fields]);
 
   const showFlags = activeFlagDefs(flagDefs).length > 0;
+
+  // The view's Person labels: cells read them from the grid context, the comparator through a
+  // stable reader (sort time), so a label change never rebuilds the column definitions.
+  const people = internalPeople ?? EMPTY_PEOPLE;
+  const [peopleReader] = useState(latestReader);
+  useEffect(() => {
+    peopleReader.set(people);
+  }, [peopleReader, people]);
+  const getPeople = peopleReader.get;
 
   const colDefs = useMemo(() => {
     const flagCol = {
@@ -452,9 +478,9 @@ const RFITable = ({
         pinned: "left",
       });
     }
-    cols.push(...enabledFields.map((f) => fieldColumn(f, lookups, canEditInternal, ui.kind)));
+    cols.push(...enabledFields.map((f) => fieldColumn(f, lookups, canEditInternal, ui.kind, getPeople)));
     return cols;
-  }, [enabledFields, lookups, showFlags, flagDefs, canEditInternal, ui.kind]);
+  }, [enabledFields, lookups, showFlags, flagDefs, canEditInternal, ui.kind, getPeople]);
 
   // Open the editor of this RFI's cell, found by id (sort / filter may have moved its row).
   const editCellOf = useCallback(
@@ -500,10 +526,17 @@ const RFITable = ({
     () => ({
       lookups, api, onToast, canDownload, flagDefs, canEditInternal, readOnlyInternal, lastChange, onRetryInternal,
       locks, flash, edits, canTakeOver, claimed, onAskTakeOver: askTakeOver, onEditHere: editHere, onReviewInternal,
+      internalPeople: people, personPicker,
     }),
     [lookups, api, onToast, canDownload, flagDefs, canEditInternal, readOnlyInternal, lastChange, onRetryInternal,
-      locks, flash, edits, canTakeOver, claimed, askTakeOver, editHere, onReviewInternal]
+      locks, flash, edits, canTakeOver, claimed, askTakeOver, editHere, onReviewInternal, people, personPicker]
   );
+  // Person labels changed (a merge, a people reload): redraw the Person columns only.
+  useEffect(() => {
+    if (!gridApi || gridApi.isDestroyed()) return;
+    const columns = enabledFields.filter((f) => f.internal?.type === "person").map((f) => f.key);
+    if (columns.length) gridApi.refreshCells({ columns, force: true });
+  }, [gridApi, enabledFields, people]);
   const editableShown = canEditInternal && enabledFields.some((f) => f.internal && !f.notLoaded);
 
   // Editability reads the context: redraw NYA columns when who may edit changes.
@@ -606,7 +639,9 @@ const RFITable = ({
     const baseOpts = base ? { baseVersion: base.version, baseValue: base.value } : {};
     // a save with this tab's reservation: the server frees the cell with it
     const lockOpts = cellLock?.saveOptions ? cellLock.saveOptions(e.data.id, column.id) : null;
-    onEditInternal?.(e.data, column, value, { ...baseOpts, ...(lockOpts || {}) });
+    // the person picker says when an added person is inactive (a PM / Admin chose to show them)
+    const allowInactive = column.type === "person" && e.newValue?.allowInactive ? { allowInactive: true } : {};
+    onEditInternal?.(e.data, column, value, { ...baseOpts, ...(lockOpts || {}), ...allowInactive });
   };
   // The editor opened (the grid allowed it): reserve the cell; nothing waits on that.
   const handleEditingStarted = (e) => {
@@ -717,7 +752,13 @@ const RFITable = ({
     editCut(params);
   };
 
-  const isBackFilterPresent = useMemo(() => () => backOnlyRef.current, []);
+  // external filters ("Back with NYA", the tally strip's ids): header filters keep working
+  const isExternalFilterPresent = useMemo(() => () => backOnlyRef.current || !!idSetRef.current, []);
+  const passesExternalFilter = useMemo(
+    () => (node) =>
+      (!backOnlyRef.current || !!node.data?._backWithNya) && (!idSetRef.current || idSetRef.current.has(String(node.data?.id))),
+    []
+  );
   const overlay = useMemo(
     () => `<span style="color:#64748b;font-size:14px">${escapeHtml(shownEmpty)}</span>`,
     [shownEmpty]
@@ -763,8 +804,8 @@ const RFITable = ({
           onCellEditingStarted={handleEditingStarted}
           onCellEditingStopped={handleEditingStopped}
           onModelUpdated={handleModelUpdated}
-          isExternalFilterPresent={isBackFilterPresent}
-          doesExternalFilterPass={passesBackFilter}
+          isExternalFilterPresent={isExternalFilterPresent}
+          doesExternalFilterPass={passesExternalFilter}
           stopEditingWhenCellsLoseFocus={true}
         />
       </div>
