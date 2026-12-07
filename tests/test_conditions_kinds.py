@@ -222,7 +222,8 @@ def test_submittal_catalog_builtins_pure():
     assert kinds["dueDate"] == kinds["receivedByNyaAt"] == "date"
     opts = {f.key: [(o.id, o.name) for o in f.options] for f in cat.fields}
     assert ("05 12 00", "05 12 00 - Structural Steel") in opts["specSection"]
-    assert ("Steel package", "Steel package") in opts["package"]
+    # keyed by the package key the record stores (titles repeat at UCSF, Task 0 C2)
+    assert ("pk1", "Steel package") in opts["package"]
     assert ("ty1", "Shop drawings") in opts["type"]
     assert ("r1", "Approved") in opts["response"]
     assert ("in_review", "In review") in opts["state"]

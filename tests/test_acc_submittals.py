@@ -1,5 +1,5 @@
 """ACC Submittals adapter (`backend.acc.submittals`, submittals plan Task 5), against the
-fixtures in `tests/fixtures/submittals/` (documented examples until Task 0 replaces them)."""
+anonymized live payloads of the Task 0 probe in `tests/fixtures/submittals/`."""
 from __future__ import annotations
 
 import copy
@@ -77,29 +77,56 @@ def page(rows, total=None):
 # ---------------------------------------------------------------- record conversion
 
 def test_record_from_fixture():
-    rec = accs.record_from_acc(fx("items_page.json")["results"][0])
-    assert rec.state == "in_review"
-    assert rec.number == "0001-A-111"  # customIdentifierHumanReadable
-    assert rec.status_label == "Open - In Review"
-    assert rec.revision == 1 and rec.spec_section == "09-5300"
-    assert rec.package == "Ceilings package"
-    assert [(p.kind, p.source_id) for p in rec.ball_in_court] == [("company", "company-nya")]
-    assert (rec.manager.kind, rec.subcontractor.kind) == ("user", "company")
-    assert [(w.kind, w.source_id) for w in rec.watchers] == [("user", "user-watch-1"),
-                                                             ("role", "role-arch")]
+    rec = accs.record_from_acc(fx("items_page.json")["results"][1])
+    assert rec.state == "closed"
+    assert rec.number == "00590"  # customIdentifierHumanReadable
+    assert rec.status_label == "Closed"
+    assert rec.revision == 0 and rec.spec_section == "03 20 00"
+    assert rec.package == "package-0001"  # the package key: titles repeat (C2)
+    assert [(p.kind, p.source_id) for p in rec.ball_in_court] == [("user", "user-0013")]
+    assert (rec.manager.kind, rec.subcontractor.kind) == ("user", "user")
+    assert [(w.kind, w.source_id) for w in rec.watchers][-2:] == [("company", "company-0001"),
+                                                                  ("company", "company-0002")]
     data = record_json(rec)
     assert not {"stateId", "statusId", "folderUrn", "permittedActions"} & (set(data) - {"source"})
     assert "permittedActions" not in data["source"]["raw"]
-    assert data["source"]["raw"]["stateId"] == "rev"  # raw kept
+    assert data["source"]["raw"]["stateId"] == "sbc-2"  # raw kept
+    assert data["source"]["raw"]["packageTitle"] == "WCG Concrete Reinforcing"
+
+
+def test_every_source_key_is_stored():
+    """User decision (2026-12-07): every key ACC sends is stored (mapped, or raw only), the
+    person-id keys, `customAttributes` and `ballInCourt` included; only the per-user
+    `permittedActions` are dropped."""
+    for payload in fx("items_page.json")["results"]:
+        raw = record_json(accs.record_from_acc(payload))["source"]["raw"]
+        assert set(raw) == set(payload) - {"permittedActions"}
+    with_attrs = next(r for r in fx("items_page.json")["results"] if r["customAttributes"])
+    raw = record_json(accs.record_from_acc(with_attrs))["source"]["raw"]
+    assert raw["customAttributes"][0]["value"] == [{"value": "INC5", "isRemoved": False}]
+    for key in ("createdBy", "updatedBy", "submittedBy", "sentToReviewBy", "publishedBy",
+                "respondedBy", "ballInCourt", "customAttributes"):
+        assert key in accs.UNMAPPED_KEYS, key
+
+
+def test_ball_in_court_list_is_never_a_party():
+    """`ballInCourt` (undocumented, 3/50 closed items) differs from `ballInCourtUsers`: only
+    the latter are the holders."""
+    item = next(r for r in fx("items_page.json")["results"] if r["id"] == "item-0048")
+    assert item["ballInCourt"] != item["ballInCourtUsers"]
+    rec = accs.record_from_acc(item)
+    assert [p.source_id for p in rec.ball_in_court] == item["ballInCourtUsers"]
+    assert rec.unmapped_filled == ()
 
 
 def test_unspecified_number_is_none():
     rows = fx("items_page.json")["results"]
     recs = [accs.record_from_acc(r) for r in rows]
-    assert recs[1].number is None  # customIdentifier null, "Unspecified"
-    assert recs[2].number is None  # "033100-Unspecified"
-    assert sorted(r.number_sort for r in recs)[-1] == recs[1].number_sort
-    assert recs[0].number_sort < recs[1].number_sort and recs[0].number_sort < recs[2].number_sort
+    assert recs[6].number is None  # customIdentifier null, "Unspecified"
+    assert accs.item_number({"customIdentifier": "x",
+                             "customIdentifierHumanReadable": "033100-Unspecified"}) is None
+    assert sorted(r.number_sort for r in recs)[-1] == recs[6].number_sort
+    assert recs[0].number_sort < recs[6].number_sort
     assert accs.number_sort("A-9") < accs.number_sort("A-10")  # natural order
 
 
@@ -123,21 +150,27 @@ def test_every_payload_key_mapped_or_listed():
         assert kind in {"string", "int", "date", "datetime"} and label
 
 
+def _at(text: str) -> datetime:
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
 def test_named_dates_from_fixture():
     rec = accs.record_from_acc(fx("item.json"))
-    assert rec.created_at == datetime(2026, 10, 1, 12, tzinfo=UTC)
-    assert rec.required_approval_date == date(2026, 12, 15)
-    assert rec.submitter_due_date == date(2026, 11, 5)
-    assert rec.manager_due_date == date(2026, 11, 10)
-    assert rec.lead_time_days == 100
-    assert rec.sent_to_review_at == datetime(2026, 11, 12, 17, tzinfo=UTC)
-    assert rec.returned_at is None and rec.published_at is None
-    assert rec.due_date == date(2026, 12, 20)
-    assert rec.required_on_site_date == date(2027, 2, 1)
-    assert rec.extra["requiredSubmissionDate"] == date(2026, 11, 1)
-    assert rec.extra["sentToSubmitterAt"] == datetime(2026, 10, 20, 15, tzinfo=UTC)
-    assert rec.extra["systemNumber"] == 1111
+    assert rec.created_at == _at("2024-06-20T14:52:06.833428Z")
+    assert rec.required_approval_date is None and rec.manager_due_date is None
+    assert rec.submitter_due_date == date(2024, 6, 24)
+    assert rec.lead_time_days is None
+    assert rec.sent_to_review_at == _at("2024-07-01T20:06:27.520443Z")
+    assert rec.returned_at == _at("2024-07-09T22:38:06.087597Z")
+    assert rec.published_at == _at("2024-07-09T23:27:48.661930Z")
+    assert rec.due_date is None and rec.required_on_site_date is None
+    assert rec.extra["requiredSubmissionDate"] is None
+    assert rec.extra["sentToSubmitterAt"] == _at("2024-06-24T20:37:55.588655Z")
+    assert rec.extra["systemNumber"] == 112
     assert rec.unmapped_filled == ()
+    # every live item: nothing filled that the adapter neither maps nor lists
+    assert all(accs.record_from_acc(r).unmapped_filled == ()
+               for r in fx("items_page.json")["results"])
 
 
 def test_unmapped_filled_key_reported():
@@ -175,24 +208,60 @@ def test_unmapped_response_category():
     src, _ = make_source(http)
     lk = src.lookups()
     by_key = {r.key: r for r in lk.responses}
-    assert by_key["response-ap"].category == "approved"
-    assert by_key["response-rr"].category == "revise_resubmit"
-    other = by_key["response-x"]
-    assert (other.category, other.label, other.active) == (
-        "unmapped", "Reviewed - No Exceptions Taken", False)
+    # `GET metadata` responseCategories: 1 Approved, 2 Rejected, 3 Revise and Resubmit
+    assert {k: (r.label, r.category) for k, r in by_key.items()
+            if k in ("id-0214", "id-0220", "id-0221")} == {
+        "id-0214": ("Approved", "approved"), "id-0220": ("Rejected", "rejected"),
+        "id-0221": ("Revise and resubmit", "revise_resubmit")}
+    assert by_key["id-0214"].active is False and by_key["id-0219"].active is True
+    assert {c["id"]: c["value"] for c in fx("metadata.json")["responseCategories"]} == {
+        "1": "Approved", "2": "Rejected", "3": "Revise and Resubmit"}
     assert lk.party_names == {}
+
+
+def test_unknown_response_category_unmapped():
+    http = FakeHttp()
+    http.route("GET", SUB + "responses", ok(page([{"id": "r9", "value": "Odd",
+                                                   "categoryId": "9", "isActive": False}])))
+    for p in ("item-types", "specs", "packages"):
+        http.route("GET", SUB + p, ok(page([])))
+    http.route("GET", SUB + "metadata", ok(fx("metadata.json")))
+    http.route("GET", "construction/admin/v1/", lambda *_: (403, {"detail": "no"}))
+    src, _ = make_source(http)
+    (r,) = src.lookups().responses
+    assert (r.category, r.label, r.active) == ("unmapped", "Odd", False)
+
+
+def test_package_labels_distinct():
+    """Check C2: 25 of 275 UCSF package titles repeat; options are keyed by package id and a
+    repeated title carries its package number."""
+    labels = accs.package_labels([
+        {"id": "p1", "identifier": 12, "title": "Door Hardware"},
+        {"id": "p2", "identifier": 31, "title": "door hardware"},
+        {"id": "p3", "identifier": 7, "title": "Concrete"},
+        {"id": "p4", "identifier": 9, "title": None},
+        {"id": "p5", "title": "Concrete"}])
+    assert labels["p1"] == "Door Hardware (12)" and labels["p2"] == "door hardware (31)"
+    assert labels["p4"] == "9"
+    assert {labels["p3"], labels["p5"]} == {"Concrete (7)", "Concrete"}
+    assert len({v.casefold() for v in labels.values()}) == 5
 
 
 # ---------------------------------------------------------------- paging and filters
 
-def _items_http(n_items: int):
+def _items_http(n_items: int, *, refuse_sort: bool = False):
     items = [{**fx("item.json"), "id": f"item-{i}", "customIdentifier": str(i),
               "customIdentifierHumanReadable": str(i)} for i in range(n_items)]
     http = FakeHttp()
 
     def handler(method, url, headers, params, *_):
+        if refuse_sort and "sort" in params:
+            return 400, {"detail": "invalid sort"}
+        rows = items
+        if "filter[stateId]" in params:
+            rows = [r for r in rows if r["stateId"] == params["filter[stateId]"]]
         off, lim = int(params["offset"]), int(params["limit"])
-        return 200, page(items[off:off + lim], n_items)
+        return 200, page(rows[off:off + lim], len(rows))
     http.route("GET", SUB + "items", handler)
     return http
 
@@ -211,6 +280,32 @@ def test_paging_limit_50_and_total():
     first = src.list_items(updated_from=None, offset=0)
     assert (first.total, first.next_offset) == (111, 50)
     assert src.list_items(updated_from=None, offset=100).next_offset is None
+
+
+def test_list_sorted_by_id_and_state_filter():
+    """Check 6: unsorted paging repeats rows, so the list asks for a stable order (`id`);
+    a neutral state lists that ACC state only (S2: `void` lists the void items)."""
+    http = _items_http(3)
+    src, _ = make_source(http)
+    src.list_items(updated_from=None, offset=0)
+    assert http.calls[0]["params"]["sort"] == accs.LIST_SORT == "id asc"
+    assert "filter[stateId]" not in http.calls[0]["params"]
+    src.list_items(updated_from=None, offset=0, state="void")
+    assert http.calls[1]["params"]["filter[stateId]"] == "void"
+    src.list_items(updated_from=None, offset=0, state="closed")
+    assert http.calls[2]["params"]["filter[stateId]"] == "sbc-2"
+    with pytest.raises(SourceError):
+        src.list_items(updated_from=None, offset=0, state="superseded")
+
+
+def test_list_sort_refused_falls_back_unsorted():
+    http = _items_http(3, refuse_sort=True)
+    src, _ = make_source(http)
+    got = src.list_items(updated_from=None, offset=0)
+    assert len(got.items) == 3
+    assert [("sort" in c["params"]) for c in http.calls] == [True, False]
+    src.list_items(updated_from=None, offset=0)  # remembered: no second refused call
+    assert "sort" not in http.calls[-1]["params"] and len(http.calls) == 3
 
 
 def test_updated_from_filter_format():
@@ -342,51 +437,76 @@ def test_source_satisfies_protocol():
 def _revisions_http():
     http = FakeHttp()
     http.route("GET", SUB + "items/item-0001/revisions", ok(fx("revisions.json")))
-
-    def steps(method, url, headers, params, *_):
-        if (params or {}).get(accs.PAST_STEPS_FILTER) == 0:
-            return 200, fx("steps_rev0.json")
-        return 200, fx("steps.json")
-    http.route("GET", SUB + "items/item-0001/steps", steps)
+    http.route("GET", SUB + "items/item-0001/steps", ok(fx("steps.json")))
+    http.route("GET", SUB + "items/item-0001", ok(fx("item.json")))
     return http
 
 
-def test_revisions_reads_past_revision_tasks():
+def test_revisions_past_inline_current_from_item():
+    """A7 (check 9): the revisions list holds only past revisions, steps and tasks inline
+    (`stepId` / `taskId`, no status); the current one is the item's, its steps
+    `items/{id}/steps`. 2 calls with the stored record."""
     http = _revisions_http()
     src, _ = make_source(http)
-    revs = src.revisions("item-0001")
+    current = record_json(accs.record_from_acc(fx("item.json")))
+    revs = src.revisions("item-0001", current=current)
+    assert [c["url"].split("item-0001")[-1] for c in http.calls] == ["/revisions", "/steps"]
     assert [r.number for r in revs] == [0, 1]
     rev0, rev1 = revs
+    assert [s.source_id for s in rev0.steps] == ["step-0001", "step-0002"]
     nya_task = rev0.steps[0].tasks[0]
-    assert (nya_task.party.kind, nya_task.party.source_id, nya_task.status) == (
-        "company", "company-nya", "completed")
-    assert nya_task.responded_at == datetime(2026, 10, 24, 20, tzinfo=UTC)
-    assert rev0.response_key == "response-rr"
-    assert rev1.steps[0].tasks[0].party.source_id == "company-gc"
+    assert (nya_task.source_id, nya_task.party.source_id, nya_task.status) == (
+        "task-0001", "user-nya-1", "completed")  # status from completedAt
+    assert nya_task.responded_at == _at("2024-06-20T17:20:54.091052Z")
+    assert nya_task.due_date == date(2024, 6, 21)  # the step's due date (no task dueDate)
+    assert rev0.steps[1].tasks[0].status == "in_progress"  # started, never completed
+    assert rev0.steps[0].status == "completed"
+    assert rev0.response_key == "id-0216"
+    assert rev0.received_from_submitter == _at("2024-06-20T15:00:20.936192Z")
+    # the current revision: the item's fields, the steps call's tasks
+    assert rev1.response_key == "id-0219"
+    assert rev1.received_from_submitter == _at("2024-06-24T20:38:59.205763Z")
+    assert rev1.returned_at == _at("2024-07-09T22:38:06.087597Z")
+    assert (rev1.manager.kind, rev1.manager.source_id) == ("user", "user-0005")
+    assert [s.status for s in rev1.steps] == ["completed", "completed"]
+    assert rev1.steps[0].tasks[0].party.source_id == "user-nya-1"
+    assert rev1.steps[0].tasks[0].due_date == date(2024, 7, 16)  # its stepDueDate
     rec = accs.record_from_acc(fx("item.json"))
     reviewers = [p for p in parties_json(rec, revs) if p["role"] == "reviewer"]
-    assert {"role": "reviewer", "kind": "company", "id": "company-nya", "name": None,
+    assert {"role": "reviewer", "kind": "user", "id": "user-nya-1", "name": None,
             "revision": 0, "open": False, "started": True, "status": "completed",
             "step": 1} in reviewers
-    # a re-read with the stored revisions reads only the current revision's steps
-    known = revisions_from_json(revisions_json(revs))
-    http.calls.clear()
-    again = src.revisions("item-0001", known=known)
-    assert again == revs
-    steps_calls = [c for c in http.calls if "/steps" in c["url"]]
-    assert len(steps_calls) == 1
-    assert accs.PAST_STEPS_FILTER not in (steps_calls[0]["params"] or {})
+    # the stored round trip is unchanged
+    assert revisions_from_json(revisions_json(revs)) == revs
+
+
+def test_revisions_reads_item_when_record_missing_or_behind():
+    for current in (None, {"revision": 0}):  # none stored / stored before revision 1
+        http = _revisions_http()
+        src, _ = make_source(http)
+        revs = src.revisions("item-0001", current=current)
+        assert [r.number for r in revs] == [0, 1]
+        assert revs[1].response_key == "id-0219"
+        assert sum(1 for c in http.calls if c["url"].endswith("items/item-0001")) == 1
 
 
 def test_steps_without_inline_tasks_read_tasks():
     http = FakeHttp()
-    http.route("GET", SUB + "items/i1/revisions", ok(page([{"revision": 0}])))
+    http.route("GET", SUB + "items/i1/revisions", ok(page([])))
     step = {k: v for k, v in fx("steps.json")["results"][0].items() if k != "tasks"}
-    http.route("GET", SUB + "items/i1/steps/step-11/tasks", ok(fx("tasks.json")))
+    http.route("GET", SUB + "items/i1/steps/step-0001/tasks", ok(fx("tasks.json")))
     http.route("GET", SUB + "items/i1/steps", ok(page([step])))
     src, _ = make_source(http)
-    (rev,) = src.revisions("i1")
-    assert rev.steps[0].tasks[0].party.source_id == "company-gc"
+    (rev,) = src.revisions("i1", current={"revision": 0})
+    assert rev.number == 0
+    assert rev.steps[0].tasks[0].party.source_id == "user-nya-1"
+    # an empty inline task list is trusted (no per-step call)
+    http2 = FakeHttp()
+    http2.route("GET", SUB + "items/i1/revisions", ok(page([])))
+    http2.route("GET", SUB + "items/i1/steps", ok(page([{**step, "tasks": []}])))
+    src2, _ = make_source(http2)
+    (rev2,) = src2.revisions("i1", current={"revision": 0})
+    assert rev2.steps[0].tasks == () and len(http2.calls) == 2
 
 
 def test_files_from_fixture():
@@ -394,10 +514,13 @@ def test_files_from_fixture():
                             ok(fx("attachments.json")))
     src, _ = make_source(http)
     files = src.files("item-0001")
+    assert len(files) == 11
     assert [(f.ref, f.name, f.category, f.revision, f.uploaded, f.review_task)
-            for f in files] == [
-        ("att-1", "ceiling-grid.pdf", "submission", 1, True, False),
-        ("att-2", "review-comments.pdf", "previous_review_response", 0, True, True)]
+            for f in files[:2]] == [
+        ("att-0001", "file-0001.pdf", "final_response", 1, True, False),
+        ("att-0002", "file-0002.pdf", "previous_final_response", 0, True, False)]
+    assert {f.category for f in files} <= set(accs.FILE_CATEGORY.values())
+    assert sum(f.review_task for f in files) == 4
     assert http.calls[0]["params"]["limit"] == 50
 
 
@@ -408,9 +531,9 @@ def test_download_url_from_upload_urn():
     http.route("GET", "signeds3download",
                ok({"url": "https://cdn.us.oss.api.autodesk.com/b/abc.pdf?X-Amz-Signature=s"}))
     src, _ = make_source(http)
-    url, name = src.download_url("item-0001", "att-1")
+    url, name = src.download_url("item-0001", "att-0001")
     assert url.startswith("https://cdn.us.oss.api.autodesk.com/")
-    assert name == "ceiling-grid.pdf"
+    assert name == "file-0001.pdf"
     signed = [c for c in http.calls if "signeds3download" in c["url"]][0]
     assert unquote(signed["url"]).endswith("oss/v2/buckets/wip.dm.prod/objects/abc.pdf"
                                            "/signeds3download")
@@ -428,7 +551,7 @@ def test_download_url_host_checked():
         http.route("GET", "signeds3download", ok({"url": bad}))
         src, _ = make_source(http)
         with pytest.raises(SourceError) as e:
-            src.download_url("item-0001", "att-1")
+            src.download_url("item-0001", "att-0001")
         assert e.value.code == "failed"
         assert "SECRET" not in e.value.body and "SECRET" not in str(e.value)
     assert accs.check_signed_url("https://bucket.s3.us-west-2.amazonaws.com/k?sig=1")

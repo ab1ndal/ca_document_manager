@@ -249,6 +249,23 @@ def _option_rows(pairs) -> tuple[CatalogOption, ...]:
                  for o in _sorted_options(rows))
 
 
+def _distinct_labels(pairs) -> list[tuple[str, str]]:
+    """`(id, name)` pairs whose names are made distinct (case-folded): a repeated name gets
+    " (2)", " (3)", ... in id order, so two options never read the same in the editor."""
+    taken: set[str] = set()
+    out = []
+    for oid, name in sorted(((str(o), str(n or "").strip()) for o, n in pairs if o),
+                            key=lambda p: p[0]):
+        label, n = name, 1
+        while label and label.casefold() in taken:
+            n += 1
+            label = f"{name} ({n})"
+        if label:
+            taken.add(label.casefold())
+        out.append((oid, label))
+    return out
+
+
 def _spec_id(name: str) -> str:
     """The value a submittal stores for a spec section: the identifier part of the source's
     "identifier - title" name (the whole name when it has no " - ")."""
@@ -271,8 +288,8 @@ def _submittal_options(key: str, lookups: dict) -> tuple[CatalogOption, ...]:
     if key == "specSection":
         return _option_rows((_spec_id(str(n)), n)
                             for n in (lookups.get("specs") or {}).values() if n)
-    if key == "package":
-        return _option_rows((n, n) for n in (lookups.get("packages") or {}).values() if n)
+    if key == "package":  # keyed by the package key the record stores (titles repeat, C2)
+        return _option_rows(_distinct_labels((lookups.get("packages") or {}).items()))
     return ()
 
 
