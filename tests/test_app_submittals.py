@@ -679,3 +679,173 @@ def test_malformed_row_key_404(clock):
             assert r.status_code == 404, (key, path, r.text)
         r = env.http.post(f"{BASE}/submittals/{key}/attachments/zip", headers=AUTH)
         assert r.status_code == 404, (key, r.text)
+
+
+# ====================================================================== NYA values per revision
+
+def _carry_env(clock, *, notes=True):
+    """SID at revision 2 (both rows listed in sub-inc-3), project columns Engr (+ Notes)."""
+    env = _two_revisions(clock)
+    assert create(env, itemKind="submittal").status_code == 201
+    keys = ["nya:engr"]
+    if notes:
+        assert create(env, name="Notes", itemKind="submittal").status_code == 201
+        keys.append("nya:notes")
+    list_on(env, "sub-inc-3", *keys)
+    return env
+
+
+def carry(env, item, view="sub-inc-3", headers=AUTH):
+    return env.http.post(f"{BASE}/views/{view}/internal-values/carry-forward",
+                         headers=headers, json={"itemId": item})
+
+
+def undo(env, item, cells, view="sub-inc-3"):
+    return env.http.post(f"{BASE}/views/{view}/internal-values/carry-forward/undo",
+                         headers=AUTH, json={"itemId": item, "cells": cells})
+
+
+def cell_of(env, item, column):
+    return env.store.get_internal_cell(P, [column], item).get(column) or {}
+
+
+def test_internal_value_per_revision_row(clock):
+    env = _carry_env(clock, notes=False)
+    k1, k2 = row_key(SID, 1), row_key(SID, 2)
+    since = clock()
+    assert put(env, "AB", item=k1).status_code == 200
+    assert put(env, "CD", item=k2).status_code == 200
+    body = rows(env, fields="title,nya:engr")
+    assert (row_of(body, k1)["nya:engr"], row_of(body, k2)["nya:engr"]) == ("AB", "CD")
+    got = env.store.internal_changes_since(P, ["engr"], since, 100, None)
+    assert {(c["itemId"], c["value"]) for c in got} == {(k1, "AB"), (k2, "CD")}
+
+
+def test_internal_value_bare_id_refused(clock):
+    env = _carry_env(clock, notes=False)
+    r = put(env, "AB", item=SID)
+    assert (r.status_code, r.json()["error"]) == (409, "not_in_view")
+
+
+def test_internal_values_list_names_revision(clock):
+    env = _carry_env(clock, notes=False)
+    assert put(env, "AB", item=row_key(SID, 1)).status_code == 200
+    r = env.http.get(f"{BASE}/internal-columns/engr/values", headers=PM_AUTH)
+    assert r.status_code == 200, r.text
+    [v] = r.json()["values"]
+    assert v["itemNumber"] == "00280 rev 1"
+
+
+def test_carry_forward_copies_into_empty_cells(clock, monkeypatch):
+    env = _carry_env(clock)
+    k1, k2 = row_key(SID, 1), row_key(SID, 2)
+    assert put(env, "AB", item=k1).status_code == 200
+    assert put(env, "x", item=k1, column="notes").status_code == 200
+    assert put(env, "y", item=k2, column="notes").status_code == 200
+    forgets = []
+    import backend.app_internal as ai
+    real = ai.forget_internal_stamp
+    monkeypatch.setattr(ai, "forget_internal_stamp", lambda pid: (forgets.append(pid),
+                                                                  real(pid)))
+    r = carry(env, k2)
+    assert r.status_code == 200, r.text
+    engr = cell_of(env, k2, "engr")
+    assert r.json() == {"copied": [{"column": "engr", "version": engr["version"]}],
+                        "skippedFilled": 1, "skippedLocked": 0, "fromRevision": 1}
+    assert forgets == [P]
+    assert engr["value"] == "AB" and cell_of(env, k2, "notes")["value"] == "y"
+    copied = [a for a in audits(env, "internal_value_set") if a["detail"].get("copiedFrom")]
+    assert [(a["detail"]["rfi"], a["detail"]["copiedFrom"], a["detail"]["itemNumber"])
+            for a in copied] == [(k2, k1, "00280 rev 2")]
+
+
+def test_carry_forward_into_cleared_cell(clock):
+    env = _carry_env(clock, notes=False)
+    k1, k2 = row_key(SID, 1), row_key(SID, 2)
+    assert put(env, "AB", item=k1).status_code == 200
+    w = put(env, "zz", item=k2)
+    c = put(env, None, item=k2, expected=w.json()["version"])
+    assert c.status_code == 200, c.text
+    r = carry(env, k2)
+    assert r.status_code == 200, r.text
+    assert [x["column"] for x in r.json()["copied"]] == ["engr"]
+    assert r.json()["skippedFilled"] == 0
+    assert cell_of(env, k2, "engr")["value"] == "AB"
+
+
+def test_carry_forward_skips_locked_cell(clock):
+    env = _carry_env(clock, notes=False)
+    k1, k2 = row_key(SID, 1), row_key(SID, 2)
+    assert put(env, "AB", item=k1).status_code == 200
+    got = env.http.post(f"{BASE}/views/sub-inc-3/cell-locks", headers=PM_AUTH, json={
+        "itemId": k2, "columnId": "engr", "session": "sessionBBBBBBBBBBBB2"})
+    assert got.status_code == 200, got.text
+    r = carry(env, k2)
+    assert r.status_code == 200, r.text
+    assert (r.json()["copied"], r.json()["skippedLocked"]) == ([], 1)
+    assert cell_of(env, k2, "engr").get("value") is None
+
+
+def test_carry_forward_lock_race(clock, monkeypatch):
+    from backend.errors import CellLocked
+    env = _carry_env(clock, notes=False)
+    k1, k2 = row_key(SID, 1), row_key(SID, 2)
+    assert put(env, "AB", item=k1).status_code == 200
+
+    def locked(*a, **kw):  # the lock taken between the read and the write
+        raise CellLocked({"holderName": "Pat"})
+    monkeypatch.setattr(env.store, "set_internal_value", locked)
+    r = carry(env, k2)
+    assert r.status_code == 200, r.text
+    assert (r.json()["copied"], r.json()["skippedLocked"]) == ([], 1)
+
+
+def test_carry_forward_needs_previous_listed_row(clock):
+    env = _carry_env(clock, notes=False)
+    r = carry(env, row_key(SID, 1))  # the first row: nothing before it
+    assert (r.status_code, r.json()["error"]) == (409, "no_previous_revision")
+    assert (carry(env, SID).status_code, carry(env, SID).json()["error"]) == (409, "not_in_view")
+
+
+def test_carry_forward_skips_unlisted_revision(clock):
+    """The source is the highest listed revision below, not necessarily the one before."""
+    env = _env(clock)
+    boot(env, [rec(SID, revision=3, ball=[("user", NYA_U)], number="00280",
+                   title="INC3 - Steel shop drawings")],
+         revisions={SID: (rev(1, [task("user", NYA_U, "completed")]),
+                          rev(2, [task("user", OTHER_U, "completed")]),
+                          rev(3, [task("user", NYA_U, "in_progress")]))})
+    assert create(env, itemKind="submittal").status_code == 201
+    list_on(env, "sub-inc-3", "nya:engr")
+    body = rows(env)
+    listed = {x["id"] for b in ("items", "review", "rejected") for x in body[b]}
+    assert listed == {row_key(SID, 1), row_key(SID, 3)}
+    assert put(env, "AB", item=row_key(SID, 1)).status_code == 200
+    r = carry(env, row_key(SID, 3))
+    assert r.status_code == 200, r.text
+    assert r.json()["fromRevision"] == 1 and len(r.json()["copied"]) == 1
+
+
+def test_carry_forward_undo(clock):
+    env = _carry_env(clock)
+    k1, k2 = row_key(SID, 1), row_key(SID, 2)
+    assert put(env, "AB", item=k1).status_code == 200
+    assert put(env, "x", item=k1, column="notes").status_code == 200
+    copied = carry(env, k2).json()["copied"]
+    assert {c["column"] for c in copied} == {"engr", "notes"}
+    notes = next(c for c in copied if c["column"] == "notes")
+    assert put(env, "mine", item=k2, column="notes",
+               expected=notes["version"]).status_code == 200  # changed since the copy
+    r = undo(env, k2, copied)
+    assert r.status_code == 200, r.text
+    assert [c["column"] for c in r.json()["cleared"]] == ["engr"]
+    assert (r.json()["skippedChanged"], r.json()["skippedLocked"]) == (1, 0)
+    assert cell_of(env, k2, "engr")["value"] is None
+    assert cell_of(env, k2, "notes")["value"] == "mine"
+
+
+def test_carry_forward_rfi_view_404(clock):
+    env = _carry_env(clock, notes=False)
+    assert carry(env, row_key(SID, 2), view="inc-3").status_code == 404
+    assert undo(env, row_key(SID, 2), [{"column": "engr", "version": 1}],
+                view="inc-3").status_code == 404

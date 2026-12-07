@@ -14,6 +14,11 @@ plan Task 5). All routes under `/api/projects/{pid}`, `view` first (`project_acc
 - `PUT /views/{view}/internal-values` (`edit_internal`): one cell, compare-and-set. With
   live updates on, a live NYA cell edit lock of someone else refuses it (423 `locked`, the
   holder by name); the caller's own lock (`lease`, else `session`) is released by the save.
+- `POST /views/{view}/internal-values/carry-forward` (`edit_internal`, submittal views): copy
+  the NYA values of the previous listed revision row of the same submittal into the empty
+  cells of a revision row (never over a value, never into a locked cell; each copied cell
+  audited `internal_value_set` with `copiedFrom`); `.../carry-forward/undo` clears exactly the
+  cells it copied, at their versions (a cell changed since is kept).
 - `POST /views/{view}/internal-columns/copy` / `.../preset`: column definitions from other views
   / a log layout, in one view write.
 - `GET|PUT /log-layouts?kind=`, `GET /views/{view}/log-layouts`: the project's log formats, per
@@ -151,6 +156,22 @@ class ValueBody(_Body):
     allowInactive: bool = False
 
 
+class CarryBody(_Body):
+    itemId: str = Field(min_length=1, max_length=96)
+    session: str | None = Field(None, max_length=64)
+
+
+class CarriedCell(_Body):
+    column: str = Field(pattern=_ID)
+    version: StrictInt = Field(ge=1)
+
+
+class UndoCarryBody(_Body):
+    itemId: str = Field(min_length=1, max_length=96)
+    cells: list[CarriedCell] = Field(min_length=1, max_length=500)
+    session: str | None = Field(None, max_length=64)
+
+
 class CopyBody(_Body):
     sourceIds: list[str] = Field(min_length=1, max_length=200)
     version: StrictInt = Field(ge=1)
@@ -283,6 +304,25 @@ def _item_number(store, pid: str, kind: str, item_id: str) -> tuple[bool, str | 
     number = (submittal_revisions.submittal_revision_label(row.item.number, row.revision_no)
               if row.row_key else row.item.number)
     return row.item.deleted_at is None, number
+
+
+def _empty_value(value) -> bool:
+    """An NYA cell with nothing in it (never written, cleared, or an empty text / team)."""
+    return value is None or value == "" or value == [] or value == {}
+
+
+def _carry_source(store, ctx: ProjectCtx, saved: dict, item_id: str) -> str:
+    """The row key carry-forward copies from: the highest revision below `item_id`'s that the
+    view lists (not necessarily the one just before). None listed -> 409
+    `no_previous_revision`."""
+    sid, rev = submittal_revisions.parse_row_key(item_id)
+    marks = store.submittal_revision_marks(ctx.pid, [sid]).get(sid) or {}
+    views = _views_of(ctx, "submittal")
+    for r in sorted((r for r in marks if r < rev), reverse=True):
+        key = submittal_revisions.row_key(sid, r)
+        if views.listed_in_view(saved, key):
+            return key
+    raise CellTargetRefused("no_previous_revision", 409)
 
 
 def _owning_view(column: dict, views: dict[str, dict]) -> dict | None:
@@ -904,6 +944,109 @@ def add_internal_routes(app: FastAPI) -> None:
         out = _cell_json(cell)
         return json_response({**out, "internalPeople": _people(store, ctx.pid,
                                                                 [(column, out["value"])])})
+
+    # ------------------------------------------------------------ carry-forward
+
+    def _carry_target(request: Request, ctx: ProjectCtx, view: str, item_id: str):
+        """(store, view, item number, columns) of a carry-forward on a submittal view's
+        revision row; an RFI view -> 404, a bare id or an unlisted row -> 409 `not_in_view`."""
+        store = store_of(request)
+        saved = _visible_view(store, ctx, view)
+        if _view_kind(saved) != "submittal":
+            raise NotFound()
+        _, number = _check_cell_target(store, ctx, saved, None, item_id)
+        return store, saved, number, _listable_on(store, ctx.pid, saved)
+
+    @app.post(f"{base}/views/{{view}}/internal-values/carry-forward",
+              dependencies=[Depends(_capped)])
+    def carry_forward(request: Request, view: str, body: CarryBody,
+                      ctx: ProjectCtx = Depends(project_access("edit_internal"))):
+        """Copy the previous listed revision row's NYA values into this row's empty cells.
+        -> `{copied: [{column, version}], skippedFilled, skippedLocked, fromRevision}` (and
+        `skippedInvalid` when a value no longer fits its column). Numbers only: the words are
+        the UI's."""
+        session = _session_of(body.session)
+        store, saved, number, columns = _carry_target(request, ctx, view, body.itemId)
+        source = _carry_source(store, ctx, saved, body.itemId)
+        _, from_rev = submittal_revisions.parse_row_key(source)
+        ids = [c["id"] for c in columns]
+        src = store.get_internal_cell(ctx.pid, ids, source) if ids else {}
+        dst = store.get_internal_cell(ctx.pid, ids, body.itemId) if ids else {}
+        copied: list[dict] = []
+        filled = locked = invalid = 0
+        for column in columns:
+            value = (src.get(column["id"]) or {}).get("value")
+            if _empty_value(value):
+                continue
+            target = dst.get(column["id"]) or {}
+            if not _empty_value(target.get("value")):
+                filled += 1
+                continue
+            audit = {**_audit_target(saved, column, "submittal", body.itemId, number),
+                     "copiedFrom": source}
+            try:
+                cell = store.set_internal_value(
+                    ctx.pid, column_id=column["id"], rfi_id=body.itemId, value=value,
+                    expected_version=target.get("version"), by=_by(ctx),
+                    by_name=ctx.user.name, audit=audit, session_id=session,
+                    ignore_locks=not live_on(request))
+            except InternalValueConflict:  # written meanwhile: never overwritten
+                filled += 1
+                continue
+            except CellLocked:  # someone edits it (locked before or during the copy)
+                locked += 1
+                continue
+            except (ic.InvalidValue, UnknownPerson, PersonNotAssignable, KeyError,
+                    ValueError):  # the value no longer fits the column (or it went away)
+                invalid += 1
+                continue
+            copied.append({"column": column["id"], "version": cell.get("version")})
+        if copied:
+            forget_internal_stamp(ctx.pid)
+        out = {"copied": copied, "skippedFilled": filled, "skippedLocked": locked,
+               "fromRevision": from_rev}
+        if invalid:
+            out["skippedInvalid"] = invalid
+        return json_response(out)
+
+    @app.post(f"{base}/views/{{view}}/internal-values/carry-forward/undo",
+              dependencies=[Depends(_capped)])
+    def undo_carry_forward(request: Request, view: str, body: UndoCarryBody,
+                           ctx: ProjectCtx = Depends(project_access("edit_internal"))):
+        """Clear the cells a carry-forward copied, each only at the version it wrote (a cell
+        changed since is kept and counted). -> `{cleared: [{column, version}],
+        skippedChanged, skippedLocked}`."""
+        session = _session_of(body.session)
+        store, saved, number, columns = _carry_target(request, ctx, view, body.itemId)
+        by_id = {c["id"]: c for c in columns}
+        cleared: list[dict] = []
+        changed = locked = 0
+        for want in body.cells:
+            column = by_id.get(want.column)
+            if column is None:  # no longer listed on the view: left alone
+                changed += 1
+                continue
+            audit = {**_audit_target(saved, column, "submittal", body.itemId, number),
+                     "undoCarryForward": True}
+            try:
+                cell = store.set_internal_value(
+                    ctx.pid, column_id=column["id"], rfi_id=body.itemId, value=None,
+                    expected_version=want.version, by=_by(ctx), by_name=ctx.user.name,
+                    audit=audit, session_id=session, ignore_locks=not live_on(request))
+            except InternalValueConflict:
+                changed += 1
+                continue
+            except CellLocked:
+                locked += 1
+                continue
+            except (KeyError, ValueError):
+                changed += 1
+                continue
+            cleared.append({"column": column["id"], "version": cell.get("version")})
+        if cleared:
+            forget_internal_stamp(ctx.pid)
+        return json_response({"cleared": cleared, "skippedChanged": changed,
+                              "skippedLocked": locked})
 
     # ------------------------------------------------------------ Text -> Person
 
