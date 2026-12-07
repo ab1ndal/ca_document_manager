@@ -4,6 +4,7 @@ import { Badge } from "@/components/Badges";
 import { CONFLICT_MARK, CUT_MARK_EDIT, NOT_SAVED, cellText, changeTime, cutMark, earlierTip, heldLine } from "@/lib/internalEditing";
 import { lockOnCell } from "@/lib/cellLocks";
 import LockChip from "@/components/internal/LockChip.jsx";
+import { TeamCell } from "@/components/internal/PersonPicker.jsx";
 import { useItemKind } from "@/hooks/useItemKind";
 import { formatDate } from "@/lib/dates";
 
@@ -64,9 +65,16 @@ export default function InternalCell(props) {
 
   return (
     <div className="group/nya relative">
-      <div className={`${clamp ? CLAMP[clamp] : ""} ${text === "—" ? "text-slate-400" : ""}`} title={title}>
-        {shown}
-      </div>
+      {column?.type === "person" ? (
+        // initials chips (aria-hidden) with the whole team in sr-only text, never ids
+        <div className="flex min-w-0 items-center" title={changed || undefined}>
+          <TeamCell value={value} map={context?.internalPeople} />
+        </div>
+      ) : (
+        <div className={`${clamp ? CLAMP[clamp] : ""} ${text === "—" ? "text-slate-400" : ""}`} title={title}>
+          {shown}
+        </div>
+      )}
       {earlier ? (
         <div className="text-xs text-slate-600" title={earlierTip(data?._backWithNya ? formatDate(data._backWithNya) : "", ui.kind)}>
           Earlier round

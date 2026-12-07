@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { internalValuesFor } from "@/lib/api";
-import { LIMITS, displayInternal } from "@/lib/internalColumns";
+import { LIMITS, displayInternal, sameInternalValue } from "@/lib/internalColumns";
 import { mergePeopleMaps } from "@/lib/people";
 import { CONFLICT_MARK, NOT_SAVED, backSentence, changeTime, heldLine } from "@/lib/internalEditing";
 import { lockOnCell, panelChangedLine } from "@/lib/cellLocks";
@@ -10,6 +10,7 @@ import { useItemKind } from "@/hooks/useItemKind";
 import LockChip from "@/components/internal/LockChip.jsx";
 import TakeOverDialog from "@/components/internal/TakeOverDialog.jsx";
 import IdleCountdown from "@/components/internal/IdleCountdown.jsx";
+import { PersonPopover } from "@/components/internal/PersonPicker.jsx";
 
 const FETCH_TIMEOUT_MS = 8000;
 const inputClass =
@@ -87,7 +88,7 @@ function CopyMine({ column, value }) {
  */
 function FieldRow({
   column, rfiId, row, fetched, edit, canEdit, onSave, onRetry, onDiscard,
-  lock, cellLock, canTakeOver, onTakeOver, lockEditing, people = undefined,
+  lock, cellLock, canTakeOver, onTakeOver, lockEditing, people = undefined, personPicker = null,
 }) {
   const id = useId();
   const lockLineId = useId();
@@ -160,6 +161,65 @@ function FieldRow({
       release(entry);
     }
   };
+  // A Person field: the picker opens in a popover; opening reserves the cell (as the grid's
+  // editor does), a close without a save frees it, Done saves with the reservation.
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const pickerTeam = useRef(null);
+  const pickerFrom = useRef(null);
+  const savePerson = async (value, allowInactive = false) => {
+    const from = pickerFrom.current ?? fetched;
+    const entry = lockRef.current;
+    if (sameInternalValue(from?.value ?? null, value ?? null)) {
+      setPickerOpen(false);
+      pickerFrom.current = null;
+      release(entry);
+      return;
+    }
+    setBusy(true);
+    try {
+      const opts = { ...(cellLock?.saveOptions?.(rfiId, column.id) || {}), ...(allowInactive ? { allowInactive: true } : {}) };
+      const args = [column, value ?? null, from?.version ?? null, from?.value ?? null];
+      await onSave(...(Object.keys(opts).length ? [...args, opts] : args));
+    } finally {
+      setBusy(false);
+      setPickerOpen(false);
+      pickerFrom.current = null;
+      release(entry);
+    }
+  };
+  const openPicker = (open) => {
+    if (!open) {
+      setPickerOpen(false);
+      if (!busy) {
+        pickerFrom.current = null;
+        release();
+      }
+      return;
+    }
+    if (lockedByOther || busy) return;
+    const from = fetched ?? { value: null, version: null };
+    pickerFrom.current = from;
+    pickerTeam.current = from.value ?? null;
+    setPinned(from);
+    lockRef.current = !cellLock?.begin ? null : { handle: null };
+    const handle = cellLock?.begin?.({
+      row: row ?? { id: rfiId },
+      column,
+      original: from.value ?? null,
+      readEditorValue: () => pickerTeam.current,
+      // refused / taken over: the picker closes (the chosen team becomes a held edit)
+      cancelEditor: () => {
+        lockRef.current = null;
+        pickerFrom.current = null;
+        setPinned(null);
+        setPickerOpen(false);
+      },
+      commitEditor: () => void savePerson(pickerTeam.current),
+      editorEl: () => document.getElementById(id),
+    });
+    if (lockRef.current) lockRef.current.handle = handle ?? null;
+    setPickerOpen(true);
+  };
   const theirsNewer = !!pinned && (fetched?.version ?? 0) > (pinned.version ?? 0);
   const who = fetched?.updatedBy;
   const held = edit?.status === "held" ? heldLine(edit, !!lock) : null;
@@ -184,7 +244,30 @@ function FieldRow({
           }
         />
       ) : null}
-      {canEdit ? (
+      {canEdit && type === "person" ? (
+        <PersonPopover
+          id={id}
+          columnName={column.name}
+          value={shown}
+          labels={people}
+          people={personPicker?.people ?? null}
+          canSeeInactive={!!personPicker?.canSeeInactive}
+          canManage={!!personPicker?.canManage}
+          loading={!!personPicker?.loading}
+          error={personPicker?.error ?? null}
+          onRetry={personPicker?.reload}
+          onOpenSetup={personPicker?.onOpenSetup ?? undefined}
+          open={pickerOpen}
+          onOpenChange={openPicker}
+          onChange={(team) => {
+            pickerTeam.current = team.length ? team : null;
+          }}
+          onSave={(value, { allowInactive }) => savePerson(value, allowInactive)}
+          readOnly={lockedByOther}
+          describedBy={lockedByOther ? lockLineId : undefined}
+          busy={busy}
+        />
+      ) : canEdit ? (
         <form
           ref={formRef}
           className="flex items-start gap-2"
@@ -237,7 +320,7 @@ function FieldRow({
       {held ? (
         <div className="space-y-1 rounded-md border border-amber-300 bg-amber-50 p-2 text-xs text-amber-900">
           <p className="font-medium">{held.text}</p>
-          <p className="whitespace-pre-wrap text-slate-800">Yours: {displayInternal(column, edit.value) ?? "—"}</p>
+          <p className="whitespace-pre-wrap text-slate-800">Yours: {displayInternal(column, edit.value, people) ?? "—"}</p>
           <div className="flex flex-wrap gap-2">
             <Button type="button" size="sm" variant="outline" onClick={() => onRetry(column)}>
               Retry
@@ -256,10 +339,10 @@ function FieldRow({
             {edit.reason === "column_archived"
               ? ": this column was archived."
               : edit.theirs?.updatedBy
-                ? `: ${edit.theirs.updatedBy} changed it${edit.theirs.updatedAt ? ` at ${changeTime(edit.theirs.updatedAt)}` : ""} to "${displayInternal(column, edit.theirs.value) ?? "—"}".`
+                ? `: ${edit.theirs.updatedBy} changed it${edit.theirs.updatedAt ? ` at ${changeTime(edit.theirs.updatedAt)}` : ""} to "${displayInternal(column, edit.theirs.value, people) ?? "—"}".`
                 : "."}
           </p>
-          <p className="whitespace-pre-wrap text-slate-800">Yours: {displayInternal(column, edit.value) ?? "—"}</p>
+          <p className="whitespace-pre-wrap text-slate-800">Yours: {displayInternal(column, edit.value, people) ?? "—"}</p>
           <div className="flex flex-wrap gap-2">
             {edit.reason !== "column_archived" ? (
               <>
@@ -345,7 +428,7 @@ function PanelStatus({ announcement }) {
 export default function InternalFields({
   api, viewId, rfiId, columns, edits, canEdit, notInView, onSave, onRetry, onDiscard, backSince = null,
   row = null, lastChange = null, locks = null, cellLock = null, canTakeOver = false, onTakeOver, lockEditing = null,
-  announcement = null, internalPeople = undefined, onPeople = undefined,
+  announcement = null, internalPeople = undefined, onPeople = undefined, personPicker = null,
 }) {
   const ui = useItemKind();
   const [state, setState] = useState({ loading: true, error: null, fields: {} });
@@ -468,9 +551,9 @@ export default function InternalFields({
             row={row}
             fetched={fields[c.key]}
             edit={edits?.[`${rfiId}|${c.key}`]}
-            // a team is edited with the person picker (people-directory Task 9)
-            canEdit={canEdit && !c.archivedAt && c.type !== "person"}
+            canEdit={canEdit && !c.archivedAt}
             people={people}
+            personPicker={personPicker}
             onSave={save}
             onRetry={onRetry}
             onDiscard={onDiscard}

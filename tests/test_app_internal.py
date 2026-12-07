@@ -1313,3 +1313,62 @@ def test_convert_prewarms_only_on_confirm():
     assert not runtime._adds_to_view(b'{"confirm": false}', "confirm")
     assert runtime._adds_to_view(b'{"confirm": true}', "confirm")
     assert runtime._BODY_DECIDES["internal-columns/convert-to-person"] == "confirm"
+
+
+# ====================================================================== converted texts (Task 9)
+# The INC 3 log's "Engr" for RFIs left unassigned by the convert: the old Text values.
+
+def converted_texts(env, column_id, view="inc-3", headers=AUTH):
+    q = f"?view={view}" if view is not None else ""
+    return env.http.get(f"{BASE}/internal-columns/{column_id}/converted-texts{q}",
+                        headers=headers)
+
+
+def _converted(cenv):
+    preview = convert(cenv).json()
+    r = convert(cenv, valuesHash=preview["valuesHash"], confirm=True)
+    assert r.status_code == 201, r.text
+    return r.json()["column"]
+
+
+def test_converted_texts_only_unassigned_rfis(cenv):
+    _text(cenv, cenv.c2["id"], R1, "AG, AZ")       # matched: gets a team, no old text
+    _text(cenv, cenv.c2["id"], R2, "JB w/ XQ")     # unmatched: keeps its old text
+    _text(cenv, cenv.c2["id"], R3, "ES")           # conflicting: one text per view
+    _text(cenv, cenv.c3["id"], R3, "AZ")
+    person = _converted(cenv)
+    r = converted_texts(cenv, person["id"], view="inc-3")
+    assert r.status_code == 200, r.text
+    texts = r.json()["texts"]
+    assert set(texts) == {R2, R3}
+    assert texts[R2] == [{"viewName": "INC 2", "text": "JB w/ XQ", "thisView": False}]
+    # this view's source first
+    assert texts[R3] == [{"viewName": "INC 3", "text": "AZ", "thisView": True},
+                         {"viewName": "INC 2", "text": "ES", "thisView": False}]
+    # once a team is assigned the old text is no longer answered
+    cenv.store.set_internal_value(P, column_id=person["id"], rfi_id=R2, value=[cenv.es],
+                                  expected_version=None, by="pm|pm@nya.com", by_name="Pam",
+                                  audit={"column": person["id"], "rfi": R2}, ignore_locks=True)
+    again = converted_texts(cenv, person["id"]).json()["texts"]
+    assert set(again) == {R3}
+    # no person, column or email in the body beyond the RFI id keys
+    text = json.dumps([v for v in again.values()])
+    for secret in (cenv.es, cenv.az, cenv.c2["id"], cenv.c3["id"], "@nya.com"):
+        assert secret not in text
+
+
+def test_converted_texts_not_converted_column_400(cenv):
+    plain = col(cenv, name="Owner", type="person")
+    r = converted_texts(cenv, plain["id"])
+    assert r.status_code == 400 and r.json() == {"error": "not_converted_column"}
+    r = converted_texts(cenv, cenv.c2["id"])
+    assert r.status_code == 400 and r.json() == {"error": "not_converted_column"}
+    assert converted_texts(cenv, "nope").status_code == 404
+
+
+def test_converted_texts_needs_view(cenv):
+    _text(cenv, cenv.c2["id"], R2, "XQ")
+    person = _converted(cenv)
+    r = converted_texts(cenv, person["id"], view=None)
+    assert r.status_code == 400 and r.json() == {"error": "view_required"}
+    assert converted_texts(cenv, person["id"], view="no-such-view").status_code == 404

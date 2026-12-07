@@ -92,4 +92,25 @@ describe("useView person labels", () => {
     });
     expect(api.put.mock.calls[1][1].allowInactive).toBe(true);
   });
+
+  it("a person marked inactive meanwhile: the toast names them, no Retry, the people list reloads", async () => {
+    const api = stubApi(["p1"]);
+    api.put = vi.fn(async () => {
+      throw Object.assign(new Error("forbidden"), { status: 403, body: { error: "person_inactive", person: { label: "Ana Zhou (AZ)" } } });
+    });
+    const onToast = vi.fn();
+    const hook = renderHook(() => useView(api, { projectId: "p1", onToast }));
+    act(() => {
+      hook.result.current.load("v1", "", ["nya:engr"]);
+    });
+    await flush();
+    const onPersonRefused = vi.fn();
+    await act(async () => {
+      await hook.result.current.setInternal(hook.result.current.data.items[0], TEAM, [AZ], { onPersonRefused });
+    });
+    expect(onPersonRefused).toHaveBeenCalledTimes(1);
+    const said = onToast.mock.calls.find((c) => String(c[0]).includes("Ana Zhou"));
+    expect(said[0]).toBe("Ana Zhou (AZ) was marked inactive. Pick someone else, or ask a PM.");
+    expect(said[2]?.action).toBeUndefined();
+  });
 });

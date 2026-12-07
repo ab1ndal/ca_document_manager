@@ -807,6 +807,20 @@ export default function MainPage({
   const peopleStampRef = useRef(null);
   const { mergePeople } = v;
   const reloadPeople = people.reload;
+  // the Person picker's people (grid editor and detail panel): the project's list, in memory
+  const canManagePeople = can(project, "manage_members");
+  const personPicker = useMemo(
+    () => ({
+      people: people.people,
+      canSeeInactive: !!people.canSeeInactive,
+      canManage: canManagePeople,
+      loading: !!people.loading,
+      error: people.error ?? null,
+      reload: reloadPeople,
+      onOpenSetup: canManagePeople && onOpenSetup ? onOpenSetup : null,
+    }),
+    [people.people, people.canSeeInactive, people.loading, people.error, reloadPeople, canManagePeople, onOpenSetup]
+  );
   useEffect(() => {
     const stamp = v.peopleStamp;
     if (stamp == null) return;
@@ -852,8 +866,9 @@ export default function MainPage({
   }, [tableRows]);
   const handleEditInternal = useCallback(
     // `lockOpts` = this tab's reservation of the cell ({lease, session}): the save frees it
-    (row, column, value, lockOpts) => v.setInternal(row, column, value, { onArchived: reloadFields, ...(lockOpts || {}) }),
-    [v.setInternal, reloadFields] // eslint-disable-line react-hooks/exhaustive-deps
+    (row, column, value, lockOpts) =>
+      v.setInternal(row, column, value, { onArchived: reloadFields, onPersonRefused: reloadPeople, ...(lockOpts || {}) }),
+    [v.setInternal, reloadFields, reloadPeople] // eslint-disable-line react-hooks/exhaustive-deps
   );
 
   // ------------------------------------------------------------------ live updates
@@ -1495,6 +1510,7 @@ export default function MainPage({
                     fields={tableFields}
                     lookups={lookups}
                     internalPeople={tablePeople}
+                    personPicker={personPicker}
                     api={api}
                     onToast={toast}
                     canDownload={allowExport}
@@ -1559,6 +1575,7 @@ export default function MainPage({
                   baseVersion,
                   baseValue,
                   onArchived: reloadFields,
+                  onPersonRefused: reloadPeople,
                   ...(lockOpts || {}),
                 })
               }
@@ -1572,6 +1589,7 @@ export default function MainPage({
               lockEditing={cellLock.editing}
               announcement={announcement}
               internalPeople={tablePeople}
+              personPicker={personPicker}
               onPeople={mergePeople}
               onDiscard={(column) => v.discardInternal(openRfi.id, column.key)}
             />

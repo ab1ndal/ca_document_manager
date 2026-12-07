@@ -3134,7 +3134,7 @@ the Engr team is the RFI's current team across rounds (spec round 2).
   marked "Not saved" with Retry). `person_inactive` (someone deactivated them meanwhile) -> toast
   "<Name> was marked inactive; pick someone else" and the directory reloads.
 
-- [ ] **Step 1: Failing tests:** keyboard flow (type "es", ↓, Enter adds the highlighted person,
+- [x] **Step 1: Failing tests:** keyboard flow (type "es", ↓, Enter adds the highlighted person,
   type "az", Enter, Done -> save called with `[ES id, AZ id]` in that order, not the old value);
   mouse click on an option adds it and Done saves (grid editor variant); Backspace removes the last
   chip; "Make lead" reorders; an unchanged list sends no request; Escape saves nothing; switch hidden for Staff; inactive group appears and sends `allowInactive`; unnamed
@@ -3156,9 +3156,9 @@ the Engr team is the RFI's current team across rounds (spec round 2).
   `engr assigned after convert drops the old text` (Person value wins, no old-text note); app
   (`tests/test_app_internal.py`) `test_converted_texts_only_unassigned_rfis`,
   `test_converted_texts_not_converted_column_400`, `test_converted_texts_needs_view`.
-- [ ] **Step 2: Run** `npx vitest run src/components` -> FAIL. **Step 3: Implement.**
-- [ ] **Step 4: Run** `npx vitest run && npm run lint && npm run build` green.
-- [ ] **Step 5: Commit** `feat(internal-columns): person picker`.
+- [x] **Step 2: Run** `npx vitest run src/components` -> FAIL. **Step 3: Implement.**
+- [x] **Step 4: Run** `npx vitest run && npm run lint && npm run build` green.
+- [x] **Step 5: Commit** `feat(internal-columns): person picker`.
 
 **What can go wrong**
 - *AG Grid popup editor vs a portalled popover:* AG Grid treats a mousedown outside its popup element
@@ -3182,6 +3182,57 @@ the Engr team is the RFI's current team across rounds (spec round 2).
   archived columns, so without the converted-texts read every unmatched / conflicting RFI would fall
   back to the response tag or a blank cell with no note; the old text, the row note and the warning
   list stay until a team is assigned (tests above).
+
+**As built (2026-12-06; binding for Tasks 9b, 9c, 10):**
+- `components/internal/PersonPicker.jsx`: `TeamPicker` (the body: team chips in order, first
+  "Lead", inline "Make lead" / remove buttons, polite announcements, the shared `ComboList` with
+  the new `inline` mode (listbox always shown in the flow; Escape / Tab / blur left to the
+  parent) and `onKeyDown` pre-handler; "Show inactive / former" for `canSeeInactive`; the
+  unnamed-member footnote and "Add people on Project setup" for managers; "Reload people" on no
+  match; "Clear team"; hint line), `PersonCellEditor` (the grid's popup editor: every change goes
+  to the grid as `{team, allowInactive}` through `onValueChange`, so a click elsewhere or an idle
+  save keeps it like the built-in editors; Done / Ctrl+Enter / Tab call `api.stopEditing()` (Tab
+  then `tabToNextCell`, Shift+Tab `tabToPreviousCell`), Escape `stopEditing(true)`; a typed key
+  that opened the editor starts the search), `PersonPopover` (detail panel: the team as chips +
+  "Change team for <column>" / "Assign people to <column>" opening the picker in the shadcn
+  Popover) and `TeamCell` (grid cell: initials chips aria-hidden, "+N" past three, the lead's
+  name from an 11rem container width (`@container` / `@min-[11rem]:inline`), the full team in an
+  sr-only "Team: ..." line and the title; inactive / left chips dashed + "(inactive)" /
+  "(left NYA)"). Pure rules and words in `lib/personPicker.js` (`pickerItems`, `toggleMember`,
+  `makeLead`, `needsAllowInactive`, `teamSrText`, `personRefusal`, `PERSON_KEYS`, ...).
+- Grid wiring: the Person colDef is `cellEditor: PersonCellEditor`, `cellEditorPopup: true`,
+  `suppressKeyboardEvent: retryKey || lockKey || (editing && PERSON_KEYS)` (`retryKey` exported);
+  `fromEditor` unwraps `{team}`; `RFITable` passes `allowInactive` from the editor value and
+  takes a `personPicker` prop ({people, canSeeInactive, canManage, loading, error, reload,
+  onOpenSetup}) into the grid context; MainPage builds it from `usePeople`. No `popupParent`
+  was set (Task 10 Step 3 checks clipping in the browser).
+- Detail panel (`InternalFields`): Person fields are editable; opening the popover reserves the
+  cell (`cellLock.begin`, as the grid editor does), a close without a save frees it, Done saves
+  with the reservation's options plus `allowInactive`; held / conflict lines show labels.
+- Save refusals: `classifySaveError` has a `person` kind (403 `person_inactive` /
+  `person_former`, 400 `person_unnamed`): toast "<Name> was marked inactive. Pick someone else,
+  or ask a PM." (the UI-pass wording), no Retry action, and `setInternal`'s new
+  `onPersonRefused` option reloads `GET /people` (MainPage passes `people.reload`).
+- New NYA column dialog: `TYPE_WORDS` gains Person; choosing it locks the scope to "Whole
+  project" ("This view" disabled with "A Person column belongs to the whole project, so every
+  view shows the same team."); without `edit_settings` nothing can be added. `PERSON_COMING`
+  now reads "Need to assign people? Use the Person type; a Text column's values can be
+  converted to it."
+- INC 3 log: `teamCellValue(column, header, value, people)` writes a Person team as its initials
+  (also used by the Submittals log, which now passes the view's map); `exportInc3Log` takes
+  `people` (ExportButton passes `lookups.internalPeople`) merged with the rows answer's
+  `internalPeople` (`fetchInc3LogAnswer`); `convertedMapping` finds a converted Person column the
+  layout maps and, only when some exported row has no team, reads `GET
+  internal-columns/{id}/converted-texts?view=<v>` once (`api.convertedTexts`). Rows carry
+  `disagree` / `oldText`; `disagreementMessage` counts only disagreements, `oldTextMessage`
+  says "Engr not assigned since the convert (old text shown): RFI ...", a failed read warns
+  "Old Engr texts could not be read; Engr shows the response tag for unassigned RFIs.". Tests in
+  `lib/__tests__/inc3LogEngr.test.js` (not `inc3LogExport.test.js`).
+- Backend: `GET /api/projects/{pid}/internal-columns/{id}/converted-texts?view=` (`export`
+  right; 400 `view_required`, 404 unknown view or column, 400 `not_converted_column` for a
+  column that is not a converted Person column) -> `{texts: {rfiId: [{viewName, text,
+  thisView}]}}` for RFIs with no team, this view's source (and a project-scope source) first,
+  blank texts skipped. Added to `tests/test_app.py` PROTECTED.
 
 #### Revision deltas for Task 9b (binding over the Task 9b text below)
 

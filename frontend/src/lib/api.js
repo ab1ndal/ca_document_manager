@@ -298,6 +298,13 @@ export const restoreInternalColumn = (api, id, version, opts) =>
 export const internalColumnValues = (api, id, opts) =>
   api.get(`/internal-columns/${encodeURIComponent(id)}/values`, opts);
 
+/**
+ * The old Text values of a converted Person column for the RFIs it has no team for (the INC 3
+ * log's "Engr" until a team is assigned): {texts: {rfiId: [{viewName, text, thisView}]}}.
+ */
+export const convertedTexts = (api, columnId, viewId, opts) =>
+  api.get(`/internal-columns/${encodeURIComponent(columnId)}/converted-texts?view=${encodeURIComponent(viewId)}`, opts);
+
 /** -> {created, skipped, view}. */
 export const copyInternalColumns = (api, viewId, { sourceIds, version, columns }, opts) =>
   api.post(`${viewPath(viewId)}/internal-columns/copy`, { sourceIds, version, columns }, opts);

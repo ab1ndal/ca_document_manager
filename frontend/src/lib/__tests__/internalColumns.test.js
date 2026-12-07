@@ -44,7 +44,7 @@ describe("keys and scope", () => {
   });
 
   it("type words never show the raw type", () => {
-    expect(TYPE_WORDS).toEqual({ text: "Text", notes: "Notes", date: "Date", choice: "Choice", yesno: "Yes/No", number: "Number" });
+    expect(TYPE_WORDS).toEqual({ text: "Text", notes: "Notes", date: "Date", choice: "Choice", yesno: "Yes/No", number: "Number", person: "Person" });
     expect(LIMITS).toEqual({ text: 500, notes: 10000, name: 80, option: 80, options: 100 });
   });
 });

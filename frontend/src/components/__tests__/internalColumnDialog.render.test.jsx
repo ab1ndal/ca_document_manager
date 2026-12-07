@@ -37,13 +37,33 @@ describe("InternalColumnDialog (create)", () => {
     expect(p.onSubmit).toHaveBeenCalledWith({ name: "Hot", type: "text", scope: "view" });
   });
 
-  it("offers six types and never Person", () => {
+  it("offers seven types, Person included", () => {
     open();
-    for (const t of ["Text", "Notes", "Date", "Choice", "Yes/No", "Number"]) {
+    for (const t of ["Text", "Notes", "Date", "Choice", "Yes/No", "Number", "Person"]) {
       expect(screen.getByRole("radio", { name: new RegExp(`^${t.replace("/", "\\/")}`) })).toBeTruthy();
     }
-    expect(screen.queryByRole("radio", { name: /Person/ })).toBeNull();
-    expect(screen.getByText("Need to assign people? A Person type is coming; Text values can be converted to it.")).toBeTruthy();
+    expect(screen.getByText("Need to assign people? Use the Person type; a Text column's values can be converted to it.")).toBeTruthy();
+  });
+
+  it("Person type forces project scope, with the reason shown", async () => {
+    const p = open();
+    typeName("Engr");
+    fireEvent.click(screen.getByRole("radio", { name: /^Person/ }));
+    const thisView = screen.getByRole("radio", { name: /This view/ });
+    expect(thisView.disabled).toBe(true);
+    expect(screen.getByText("A Person column belongs to the whole project, so every view shows the same team.")).toBeTruthy();
+    expect(screen.getByRole("radio", { name: /Whole project/ }).checked).toBe(true);
+    await submit();
+    expect(p.onSubmit).toHaveBeenCalledWith({ name: "Engr", type: "person", scope: "project" });
+  });
+
+  it("Person type needs edit_settings: without it nothing can be added", async () => {
+    const p = open({ rights: nyaRights({ view: SHARED, canSettings: false }) });
+    typeName("Engr");
+    fireEvent.click(screen.getByRole("radio", { name: /^Person/ }));
+    expect(screen.getByRole("radio", { name: /Whole project/ }).disabled).toBe(true);
+    await submit();
+    expect(p.onSubmit).not.toHaveBeenCalled();
   });
 
   it("scope help texts and the permanence line", () => {

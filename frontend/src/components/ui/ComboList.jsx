@@ -17,6 +17,9 @@ import { cn } from "@/lib/utils";
  * line under the box (e.g. "8 NYA staff, 2 new in the NYA list"). `emptyContent`: the list's
  * content when nothing matches.
  * Keyboard: type to search, Up/Down to move (Down opens), Enter to pick, Escape to close.
+ * `inline`: the listbox is always shown under the box, in the flow (a picker inside a grid
+ * editor or a popover); Escape, Tab and blur are left to the parent. `onKeyDown(e)` runs first;
+ * a handler that calls `e.preventDefault()` keeps the key from the list.
  */
 export default function ComboList({
   label,
@@ -41,10 +44,14 @@ export default function ComboList({
   focusKey,
   inputRef,
   autoFocus = false,
+  inline = false,
+  onKeyDown: onKeyDownFirst,
+  listClassName,
 }) {
   const listId = useId();
   const statusId = useId();
-  const [open, setOpen] = useState(false);
+  const [openState, setOpen] = useState(false);
+  const open = inline || openState;
   const [active, setActive] = useState(0);
   const index = Math.min(active, items.length - 1);
   const optionId = (i) => `${listId}-o${i}`;
@@ -66,6 +73,9 @@ export default function ComboList({
   };
 
   const onKeyDown = (e) => {
+    onKeyDownFirst?.(e);
+    if (e.defaultPrevented) return;
+    if (inline && (e.key === "Escape" || e.key === "Tab")) return;
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
       if (!open) {
@@ -157,7 +167,7 @@ export default function ComboList({
             setOpen(true);
           }}
           onClick={() => setOpen(true)}
-          onBlur={() => open && close()}
+          onBlur={() => !inline && open && close()}
           onKeyDown={onKeyDown}
           className={cn(
             "h-8 w-full rounded-md border border-slate-300 bg-white pr-7 text-sm text-slate-900 shadow-sm transition-colors",
@@ -169,13 +179,15 @@ export default function ComboList({
             inputClassName
           )}
         />
-        <ChevronDown
-          aria-hidden="true"
-          className={cn(
-            "pointer-events-none absolute right-2 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400 transition-transform duration-150 motion-reduce:transition-none",
-            open && "rotate-180"
-          )}
-        />
+        {inline ? null : (
+          <ChevronDown
+            aria-hidden="true"
+            className={cn(
+              "pointer-events-none absolute right-2 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400 transition-transform duration-150 motion-reduce:transition-none",
+              open && "rotate-180"
+            )}
+          />
+        )}
       </div>
       {status ? (
         <p id={statusId} role="status" className="mt-1 text-xs text-slate-500">
@@ -188,7 +200,12 @@ export default function ComboList({
         aria-label={label}
         aria-multiselectable={multiple || undefined}
         hidden={!open}
-        className="absolute left-0 right-0 z-40 mt-1 max-h-64 min-w-[12rem] overflow-y-auto overscroll-contain rounded-lg border border-slate-200 bg-white py-1 text-sm shadow-[0_8px_24px_-6px_rgb(15_23_42/0.18)]"
+        className={cn(
+          inline
+            ? "mt-1.5 max-h-60 overflow-y-auto overscroll-contain rounded-lg border border-slate-200 bg-white py-1 text-sm"
+            : "absolute left-0 right-0 z-40 mt-1 max-h-64 min-w-[12rem] overflow-y-auto overscroll-contain rounded-lg border border-slate-200 bg-white py-1 text-sm shadow-[0_8px_24px_-6px_rgb(15_23_42/0.18)]",
+          listClassName
+        )}
       >
         {items.length === 0 ? (
           <li role="presentation" className="px-3 py-2 text-slate-500">

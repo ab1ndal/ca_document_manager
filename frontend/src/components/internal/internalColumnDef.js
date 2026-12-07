@@ -5,6 +5,8 @@ import { HEADER_TIP_EDIT, HEADER_TIP_READ, flashPhase, isRetryable } from "@/lib
 import { lockOnCell } from "@/lib/cellLocks";
 import { columnHeader } from "@/lib/fieldCatalog";
 import InternalCell, { NyaEditableHeader, NyaHeader } from "@/components/internal/InternalCell.jsx";
+import { PersonCellEditor } from "@/components/internal/PersonPicker.jsx";
+import { PERSON_KEYS } from "@/lib/personPicker";
 
 const isCut = (params) => {
   const key = params.colDef?.field;
@@ -27,15 +29,17 @@ export const internalEditable = (params) => mayEdit(params) && !isCut(params);
  */
 export const cutEditable = (params) => mayEdit(params) && isCut(params);
 
-// Editor values: select editors use "" for blank; everything else goes to validateInternal as is.
+// Editor values: select editors use "" for blank; the person picker gives {team, allowInactive};
+// everything else goes to validateInternal as is.
 export const fromEditor = (column, v) => {
+  if (column.type === "person" && v && typeof v === "object" && !Array.isArray(v)) return v.team ?? null;
   if (v === "" && (column.type === "choice" || column.type === "yesno" || column.type === "date")) return null;
   if (v === undefined) return null;
   return v;
 };
 
 /** Enter or F2 on a cell whose save failed (or is held) retries it instead of opening an editor. */
-function retryKey(params) {
+export function retryKey(params) {
   const e = params.event;
   if (e?.type !== "keydown" || (e.key !== "Enter" && e.key !== "F2")) return false;
   const key = params.colDef?.field;
@@ -112,8 +116,18 @@ export function internalColumn(field, canEditInternal, getPeople = undefined) {
     };
   }
   if (t === "date") return { ...col, cellEditor: "agDateStringCellEditor", flex: 0, width: 150 };
-  // a team is edited with the person picker (people-directory Task 9), never as typed text
-  if (t === "person") return { ...col, editable: false, cellRendererParams: { clamp: 2 } };
+  // a team is edited with the person picker (a popup in the grid's own popup layer, no portal);
+  // while it is open the grid leaves its keys to it (Enter toggles, Tab saves, Escape cancels)
+  if (t === "person") {
+    return {
+      ...col,
+      cellEditor: PersonCellEditor,
+      cellEditorPopup: true,
+      cellEditorPopupPosition: "under",
+      suppressKeyboardEvent: (p) => retryKey(p) || lockKey(p) || (!!p.editing && PERSON_KEYS.has(p.event?.key)),
+      minWidth: 160,
+    };
+  }
   if (t === "number") return { ...col, cellEditor: "agNumberCellEditor", flex: 0, width: 140 };
   if (t === "yesno") {
     return {

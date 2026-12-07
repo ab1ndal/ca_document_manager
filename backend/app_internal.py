@@ -691,6 +691,40 @@ def add_internal_routes(app: FastAPI) -> None:
         return json_response({"column": column_json(column), "values": values,
                               "internalPeople": people})
 
+    @app.get(f"{base}/internal-columns/{{col_id}}/converted-texts")
+    def converted_texts(request: Request, col_id: str,
+                        view: str | None = Query(None, max_length=64),
+                        ctx: ProjectCtx = Depends(project_access("export"))):
+        """The old Text values of a converted Person column for the RFIs it has no team for
+        (the INC 3 log's "Engr" until a PM assigns one): `{texts: {rfi id: [{viewName, text,
+        thisView}]}}`, the source of `view` (and a project-scope source) first. RFI ids are
+        keys only; no person, column or email is answered."""
+        if not view:
+            return _err("view_required", 400)
+        store = store_of(request)
+        saved = _visible_view(store, ctx, view)
+        column = _column(store, ctx.pid, col_id)
+        sources = (store.internal_columns_converted(ctx.pid).get(col_id)
+                   if column.get("type") == "person" else None)
+        if not sources:
+            return _err("not_converted_column", 400)
+        assigned = {c["rfiId"] for c in store.internal_column_values(ctx.pid, col_id)
+                    if ic.stored_person_ids(c.get("value"))}
+        views = _views_by_id(store, ctx.pid)
+        ordered = sorted(sources, key=lambda s: 0 if (not s["view"] or s["view"] == saved["id"])
+                         else 1)
+        texts: dict[str, list[dict]] = {}
+        for s in ordered:
+            this_view = not s["view"] or s["view"] == saved["id"]
+            name = (views.get(s["view"]) or {}).get("name") if s["view"] else None
+            for cell in store.internal_column_values(ctx.pid, s["column"]):
+                text = cell.get("value")
+                if cell["rfiId"] in assigned or not isinstance(text, str) or not text.strip():
+                    continue
+                texts.setdefault(cell["rfiId"], []).append(
+                    {"viewName": name, "text": text.strip(), "thisView": this_view})
+        return json_response({"texts": texts})
+
     # ------------------------------------------------------------ values
 
     @app.get(f"{base}/views/{{view}}/internal-values")

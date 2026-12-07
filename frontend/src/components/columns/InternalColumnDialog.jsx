@@ -9,7 +9,7 @@ import ProblemNote from "@/components/columns/ProblemNote";
 import { useReturnFocus } from "@/hooks/useReturnFocus";
 import { LIMITS, TYPE_WORDS } from "@/lib/internalColumns";
 import {
-  PERSON_COMING, PROJECT_HELP, SCOPE_FIXED, accNameWarning, nameError, optionsDraft, optionsError, optionsPayload, scopeHelp,
+  PERSON_COMING, PERSON_SCOPE, PROJECT_HELP, SCOPE_FIXED, accNameWarning, nameError, optionsDraft, optionsError, optionsPayload, scopeHelp,
 } from "@/lib/internalColumnsPanel";
 import { cn } from "@/lib/utils";
 
@@ -20,6 +20,7 @@ const TYPE_HINTS = {
   choice: "One of a list you set",
   yesno: "Yes, No or blank",
   number: "Any number",
+  person: "People from this project's list, lead first",
 };
 
 /*
@@ -62,7 +63,9 @@ function ColumnForm({ mode = "create", column = null, view, rights, fieldSource,
   const nameProblem = nameError(name);
   const optProblem = type === "choice" ? optionsError(options) : null;
   const warning = nameProblem ? null : accNameWarning(name, fieldSource);
-  const blocked = !!nameProblem || !!optProblem || (!editing && !(scope === "view" ? rights?.view?.allowed : rights?.project?.allowed));
+  // a Person column is always project-wide (needs edit_settings); the view choice says why
+  const shownScope = !editing && type === "person" ? "project" : scope;
+  const blocked = !!nameProblem || !!optProblem || (!editing && !(shownScope === "view" ? rights?.view?.allowed : rights?.project?.allowed));
 
   const submit = async (e) => {
     e.preventDefault();
@@ -81,7 +84,7 @@ function ColumnForm({ mode = "create", column = null, view, rights, fieldSource,
         return;
       }
     } else {
-      payload = { name: name.trim(), type, scope, ...(type === "choice" ? { options: optionsPayload(options) } : {}) };
+      payload = { name: name.trim(), type, scope: shownScope, ...(type === "choice" ? { options: optionsPayload(options) } : {}) };
     }
     setBusy(true);
     setProblem(null);
@@ -194,8 +197,8 @@ function ColumnForm({ mode = "create", column = null, view, rights, fieldSource,
                     label="This view"
                     hint={scopeHelp(view?.name ?? "this view")}
                     icon={LayoutList}
-                    checked={scope === "view"}
-                    state={rights?.view}
+                    checked={shownScope === "view"}
+                    state={type === "person" ? { allowed: false, reason: PERSON_SCOPE } : rights?.view}
                     onPick={() => setScope("view")}
                     group={ids.scope}
                   />
@@ -204,7 +207,7 @@ function ColumnForm({ mode = "create", column = null, view, rights, fieldSource,
                     label="Whole project"
                     hint={PROJECT_HELP}
                     icon={Globe2}
-                    checked={scope === "project"}
+                    checked={shownScope === "project"}
                     state={rights?.project}
                     onPick={() => setScope("project")}
                     group={ids.scope}

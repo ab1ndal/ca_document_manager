@@ -95,3 +95,93 @@ describe("NYA fields in the detail panel", () => {
     expect(api.get).not.toHaveBeenCalled();
   });
 });
+
+// ---------------------------------------------------------------- Person fields (people Task 9)
+const ENGR = { id: "engr", key: "nya:engr", name: "Engr", type: "person", scope: "project" };
+const ES = "e00000000001";
+const AZ = "e00000000002";
+const JB = "e00000000003";
+const DIRECTORY = [
+  { id: ES, kind: "staff", name: "Eleanor Siow", initials: "ES", status: "active" },
+  { id: AZ, kind: "outside_person", name: "Ana Zhou", initials: "AZ", status: "active" },
+  { id: JB, kind: "staff", name: "Jay Bell", initials: "JB", status: "inactive" },
+];
+const personAnswer = async () => ({
+  fields: [{ key: "nya:engr", value: [ES], version: 2 }],
+  internalPeople: { [ES]: { label: "Eleanor Siow (ES)", initials: "ES", status: "active" } },
+});
+const picker = (over = {}) => ({ people: DIRECTORY, canSeeInactive: false, canManage: false, loading: false, error: null, reload: vi.fn(), ...over });
+
+describe("Person fields in the detail panel", () => {
+  it("shows the label from the detail read's internalPeople (read-only users see the label only)", async () => {
+    render(<InternalFields api={apiWith(personAnswer)} viewId="v1" rfiId="r1" columns={[ENGR]} edits={{}} canEdit={false} />);
+    await flush();
+    expect(screen.getByText("Eleanor Siow (ES)")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /team|Assign/ })).toBeNull();
+    expect(document.body.innerHTML).not.toContain(ES);
+  });
+
+  it("an editor changes the team in a popover; Done saves the list with the fetched version", async () => {
+    const onSave = vi.fn(async (_c, value) => ({ value, version: 3 }));
+    render(<InternalFields api={apiWith(personAnswer)} viewId="v1" rfiId="r1" columns={[ENGR]} edits={{}} canEdit onSave={onSave} personPicker={picker()} />);
+    await flush();
+    expect(screen.getByText(/Team: Eleanor Siow/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Change team for Engr" }));
+    await flush();
+    fireEvent.click(screen.getByRole("option", { name: /Ana Zhou/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    await flush();
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(onSave.mock.calls[0].slice(1, 4)).toEqual([[ES, AZ], 2, [ES]]);
+    expect(screen.queryByRole("button", { name: "Done" })).toBeNull();
+  });
+
+  it("Done without a change and Escape save nothing", async () => {
+    const onSave = vi.fn();
+    render(<InternalFields api={apiWith(personAnswer)} viewId="v1" rfiId="r1" columns={[ENGR]} edits={{}} canEdit onSave={onSave} personPicker={picker()} />);
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: "Change team for Engr" }));
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: "Change team for Engr" }));
+    await flush();
+    fireEvent.click(screen.getByRole("option", { name: /Ana Zhou/ }));
+    fireEvent.keyDown(screen.getByRole("combobox"), { key: "Escape" });
+    await flush();
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it("opening reserves the cell; a close without a save frees it; a save carries the reservation", async () => {
+    const cellLock = { begin: vi.fn(() => "h1"), end: vi.fn(), saveOptions: vi.fn(() => ({ lease: "L", session: "S" })) };
+    const onSave = vi.fn(async (_c, value) => ({ value, version: 3 }));
+    render(<InternalFields api={apiWith(personAnswer)} viewId="v1" rfiId="r1" columns={[ENGR]} edits={{}} canEdit onSave={onSave} cellLock={cellLock} personPicker={picker()} />);
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: "Change team for Engr" }));
+    await flush();
+    expect(cellLock.begin).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await flush();
+    expect(cellLock.end).toHaveBeenCalledWith("h1");
+    fireEvent.click(screen.getByRole("button", { name: "Change team for Engr" }));
+    await flush();
+    fireEvent.click(screen.getByRole("option", { name: /Ana Zhou/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    await flush();
+    expect(onSave.mock.calls[0][4]).toEqual({ lease: "L", session: "S" });
+  });
+
+  it("an inactive person picked by a manager is saved with allowInactive", async () => {
+    const onSave = vi.fn(async (_c, value) => ({ value, version: 3 }));
+    render(<InternalFields api={apiWith(personAnswer)} viewId="v1" rfiId="r1" columns={[ENGR]} edits={{}} canEdit onSave={onSave} personPicker={picker({ canSeeInactive: true, canManage: true })} />);
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: "Change team for Engr" }));
+    await flush();
+    fireEvent.click(screen.getByRole("switch", { name: "Show inactive / former" }));
+    fireEvent.click(screen.getByRole("option", { name: /Jay Bell/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    await flush();
+    expect(onSave.mock.calls[0][1]).toEqual([ES, JB]);
+    expect(onSave.mock.calls[0][4]).toEqual({ allowInactive: true });
+  });
+});

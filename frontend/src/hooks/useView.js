@@ -440,7 +440,7 @@ export function useView(api, { projectId, onToast, kind = DEFAULT_KIND } = {}) {
    */
   const setInternal = useCallback(
     async (row, column, raw, opts = {}) => {
-      const { onArchived, lease, session, onSettled, allowInactive } = opts;
+      const { onArchived, lease, session, onSettled, allowInactive, onPersonRefused } = opts;
       const s = stateRef.current;
       if (!s.view || !row?.id || !column?.key) {
         onSettled?.(false);
@@ -526,6 +526,7 @@ export function useView(api, { projectId, onToast, kind = DEFAULT_KIND } = {}) {
             ? { label: "Retry", ariaLabel: `Retry: ${said}`, onClick: () => retryRef.current?.(row.id, column) }
             : undefined;
           toast(said, "error", action ? { action } : undefined);
+          if (kind === "person") onPersonRefused?.(); // someone was marked inactive meanwhile: read the people again
           if (kind === "not_in_view" && argsRef.current && stateRef.current.view === view) {
             fetchView(argsRef.current, { silent: true });
           }

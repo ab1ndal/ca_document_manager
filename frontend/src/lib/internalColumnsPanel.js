@@ -14,7 +14,9 @@ export const NO_SETTINGS_REASON = "Needs project settings rights";
 export const NO_EDIT_REASON = "Needs the right to edit this view";
 export const SCOPE_FIXED = "Type and scope can't be changed later.";
 export const PROJECT_HELP = "One value per RFI, shared by every view that shows it (e.g. Engr).";
-export const PERSON_COMING = "Need to assign people? A Person type is coming; Text values can be converted to it.";
+export const PERSON_COMING = "Need to assign people? Use the Person type; a Text column's values can be converted to it.";
+/** Why a Person column is always project-wide (shown on the locked "This view" choice). */
+export const PERSON_SCOPE = "A Person column belongs to the whole project, so every view shows the same team.";
 export const NONE_OPTION = "— None —";
 export const STALE_TEXT = "This view changed since you opened the panel. Reload it to add the column.";
 export const COPY_HELP = "Copies the column and its options, not the values.";

@@ -386,6 +386,9 @@ const RFITable = ({
   announcement,
   // the view's Person labels ({id: {label, initials, status}}; people-directory Task 7)
   internalPeople,
+  // the Person picker's people (people-directory Task 9): {people, canSeeInactive, canManage,
+  // loading, error, reload, onOpenSetup}
+  personPicker,
 }) => {
   const ui = useItemKind();
   const shownEmpty = emptyMessage ?? `No ${ui.countMany} in this list`;
@@ -517,10 +520,10 @@ const RFITable = ({
     () => ({
       lookups, api, onToast, canDownload, flagDefs, canEditInternal, readOnlyInternal, lastChange, onRetryInternal,
       locks, flash, edits, canTakeOver, claimed, onAskTakeOver: askTakeOver, onEditHere: editHere, onReviewInternal,
-      internalPeople: people,
+      internalPeople: people, personPicker,
     }),
     [lookups, api, onToast, canDownload, flagDefs, canEditInternal, readOnlyInternal, lastChange, onRetryInternal,
-      locks, flash, edits, canTakeOver, claimed, askTakeOver, editHere, onReviewInternal, people]
+      locks, flash, edits, canTakeOver, claimed, askTakeOver, editHere, onReviewInternal, people, personPicker]
   );
   // Person labels changed (a merge, a people reload): redraw the Person columns only.
   useEffect(() => {
@@ -630,7 +633,9 @@ const RFITable = ({
     const baseOpts = base ? { baseVersion: base.version, baseValue: base.value } : {};
     // a save with this tab's reservation: the server frees the cell with it
     const lockOpts = cellLock?.saveOptions ? cellLock.saveOptions(e.data.id, column.id) : null;
-    onEditInternal?.(e.data, column, value, { ...baseOpts, ...(lockOpts || {}) });
+    // the person picker says when an added person is inactive (a PM / Admin chose to show them)
+    const allowInactive = column.type === "person" && e.newValue?.allowInactive ? { allowInactive: true } : {};
+    onEditInternal?.(e.data, column, value, { ...baseOpts, ...(lockOpts || {}), ...allowInactive });
   };
   // The editor opened (the grid allowed it): reserve the cell; nothing waits on that.
   const handleEditingStarted = (e) => {

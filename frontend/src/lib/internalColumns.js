@@ -16,7 +16,7 @@ const ID_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 
 /** The types a column can be created with, in words (Person is phase 2: not offered). */
-export const TYPE_WORDS = { text: "Text", notes: "Notes", date: "Date", choice: "Choice", yesno: "Yes/No", number: "Number" };
+export const TYPE_WORDS = { text: "Text", notes: "Notes", date: "Date", choice: "Choice", yesno: "Yes/No", number: "Number", person: "Person" };
 
 /** A choice cell whose column definition isn't loaded: never show the stored option id. */
 export const NOT_LOADED = "Not loaded";

@@ -6,7 +6,9 @@ import { formatDate, formatFileStamp } from "./dates.js";
 import { exportFileName } from "./exportSheets.js";
 import { exportGroupLabel } from "./viewGroups.js";
 import { rowsRequestUrl } from "./views.js";
-import { displayInternal, mergeTeamValue } from "./internalColumns.js";
+import { displayInternal, displayInternalInitials, mergeTeamValue } from "./internalColumns.js";
+import { teamIds } from "./people.js";
+import { convertedTexts } from "./api.js";
 
 // fallback until the API with log layouts is deployed everywhere; remove next release
 export const INC3_LOG_COLUMNS = [
@@ -53,14 +55,34 @@ const YN_HEADER = /\(Y\/N\)\s*$/i;
 
 /**
  * What an NYA value writes into a log header: Y / N for a Yes/No column under a "(Y/N)" header,
- * a real date for an NYA date, else the shown text (labels, never ids); null for blank.
+ * a real date for an NYA date, a Person team as its initials in order ("AG, AZ"; inactive or
+ * left people keep theirs, no marker: the log holds initials; `people` = the `internalPeople`
+ * map), else the shown text (labels, never ids); null for blank.
  */
-export function teamCellValue(column, header, value) {
+export function teamCellValue(column, header, value, people = undefined) {
   if (empty(value)) return null;
   if (column?.type === "yesno" && YN_HEADER.test(header)) return value ? "Y" : "N";
   if (column?.type === "date") return toExcelDate(value);
+  if (column?.type === "person") return displayInternalInitials(column, value, people);
   return displayInternal(column, value);
 }
+
+/**
+ * The old texts of a converted Person column shown for one RFI ("" when none): this view's
+ * source when it has one, else every source's text named by its view ("INC 2: ES; INC 3: JB").
+ */
+export function oldTextShown(entries) {
+  const list = (entries || []).filter((e) => e && !empty(e.text));
+  if (!list.length) return "";
+  const own = list.filter((e) => e.thisView);
+  if (own.length) return own.map((e) => e.text).join("; ");
+  if (list.length === 1) return list[0].text;
+  return list.map((e) => (e.viewName ? `${e.viewName}: ${e.text}` : e.text)).join("; ");
+}
+
+/** A Person column made by a Text -> Person convert (its old texts are read for the log). */
+const isConverted = (column) =>
+  column?.type === "person" && Array.isArray(column.convertedFrom) && column.convertedFrom.length > 0;
 
 function serverCell(header, log) {
   const v = log[header];
@@ -77,7 +99,7 @@ function serverCell(header, log) {
  * its headers order the row and its `mapping` fills the team columns from the view's NYA
  * columns (`columns`: by key) through `mergeTeamValue`, the server's rule.
  */
-export function buildInc3LogRows(rows, { layout = null, columns = null } = {}) {
+export function buildInc3LogRows(rows, { layout = null, columns = null, people = undefined, oldTexts = null } = {}) {
   const headers = layout?.headers?.length ? layout.headers : INC3_LOG_COLUMNS;
   const byKey = new Map((columns || []).map((c) => [c.key, c]));
   const out = [];
@@ -86,6 +108,8 @@ export function buildInc3LogRows(rows, { layout = null, columns = null } = {}) {
     if (!log || typeof log !== "object") continue;
     const suggested = new Set(Array.isArray(log._suggested) ? log._suggested : []);
     const notes = new Map();
+    let disagree = false;
+    let oldText = false;
     const values = headers.map((header) => {
       const server = serverCell(header, log);
       if (!layout) return server;
@@ -93,11 +117,21 @@ export function buildInc3LogRows(rows, { layout = null, columns = null } = {}) {
       if (!isTeam) return server;
       const key = layout.mapping?.[header]?.key;
       const column = key ? byKey.get(key) : null;
-      const team = column ? teamCellValue(column, header, r[key]) : null;
+      let team = column ? teamCellValue(column, header, r[key], people) : null;
+      // unassigned since the Text -> Person convert: the old text stays, with a note, until a
+      // PM assigns a team (never silently the response tag or a blank cell)
+      const old = team === null && isConverted(column) && oldTexts ? oldTextShown(oldTexts[r.id]) : "";
+      if (old) team = old;
       const merged = mergeTeamValue(header, layout, team, server);
       // the server's "suggested" mark stays only while its value is the one written
       if (!merged.suggested && merged.value !== server) suggested.delete(header);
-      if (merged.note) notes.set(header, merged.note);
+      if (merged.note) disagree = true;
+      if (old) {
+        oldText = true;
+        notes.set(header, [`${header}: not yet assigned in the app; old text "${old}"`, merged.note].filter(Boolean).join("\n"));
+      } else if (merged.note) {
+        notes.set(header, merged.note);
+      }
       return merged.value ?? null;
     });
     const rounds = Number(log._rounds);
@@ -105,6 +139,8 @@ export function buildInc3LogRows(rows, { layout = null, columns = null } = {}) {
       values,
       suggested,
       notes,
+      disagree,
+      oldText,
       number: log[NUMBER_HEADER] ?? null,
       // one row per RFI: an RFI NYA answered more than once, or back with NYA for a new round,
       // says so on its RFI Number cell (never silent)
@@ -148,10 +184,22 @@ export function layoutNotes(layout) {
 
 /** Rows whose team Engr differs from the response tag, as one warning ("" when none). */
 export function disagreementMessage(rows) {
-  const numbers = (rows || []).filter((r) => r.notes?.size).map((r) => r.number);
+  // built rows say whether a note is a disagreement; hand-made ones count any note
+  const numbers = (rows || []).filter((r) => (r.disagree !== undefined ? r.disagree : r.notes?.size)).map((r) => r.number);
   if (!numbers.length) return "";
   return `The team's Engr differs from the response tag for RFI ${numbers.join(", ")}; the team's value was exported (see the Engr notes).`;
 }
+
+/** RFIs whose Engr shows the old text of a converted column, as one warning ("" when none). */
+export function oldTextMessage(rows, header = "Engr") {
+  const numbers = (rows || []).filter((r) => r.oldText).map((r) => r.number);
+  if (!numbers.length) return "";
+  return `${header} not assigned since the convert (old text shown): RFI ${numbers.join(", ")}. Assign the team in the app to replace it.`;
+}
+
+/** Said when the old texts of a converted Person column could not be read. */
+export const oldTextsFailedMessage = (header = "Engr") =>
+  `Old ${header} texts could not be read; ${header} shows the response tag for unassigned RFIs.`;
 
 const SUGGESTED_NOTE = "Suggested from the response text — please check.";
 const NUMBER_COLUMN = "RFI Number";
@@ -280,11 +328,32 @@ const INC3_TIMEOUT_MS = 15000;
  * list (the saved view's rows by id) and for the shown group; `nyaKeys` (the layout's mapped
  * NYA columns) come with whole Notes (`nyaFull=true`), never the table's cut preview.
  */
-export async function fetchInc3LogRows(api, { viewId, q = "", group = null, nyaKeys = [] }) {
+export async function fetchInc3LogRows(api, args) {
+  return (await fetchInc3LogAnswer(api, args)).items;
+}
+
+/** As fetchInc3LogRows, with the answer's Person labels: {items, internalPeople}. */
+export async function fetchInc3LogAnswer(api, { viewId, q = "", group = null, nyaKeys = [] }) {
   let url = rowsRequestUrl({ view: viewId, q, fieldKeys: [INC3_LOG_FIELD, ...nyaKeys], group });
   if (nyaKeys.length) url += `${url.includes("?") ? "&" : "?"}nyaFull=true`;
   const res = await api.get(url, { timeoutMs: INC3_TIMEOUT_MS });
-  return res?.items || [];
+  const people = res?.internalPeople;
+  return { items: res?.items || [], internalPeople: people && typeof people === "object" ? people : {} };
+}
+
+/**
+ * The converted Person column a layout maps ({header, column}) when some row has no team in it
+ * (its old texts are read for those rows); null when there is nothing to read.
+ */
+export function convertedMapping(layout, columns, items) {
+  const byKey = new Map((columns || []).map((c) => [c.key, c]));
+  for (const header of layout?.headers || []) {
+    const key = layout.mapping?.[header]?.key;
+    const column = key ? byKey.get(key) : null;
+    if (!isConverted(column)) continue;
+    if ((items || []).some((r) => r?.[INC3_LOG_FIELD] && !teamIds(r[key]).length)) return { header, column };
+  }
+  return null;
 }
 
 /** The NYA keys a layout's mapping fills (each once, in header order). */
@@ -307,15 +376,29 @@ const filePrefix = (layout) =>
  * INC 3 headers, team columns blank); `columns`: the view's NYA columns (types, labels).
  * `loadExcel`: resolves to the ExcelJS module. `warn`: blank columns, Engr disagreements.
  */
-export async function exportInc3Log({ api, data, meta, group = null, layout = null, columns = null, loadExcel, save, now = () => new Date(), warn, notice }) {
+export async function exportInc3Log({ api, data, meta, group = null, layout = null, columns = null, people = undefined, loadExcel, save, now = () => new Date(), warn, notice }) {
   const view = meta?.view || data?.view || "";
   const name = layout?.name || "INC 3 log";
   const headers = layout?.headers?.length ? layout.headers : INC3_LOG_COLUMNS;
-  const [items, { default: ExcelJS }] = await Promise.all([
-    fetchInc3LogRows(api, { viewId: meta?.viewId, q: meta?.q || "", group, nyaKeys: mappedKeys(layout) }),
+  const [answer, { default: ExcelJS }] = await Promise.all([
+    fetchInc3LogAnswer(api, { viewId: meta?.viewId, q: meta?.q || "", group, nyaKeys: mappedKeys(layout) }),
     loadExcel(),
   ]);
-  const rows = buildInc3LogRows(items, { layout, columns });
+  const items = answer.items;
+  // the view's labels, then the ones this answer brought (a later entry wins)
+  const labels = { ...(people || {}), ...answer.internalPeople };
+  // one read of a converted Person column's old texts, only when some row has no team
+  const conv = layout ? convertedMapping(layout, columns, items) : null;
+  let oldTexts = null;
+  let oldTextsFailed = false;
+  if (conv) {
+    try {
+      oldTexts = (await convertedTexts(api, conv.column.id, meta?.viewId, { timeoutMs: INC3_TIMEOUT_MS }))?.texts || {};
+    } catch {
+      oldTextsFailed = true; // said below; those cells keep the response tag
+    }
+  }
+  const rows = buildInc3LogRows(items, { layout, columns, people: labels, oldTexts });
   if (!rows.length) return 0;
   const exportedAt = now();
   const fromLayout = layoutNotes(layout);
@@ -327,6 +410,9 @@ export async function exportInc3Log({ api, data, meta, group = null, layout = nu
   if (blank.size) warn?.(blankColumnsMessage(blank, name));
   const differs = disagreementMessage(rows);
   if (differs) warn?.(differs);
+  const old = oldTextMessage(rows, conv?.header);
+  if (old) warn?.(old);
+  if (oldTextsFailed) warn?.(oldTextsFailedMessage(conv.header));
   const said = roundsToastText(rounds);
   if (said) notice?.(`${name.charAt(0).toUpperCase()}${name.slice(1)} exported. ${said}`);
   return rows.length;
