@@ -181,11 +181,33 @@ def preset_columns(layout: LogLayout) -> list[dict]:
     return out
 
 
+# Other names a team column may carry for a header (folded like any name). "Engineer assigned"
+# is the project-wide Person column that replaces the log's "Engr"; a view with both columns is
+# ambiguous (named in the export's warning), never a silent pick.
+HEADER_ALIASES: dict[str, tuple[str, ...]] = {"Engr": ("Engineer assigned",)}
+
+
 def _matches(header: str, name: str) -> bool:
     folded = fold_name(name)
     if folded == fold_name(header):
         return True
+    if any(folded == fold_name(alias) for alias in HEADER_ALIASES.get(header, ())):
+        return True
     return header.endswith(YN_SUFFIX) and folded == fold_name(_preset_name(header))
+
+
+def alias_covered(layout: LogLayout, columns: list[dict]) -> set[str]:
+    """Preset column names already covered by a column under another name (`HEADER_ALIASES`,
+    e.g. "Engineer assigned" for "Engr"): adding the layout's columns skips them, so a view
+    never gets an "Engr" Text column next to the Person one (which would make Engr ambiguous)."""
+    out = set()
+    for header, aliases in HEADER_ALIASES.items():
+        if header not in layout.team and header not in layout.overridable:
+            continue
+        folded = {fold_name(a) for a in aliases}
+        if any(fold_name(c["name"]) in folded for c in columns):
+            out.add(_preset_name(header))
+    return out
 
 
 def match_log_columns(layout: LogLayout, columns: list[dict]) -> dict:

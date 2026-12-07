@@ -397,6 +397,15 @@ def _listed_keys(view: dict, *, shown_only: bool = False) -> list[str]:
             and (not shown_only or c["enabled"])]
 
 
+def _alias_candidates(store, pid: str, view: dict) -> list[dict]:
+    """Columns that can stand in for a log header on this view: the ones it lists plus every
+    project-scope column of its kind (offered to every view)."""
+    listed = _listable_on(store, pid, view)
+    keys = {c["key"] for c in listed}
+    return listed + [c for c in store.list_internal_columns(pid, kind=_view_kind(view))
+                     if c["scope"] == "project" and c["key"] not in keys]
+
+
 def _listable_on(store, pid: str, view: dict, *, shown_only: bool = False) -> list[dict]:
     """The live columns of the view's kind the view lists (enabled or not; `shown_only`:
     enabled) and may list, in its order."""
@@ -1187,8 +1196,9 @@ def add_internal_routes(app: FastAPI) -> None:
                        if lay.id == body.layout), None)
         if layout is None:
             return _err("layout_not_enabled", 400)
+        covered = LL.alias_covered(layout, _alias_candidates(store, ctx.pid, target))
         definitions = [{**c, "origin": {"preset": layout.id}}
-                       for c in LL.preset_columns(layout)]
+                       for c in LL.preset_columns(layout) if c["name"] not in covered]
         return _added(store, ctx, target, definitions, body.version, body.columns)
 
     # ------------------------------------------------------------ log layouts
@@ -1267,8 +1277,10 @@ def add_internal_routes(app: FastAPI) -> None:
         out = []
         for lay in layouts:
             match = LL.match_log_columns(lay, listed)
-            preset = [{**c, "onView": ic.name_conflict(c["name"], "view", saved["id"],
-                                                       live, kind=kind) is not None}
+            covered = LL.alias_covered(lay, _alias_candidates(store, ctx.pid, saved))
+            preset = [{**c, "onView": c["name"] in covered
+                       or ic.name_conflict(c["name"], "view", saved["id"], live,
+                                           kind=kind) is not None}
                       for c in LL.preset_columns(lay)]
             out.append({"id": lay.id, "name": lay.name, "description": lay.description,
                         "headers": list(lay.headers),

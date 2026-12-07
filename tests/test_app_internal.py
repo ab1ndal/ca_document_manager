@@ -717,6 +717,22 @@ def test_preset_route_creates_log_columns_in_one_write(env):
                          json={"layout": "inc3-log", "version": 1}).status_code == 403
 
 
+def test_preset_skips_engr_when_engineer_assigned_exists(env):
+    """A project's "Engineer assigned" column fills the log's Engr: adding the log's columns
+    never creates an "Engr" next to it, and the layouts list maps Engr to it."""
+    ea = col(env, scope="project", name="Engineer assigned")
+    mine = shared_view(env)
+    v = env.store.get_view_def(P, mine["id"])
+    r = env.http.post(f"{BASE}/views/{mine['id']}/internal-columns/preset", headers=AUTH,
+                      json={"layout": "inc3-log", "version": v["version"]})
+    assert r.status_code == 201, r.text
+    assert "Engr" not in [c["name"] for c in r.json()["created"]]
+    list_on(env, mine["id"], ea["key"])
+    lay = env.http.get(f"{BASE}/views/{mine['id']}/log-layouts", headers=AUTH).json()["layouts"][0]
+    assert lay["mapping"]["Engr"] == {"key": ea["key"]}
+    assert next(c for c in lay["presetColumns"] if c["name"] == "Engr")["onView"] is True
+
+
 def test_preset_refused_when_layout_not_enabled(env):
     env.store.set_config(P, "log_layouts", [])
     v = env.store.get_view_def(P, "inc-3")
