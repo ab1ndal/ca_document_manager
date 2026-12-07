@@ -236,7 +236,6 @@ function displayedRows(gridApi) {
   return rows;
 }
 
-const passesBackFilter = (node) => !!node.data?._backWithNya;
 
 /** Keys of two cell maps ("<itemId>|nya:<id>" -> anything) whose entries differ. */
 function changedKeys(prev, next) {
@@ -371,6 +370,8 @@ const RFITable = ({
   onRetryInternal,
   onEditCut,
   backOnly = false,
+  // the tally strip's filter: only these row ids (null = every row)
+  idFilter = null,
   // live updates (plan 2026-12-06-cell-lock-live-updates.md): cells others edit, values that
   // just arrived, this tab's cell reservation and the table's one status line
   locks,
@@ -400,6 +401,11 @@ const RFITable = ({
     backOnlyRef.current = backOnly;
     if (gridApi && !gridApi.isDestroyed()) gridApi.onFilterChanged();
   }, [gridApi, backOnly]);
+  const idSetRef = useRef(null);
+  useEffect(() => {
+    idSetRef.current = idFilter ? new Set(idFilter.map(String)) : null;
+    if (gridApi && !gridApi.isDestroyed()) gridApi.onFilterChanged();
+  }, [gridApi, idFilter]);
 
   const rootRef = useRef(null);
   const statusRef = useRef(null);
@@ -746,7 +752,13 @@ const RFITable = ({
     editCut(params);
   };
 
-  const isBackFilterPresent = useMemo(() => () => backOnlyRef.current, []);
+  // external filters ("Back with NYA", the tally strip's ids): header filters keep working
+  const isExternalFilterPresent = useMemo(() => () => backOnlyRef.current || !!idSetRef.current, []);
+  const passesExternalFilter = useMemo(
+    () => (node) =>
+      (!backOnlyRef.current || !!node.data?._backWithNya) && (!idSetRef.current || idSetRef.current.has(String(node.data?.id))),
+    []
+  );
   const overlay = useMemo(
     () => `<span style="color:#64748b;font-size:14px">${escapeHtml(shownEmpty)}</span>`,
     [shownEmpty]
@@ -792,8 +804,8 @@ const RFITable = ({
           onCellEditingStarted={handleEditingStarted}
           onCellEditingStopped={handleEditingStopped}
           onModelUpdated={handleModelUpdated}
-          isExternalFilterPresent={isBackFilterPresent}
-          doesExternalFilterPass={passesBackFilter}
+          isExternalFilterPresent={isExternalFilterPresent}
+          doesExternalFilterPass={passesExternalFilter}
           stopEditingWhenCellsLoseFocus={true}
         />
       </div>

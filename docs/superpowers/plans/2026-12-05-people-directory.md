@@ -3460,6 +3460,53 @@ directory.
   `npx vitest run && npm run lint && npm run build`.
 - [ ] **Step 5: Commit** `feat(people): Engr tally and status counts strip`.
 
+**As built (2026-12-06; binding for Tasks 9c, 10):**
+- Step 0: `nya_answered_since` was missing (added to `nya_ball.py`, tests in `test_nya_ball.py`);
+  `Store.internal_stamp` exists in all three stores, so the dashboard key uses it (no
+  `internal_values_stamp`, no store method; contract test
+  `test_internal_stamp_moves_on_person_set_and_clear`).
+- `ViewService.group_items(view, user, group="with_nya") -> GroupItems | None`
+  (`GroupItems(items, built, warnings, ball)`): the group through `_group_result` with the rows
+  route's arguments (no terms, `saved_query=True`, the view's enabled columns as `fields`; the
+  cache key now comes from `_group_cache_key`, shared with `_group_result`, unchanged); items
+  are the `StoredRfi`s of `_group_rows` (the row snapshot) for the placed included + review ids,
+  `received_at` from one `get_rfi_derived` read and `shown_received`; `ball` =
+  `people_tally.Ball(user_id, conditions_since, earlier_accounts)` from the build context (+ one
+  `nya_seen_accounts` read, so the strip counts answers through earlier accounts as the
+  dashboard does). None ("Preparing") while another build of the key runs past
+  `GROUP_BUILD_WAIT_SECONDS`. RFI views only (`ValueError("rfi_only")`, route 400
+  `not_rfi_view`).
+- `people_tally.counts(items, values, people, *, today, ball)` / `choice_counts(items, values,
+  column)`; `TallyItem` / `Ball` dataclasses live there (not in `views.py`). Entries carry
+  `rfiIds` (awaiting: the chip number), `overdueIds` and `answeredIds` (answered-waiting, apart);
+  the person part adds `answeredWaiting: {count, rfiIds}` (distinct). So the "union" invariant of
+  `test_column_tally_counts_match_group` is over `rfiIds` + `answeredIds`. `noValue` carries
+  `label: "No status"`.
+- Route answers also `built` (hit | incremental | full); 400 `column_required` when neither
+  column is given; a column must be live, of the right type and `may_list` on the view (it need
+  not be listed in the view's columns). Loud lines in `warnings`: no ACC account, Unknown person,
+  Unknown option. `_NO_PREWARM` gains `views/[^/]+/column-tally`.
+- Admin `pms`: `list_directory` active staff PMs (test in `test_dashboard_firm_headlines.py`).
+  Other `list_members(` consumers kept as they are (they mean "every member row", not "current
+  members"): `app.py` GET /members (the member list shows project status), `app_highlights`
+  `_Authors` (names of past authors), `app_people.member_is_caller`, `people_cli.deleted_members`,
+  `projects_cli.backfill_member_names`.
+- Dashboard: `DashboardService.person_columns()` / `engineers(column)`; `summary(...,
+  person_column=None)`, key `(…, ctx_key, *extra_key, is_admin)`; engineers read inside the
+  keyed build; labels per request through `people_map`; `_person` words statuses with
+  `people_directory.display_suffix` ("(inactive)", "(left NYA)"). Parity test
+  `test_engineer_counts_match_people_tally` and `test_engineer_breakdown_and_stamp_key` are in
+  `tests/test_dashboard_service.py` (where the stage-6 engineer test lives), not `test_dashboard.py`.
+- Frontend: `components/internal/PersonTally.jsx` (chips are `aria-pressed` buttons with the
+  full name in a hover / focus tooltip; "N overdue" is its own button filtering to the overdue
+  subset; status counts are buttons; pill "Filtered: AZ (3)" with "Clear filter <name>"; a polite
+  "N RFIs shown"; 202 retried every 2 s up to 6 times; Retry on failure; warnings shown), pure
+  rules and words in `lib/personTally.js`, `api.columnTally`, `RFITable` prop `idFilter` (one
+  external filter with "Back with NYA"). Shown on RFI views in "With NYA now" only; the filter is
+  cleared on a view / group change and follows its entry when the counts refresh (every new
+  `data`, i.e. rows answers and saved values). The Staff "You" chip is not built: with the Q11
+  default everyone sees every chip.
+
 **What can go wrong**
 - *Counts differ from the table:* both read the same group result for the same generation;
   `test_column_tally_counts_match_group`. `groupTotal` is the listed (included + needs review)

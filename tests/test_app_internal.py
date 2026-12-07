@@ -1372,3 +1372,159 @@ def test_converted_texts_needs_view(cenv):
     r = converted_texts(cenv, person["id"], view=None)
     assert r.status_code == 400 and r.json() == {"error": "view_required"}
     assert converted_texts(cenv, person["id"], view="no-such-view").status_code == 404
+
+
+# ====================================================================== column tally (Task 9b)
+# GET /views/{v}/column-tally: the "Engr" strip over the view's "With NYA now" group.
+
+def tally(env, view="inc-3", headers=AUTH, **params):
+    return env.http.get(f"{BASE}/views/{view}/column-tally", headers=headers, params=params)
+
+
+def _with_nya(env, view="inc-3") -> dict:
+    return rows(env, view=view, fields="title", group="with_nya")
+
+
+def _status_col(env) -> dict:
+    c = col(env, name="NYA status", type="choice",
+            options=[{"label": "Ready for PM review"}, {"label": "DPOR reviewed"},
+                     {"label": "Old"}])
+    list_on(env, "inc-3", c["key"])
+    return c
+
+
+def test_column_tally_route_permissions(penv):
+    from tests.test_app import OUTSIDER_AUTH
+
+    r = tally(penv, person="engr")
+    assert r.status_code == 200, r.text
+    assert r.json()["person"]["column"] == {"name": "Engr"}
+    assert tally(penv, headers=OUTSIDER_AUTH, person="engr").status_code in (403, 404)
+    assert tally(penv, view="no-such-view", person="engr").status_code == 404
+
+
+def test_column_tally_wrong_type_400(penv):
+    col(penv)  # "hot", a Text column
+    status = _status_col(penv)
+    assert tally(penv).json() == {"error": "column_required"}
+    for params, code in (({"person": "hot"}, "not_person_column"),
+                         ({"person": status["id"]}, "not_person_column"),
+                         ({"person": "nope"}, "not_person_column"),
+                         ({"status": "engr"}, "not_choice_column"),
+                         ({"status": "hot"}, "not_choice_column"),
+                         ({"person": "engr", "status": "hot"}, "not_choice_column")):
+        r = tally(penv, **params)
+        assert r.status_code == 400 and r.json() == {"error": code}, params
+    # a view-scope Choice column of another view is not listable on INC 3
+    other = col(penv, name="Own", type="choice", scope="view", viewId="inc-2",
+                options=[{"label": "A"}])
+    r = tally(penv, status=other["id"])
+    assert r.status_code == 400 and r.json() == {"error": "not_choice_column"}
+    r = penv.http.post(f"{BASE}/internal-columns/{status['id']}/archive", headers=PM_AUTH,
+                       json={"version": status["version"]})
+    assert r.status_code == 200, r.text
+    assert tally(penv, status=status["id"]).json() == {"error": "not_choice_column"}
+
+
+def test_column_tally_preparing_202(penv, monkeypatch):
+    from backend.views import ViewService
+
+    monkeypatch.setattr(ViewService, "group_items", lambda self, view, user, group=None: None)
+    r = tally(penv, person="engr")
+    assert r.status_code == 202 and r.json() == {"preparing": True}
+
+
+def _decide_reject(env, view="inc-3") -> str:
+    body = _with_nya(env, view)
+    row = body["review"][0]
+    r = env.http.post(f"{BASE}/views/{view}/decisions", headers=AUTH, json={
+        "rfiId": row["id"], "decision": "rejected",
+        "expectedVersion": row.get("decisionVersion"), "signature": row["signature"]})
+    assert r.status_code == 200, r.text
+    return row["id"]
+
+
+def test_column_tally_counts_match_group(penv):
+    status = _status_col(penv)
+    rejected = _decide_reject(penv)
+    body = _with_nya(penv)
+    listed = [r["id"] for b in ("items", "review") for r in body[b]]
+    assert rejected in {r["id"] for r in body["rejected"]} and len(listed) >= 2
+    badge = body["groupCounts"]["with_nya"]
+    a, b = listed[0], listed[1]
+    assert put_team(penv, [penv.es, penv.az], rfi=a).status_code == 200
+    assert put_team(penv, [penv.az], rfi=b).status_code == 200
+    assert put(penv, "o1", rfi=a, column=status["id"]).status_code == 200
+    assert put(penv, "o2", rfi=rejected, column=status["id"]).status_code == 200  # not listed
+    out = tally(penv, person="engr", status=status["id"]).json()
+    assert out["groupTotal"] == len(set(listed)) != badge
+    p = out["person"]
+    by_name = {x["label"]: x for x in p["people"]}
+    es, az = by_name["Eleanor Siow (ES)"], by_name["Ana Zhou (AZ)"]
+    assert a in es["rfiIds"] + es["answeredIds"]  # a team of two: under both
+    assert a in az["rfiIds"] + az["answeredIds"] and b in az["rfiIds"] + az["answeredIds"]
+    union = set(p["unassigned"]["rfiIds"] + p["unassigned"]["answeredIds"])
+    for x in p["people"] + ([p["unknown"]] if "unknown" in p else []):
+        union |= set(x["rfiIds"] + x["answeredIds"])
+    assert union == set(listed) and rejected not in union
+    s = out["status"]
+    assert [o["label"] for o in s["options"]] == ["Ready for PM review", "DPOR reviewed", "Old"]
+    total = (sum(o["count"] for o in s["options"]) + s["noValue"]["count"]
+             + s.get("unknown", {}).get("count", 0))
+    assert total == out["groupTotal"]
+    assert s["options"][0]["rfiIds"] == [a] and s["options"][1]["count"] == 0
+    assert set(out["internalPeople"]) == {penv.es, penv.az}
+
+
+def test_column_tally_no_ids_outside_rfiIds_and_people_keys(penv):
+    status = _status_col(penv)
+    listed = [r["id"] for b in ("items", "review") for r in _with_nya(penv)[b]]
+    assert put_team(penv, [penv.es, penv.hdr], rfi=listed[0]).status_code == 200
+    assert put(penv, "o2", rfi=listed[0], column=status["id"]).status_code == 200
+    out = tally(penv, person="engr", status=status["id"]).json()
+    ids = set(listed) | {penv.es, penv.hdr, "o1", "o2", "o3", "engr", status["id"]}
+    allowed_lists = {"rfiIds", "overdueIds", "answeredIds"}
+
+    def walk(obj, key=None):
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if k == "internalPeople":
+                    assert set(v) <= {penv.es, penv.hdr}  # person ids as keys only
+                    walk(list(v.values()), k)
+                elif k != "personId":
+                    walk(v, k)
+        elif isinstance(obj, list):
+            for v in obj:
+                walk(v, key)
+        elif isinstance(obj, str):
+            assert obj not in ids or key in allowed_lists, (key, obj)
+
+    walk(out)
+
+
+def test_column_tally_status_without_person_column(env):
+    status = _status_col(env)
+    listed = [r["id"] for b in ("items", "review") for r in _with_nya(env)[b]]
+    assert put(env, "o1", rfi=listed[0], column=status["id"]).status_code == 200
+    out = tally(env, status=status["id"]).json()
+    assert "person" not in out and out["internalPeople"] == {}
+    assert out["status"]["column"] == {"name": "NYA status"}
+    assert out["status"]["options"][0]["count"] == 1
+    assert out["status"]["noValue"]["count"] == out["groupTotal"] - 1
+
+
+def test_column_tally_no_account_warns(penv, monkeypatch):
+    from backend.app_internal import TALLY_NO_ACCOUNT
+    from backend.people_tally import Ball
+    from backend.views import ViewService
+
+    real = ViewService.group_items
+
+    def no_account(self, view, user, group="with_nya"):
+        got = real(self, view, user, group)
+        return type(got)(got.items, got.built, got.warnings, Ball(user_id=None))
+
+    monkeypatch.setattr(ViewService, "group_items", no_account)
+    out = tally(penv, person="engr").json()
+    assert TALLY_NO_ACCOUNT in out["warnings"]
+    assert out["person"]["answeredWaiting"]["count"] == 0

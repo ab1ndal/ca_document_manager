@@ -31,8 +31,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
-from backend import (highlights, inc3_log, item_kinds, nya_ball, obs, submittal_parties,
-                     submittal_rows, submittal_rules)
+from backend import (highlights, inc3_log, item_kinds, nya_ball, obs, people_tally,
+                     submittal_parties, submittal_rows, submittal_rules)
 from backend.internal_columns import NOTES_PREVIEW, parse_key, split_fields
 from backend.internal_overlay import overlay
 from backend.attachments import display_files
@@ -756,6 +756,16 @@ class _Placed:
     bucket: str
     row: dict
     order: Any = None  # another kind's sort key (RFIs sort on the row's RFI number)
+
+
+@dataclass(frozen=True, slots=True)
+class GroupItems:
+    """`ViewService.group_items`: the group's listed RFIs (`people_tally.TallyItem`), how the
+    group was found (hit | incremental | full), its warnings and the state context."""
+    items: list
+    built: str
+    warnings: list[str]
+    ball: Any = None  # `people_tally.Ball`: the NYA accounts and conditions_since of the build
 
 
 @dataclass
@@ -2712,6 +2722,64 @@ class ViewService:
             out += (ctx["names_key"],)
         return out
 
+    def _group_cache_key(self, view: dict, user, group: str | None, fields, saved_query: bool,
+                         gen: str | None) -> tuple | None:
+        """The `GROUP_CACHE` key of a group build (`fields` already without `nya:` keys);
+        None when not cacheable (no generation or no group)."""
+        if gen is None or group is None:
+            return None
+        return (id(self._cache_store), self.project_id, view["id"], group,
+                fields if not isinstance(fields, list) else tuple(fields), saved_query,
+                bool(getattr(user, "is_admin", False)), self._ctx_key(gen, "group"))
+
+    def group_items(self, view: dict, user, group: str = DEFAULT_GROUP) -> GroupItems | None:
+        """The listed RFIs (included + needs review, never rejected) of a saved view's group,
+        exactly as the table shows them: the group is built (or found) through
+        `_group_result` with the rows route's arguments (no terms, the saved query, the
+        view's enabled columns as `fields`), so an open table makes this a cache hit. Each
+        item is the `StoredRfi` of the row snapshot the group was built from, with the
+        "Received by NYA" the column shows (one derived read). `built`: hit | incremental |
+        full. None ("Preparing") while another build of the group is still running after
+        `GROUP_BUILD_WAIT_SECONDS`: never counted from another row set. RFI views only
+        (ValueError("rfi_only"))."""
+        if self.kind != RFI:
+            raise ValueError("rfi_only")
+        group = _group_key(group)
+        gen = self._generation()  # first: see get_view_rows
+        project = self.store.get_project(self.project_id) or {}
+        fields, _ = split_fields(self._parse_fields(column_keys(view.get("columns")) or None))
+        key = self._group_cache_key(view, user, group, fields, True, gen)
+        if GROUP_CACHE.get(key) is None and GROUP_CACHE.building(key):
+            deadline = time.monotonic() + GROUP_BUILD_WAIT_SECONDS
+            while GROUP_CACHE.building(key) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            if GROUP_CACHE.get(key) is None and GROUP_CACHE.building(key):
+                return None
+        built, fresh, _ = self._group_result(view, user, [], fields, saved_query=True,
+                                             project=project, group=group, gen=gen)
+        how = "hit" if not fresh else "incremental" if built.reused else "full"
+        ids = [p.row.get("id") for p in built.placed if p.bucket in ("items", "review")]
+        _, cctx = self._cached_ctx(gen, "conditions", lambda: (
+            self._conditions_ctx(project=project, gen=gen)))
+        rows, _, _, _ = self._group_rows(cctx, user, group, project, gen)
+        by_id = {r.data.get("id"): r for r in rows}
+        missing = [i for i in ids if i not in by_id]
+        if missing:  # the snapshot and the group disagree: say so, never count other rows
+            log.warning("view %s group %s: %d listed RFI(s) not in the row snapshot",
+                        view["id"], group, len(missing))
+        listed = [i for i in ids if i in by_id]
+        derived = self.store.get_rfi_derived(self.project_id, listed) if listed else {}
+        spec = built.ctx.get("received")
+        items = [people_tally.TallyItem(
+            by_id[i], self.shown_received(by_id[i].data, derived.get(i) or {}, spec))
+            for i in listed]
+        user_id = built.ctx.get("user_id")
+        ball = people_tally.Ball(
+            user_id=user_id, conditions_since=built.ctx.get("conditions_since"),
+            earlier_accounts=frozenset(a for a in self.store.nya_seen_accounts(self.project_id)
+                                       if a and a != user_id))
+        return GroupItems(items, how, list(built.warnings), ball)
+
     def _group_result(self, view: dict, user, terms: list[str], fields, *, saved_query: bool,
                       project: dict | None, group: str | None,
                       gen: str | None, foreground: bool = True
@@ -2726,11 +2794,7 @@ class ViewService:
         `FOREGROUND_BUILDS`. `nya:` keys of `fields` are dropped first (internal column
         values are overlaid per request, never built or cached)."""
         fields, _ = split_fields(fields)
-        key = None
-        if gen is not None and group is not None:
-            key = (id(self._cache_store), self.project_id, view["id"], group,
-                   fields if not isinstance(fields, list) else tuple(fields), saved_query,
-                   bool(getattr(user, "is_admin", False)), self._ctx_key(gen, "group"))
+        key = self._group_cache_key(view, user, group, fields, saved_query, gen)
         built = GROUP_CACHE.get(key) if key is not None else None
         if built is not None:
             return built, False, True

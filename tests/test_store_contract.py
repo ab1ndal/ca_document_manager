@@ -10926,6 +10926,32 @@ def test_set_internal_value_person_team_ordered(store, clock):
     assert got.type == "person" and json.loads(got.cells["r1"][0]) == [jane, es]
 
 
+def test_internal_stamp_moves_on_person_set_and_clear(store, clock):
+    """people-directory Task 9b: the dashboard's per-engineer facts are keyed by
+    `internal_stamp` (Person values are no view input): every team write moves it, none
+    moves `view_generation`."""
+    engr, es, jane = _person_setup(store)
+    az = store.add_directory_person(P, "outside_person", name="Ana Zhou", initials="AZ",
+                                    by=IC_BY)["id"]
+    gen = store.view_generation(P)
+    seen = {store.internal_stamp(P)}
+
+    def moved(label):
+        s = store.internal_stamp(P)
+        assert s not in seen, label
+        seen.add(s)
+        assert store.view_generation(P) == gen, label
+
+    _team_set(store, engr, "r1", [es])
+    moved("set")
+    _team_set(store, engr, "r1", [es, az], expected=1)
+    moved("team changed")
+    _team_set(store, engr, "r1", [az, es], expected=2)
+    moved("lead changed")
+    _team_set(store, engr, "r1", None, expected=3)
+    moved("cleared")
+
+
 def test_set_internal_value_person_inactive_refused(store, clock):
     from backend.store import PersonNotAssignable, UnknownPerson
 

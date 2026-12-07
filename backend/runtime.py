@@ -531,6 +531,8 @@ _NO_PREWARM = re.compile(r"^(views/refresh|sync|views/[^/]+/seen(/undo)?|conditi
                          r"|conditions/tags/parse|audit/export"
                          # NYA columns and values, the log layout setting: no view input
                          r"|views/[^/]+/internal-values"
+                         # the tally strip (a read; listed so a POST alias never pre-warms)
+                         r"|views/[^/]+/column-tally"
                          r"|internal-columns/(?!convert-to-person$)[^/]+(/archive|/restore)?"
                          r"|log-layouts"
                          # NYA cell edit locks (a heartbeat every 7 s per editor): no view input

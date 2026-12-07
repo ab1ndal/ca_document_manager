@@ -288,3 +288,20 @@ def test_responses_failed_first_build_requeued_after_cooldown(env, monkeypatch):
         FIRM_HEADLINES._items[(id(env.store), P)]["at"] -= app_admin.FIRM_ERROR_RETRY_SECONDS + 1
     env.http.get(URL, headers=ADMIN_AUTH)
     assert asked == [[P]]
+
+
+def test_admin_responses_pms_skip_inactive_pm(env):
+    """people-directory Task 9b: the PM list comes from the project's directory, active staff
+    only (a project-inactive and a firm-inactive PM are left out)."""
+    s = env.store
+    for email, name in (("ana.pm@nyase.com", "Ana Active"), ("ivo.pm@nyase.com", "Ivo Idle"),
+                        ("fay.pm@nyase.com", "Fay Firm")):
+        s.upsert_member(P, email, "pm", "admin@nya.com", name, create_firm_person=True)
+    by_name = {p["name"]: p for p in s.list_directory(P)}
+    s.set_directory_active(P, by_name["Ivo Idle"]["id"], False, expected_version=None,
+                           by="admin@nya.com")
+    s.set_firm_status(by_name["Fay Firm"]["firmPersonId"], "inactive", expected_version=None,
+                      by="admin@nya.com")
+    pms = _row(env.http.get(URL, headers=ADMIN_AUTH).json())["pms"]
+    assert "Ana Active" in pms
+    assert "Ivo Idle" not in pms and "Fay Firm" not in pms

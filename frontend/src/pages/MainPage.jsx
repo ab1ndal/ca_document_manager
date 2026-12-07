@@ -4,6 +4,7 @@ import { Card, CardHeader, CardContent } from "@/components/ui/card";
 import { AlertTriangle, ChevronLeft, ChevronRight, CloudOff, Columns3, Eye, LayoutList, RefreshCw, Wrench } from "lucide-react";
 import FiltersPanel from "@/components/filters/FiltersPanel";
 import RFITable from "@/components/RFITable";
+import PersonTally from "@/components/internal/PersonTally";
 import ExportButton from "@/components/ExportButton";
 import ConfigTab from "@/components/ConfigTab";
 import ReviewPanel from "@/components/ReviewPanel";
@@ -846,6 +847,14 @@ export default function MainPage({
     [v, toast, kind]
   );
   const [backOnly, setBackOnly] = useState(false);
+  // the "Engr" tally strip (RFI views, "With NYA now" only): its table filter, cleared on a
+  // view or group change; it re-reads its counts with every rows answer and after a value save
+  const [tallyFilter, setTallyFilter] = useState(null);
+  const showTally = isRfi && group === DEFAULT_GROUP && !!selectedView;
+  useEffect(() => setTallyFilter(null), [viewId, group, projectId]);
+  // every new rows answer and every saved value (both replace `data`) moves it
+  const [tallyRefresh, setTallyRefresh] = useState(0);
+  useEffect(() => setTallyRefresh((n) => n + 1), [data]);
   // "Back with NYA" is off for submittals in this release (always blank): no chip
   const backCount = useMemo(() => (isRfi ? tableRows.filter((r) => r?._backWithNya).length : 0), [tableRows, isRfi]);
   useEffect(() => {
@@ -1483,9 +1492,22 @@ export default function MainPage({
                       </Button>
                     </div>
                   ) : null}
+                  {showTally ? (
+                    <PersonTally
+                      api={api}
+                      projectId={projectId}
+                      viewId={viewId}
+                      columns={fieldSource?.internal}
+                      refreshKey={tallyRefresh}
+                      filter={tallyFilter}
+                      onFilter={setTallyFilter}
+                      noun={ui.countMany}
+                    />
+                  ) : null}
                   <RFITable
                     data={tableRows}
                     backOnly={backOnly}
+                    idFilter={showTally && tallyFilter ? tallyFilter.ids : null}
                     onEditCut={handleEditCut}
                     onGridReadyApi={(gridApi) => {
                       tableApiRef.current = gridApi;

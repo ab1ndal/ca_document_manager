@@ -528,7 +528,7 @@ _GROUP_OF = {a: g for g, acts in ap.AUDIT_GROUPS.items() for a in acts}
 
 
 class _PmCache:
-    """Each project's PM names (display name, else e-mail; never an oid), cached
+    """Each project's active PM names (display name, else e-mail; never an oid), cached
     `FACETS_TTL_SECONDS` per process (the facets' pattern)."""
 
     def __init__(self):
@@ -542,8 +542,12 @@ class _PmCache:
             e = self._items.get(key)
             if e is not None and now - e[0] < FACETS_TTL_SECONDS:
                 return e[1]
-        names = sorted({(m.get("name") or m.get("email") or "").strip()
-                        for m in store.list_members(pid) if m.get("role") == "pm"} - {""})
+        # the project's current PMs: active staff of its directory (project-inactive,
+        # firm-inactive and former people are not listed)
+        names = sorted({(p.get("name") or p.get("email") or p.get("memberEmail") or "").strip()
+                        for p in store.list_directory(pid)
+                        if p.get("kind") == "staff" and p.get("role") == "pm"
+                        and p.get("status") == "active"} - {""})
         with self._mu:
             self._items[key] = (now, names)
         return names

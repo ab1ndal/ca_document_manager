@@ -48,6 +48,8 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+import orjson
+
 from fastapi import Body, Depends, FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
@@ -56,15 +58,17 @@ from backend import cell_locks as cl
 from backend import internal_columns as ic
 from backend import item_kinds
 from backend import log_layouts as LL
+from backend import people_tally
 from backend import person_convert as pconv
 from backend.access import allowed
 from backend.api_deps import ProjectCtx, check_kind, json_response, project_access
 from backend.app_conditions import _can_edit, _stale_view, _view_json, stored_view
+from backend.conditions.fields import PT
 from backend.conditions.presets import view_columns
 from backend.errors import (BadSession, CellLocked, DuplicateName, Forbidden,
                             InternalValueConflict, NotFound, StaleInternalColumn, StaleView)
 from backend.internal_columns import TEAMMATE, who  # noqa: F401  (re-exported)
-from backend.internal_overlay import people_map
+from backend.internal_overlay import RFI_IDS_MAX, people_map
 from backend.store import PersonNotAssignable, UnknownPerson, view_columns_ok
 from backend.views import _owner_key, forget_internal_stamp
 
@@ -169,6 +173,15 @@ class LayoutsBody(_Body):
 
 
 # ====================================================================== helpers
+
+# the tally strip's loud lines (people-directory Task 9b)
+TALLY_NO_ACCOUNT = ("No ACC account connected: answers can't be matched, so every RFI counts "
+                    "as waiting.")
+TALLY_UNKNOWN_PERSON = ("Some Person values name no one on this project's people list; they "
+                        "are counted under Unknown person.")
+TALLY_UNKNOWN_OPTION = ("Some status values match none of the column's options; they are "
+                        "counted under Unknown option.")
+
 
 def _err(code: str, status: int, **extra) -> JSONResponse:
     return json_response({"error": code, **extra}, status)
@@ -725,6 +738,86 @@ def add_internal_routes(app: FastAPI) -> None:
                 texts.setdefault(cell["rfiId"], []).append(
                     {"viewName": name, "text": text.strip(), "thisView": this_view})
         return json_response({"texts": texts})
+
+    # ------------------------------------------------------------ tally strip
+
+    @app.get(f"{base}/views/{{view}}/column-tally")
+    def column_tally(request: Request, view: str,
+                     person: str | None = Query(None, max_length=64),
+                     status: str | None = Query(None, max_length=64),
+                     ctx: ProjectCtx = Depends(project_access("view"))):
+        """The "Engr" tally strip over the view's "With NYA now" group (the RFIs the table
+        lists there: included + needs review): per person of the Person column `person`
+        (awaiting / overdue / answered-waiting / lead) and per option of the Choice column
+        `status`. 400 `column_required` (neither given), `not_person_column` /
+        `not_choice_column` (archived, not listable on the view, or another type),
+        `not_rfi_view`; 202 `{preparing: true}` while the group is still being built. RFI
+        ids only as filter lists, person ids only as `personId` / `internalPeople` keys,
+        never an option id. Not cached; not a view input."""
+        if not person and not status:
+            return _err("column_required", 400)
+        store = store_of(request)
+        saved = _visible_view(store, ctx, view)
+        if _view_kind(saved) != "rfi":
+            return _err("not_rfi_view", 400)
+        live = {c["id"]: c for c in store.list_internal_columns(ctx.pid, kind="rfi")}
+
+        def pick(col_id: str | None, type_: str, code: str):
+            if not col_id:
+                return None, None
+            c = live.get(col_id)
+            if c is None or c.get("type") != type_ or not ic.may_list(c, saved):
+                return None, _err(code, 400)
+            return c, None
+
+        pcol, bad = pick(person, "person", "not_person_column")
+        if bad is not None:
+            return bad
+        scol, bad = pick(status, "choice", "not_choice_column")
+        if bad is not None:
+            return bad
+        got = ctx.runtime.views.group_items(saved, ctx.user)
+        if got is None:
+            return json_response({"preparing": True}, 202)
+        ids = [i.rfi.data["id"] for i in got.items]
+        cols = [c["id"] for c in (pcol, scol) if c is not None]
+        read = (store.get_internal_values(ctx.pid, cols, saved["id"], saved.get("created_at"),
+                                          ids if len(ids) <= RFI_IDS_MAX else None)
+                if ids else {})
+        wanted = set(ids)
+
+        def values_of(col: dict) -> dict[str, Any]:
+            got_col = read.get(col["id"])
+            if got_col is None:
+                return {}
+            return {rid: orjson.loads(text) for rid, (text, _) in got_col.cells.items()
+                    if rid in wanted and text != "null"}
+
+        today = ctx.runtime.views.now().astimezone(PT).date()
+        warnings = list(got.warnings)
+        if not got.ball.user_id:
+            warnings.append(TALLY_NO_ACCOUNT)
+        out: dict[str, Any] = {"groupTotal": len(ids), "today": today.isoformat(),
+                               "built": got.built}
+        people: dict[str, dict] = {}
+        if pcol is not None:
+            values = values_of(pcol)
+            team_ids = [i for v in values.values() for i in ic.stored_person_ids(v)]
+            people = people_map(store, ctx.pid, team_ids, column=pcol["id"])
+            part = people_tally.counts(got.items, values, people, today=today, ball=got.ball)
+            if "unknown" in part:
+                warnings.append(TALLY_UNKNOWN_PERSON)
+            out["person"] = {"column": {"name": pcol["name"]}, **part}
+            people = {p["personId"]: people[p["personId"]] for p in part["people"]
+                      if p["personId"] in people}
+        if scol is not None:
+            part = people_tally.choice_counts(got.items, values_of(scol), scol)
+            if "unknown" in part:
+                warnings.append(TALLY_UNKNOWN_OPTION)
+            out["status"] = {"column": {"name": scol["name"]}, **part}
+        out["warnings"] = warnings
+        out["internalPeople"] = people
+        return json_response(out)
 
     # ------------------------------------------------------------ values
 

@@ -305,6 +305,18 @@ export const internalColumnValues = (api, id, opts) =>
 export const convertedTexts = (api, columnId, viewId, opts) =>
   api.get(`/internal-columns/${encodeURIComponent(columnId)}/converted-texts?view=${encodeURIComponent(viewId)}`, opts);
 
+/**
+ * The "Engr" tally strip's counts over the view's "With NYA now" group:
+ * {person?, status?, groupTotal, today, warnings, internalPeople}, or {preparing: true} (202)
+ * while the group is still being built.
+ */
+export const columnTally = (api, viewId, { person = "", status = "" } = {}, opts) => {
+  const p = new URLSearchParams();
+  if (person) p.set("person", person);
+  if (status) p.set("status", status);
+  return api.get(`${viewPath(viewId)}/column-tally?${p.toString()}`, opts);
+};
+
 /** -> {created, skipped, view}. */
 export const copyInternalColumns = (api, viewId, { sourceIds, version, columns }, opts) =>
   api.post(`${viewPath(viewId)}/internal-columns/copy`, { sourceIds, version, columns }, opts);
