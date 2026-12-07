@@ -72,8 +72,14 @@ NYA workflow today: app collects RFIs -> copied into Excel logs -> team adds its
 response written, reviewed, uploaded to ACC. Goal: no copy step.
 - [x] INC 3 log Excel export; NYA internal columns; Person "Engr" (team, lead first); people
   active/inactive (firm + per project); cell locks + live updates. All live 2026-12-07.
-- [ ] **Excel-log import**, one log at a time (preview, per-column mapping, dry-run report, never
-  overwrite app edits), then that log read-only. **(you)** list UCSF's NYA columns first (answer 27).
+- [ ] **Excel-log import**: never a live link to Excel; one log at a time, **re-runnable during the
+  migration** (the team keeps working in Excel for a while): each run previews the changes (new rows,
+  changed cells); a cell changed in the app since the last import is never overwritten (listed as a
+  conflict); untouched cells take the newer Excel value; the same file twice changes nothing; an
+  explicit "log done" ends the imports. UCSF "Engr" -> project Person column "Engineer assigned"
+  (initials -> people). **(you)** list UCSF's NYA columns first (answer 27).
+- [~] "Engineer assigned" (project Person column, one team per RFI across views): INC 3 log export
+  maps Engr to it (`feat/engr-engineer-assigned`). **(you)** turn it on in each view's Table columns.
 - [ ] NYA review status (drafting -> in review -> uploaded).
 - [ ] **Archive a log**: leaves the main picker, read-only, exportable, PM/Admin un-archive, audited;
   RFI list frozen (a new match shows PM/Admin a notice).
