@@ -9888,6 +9888,40 @@ def test_assign_inactive_needs_reactivate(store, clock):
         "role_changed", "person_reactivated"]
 
 
+def test_assign_inactive_writes_no_access_and_allows_former(store, clock):
+    """people_cli import (Task 6): an inactive assignment in one transaction, also for a
+    person who left NYA or is inactive at NYA; left out stays refused; no access ever."""
+    from backend.store import PersonConflict
+
+    pid = _proj(store)
+    a = _kept(store, "ann.bee@nyase.com", "Ann Bee")
+    b = _kept(store, "bo.cy@nyase.com", "Bo Cy")
+    c = _kept(store, "cy.dee@nyase.com", "Cy Dee")
+    store.set_firm_status(b["id"], "left", expected_version=b["version"], by=FP_BY)
+    store.set_firm_review([{"id": c["id"], "state": "excluded",
+                            "version": store.firm_person(c["id"])["version"]}], by=FP_BY)
+    e = store.assign_firm_person(pid, a["id"], "staff", by=FP_BY, inactive=True,
+                                 initials="NR")
+    assert (e["status"], e["initials"], e["role"]) == ("inactive", "NR", "staff")
+    assert [x["action"] for x in store.list_audit(pid)[:3]] == [
+        "person_inactivated", "person_initials_override", "member_added"]
+    assert store.member_access(pid, "", ["ann.bee@nyase.com"]) == (None, False)
+    f = store.assign_firm_person(pid, b["id"], "pm", by=FP_BY, inactive=True)
+    assert (f["status"], f["initials"]) == ("former", "BC")
+    assert store.member_access(pid, "", ["bo.cy@nyase.com"])[0] is None
+    with pytest.raises(PersonConflict) as ex:
+        store.assign_firm_person(pid, c["id"], "staff", by=FP_BY, inactive=True)
+    assert ex.value.code == "person_left_out"
+    # already listed: unchanged, nothing written
+    n = len(store.list_audit(pid))
+    again = store.assign_firm_person(pid, a["id"], "pm", by=FP_BY, inactive=True)
+    assert (again["id"], again["role"], again["status"]) == (e["id"], "staff", "inactive")
+    assert len(store.list_audit(pid)) == n
+    with pytest.raises(ValueError):
+        store.assign_firm_person(pid, a["id"], "staff", by=FP_BY, inactive=True,
+                                 reactivate=True)
+
+
 def test_upsert_member_email_not_in_firm_list_refused(store, clock):
     from backend.store import PersonConflict
 

@@ -143,9 +143,11 @@ class FirmDirectoryRefresher:
                  counts.get("links", 0), counts.get("updates", 0), counts.get("missing", 0),
                  int((self._clock() - started) * 1000))
 
-    def run(self, *, trigger: Literal["schedule", "admin", "cli"], by: str) -> dict:
+    def run(self, *, trigger: Literal["schedule", "admin", "cli"], by: str,
+            on_plan: Callable[[object, list], None] | None = None) -> dict:
         """One Graph refresh -> `{status: ok|warning|error|skipped, counts, warnings, error}`
-        (`skipped` with `reason` `running` (another holder) or `graph_off`)."""
+        (`skipped` with `reason` `running` (another holder) or `graph_off`). `on_plan(plan,
+        users)` runs before the apply (people_cli prints the plan it applies)."""
         if trigger not in ("schedule", "admin", "cli"):
             raise ValueError(f"unknown trigger {trigger!r}")
         if trigger != "cli" and getattr(self.settings, "firm_directory_source", "off") != "graph":
@@ -165,6 +167,8 @@ class FirmDirectoryRefresher:
             plan = plan_refresh(self.store.firm_refresh_rows(), result.users,
                                 complete=result.complete, domains=self.domains, source="graph",
                                 skipped=result.skipped)
+            if on_plan is not None:
+                on_plan(plan, result.users)
             applied = self._apply(holder, plan, source="entra", by=by)
             status = "warning" if plan.warnings or plan.ambiguous else "ok"
             counts = {**plan_counts(plan), "written": dict(applied.get("counts") or {}),

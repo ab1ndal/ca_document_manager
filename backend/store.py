@@ -2811,7 +2811,8 @@ class Store(Protocol):
         ...
 
     def assign_firm_person(self, project_id: str, firm_person_id: str, role: str, *, by: str,
-                           initials: str | None = None, reactivate: bool = False) -> dict:
+                           initials: str | None = None, reactivate: bool = False,
+                           inactive: bool = False) -> dict:
         """Assign a firm person to the project (one transaction): refused when left out
         (`person_left_out`), inactive at NYA (`person_firm_inactive`) or left
         (`person_former`). A not-yet-reviewed person stays so (audit
@@ -2824,7 +2825,11 @@ class Store(Protocol):
         member row (key = UPN, else email; a re-used key held by another person's row is
         retired to `former:<id>`, audit `member_key_retired`), the staff row and the
         reservation; audit `member_added {person, role, initials?}` (+
-        `person_initials_override`). Returns the `list_directory` entry."""
+        `person_initials_override`). `inactive` (people_cli import; not with `reactivate`,
+        ValueError): the new assignment is written inactive in the same transaction (audit
+        `person_inactivated` follows; never any access), allowed also for a person inactive at
+        NYA or left (only left out is refused); a person already listed in the project is
+        returned unchanged. Returns the `list_directory` entry."""
         ...
 
     def set_member_initials(self, project_id: str, email: str, initials: str,

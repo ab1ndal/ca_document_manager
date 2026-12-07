@@ -1169,12 +1169,14 @@ class InMemoryStore:
         return value
 
     def _assign(self, project_id, firm_person_id, role, *, by, typed, reactivate,
-                derive_on_clash) -> str:
+                derive_on_clash, inactive=False) -> str:
         r = self._need_firm(firm_person_id)
-        refusal = fr.firm_refusal(r)
+        refusal = fr.firm_refusal(r, inactive=inactive)
         if refusal:
             raise PersonConflict(refusal, self._firm_out(firm_person_id))
         d = self._staff_row(project_id, firm_person_id)
+        if d is not None and inactive:
+            return d["id"]  # already listed: nothing changes
         if d is not None:
             did = d["id"]
             if d["inactive_at"] is not None:
@@ -1237,17 +1239,22 @@ class InMemoryStore:
         if override:
             self._audit_add(project_id, by, "person_initials_override",
                             {"person": did, "kind": "staff", "initials": override})
+        if inactive:
+            self._set_active(project_id, did, False, None, by)
         return did
 
     def assign_firm_person(self, project_id, firm_person_id, role, *, by, initials=None,
-                           reactivate=False) -> dict:
+                           reactivate=False, inactive=False) -> dict:
         check_role(role)
+        if inactive and reactivate:
+            raise ValueError("inactive and reactivate are exclusive")
         typed = check_initials(initials) if initials not in (None, "") else None
         with self._people_tx():
             self._need_project(project_id)
             self._heal_if_due(project_id)
             did = self._assign(project_id, firm_person_id, role, by=by, typed=typed,
-                               reactivate=reactivate, derive_on_clash=False)
+                               reactivate=reactivate, derive_on_clash=False,
+                               inactive=inactive)
             return self._dir_one(project_id, did)
 
     def upsert_member(self, project_id, email, role, by, name="", *,

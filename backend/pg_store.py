@@ -1898,19 +1898,21 @@ class PostgresStore:
         return {r[0] for r in conn.execute("SELECT initials FROM firm_initials")}
 
     def _assign(self, conn, project_id, firm_person_id, role, *, by, typed: str | None,
-                reactivate: bool, derive_on_clash: bool) -> str:
+                reactivate: bool, derive_on_clash: bool, inactive: bool = False) -> str:
         """Assign firm person to the project (the caller holds `_lock_people` for the project
         and the person); returns the staff row id. See `Store.assign_firm_person`."""
         rows = self._firm_rows(conn, "f.id = %s", (firm_person_id,), lock=True)
         if not rows:
             raise KeyError(firm_person_id)
         r = rows[0][0]
-        refusal = fr.firm_refusal(r)
+        refusal = fr.firm_refusal(r, inactive=inactive)
         if refusal:
             raise PersonConflict(refusal, self._firm_views(conn, rows)[0])
         have = conn.execute("SELECT " + ", ".join(fr.DIR_COLS) + " FROM directory_people"
                             " WHERE project_id = %s AND firm_person_id = %s FOR UPDATE",
                             (project_id, firm_person_id)).fetchone()
+        if have is not None and inactive:
+            return have[fr.DIR_COLS.index("id")]  # already listed: nothing changes
         if have is not None:
             d = dict(zip(fr.DIR_COLS, have))
             did = d["id"]
@@ -1985,18 +1987,24 @@ class PostgresStore:
         if override:
             self._audit(conn, project_id, by, "person_initials_override",
                         {"person": did, "kind": "staff", "initials": override})
+        if inactive:
+            self._set_active(conn, project_id, did, False, None, by)
         return did
 
     def assign_firm_person(self, project_id, firm_person_id, role, *, by,
-                           initials: str | None = None, reactivate: bool = False) -> dict:
+                           initials: str | None = None, reactivate: bool = False,
+                           inactive: bool = False) -> dict:
         check_role(role)
+        if inactive and reactivate:
+            raise ValueError("inactive and reactivate are exclusive")
         typed = check_initials(initials) if initials not in (None, "") else None
         with self._tx() as conn:
             self._need_project(conn, project_id)
             self._lock_people(conn, [project_id], firm_person_ids=[firm_person_id])
             self._heal_if_due(conn, project_id)
             did = self._assign(conn, project_id, firm_person_id, role, by=by, typed=typed,
-                               reactivate=reactivate, derive_on_clash=False)
+                               reactivate=reactivate, derive_on_clash=False,
+                               inactive=inactive)
             return self._dir_one(conn, project_id, did)
 
     def upsert_member(self, project_id, email, role, by, name="", *,

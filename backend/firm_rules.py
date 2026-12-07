@@ -393,10 +393,14 @@ def member_view(m: Mapping, firm: Mapping | None, d: Mapping | None, shown: str)
             "addressable": addressable(m.get("user_key"))}
 
 
-def firm_refusal(r: Mapping) -> str | None:
-    """Why firm person `r` cannot be assigned to a project, or None."""
+def firm_refusal(r: Mapping, *, inactive: bool = False) -> str | None:
+    """Why firm person `r` cannot be assigned to a project, or None. An `inactive` assignment
+    (no access: a record of someone who worked on it, `people_cli import`) is refused only for
+    a person left out of the list."""
     if r["review_state"] == "excluded":
         return "person_left_out"
+    if inactive:
+        return None
     if r["firm_status"] == "left":
         return "person_former"
     if r["firm_status"] == "inactive":

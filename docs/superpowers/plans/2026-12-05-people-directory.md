@@ -2636,7 +2636,7 @@ user's OK; the CLI prints the database host before any `--confirm` write.
   guesses initials.
 - Exit 2: unknown project, unreadable file, refused path.
 
-- [ ] **Step 1: Failing tests** (fake store, stub Graph): `test_firm_refresh_dry_run_writes_nothing`,
+- [x] **Step 1: Failing tests** (fake store, stub Graph): `test_firm_refresh_dry_run_writes_nothing`,
   `test_firm_refresh_confirm_applies_and_prints_counts`, `test_firm_refresh_busy_exit_1`,
   `test_firm_refresh_graph_forbidden_exit_2_words`, `test_firm_refresh_csv`,
   `test_firm_review_export_refuses_tracked_path`, `test_firm_review_apply_and_unknown_upn_exit_1`,
@@ -2644,8 +2644,8 @@ user's OK; the CLI prints the database host before any `--confirm` write.
   `test_import_confirm_idempotent`, `test_import_staff_not_in_firm_list_exit_1`,
   `test_import_inactive_member_has_no_access`, `test_reserve_from_audit_finds_deleted_members`,
   `test_reserve_from_audit_reports_sign_in_derived_initials_unknown`, `test_unknown_project_exit_2`.
-- [ ] **Step 2: Run** `poetry run pytest tests/test_people_cli.py -q` -> FAIL. **Step 3: Implement.**
-- [ ] **Step 4: Run** fast suite green. **Step 5: Commit** `feat(people): people CLI (firm refresh, offline prune, import, audit reservations)`.
+- [x] **Step 2: Run** `poetry run pytest tests/test_people_cli.py -q` -> FAIL. **Step 3: Implement.**
+- [x] **Step 4: Run** fast suite green. **Step 5: Commit** `feat(people): people CLI (firm refresh, offline prune, import, audit reservations)`.
 
 **What can go wrong**
 - *Employment data in git:* every file path is checked (ignored `backups/` only); the CLI never writes
@@ -2654,6 +2654,32 @@ user's OK; the CLI prints the database host before any `--confirm` write.
 - *Local Graph read with a personal sign-in that cannot read `accountEnabled`:* the plan reports
   `entra_state unknown` for everyone and says "accountEnabled was not returned; disabled accounts
   can't be flagged from this sign-in" (loud); use the CSV instead.
+
+**As built (2026-12-06; binding for Task 10's docs):**
+- `backend/people_cli.py` has every command above plus `graph-check` (R2.8); `tests/test_people_cli.py`
+  (21 tests, in-memory store, Graph / credential / git stubbed).
+- **Store delta (hot files, run alone):** `assign_firm_person(..., inactive=False)`: `inactive=True`
+  writes the new assignment inactive in the same transaction (audit `member_added` then
+  `person_inactivated`; never any access), is allowed also for a person inactive at NYA or left
+  (only left out is refused: `firm_rules.firm_refusal(r, inactive=)`), returns an already listed
+  person unchanged, and is exclusive with `reactivate`. Contract test
+  `test_assign_inactive_writes_no_access_and_allows_former` (both stores). Reason: the import's
+  "inactive members" (UCSF NR, JP) are usually people who left; the two-step assign + mark
+  inactive would refuse them (`person_former`) and briefly grant access.
+- `FirmDirectoryRefresher.run(..., on_plan=)` hook: `firm-refresh --confirm` prints the plan it
+  applies from the one Graph read (no second read).
+- Paths: written files only under `backups/` and git-ignored; a file **read** inside the repository
+  must be git-ignored (a file outside it, e.g. a Downloads CSV, is allowed); git unable to tell ->
+  a warning.
+- `import` never changes people already listed (`exists`; `reactivate?` / "the file says
+  inactive" are reported, done on the setup page). Staff entries take an optional `name` (needed
+  with `--create-firm-people`). Exit 1 on any conflict / refusal / missing person.
+- `reserve-from-audit` reads old-format audit rows (detail `email`); a person not on the NYA list
+  is created as a manual NYA person **named by their email** (the old audit never held names;
+  the output says to name them in the People tab) with the audited initials as firm initials;
+  when those are another NYA person's initials it refuses (supply the person in the import file).
+- `firm-review`: a stale person (changed since the read) or a refused leave-out (on projects) is
+  listed and skipped, the rest applied (batch retried without them); exit 1.
 
 #### Revision deltas for Task 7 (binding over the Task 7 text below)
 
