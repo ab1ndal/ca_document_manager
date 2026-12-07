@@ -107,7 +107,7 @@ def test_unknown_version_is_compile_error_not_raised():
 @pytest.mark.parametrize("bad", [
     None,
     [],
-    {"v": 1, "kind": "submittal", "root": {"all": []}},
+    {"v": 1, "kind": "bogus", "root": {"all": []}},
     {"v": 1, "kind": "rfi"},
     cond({"all": [], "any": []}),
     cond({"all": "x"}),

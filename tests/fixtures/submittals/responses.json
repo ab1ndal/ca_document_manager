@@ -1,0 +1,27 @@
+{
+  "pagination": {
+    "limit": 50,
+    "offset": 0,
+    "totalResults": 3
+  },
+  "results": [
+    {
+      "id": "response-ap",
+      "value": "Approved",
+      "categoryId": "1",
+      "isActive": true
+    },
+    {
+      "id": "response-rr",
+      "value": "Revise and Resubmit",
+      "categoryId": "2",
+      "isActive": true
+    },
+    {
+      "id": "response-x",
+      "value": "Reviewed - No Exceptions Taken",
+      "categoryId": "9",
+      "isActive": false
+    }
+  ]
+}

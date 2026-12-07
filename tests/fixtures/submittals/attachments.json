@@ -1,0 +1,35 @@
+{
+  "pagination": {
+    "limit": 50,
+    "offset": 0,
+    "totalResults": 2
+  },
+  "results": [
+    {
+      "id": "att-1",
+      "itemId": "item-0001",
+      "taskId": null,
+      "name": "ceiling-grid.pdf",
+      "isFileUploaded": "true",
+      "uploadUrn": "upload-stripped",
+      "urn": "urn-stripped",
+      "revision": 1,
+      "categoryId": "1",
+      "createdAt": "2026-11-04T16:00:00Z",
+      "updatedAt": "2026-11-04T16:00:00Z"
+    },
+    {
+      "id": "att-2",
+      "itemId": "item-0001",
+      "taskId": "task-01",
+      "name": "review-comments.pdf",
+      "isFileUploaded": true,
+      "uploadUrn": "upload-stripped",
+      "urn": "urn-stripped",
+      "revision": 0,
+      "categoryId": "7",
+      "createdAt": "2026-10-24T20:00:00Z",
+      "updatedAt": "2026-10-24T20:00:00Z"
+    }
+  ]
+}

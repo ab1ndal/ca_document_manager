@@ -13,7 +13,8 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { EMPTY_FILTER_TEXT } from "@/lib/views";
+import { emptyFilterText } from "@/lib/views";
+import { useItemKind } from "@/hooks/useItemKind";
 import { cn } from "@/lib/utils";
 
 /*
@@ -44,6 +45,7 @@ function FiltersPanel({
   onDiscard,
   onSaveAs,
 }) {
+  const ui = useItemKind();
   const groups = Array.isArray(views) ? views : [];
   return (
     <div className="flex flex-col gap-6">
@@ -70,12 +72,12 @@ function FiltersPanel({
             onChange={(e) => setFilters((p) => ({ ...p, searchText: e.target.value }))}
           />
           <p id="filter-search-hint" className="text-xs text-slate-500">
-            Matches title, question and RFI#. Use OR between terms; quote phrases.
+            Matches {ui.searchMatches}. Use OR between terms; quote phrases.
           </p>
         </div>
 
         <Button type="submit" className="w-full shadow-sm">
-          {loadingResults ? "Searching…" : "Search RFIs"}
+          {loadingResults ? "Searching…" : `Search ${ui.nounPlural}`}
         </Button>
       </form>
 
@@ -127,9 +129,10 @@ function ViewPicker({ groups, viewId, onChange }) {
 }
 
 function SummaryLines({ lines }) {
+  const ui = useItemKind();
   return (
     <ul className="flex flex-col gap-1 text-sm text-slate-800">
-      {(lines?.length ? lines : [{ depth: 0, text: EMPTY_FILTER_TEXT }]).map((l, i) => (
+      {(lines?.length ? lines : [{ depth: 0, text: emptyFilterText(ui.kind) }]).map((l, i) => (
         <li
           key={i}
           style={{ paddingLeft: `${l.depth * 0.75}rem` }}

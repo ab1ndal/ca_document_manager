@@ -1,14 +1,19 @@
 // Inline editing of NYA cells: the words and the pure pieces the table, the hook and the page share.
 import { displayInternal, sameInternalValue } from "@/lib/internalColumns";
+import { DEFAULT_KIND, kindUi } from "@/lib/itemKinds";
+import { finishedLine, refusedToast } from "@/lib/cellLocks";
 
-export const EDIT_HELP =
-  "Click a row (or press Enter) to read the full RFI. NYA columns (tinted, with a pencil) are your team's: click a cell, then type, press Enter or double-click to edit. A shortened note opens with Enter or F2 (typing doesn't edit it).";
+/** The table's help line while NYA cells are editable, in the kind's words. */
+export const editHelp = (kind = DEFAULT_KIND) =>
+  `Click a row (or press Enter) to read the full ${kindUi(kind).countOne}. NYA columns (tinted, with a pencil) are your team's: click a cell, then type, press Enter or double-click to edit. A shortened note opens with Enter or F2 (typing doesn't edit it).`;
+export const EDIT_HELP = editHelp();
 export const HEADER_TIP_EDIT =
   "Your team's column. Click a cell, then type, press Enter or double-click to edit; a shortened note opens with Enter or F2.";
 export const HEADER_TIP_READ = "Your team's column (view only)";
 export const NOT_SAVED = "Not saved";
 export const CONFLICT_MARK = "Your change wasn't saved";
-export const CUT_MARK = "Shortened here; open the RFI to read the full text.";
+export const cutMark = (kind = DEFAULT_KIND) => `Shortened here; open the ${kindUi(kind).countOne} to read the full text.`;
+export const CUT_MARK = cutMark();
 // a shortened note the user may edit: typing doesn't start the editor (the whole text is read first)
 export const CUT_MARK_EDIT = "Shortened here; press Enter or F2 (or double-click) to edit the full text. Typing doesn't edit it.";
 
@@ -17,13 +22,16 @@ export const BACK_PILL = "Back with NYA";
 export const backTip = (date) =>
   `Returned to NYA${date ? ` on ${date}` : ""} after NYA's response; NYA columns may still describe the earlier round`;
 /** Tooltip of an "Earlier round" mark on an NYA cell. */
-export const earlierTip = (date) => `Set before this RFI came back to NYA${date ? ` on ${date}` : ""}`;
+export const earlierTip = (date, kind = DEFAULT_KIND) =>
+  `Set before this ${kindUi(kind).countOne} came back to NYA${date ? ` on ${date}` : ""}`;
 /** The detail panel's line for a row back with NYA. */
 export const backSentence = (date) =>
   `Back with NYA${date ? ` since ${date}` : ""}: values marked Earlier round were set before.`;
 /** The toolbar filter: "Back with NYA (3)". */
 export const backFilterText = (n) => `${BACK_PILL} (${n})`;
-export const FULL_FAILED = "Couldn't load the full text, so the note can't be edited here. Open the RFI to try again.";
+export const fullFailed = (kind = DEFAULT_KIND) =>
+  `Couldn't load the full text, so the note can't be edited here. Open the ${kindUi(kind).countOne} to try again.`;
+export const FULL_FAILED = fullFailed();
 
 /** The leave prompt's sentence: what switching does to the unsaved NYA changes. */
 export const leaveText = (n, target) =>
@@ -36,9 +44,23 @@ export const unsavedText = (n) => `${n} ${n === 1 ? "change" : "changes"} not sa
 /** The bulk discard's confirm title: names how many changes are lost. */
 export const discardTitle = (n) => `Discard ${n} NYA ${n === 1 ? "change" : "changes"}?`;
 
-/** Edits that still need the user: failed or conflict (saving ones settle on their own). */
+/**
+ * Edits Retry re-sends: failed saves and held ones (refused or taken over while someone else
+ * was editing the cell; the typed text is kept).
+ */
+export const isRetryable = (status) => status === "failed" || status === "held";
+
+/** Edits that still need the user: failed, held or conflict (saving ones settle on their own). */
 export const openProblems = (edits) =>
-  Object.values(edits || {}).filter((e) => e.status === "failed" || e.status === "conflict");
+  Object.values(edits || {}).filter((e) => isRetryable(e.status) || e.status === "conflict");
+
+/** The leave prompt for these open problems: {count, failed (Retry applies), target, problems}. */
+export const leavePending = (problems, target) => ({
+  count: problems.length,
+  failed: problems.some((e) => isRetryable(e.status)),
+  target,
+  problems,
+});
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
 /**
@@ -89,26 +111,31 @@ export function changeTime(iso, now = new Date()) {
     : d.toLocaleDateString("en-US", { month: "2-digit", day: "2-digit", year: "numeric" });
 }
 
-const ident = (row) => (row?.customIdentifier ? `RFI ${row.customIdentifier}` : "this RFI");
+const ident = (row, kind) => {
+  const ui = kindUi(kind);
+  return row?.[ui.numberKey] ? `${ui.noun} ${row[ui.numberKey]}` : `this ${ui.countOne}`;
+};
 
 /**
  * What a failed save means, by the server's error code (never by error class):
- * {kind: "conflict" | "archived" | "not_in_view" | "invalid" | "failed", toast}.
+ * {kind: "conflict" | "archived" | "not_in_view" | "locked" | "invalid" | "failed", toast}.
+ * "locked" (423): someone else is editing the cell; the toast names them.
  */
-export function classifySaveError(err, column, row) {
+export function classifySaveError(err, column, row, kind = DEFAULT_KIND) {
   const code = err?.body?.error;
   const name = column?.name || "this column";
+  if (code === "locked" || err?.status === 423) return { kind: "locked", toast: refusedToast(err?.body?.name) };
   if (code === "conflict") {
     const who = err.body.updatedBy || "Someone";
     const at = changeTime(err.body.updatedAt);
     return { kind: "conflict", toast: `${who} changed ${name}${at ? ` at ${at}` : ""}. Your text is kept: Review.` };
   }
-  if (code === "column_archived") return { kind: "archived", toast: `This column was archived; your value for ${ident(row)} is kept.` };
-  if (code === "not_in_view") return { kind: "not_in_view", toast: "This RFI is no longer in this view." };
+  if (code === "column_archived") return { kind: "archived", toast: `This column was archived; your value for ${ident(row, kind)} is kept.` };
+  if (code === "not_in_view") return { kind: "not_in_view", toast: `This ${kindUi(kind).countOne} is no longer in this view.` };
   if (err?.status === 400) {
-    return { kind: "invalid", toast: `Couldn't save ${name} for ${ident(row)}: ${err.body?.message || "the value isn't accepted"}.` };
+    return { kind: "invalid", toast: `Couldn't save ${name} for ${ident(row, kind)}: ${err.body?.message || "the value isn't accepted"}.` };
   }
-  return { kind: "failed", toast: `Couldn't save ${name} for ${ident(row)}.` };
+  return { kind: "failed", toast: `Couldn't save ${name} for ${ident(row, kind)}.` };
 }
 
 /** The server's current value already equals mine (a retry after a commit that looked failed). */
@@ -116,3 +143,31 @@ export const alreadySaved = (current, mine) => !!current && sameInternalValue(cu
 
 /** A cell's text for a stored value (blank -> "—"). */
 export const cellText = (column, value) => displayInternal(column, value) ?? "—";
+
+/** A teammate's value marks its cell this long, then the mark fades over FLASH_FADE_MS. */
+export const FLASH_MS = 1500;
+export const FLASH_FADE_MS = 400;
+/**
+ * The updated mark of a cell whose value arrived at `at` (ms): "on", "fade" or null. Read from the
+ * arrival time at render, so a re-created cell never restarts it.
+ */
+export function flashPhase(at, now = Date.now()) {
+  if (!Number.isFinite(at)) return null;
+  const age = now - at;
+  if (age < FLASH_MS) return "on";
+  if (age < FLASH_MS + FLASH_FADE_MS) return "fade";
+  return null;
+}
+
+/**
+ * The line of a held edit (typed text kept after someone else's reservation refused or took
+ * the cell): {text, review}. Once the holder is gone it names them ("Maria Lopez finished. Retry
+ * or Review"); taken over: "Your change wasn't saved"; else "Not saved". `review` = offer Review.
+ */
+export function heldLine(edit, lockedNow) {
+  if (!lockedNow && edit?.by && (edit.reason === "locked" || edit.reason === "taken_over")) {
+    return { text: finishedLine(edit.by), review: true };
+  }
+  if (edit?.reason === "taken_over") return { text: CONFLICT_MARK, review: true };
+  return { text: NOT_SAVED, review: false };
+}

@@ -27,6 +27,11 @@ Rules
 - A file reference is opaque to the client: base64url of [name, n] = the n-th file of that name
   in the folder listing. The server resolves it against a fresh listing of the RFI's own folder,
   so a reference can never reach a file outside that folder.
+- Where the bytes come from (`FileSource`): by default `client.iter_version(file["versionId"])`
+  (an RFI folder file). Another document kind passes `source=` instead, a callable
+  `(file, deadline) -> chunks` (`url_source`: the file's one-use signed URL, resolved only when
+  the file is fetched, streamed by the caller's `stream(url, deadline=)`); limits, slots,
+  deadline and partial failure are the same.
 """
 from __future__ import annotations
 
@@ -67,6 +72,20 @@ DOWNLOAD_SLOTS = 2
 _SLOTS = threading.BoundedSemaphore(DOWNLOAD_SLOTS)
 BUSY_RETRY_SECONDS = 10  # Retry-After when every slot is taken
 RATE_PAUSE_BUSY_SECONDS = 3.0  # an ACC 429 pause longer than this refuses a new download
+
+# where a file's bytes come from: (listed file, deadline or None) -> chunks (an iterator whose
+# `close`, when it has one, releases the connection); None = `client.iter_version`
+FileSource = Callable[[dict, float | None], Iterator[bytes]]
+
+
+def url_source(resolve: Callable[[dict], str],
+               stream: Callable[..., Iterator[bytes]]) -> FileSource:
+    """A FileSource over (name, url) pairs: `resolve(file)` gives the file's (one-use, signed)
+    URL when the file is fetched, never earlier (it may expire); `stream(url, deadline=)`
+    yields its bytes. The URL is a credential: it stays inside this call (never logged)."""
+    def open_file(file: dict, deadline: float | None) -> Iterator[bytes]:
+        return stream(resolve(file), deadline=deadline)
+    return open_file
 
 
 def rate_pause_left(monotonic: Callable[[], float] = time.monotonic) -> float:
@@ -321,13 +340,22 @@ class _Stopped(Exception):
 
 
 def _fetch(client, file: dict, budget: _Budget, *, deadline: float | None = None,
-           clock: Callable[[], float] = time.monotonic, stop: threading.Event | None = None):
+           clock: Callable[[], float] = time.monotonic, stop: threading.Event | None = None,
+           source: FileSource | None = None):
     """Stream one file into a rewound spooled temporary file (the caller closes it). The
     `deadline` also goes to the client, so its ACC calls, retries, waits and S3 reads stop by
-    then; an ACC error at or past the deadline counts as late."""
+    then; an ACC error at or past the deadline counts as late. `source`: where the bytes come
+    from (None = `client.iter_version`)."""
     out = tempfile.SpooledTemporaryFile(max_size=_FILE_SPOOL_BYTES)
-    chunks = (client.iter_version(file["versionId"]) if deadline is None
-              else client.iter_version(file["versionId"], deadline=deadline))
+    if source is not None:
+        try:
+            chunks = source(file, deadline)
+        except BaseException:
+            out.close()
+            raise
+    else:
+        chunks = (client.iter_version(file["versionId"]) if deadline is None
+                  else client.iter_version(file["versionId"], deadline=deadline))
     try:
         for block in chunks:
             if stop is not None and stop.is_set():
@@ -353,7 +381,8 @@ def _fetch(client, file: dict, budget: _Budget, *, deadline: float | None = None
 
 
 def download_one(client, file: dict, *, max_bytes: int | None = None,
-                 deadline: float | None = None, clock: Callable[[], float] = time.monotonic):
+                 deadline: float | None = None, clock: Callable[[], float] = time.monotonic,
+                 source: FileSource | None = None):
     """One file as a rewound spooled temporary file (the caller closes it). Over the per-file
     cap (MAX_BYTES) -> DownloadTooLarge, checked before and while streaming. Past `deadline`
     (a `clock()` time; the route starts it before the folder listing) the stream is closed
@@ -361,7 +390,8 @@ def download_one(client, file: dict, *, max_bytes: int | None = None,
     max_bytes = MAX_BYTES if max_bytes is None else max_bytes
     check_limits([file], max_files=1, max_bytes=max_bytes)
     try:
-        return _fetch(client, file, _Budget(1, max_bytes), deadline=deadline, clock=clock)
+        return _fetch(client, file, _Budget(1, max_bytes), deadline=deadline, clock=clock,
+                      source=source)
     except _Late:
         raise AccError(NO_RESPONSE, "file not downloaded in time") from None
 
@@ -372,13 +402,14 @@ def build_zip(client, files: list[dict], folder: str, *, max_files: int | None =
               max_bytes: int | None = None, concurrency: int | None = None,
               deadline_seconds: float | None = None,
               clock: Callable[[], float] = time.monotonic, report: dict | None = None,
-              deadline: float | None = None):
+              deadline: float | None = None, source: FileSource | None = None):
     """Zip `files` (from `client.folder_files`) as `<folder>/<unique name>`. Returns a rewound
     binary file object (the caller closes it) and its size. Limits and the deadline default to
     the module values at call time. `report`, when given, receives the indexes (into `files`,
     ascending) of the files zipped ("included") and of those not ("failed", "late").
     `deadline` (a `clock()` time) overrides `deadline_seconds`: a route that started its clock
-    before the folder listing (an ACC call that can sit out a 429 pause) passes it."""
+    before the folder listing (an ACC call that can sit out a 429 pause) passes it.
+    `source`: where each file's bytes come from (None = `client.iter_version`)."""
     max_files = MAX_FILES if max_files is None else max_files
     max_bytes = MAX_BYTES if max_bytes is None else max_bytes
     concurrency = max(1, CONCURRENCY if concurrency is None else concurrency)
@@ -409,7 +440,7 @@ def build_zip(client, files: list[dict], folder: str, *, max_files: int | None =
                 while queue and len(running) < concurrency:
                     i = queue.pop(0)
                     running[pool.submit(_fetch, client, files[i], budget, deadline=deadline,
-                                        clock=clock, stop=stop)] = i
+                                        clock=clock, stop=stop, source=source)] = i
                 if not running:
                     break
                 done, _ = wait(running, timeout=max(0.0, deadline - clock()),

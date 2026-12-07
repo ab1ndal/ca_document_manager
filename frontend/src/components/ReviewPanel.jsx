@@ -5,28 +5,35 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { Badge, NewStateBadge } from "@/components/Badges";
 import { reasonLabel, statusLabel } from "@/lib/labels";
 import { REVIEW_HEADING_ID } from "@/lib/focus";
+import { useItemKind } from "@/hooks/useItemKind";
+import { DEFAULT_KIND } from "@/lib/itemKinds";
+
+// The row's number in the page kind's words ("05887"; without one: "RFI" / "No number").
+const numberOf = (row, ui) => row[ui.numberKey] || (ui.kind === DEFAULT_KIND ? ui.noun : ui.noNumber);
+const identOf = (row, ui) => row[ui.numberKey] || `this ${ui.countOne}`;
 
 function RowSummary({ row, onOpen }) {
+  const ui = useItemKind();
   return (
     <div className="min-w-0 flex-1">
       <div className="flex flex-wrap items-center gap-2">
-        <span className="font-semibold text-slate-800">{row.customIdentifier || "RFI"}</span>
+        <span className="font-semibold text-slate-800">{numberOf(row, ui)}</span>
         <NewStateBadge state={row.newState} />
         {row.decisionStale ? (
-          <Badge className="border-amber-200 bg-amber-50 text-amber-800" title="The evidence changed since this RFI was decided">
+          <Badge className="border-amber-200 bg-amber-50 text-amber-800" title={`The evidence changed since this ${ui.countOne} was decided`}>
             Signals changed
           </Badge>
         ) : null}
-        {row.status ? <span className="text-xs text-slate-500">{statusLabel(row.status)}</span> : null}
+        {row.status ? <span className="text-xs text-slate-500">{statusLabel(row.status)}</span> : row.state ? <span className="text-xs text-slate-500">{row.state}</span> : null}
       </div>
       {onOpen ? (
         <button
           type="button"
           onClick={() => onOpen(row)}
-          title={row.title ? `${row.title} — open the full RFI` : "Open the full RFI"}
+          title={row.title ? `${row.title} — open the full ${ui.countOne}` : `Open the full ${ui.countOne}`}
           className="block max-w-full truncate rounded-sm text-left text-sm text-slate-700 underline decoration-slate-300 underline-offset-2 hover:text-slate-950 hover:decoration-slate-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600"
         >
-          {row.title || "Untitled RFI"}
+          {row.title || `Untitled ${ui.countOne}`}
         </button>
       ) : (
         <p className="truncate text-sm text-slate-700" title={row.title || undefined}>{row.title || "-"}</p>
@@ -36,8 +43,9 @@ function RowSummary({ row, onOpen }) {
   );
 }
 
-/** Collapsed list of decided RFIs with Undo (returns the RFI to its automatic placement). */
+/** Collapsed list of decided items with Undo (returns the item to its automatic placement). */
 function DecidedList({ title, rows, verb, onDecide, canDecide, allowDecide, pending, onOpen }) {
+  const ui = useItemKind();
   const [open, setOpen] = useState(false);
   return (
     <Collapsible open={open} onOpenChange={setOpen} className="border-t border-slate-100">
@@ -49,14 +57,14 @@ function DecidedList({ title, rows, verb, onDecide, canDecide, allowDecide, pend
       </CollapsibleTrigger>
       <CollapsibleContent>
         {rows.length === 0 ? (
-          <p className="px-4 pb-3 text-sm text-slate-500">No {title.toLowerCase()} RFIs.</p>
+          <p className="px-4 pb-3 text-sm text-slate-500">No {title.toLowerCase()} {ui.countMany}.</p>
         ) : (
           <ul className="divide-y divide-slate-100">
             {rows.map((row) => (
               <li key={row.id} className="flex items-start gap-3 px-4 py-2.5">
                 <RowSummary row={row} onOpen={onOpen && ((r) => onOpen(r, rows))} />
                 {allowDecide ? (
-                  <Button size="sm" variant="outline" disabled={!canDecide || !!pending[row.id]} onClick={() => onDecide(row, null)} aria-label={`Undo ${verb} for RFI ${row.customIdentifier || "this RFI"}`}>
+                  <Button size="sm" variant="outline" disabled={!canDecide || !!pending[row.id]} onClick={() => onDecide(row, null)} aria-label={`Undo ${verb} for ${ui.noun} ${identOf(row, ui)}`}>
                     <Undo2 className="h-3.5 w-3.5" aria-hidden="true" /> Undo
                   </Button>
                 ) : null}
@@ -85,6 +93,7 @@ export default function ReviewPanel({ review = [], accepted = [], rejected = [],
     onOpenChange?.(next);
   };
   const bodyId = useId();
+  const ui = useItemKind();
   const decided = [
     accepted.length ? `${accepted.length} accepted` : "",
     rejected.length ? `${rejected.length} rejected` : "",
@@ -129,16 +138,16 @@ export default function ReviewPanel({ review = [], accepted = [], rejected = [],
           <ul className="divide-y divide-slate-100">
             {review.map((row) => {
               const busy = !!pending[row.id];
-              const rfi = row.customIdentifier || "this RFI";
+              const ident = identOf(row, ui);
               return (
                 <li key={row.id} className="flex items-start gap-3 px-4 py-2.5">
                   <RowSummary row={row} onOpen={onOpen && ((r) => onOpen(r, review))} />
                   {allowDecide ? (
                     <div className="flex shrink-0 gap-2">
-                      <Button size="sm" variant="outline" className="border-emerald-200 text-emerald-700 hover:bg-emerald-50 hover:text-emerald-800" disabled={!canDecide || busy} onClick={() => onDecide(row, "accepted")} aria-label={`Accept RFI ${rfi} into this increment`}>
+                      <Button size="sm" variant="outline" className="border-emerald-200 text-emerald-700 hover:bg-emerald-50 hover:text-emerald-800" disabled={!canDecide || busy} onClick={() => onDecide(row, "accepted")} aria-label={`Accept ${ui.noun} ${ident} into this increment`}>
                         <Check className="h-3.5 w-3.5" aria-hidden="true" /> Accept
                       </Button>
-                      <Button size="sm" variant="outline" className="border-rose-200 text-rose-700 hover:bg-rose-50 hover:text-rose-800" disabled={!canDecide || busy} onClick={() => onDecide(row, "rejected")} aria-label={`Reject RFI ${rfi} from this increment`}>
+                      <Button size="sm" variant="outline" className="border-rose-200 text-rose-700 hover:bg-rose-50 hover:text-rose-800" disabled={!canDecide || busy} onClick={() => onDecide(row, "rejected")} aria-label={`Reject ${ui.noun} ${ident} from this increment`}>
                         <X className="h-3.5 w-3.5" aria-hidden="true" /> Reject
                       </Button>
                     </div>

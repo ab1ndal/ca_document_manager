@@ -26,6 +26,13 @@ export function latestResponseTime(value) {
   return best;
 }
 
+/** A party list's sort key: its first name, folded (lower case, trimmed); null when none. */
+export function firstPartyName(value) {
+  const first = Array.isArray(value) ? value.find((p) => p && typeof p === "object" && p.name) : null;
+  const name = String(first?.name ?? "").trim().toLowerCase();
+  return name || null;
+}
+
 /**
  * Sort key of a raw value: a number (dates, numbers, booleans, responses), a display string
  * (everything else), or null (blank: sorts last).
@@ -33,6 +40,7 @@ export function latestResponseTime(value) {
 export function sortKey(value, field, lookups) {
   const t = fieldType(field);
   if (t === "array[object]") return latestResponseTime(value);
+  if (t === "partylist") return firstPartyName(value);
   if (value === undefined || value === null || value === "") return null;
   if (t === "date" || t === "datetime") {
     const time = toTime(value);

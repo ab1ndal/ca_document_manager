@@ -1,0 +1,76 @@
+// "Find RFI" / "Find submittal" by number: GET /<kind path>/find (stored items of the project,
+// open or closed) and the `?rfi=` / `?submittal=` deep link. Results carry the item id only to
+// open the detail panel; it is never shown. Every word comes from the kind (`KIND_UI`).
+import { AuthError } from "./api.js";
+import { DEFAULT_KIND, kindUi, normalizeKind } from "./itemKinds.js";
+import { describeSetupError } from "./setup.js";
+
+export const findPath = (text, kind = DEFAULT_KIND) =>
+  `/${kindUi(kind).path}/find?number=${encodeURIComponent(String(text ?? "").trim())}`;
+
+/** The matches of a find answer: RFIs come as `rfis`, other kinds as `items`. */
+export function foundItems(res) {
+  if (Array.isArray(res?.rfis)) return res.rfis;
+  return Array.isArray(res?.items) ? res.items : [];
+}
+
+// neutral submittal states (backend submittal_rules.STATES) as the table shows them
+const STATE_WORDS = {
+  draft: "Draft",
+  awaiting_submission: "Waiting for submission",
+  submitted: "Submitted",
+  in_review: "In review",
+  reviewed: "Reviewed",
+  closed: "Closed",
+  void: "Void",
+  unknown: "Other",
+};
+
+/** A result's status line: the RFI status, or a submittal state in words (never a code). */
+export const resultStatus = (r) => r?.status ?? STATE_WORDS[r?.state] ?? (r?.state ? STATE_WORDS.unknown : "");
+
+/** The result to open at once: only a single match (several -> the list to pick from). */
+export const directPick = (items) => (Array.isArray(items) && items.length === 1 ? items[0] : null);
+
+/** Arrow-key step through `count` options from `index` (-1 = none yet), wrapping. */
+export function stepActive(index, delta, count) {
+  if (!count) return -1;
+  if (index < 0) return delta > 0 ? 0 : count - 1;
+  return (index + delta + count) % count;
+}
+
+export const noMatchText = (text, kind = DEFAULT_KIND) =>
+  `No ${kindUi(kind).countOne} numbered “${String(text ?? "").trim()}”.`;
+
+const BAD_NUMBER = {
+  rfi: "Type an RFI number, e.g. 02027.",
+  submittal: "Type a submittal number, e.g. 033100-01.",
+};
+
+/** A failed search in words: a bad number, else the app's shared error words. */
+export function findErrorText(err, kind = DEFAULT_KIND) {
+  if (err?.status === 400) return BAD_NUMBER[normalizeKind(kind)];
+  if (err instanceof AuthError) return "Your sign-in has expired — please sign in again.";
+  return describeSetupError(err, "Couldn't search right now — try again.");
+}
+
+/** The kind's deep-link number (`?rfi=` / `?submittal=`), "" when absent. */
+export const readItemParam = (search, kind = DEFAULT_KIND) =>
+  (new URLSearchParams(search || "").get(kindUi(kind).urlParam) || "").trim();
+
+/** `search` with the kind's deep-link number set (or removed when empty), other params kept. */
+export function searchWithItem(search, number, kind = DEFAULT_KIND) {
+  const params = new URLSearchParams(search || "");
+  const value = String(number ?? "").trim();
+  const name = kindUi(kind).urlParam;
+  if (value) params.set(name, value);
+  else params.delete(name);
+  const out = params.toString();
+  return out ? `?${out}` : "";
+}
+
+/** Set (or with "" remove) the kind's deep-link number in the address bar, without a history entry. */
+export function writeItemParam(number, kind = DEFAULT_KIND) {
+  const { pathname, search, hash } = window.location;
+  window.history.replaceState({}, "", `${pathname}${searchWithItem(search, number, kind)}${hash}`);
+}

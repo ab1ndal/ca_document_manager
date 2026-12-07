@@ -5,9 +5,10 @@ from __future__ import annotations
 import logging
 import os
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from backend import item_kinds
 from backend.acc.client import AccClient
 from backend.dashboard import FIRM_BUILDER, DashboardService
 from backend.runtime import RefreshCoordinator
@@ -24,6 +25,24 @@ def _platform_id(project: dict) -> str | None:
     return (project.get("connector_settings") or {}).get("project_id")
 
 
+def acc_submittal_source(client):
+    """The default submittal source of a project: the ACC adapter over its client."""
+    from backend.acc.submittals import AccSubmittalSource
+
+    return AccSubmittalSource(client)
+
+
+@dataclass
+class KindRuntime:
+    """One document kind of a project: its view service (`ViewService(kind=...)`), its one
+    sync coordinator (kept across rebuilds) and its source (new per build, over the runtime's
+    client; None for RFIs, which use the client)."""
+    kind: str
+    views: ViewService | None
+    sync: RefreshCoordinator
+    source: Any = None
+
+
 @dataclass
 class ProjectRuntime:
     project: dict
@@ -33,16 +52,38 @@ class ProjectRuntime:
     # optional and last: 4-argument test runtimes still build; consumers treat None as
     # DashboardService(views) (never None from the registry)
     dashboard: DashboardService | None = None
+    # the enabled kinds (`item_kinds.enabled_kinds`); `kinds["rfi"]` is `views` / `sync`
+    # (filled in when not given, so 4-argument runtimes still have it)
+    kinds: dict[str, KindRuntime] = field(default=None)  # type: ignore[assignment]
+
+    def __post_init__(self):
+        if self.kinds is None:
+            self.kinds = {"rfi": KindRuntime("rfi", self.views, self.sync, None)}
 
 
 class ProjectRegistry:
     def __init__(self, settings, store, sync_store, *, now: Callable | None = None,
                  client_factory: Callable | None = None, sync_slots=None,
-                 prewarm_store=None):
+                 prewarm_store=None, sync_slots_by_kind: dict | None = None,
+                 source_factory: Callable | None = None,
+                 grow_sync_pool: Callable[[], None] | None = None):
         self.settings = settings
         # view pre-warm builds read through this store (own small pool; None = `store`)
         self.prewarm_store = prewarm_store
-        self.sync_slots = sync_slots  # shared by every coordinator (cap on concurrent syncs)
+        # the RFI sync slots, shared by every RFI coordinator (cap on concurrent syncs)
+        self.sync_slots = sync_slots
+        # per kind (None = `{"rfi": sync_slots}`; a kind without slots is unbounded)
+        self.sync_slots_by_kind = (dict(sync_slots_by_kind) if sync_slots_by_kind is not None
+                                   else {"rfi": sync_slots})
+        # a project's submittal source from its client (default: the ACC adapter)
+        self.source_factory = source_factory or acc_submittal_source
+        # called once, before the first non-RFI coordinator is built: grows the sync pool
+        # to hold every kind's sync and the first crawl at once (None: nothing to grow)
+        self.grow_sync_pool = grow_sync_pool
+        self._grown = False
+        # (pid, kind) -> the one coordinator of a non-RFI kind, kept while the kind is off
+        # (re-enabling reuses it: never two coordinators for one project and kind)
+        self._kind_coords: dict[tuple[str, str], RefreshCoordinator] = {}
         self.store = store
         self.sync_store = sync_store
         self.now = now
@@ -66,10 +107,14 @@ class ProjectRegistry:
         with self._lock:
             cur = self._runtimes.get(project_id)
             if (cur is not None and project_id not in self._stale
-                    and cur.project.get("updated_at") == project.get("updated_at")):
-                # retry a swap deferred because a job was running
-                if cur.sync.client is not cur.client:
-                    cur.sync.replace_client_if_idle(cur.client, _platform_id(cur.project))
+                    and cur.project.get("updated_at") == project.get("updated_at")
+                    # a kind switched on / off in the same instant still rebuilds
+                    and (item_kinds.enabled_kinds(cur.project)
+                         == item_kinds.enabled_kinds(project))):
+                # retry a swap deferred because a job (or a first crawl) was running
+                for kr in cur.kinds.values():
+                    if kr.sync.client is not cur.client:
+                        kr.sync.replace_client_if_idle(cur.client, _platform_id(cur.project))
                 return cur
             rt = self._build(project, cur)
             self._runtimes[project_id] = rt
@@ -101,7 +146,43 @@ class ProjectRegistry:
             sync.replace_client_if_idle(client, platform_id)
         if self.prewarm is not None:
             self.prewarm.register(views)  # its entry point is warmed even with no recents
-        return ProjectRuntime(project, client, views, sync, DashboardService(views))
+        kinds = {"rfi": KindRuntime("rfi", views, sync, None)}
+        for kind in item_kinds.enabled_kinds(project):
+            if kind != "rfi":
+                kind_views = ViewService(self.store, pid, now=self.now, prewarm=self.prewarm,
+                                         prewarm_store=self.prewarm_store,
+                                         generation_ttl=GENERATION_TTL_SECONDS, kind=kind)
+                if self.prewarm is not None:
+                    self.prewarm.register(kind_views)  # its entry point too (after RFI's)
+                kinds[kind] = KindRuntime(kind, kind_views,
+                                          self._kind_coordinator(pid, kind, client,
+                                                                 platform_id),
+                                          self.source_factory(client))
+        return ProjectRuntime(project, client, views, sync, DashboardService(views), kinds)
+
+    def _kind_coordinator(self, pid: str, kind: str, client,
+                          platform_id) -> RefreshCoordinator:
+        """The project's one coordinator of a non-RFI kind (caller holds `_lock`): reused
+        (an idle one repointed at the new client, a running one swapped later by `get`),
+        else built on the kind's own slots and lock class."""
+        coord = self._kind_coords.get((pid, kind))
+        if coord is not None:
+            coord.replace_client_if_idle(client, platform_id)
+            return coord
+        if not self._grown and self.grow_sync_pool is not None:
+            try:
+                self.grow_sync_pool()
+                self._grown = True
+            except Exception:  # noqa: BLE001 - loud; the kind still syncs (pool may wait)
+                logger.exception("sync pool could not grow for %s syncs", kind)
+        coord = RefreshCoordinator(self.sync_store, client, pid,
+                                   now=self.now or getattr(self.sync_store, "now", None),
+                                   slots=self.sync_slots_by_kind.get(kind),
+                                   platform_id=platform_id,
+                                   on_finished=lambda: self.after_sync(pid, kind=kind),
+                                   kind=kind, source_factory=self.source_factory)
+        self._kind_coords[(pid, kind)] = coord
+        return coord
 
     def kick_prewarm(self, project_id: str, *, write: bool = False) -> bool:
         """After a sync run or a write route (`write`: debounced longer): rebuild the
@@ -114,10 +195,17 @@ class ProjectRegistry:
             return False
         return bool(self.prewarm.kick(project_id, write=write))
 
-    def after_sync(self, project_id: str) -> None:
-        """A sync run finished: kick the pre-warm, then (a successful run) queue the
+    def after_sync(self, project_id: str, *, kind: str = "rfi") -> None:
+        """A sync run finished: kick the pre-warm, then (a successful RFI run) queue the
         project's firm headline once per Pacific day (a background build like the
-        pre-warm: off with it, `VIEW_PREWARM=0`). Never raises."""
+        pre-warm: off with it, `VIEW_PREWARM=0`; it reads the RFI coordinator, so never
+        after another kind's run). Never raises."""
+        if kind != "rfi":
+            try:
+                self.kick_prewarm(project_id)
+            except Exception:  # noqa: BLE001 - never into the coordinator
+                logger.exception("view pre-warm kick failed after a %s sync", kind)
+            return
         try:
             self.kick_prewarm(project_id)
         finally:

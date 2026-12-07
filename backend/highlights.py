@@ -1,9 +1,9 @@
 """Row highlights for a view: the project's highlight rules (piece 4).
 
-The project's enabled `highlight_rules` (kind `rfi`) are compiled once per request through
-piece 3's condition engine, in priority order (position 0 first). A rule that can't be compiled
-is inactive (no row gets it; the view still loads); a rule that raises while matching a row
-counts as no match. Each is logged once per rule per request.
+The project's enabled `highlight_rules` of the view's kind (`rfi` by default) are compiled once
+per request through piece 3's condition engine, in priority order (position 0 first). A rule
+that can't be compiled is inactive (no row gets it; the view still loads); a rule that raises
+while matching a row counts as no match. Each is logged once per rule per request.
 
 The legacy `flags.json` source is retired: a project row still on `highlight_source = legacy`
 (possible until the schema contract) is served its rules, logged at ERROR once per process and
@@ -141,13 +141,14 @@ def _conditions(rules: list[dict]) -> list:
 
 
 def for_view(store, project_id: str, cond_ctx_factory: Callable[[list], Any], *,
-             project: dict | None = None) -> HighlightEval:
-    """The request's highlights from the project's enabled rules. `cond_ctx_factory(conds)`
-    returns the condition context to compile the enabled rules' conditions `conds` with; it is
-    called only when there is at least one enabled rule. `project`: the row the request read
-    (a retired `legacy` source is logged, see `note_retired_source`)."""
+             project: dict | None = None, kind: str = KIND) -> HighlightEval:
+    """The request's highlights from the project's enabled rules of `kind` (a view of one
+    document kind never shows another kind's rules). `cond_ctx_factory(conds)` returns the
+    condition context (of that kind) to compile the enabled rules' conditions `conds` with; it
+    is called only when there is at least one enabled rule. `project`: the row the request
+    read (a retired `legacy` source is logged, see `note_retired_source`)."""
     note_retired_source(project)
-    enabled = _enabled_in_order(store.list_highlight_rules(project_id, KIND))
+    enabled = _enabled_in_order(store.list_highlight_rules(project_id, kind))
     compiled, unreadable = _compile_for_view(project_id, enabled, cond_ctx_factory)
     logged: set = set()
     return HighlightEval(defs=[r.definition() for r in compiled],

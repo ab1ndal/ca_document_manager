@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
+import { DEFAULT_KIND, kindParam, kindUi, normalizeKind } from "@/lib/itemKinds";
 import { viewReducer, initialViewState } from "@/lib/viewState";
 import { saveView, readView } from "@/lib/viewCache";
 import {
@@ -50,10 +51,15 @@ const optimisticBucket = (decision) =>
  *   lists do).
  *
  * `api` is the project-scoped api (`api.forProject(id)`); `projectId` keys the cached copies.
+ * `kind` (default RFIs): the document kind of the page; its refresh and sync go to that kind's
+ * sync (`?kind=`; RFIs: today's URLs) and its toasts use its words.
  * `view` is a saved view's id: rows come from /views/{id}/rows, decisions and seen markers go
  * to /views/{id}/....
  */
-export function useView(api, { projectId, onToast } = {}) {
+export function useView(api, { projectId, onToast, kind = DEFAULT_KIND } = {}) {
+  const ui = kindUi(kind);
+  // RFIs: today's request (no parameter); another kind names itself
+  const kindQs = normalizeKind(kind) === DEFAULT_KIND ? "" : `?${kindParam(kind)}`;
   const [state, dispatch] = useReducer(viewReducer, initialViewState);
   const [slow, setSlow] = useState(false);
   // the first try timed out and the quiet retry runs (shown as "Preparing …")
@@ -84,6 +90,11 @@ export function useView(api, { projectId, onToast } = {}) {
   // internalStamp: one quiet reload for an unknown stamp, per view / group.
   const stampReloadedRef = useRef(false);
   const ownWriteRef = useRef(false);
+  // the live stream's coverage of the loaded rows ({coveredSince, covered}, from useLiveView)
+  const liveRef = useRef(null);
+  const setLiveCoverage = useCallback((live) => {
+    liveRef.current = live || null;
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -210,7 +221,7 @@ export function useView(api, { projectId, onToast } = {}) {
     const p = (async () => {
       let result;
       try {
-        result = await api.post("/views/refresh", undefined, { timeoutMs: REFRESH_TIMEOUT_MS });
+        result = await api.post(`/views/refresh${kindQs}`, undefined, { timeoutMs: REFRESH_TIMEOUT_MS });
       } catch (e) {
         result = {
           done: false,
@@ -228,9 +239,19 @@ export function useView(api, { projectId, onToast } = {}) {
       // Teammates' NYA edits: an opaque stamp, compared only for equality; an unknown stamp
       // (older server, cached copy, our own write) reloads once, never on every refresh.
       const unknown = loadedStamp == null || ownWriteRef.current;
-      const stampMoved =
+      let stampMoved =
         asksNya && !stateRef.current.fromCache &&
         (unknown ? !stampReloadedRef.current : result?.internalStamp != null && result.internalStamp !== loadedStamp);
+      if (
+        asksNya && !stateRef.current.fromCache && loadedStamp != null && result?.internalStamp != null &&
+        result.internalStamp !== loadedStamp &&
+        liveCovers(liveRef.current, stateRef.current.data, argsRef.current?.fieldKeys, result)
+      ) {
+        // the live stream already brought every NYA change since these rows were read
+        dispatch({ type: "live/stamp", stamp: result.internalStamp });
+        ownWriteRef.current = false;
+        stampMoved = false;
+      }
       if (stampMoved) {
         stampReloadedRef.current = true;
         ownWriteRef.current = false;
@@ -247,7 +268,7 @@ export function useView(api, { projectId, onToast } = {}) {
     });
     refreshPromiseRef.current = p;
     return p;
-  }, [api, fetchView]);
+  }, [api, fetchView, kindQs]);
 
   const refreshIfStale = useCallback(() => {
     if (refreshPromiseRef.current) return refreshPromiseRef.current;
@@ -260,6 +281,12 @@ export function useView(api, { projectId, onToast } = {}) {
       fetchView({ view, q, fieldKeys, group }, { afterLoad: refreshIfStale }),
     [fetchView, refreshIfStale]
   );
+
+  /** Reload the open view quietly (live updates: a resync, a column change, a missing value). */
+  const reload = useCallback(() => {
+    if (argsRef.current) return fetchView(argsRef.current, { silent: true });
+    return undefined;
+  }, [fetchView]);
 
   const retry = useCallback(() => {
     if (argsRef.current) return fetchView(argsRef.current, { afterLoad: refresh });
@@ -301,12 +328,12 @@ export function useView(api, { projectId, onToast } = {}) {
       // Undo only the decision this toast acknowledged: if someone decided again since (a reload
       // brought a newer version), leave their decision alone and say so.
       if (current && (current.decisionVersion ?? null) !== (settled.decisionVersion ?? null)) {
-        toast("This RFI's decision changed since; nothing was undone.", "info");
+        toast(`This ${ui.countOne}'s decision changed since; nothing was undone.`, "info");
         return;
       }
       decideRef.current?.(current || settled, null);
     },
-    [toast]
+    [toast, ui]
   );
 
   const decide = useCallback(
@@ -334,10 +361,11 @@ export function useView(api, { projectId, onToast } = {}) {
         );
         dispatch({ type: "decide/settled", rfiId: row.id, row: res?.row ?? null, bucket: res?.row ? res.bucket : null, viewGen });
         if (!res?.row) {
-          toast("This RFI no longer belongs in this view — removed from the list.", "info");
+          toast(`This ${ui.countOne} no longer belongs in this view — removed from the list.`, "info");
           return;
         }
-        const ident = row.customIdentifier ? `RFI ${row.customIdentifier}` : "The RFI";
+        const number = row[ui.numberKey];
+        const ident = number ? `${ui.noun} ${number}` : `The ${ui.countOne}`;
         if (decision) {
           const said = decision === "accepted" ? `${ident} accepted.` : `${ident} rejected for everyone.`;
           toast(said, "success", {
@@ -356,7 +384,7 @@ export function useView(api, { projectId, onToast } = {}) {
           // without a bucket: replace in place, then reload quietly.
           const bucket = e.row ? (e.bucket ?? undefined) : null;
           dispatch({ type: "decide/settled", rfiId: row.id, row: e.row, bucket, viewGen });
-          toast("This RFI changed — please re-check", "warning");
+          toast(`This ${ui.countOne} changed — please re-check`, "warning");
           if (bucket === undefined && argsRef.current && stateRef.current.view === view) {
             fetchView(argsRef.current, { silent: true });
           }
@@ -366,13 +394,13 @@ export function useView(api, { projectId, onToast } = {}) {
         dispatch({ type: "decide/settled", rfiId: row.id, row: original, bucket: originalBucket ?? null, viewGen });
         toast(
           e instanceof TimeoutError
-            ? `Saving the decision for ${row.customIdentifier || "this RFI"} timed out — please try again.`
-            : `Couldn't save the decision for ${row.customIdentifier || "this RFI"} — please try again.`,
+            ? `Saving the decision for ${row[ui.numberKey] || `this ${ui.countOne}`} timed out — please try again.`
+            : `Couldn't save the decision for ${row[ui.numberKey] || `this ${ui.countOne}`} — please try again.`,
           "error"
         );
       }
     },
-    [api, fetchView, toast, undoDecision]
+    [api, fetchView, toast, undoDecision, ui]
   );
   useEffect(() => {
     decideRef.current = decide;
@@ -412,11 +440,15 @@ export function useView(api, { projectId, onToast } = {}) {
    */
   const setInternal = useCallback(
     async (row, column, raw, opts = {}) => {
-      const { onArchived } = opts;
+      const { onArchived, lease, session, onSettled } = opts;
       const s = stateRef.current;
-      if (!s.view || !row?.id || !column?.key) return null;
+      if (!s.view || !row?.id || !column?.key) {
+        onSettled?.(false);
+        return null;
+      }
       const checked = validateInternal(column, raw);
       if (!checked.ok) {
+        onSettled?.(false);
         toast(checked.message, "error");
         return null;
       }
@@ -452,7 +484,7 @@ export function useView(api, { projectId, onToast } = {}) {
         const res = await setInternalValue(
           api,
           view,
-          { rfiId: row.id, columnId: column.id ?? key.slice(4), value: checked.value, expectedVersion: expected },
+          { rfiId: row.id, columnId: column.id ?? key.slice(4), value: checked.value, expectedVersion: expected, lease, session },
           { timeoutMs: DECISION_TIMEOUT_MS }
         );
         ownWriteRef.current = true;
@@ -462,7 +494,7 @@ export function useView(api, { projectId, onToast } = {}) {
         writeThrough(view);
         return res ?? {};
       } catch (e) {
-        const { kind, toast: said } = classifySaveError(e, column, live);
+        const { kind, toast: said } = classifySaveError(e, column, live, ui.kind);
         if (latestAttemptRef.current.get(cell) !== attempt) {
           // a newer edit of this cell is queued and decides what is shown; no toast for this one
           if (kind === "conflict") outcome = { conflict: true };
@@ -476,6 +508,13 @@ export function useView(api, { projectId, onToast } = {}) {
           });
           toast(said, "warning");
           writeThrough(view);
+        } else if (kind === "locked") {
+          // someone else is editing the cell: the text is kept (Retry once they finish)
+          dispatch({
+            type: "internal/held", rfiId: row.id, key, value: checked.value, viewGen,
+            reason: "locked", by: e?.holder ?? e?.body?.name ?? null, byYou: false,
+          });
+          toast(said, "warning");
         } else if (kind === "archived") {
           dispatch({ type: "internal/conflict", rfiId: row.id, key, viewGen, attempt, current: null, reason: "column_archived" });
           toast(said, "warning");
@@ -492,12 +531,17 @@ export function useView(api, { projectId, onToast } = {}) {
         }
         return null;
       } finally {
+        try {
+          onSettled?.(!!outcome?.saved); // the cell lock hook frees a reservation a failed save kept
+        } catch {
+          // a listener's error never breaks the save queue
+        }
         release(outcome);
         if (savesRef.current.get(cell) === mine) savesRef.current.delete(cell);
         if (latestAttemptRef.current.get(cell) === attempt) latestAttemptRef.current.delete(cell);
       }
     },
-    [api, fetchView, toast, writeThrough]
+    [api, fetchView, toast, writeThrough, ui]
   );
 
   /** Resolves once every NYA cell save in flight (and any queued behind it) has settled. */
@@ -541,7 +585,17 @@ export function useView(api, { projectId, onToast } = {}) {
     },
     [api]
   );
+  const expireFlash = useCallback((k) => dispatch({ type: "flash/expire", k }), []);
   const discardInternal = useCallback((rfiId, key) => dispatch({ type: "internal/discard", rfiId, key }), []);
+  /**
+   * Keep an editor's typed text that couldn't be saved (someone else edits the cell, took it
+   * over, or it left the view): an unsaved edit with Retry / Review (`reason` locked |
+   * taken_over | gone, `by` their name, `byYou` = this user's other tab).
+   */
+  const holdInternal = useCallback((row, column, value, reason, by = null, byYou = false) => {
+    if (!row?.id || !column?.key) return;
+    dispatch({ type: "internal/held", rfiId: row.id, key: column.key, value, reason, by, byYou, viewGen: stateRef.current.viewGen });
+  }, []);
 
   // ------------------------------------------------------------------ seen / sync
 
@@ -585,7 +639,7 @@ export function useView(api, { projectId, onToast } = {}) {
     try {
       res = await api.post(`${viewPath(view)}/seen`, { cutoff }, { timeoutMs: DECISION_TIMEOUT_MS });
     } catch {
-      toast("Couldn't mark RFIs as seen — they may show as New again.", "error");
+      toast(`Couldn't mark ${ui.countMany} as seen — they may show as New again.`, "error");
       if (argsRef.current && stateRef.current.view === view) fetchView(argsRef.current, { silent: true });
       return;
     }
@@ -596,12 +650,12 @@ export function useView(api, { projectId, onToast } = {}) {
         action: { label: "Undo", ariaLabel: "Undo mark all seen", onClick: () => undoSeen(view, mark) },
       });
     }
-  }, [api, fetchView, toast, undoSeen]);
+  }, [api, fetchView, toast, undoSeen, ui]);
 
   const syncNow = useCallback(
     async (mode = "incremental") => {
       try {
-        const res = await api.post("/sync", { mode }, { timeoutMs: DECISION_TIMEOUT_MS });
+        const res = await api.post(`/sync${kindQs}`, { mode }, { timeoutMs: DECISION_TIMEOUT_MS });
         toast(
           res?.started
             ? mode === "full" ? "Full sync started." : "Sync started."
@@ -617,7 +671,7 @@ export function useView(api, { projectId, onToast } = {}) {
       // Joins the running sync (up to ~12 s) and reloads the view if anything changed.
       if (mode !== "full") refresh();
     },
-    [api, refresh, toast]
+    [api, refresh, toast, kindQs]
   );
 
   return {
@@ -631,6 +685,9 @@ export function useView(api, { projectId, onToast } = {}) {
     pending: state.pending,
     edits: state.edits,
     lastChange: state.lastChange,
+    // teammates' values that just arrived: "<id>|nya:<col>" -> arrival time (the cell's mark)
+    flash: state.flash,
+    expireFlash,
     refreshInfo,
     load,
     retry,
@@ -640,8 +697,33 @@ export function useView(api, { projectId, onToast } = {}) {
     retryInternal,
     waitForSaves,
     discardInternal,
+    holdInternal,
     loadFullInternal,
     markSeen,
     syncNow,
+    // live updates (useLiveView): the reducer's dispatch, the rows' read time and coverage
+    dispatch,
+    readAt: state.data?.internalReadAt ?? null,
+    setLiveCoverage,
+    reloadQuietly: reload,
   };
+}
+
+/**
+ * Whether the live stream covers every NYA change since the loaded rows were read (council
+ * C2): it has been live since their read time, the column definitions are the ones the rows
+ * were built with (and the refresh answer's, when it says), and every NYA column asked for is
+ * one the stream sends.
+ */
+export function liveCovers(live, data, fieldKeys, result) {
+  if (!live || !data?.internalReadAt || live.coveredSince !== data.internalReadAt) return false;
+  const stamp = live.covered?.columnsStamp;
+  if (stamp == null || stamp !== data.internalColumnsStamp) return false;
+  if (result?.internalColumnsStamp != null && result.internalColumnsStamp !== stamp) return false;
+  const columns = live.covered?.columns;
+  if (!columns) return false;
+  return (fieldKeys || [])
+    .map(String)
+    .filter((k) => k.startsWith("nya:"))
+    .every((k) => columns.has(k.slice(4)));
 }

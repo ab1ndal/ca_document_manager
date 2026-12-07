@@ -5,6 +5,7 @@
 // references for requests and React keys only; they are never rendered.
 
 import { NotFoundError } from "./api.js";
+import { DEFAULT_KIND, kindParam, normalizeKind } from "./itemKinds.js";
 import { UUID_SOURCE, fieldLabel, isOpaqueId, normalizeCatalog, optionLabel } from "./fieldCatalog.js";
 import { describeSetupError } from "./setup.js";
 
@@ -272,10 +273,11 @@ export function savedText(change, title) {
   return change.name ? `Saved the name “${change.name}”.` : `Cleared the name you gave “${title}”.`;
 }
 
-/** Request path for a field, or for one of its options. */
-export function fieldPath(key, optionId) {
+/** Request path for a field, or for one of its options (another kind than RFIs adds `?kind=`). */
+export function fieldPath(key, optionId, kind = DEFAULT_KIND) {
   const base = `/fields/${encodeURIComponent(key)}`;
-  return optionId == null ? base : `${base}/options/${encodeURIComponent(optionId)}`;
+  const path = optionId == null ? base : `${base}/options/${encodeURIComponent(optionId)}`;
+  return normalizeKind(kind) === DEFAULT_KIND ? path : `${path}?${kindParam(kind)}`;
 }
 
 /**

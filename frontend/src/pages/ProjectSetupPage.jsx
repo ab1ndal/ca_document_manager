@@ -16,6 +16,10 @@ import ViewsSection from "@/components/setup/ViewsSection";
 import SyncHistorySection from "@/components/setup/SyncHistorySection";
 import ProjectStatusSection from "@/components/setup/ProjectStatusSection";
 import SetupChecklist from "@/components/setup/SetupChecklist";
+import DocumentTypesSection from "@/components/setup/DocumentTypesSection";
+import KindSwitch from "@/components/KindSwitch";
+import { DEFAULT_KIND, kindParam, kindUi } from "@/lib/itemKinds";
+import { enabledKinds, kindHref, switchKinds } from "@/lib/kindLocation";
 // Loaded on demand: keeps the condition editor out of the first-paint bundle.
 const ConditionSettings = React.lazy(() => import("@/components/setup/ConditionSettings"));
 import { Note, Section } from "@/components/setup/parts";
@@ -124,7 +128,13 @@ export default function ProjectSetupPage({
   initialNotice,
   detailState = "ready",
   onRetryDetail,
+  kind = DEFAULT_KIND,
+  onSwitchKind,
 }) {
+  // The setup page follows the header's document type: Fields, NYA columns and Views are the
+  // kind's; the project, ACC, people and document types are the project's.
+  const ui = kindUi(kind);
+  const isRfi = ui.kind === DEFAULT_KIND;
   const [notice, setNotice] = useState(initialNotice || null);
   const { toasts, toast, dismissToast } = useToast();
   const [connectionKey, setConnectionKey] = useState(0);
@@ -147,23 +157,25 @@ export default function ProjectSetupPage({
   // Fetch only (no state change before the reply), so the mount effect sets state only in callbacks.
   const fetchViews = useCallback(() => {
     const req = ++viewsReq.current;
-    return api.get("/views?kind=rfi", { timeoutMs: VIEWS_TIMEOUT_MS }).then(
+    return api.get(`/views?${kindParam(ui.kind)}`, { timeoutMs: VIEWS_TIMEOUT_MS }).then(
       (raw) => {
         if (req !== viewsReq.current) return;
         const listing = normalizeViews(raw);
-        setViewsListing({ projectId, state: listing ? "ready" : "error", listing });
+        setViewsListing({ projectId, kind: ui.kind, state: listing ? "ready" : "error", listing });
       },
       () => {
         // the Views section says so
-        if (req === viewsReq.current) setViewsListing({ projectId, state: "error", listing: null });
+        if (req === viewsReq.current) setViewsListing({ projectId, kind: ui.kind, state: "error", listing: null });
       }
     );
-  }, [api, projectId]);
+  }, [api, projectId, ui.kind]);
   // A retry / reload after a change: a failed listing shows "loading" again; a ready one stays.
   const loadViews = useCallback(() => {
-    setViewsListing((cur) => (cur?.projectId === projectId && cur.state === "ready" ? cur : { projectId, state: "loading", listing: null }));
+    setViewsListing((cur) =>
+      cur?.projectId === projectId && cur.kind === ui.kind && cur.state === "ready" ? cur : { projectId, kind: ui.kind, state: "loading", listing: null }
+    );
     return fetchViews();
-  }, [fetchViews, projectId]);
+  }, [fetchViews, projectId, ui.kind]);
   useEffect(() => {
     if (!canManageMembers) return undefined;
     fetchViews();
@@ -171,7 +183,8 @@ export default function ProjectSetupPage({
       viewsReq.current += 1; // drop a reply that lands after unmount
     };
   }, [fetchViews, canManageMembers]);
-  const viewsState = viewsListing?.projectId === project.id ? viewsListing : { state: "loading", listing: null };
+  const viewsState =
+    viewsListing?.projectId === project.id && viewsListing.kind === ui.kind ? viewsListing : { state: "loading", listing: null };
   const conditionSettings = showConditionSettings(canManageMembers);
   // The checklist's "Create the views" step: the shared views (null loading, false failed).
   const sharedViews =
@@ -217,10 +230,16 @@ export default function ProjectSetupPage({
               onOpenAdmin={onOpenAdmin}
             />
           </div>
+          <KindSwitch
+            kinds={switchKinds(project)}
+            value={ui.kind}
+            hrefFor={(k) => `${kindHref(project.id, k)}&page=setup`}
+            onSwitch={onSwitchKind}
+          />
           <div className="flex flex-wrap items-center justify-end gap-3">
             <Button variant="outline" onClick={onBack}>
               <ArrowLeft aria-hidden="true" />
-              Back to RFIs
+              Back to {ui.nounPlural}
             </Button>
             {me?.name ? <span className="hidden text-sm text-slate-500 md:inline">{me.name}</span> : null}
             <Button variant="outline" onClick={onLogout} className="shadow-sm">
@@ -253,7 +272,7 @@ export default function ProjectSetupPage({
               detailReady={detailState === "ready"}
               members={members}
               missingNames={missingNames}
-              views={sharedViews}
+              views={isRfi ? sharedViews : null}
               onActivated={onProjectChanged}
               onToast={toast}
             />
@@ -289,6 +308,17 @@ export default function ProjectSetupPage({
           ) : (
             <DetailPending state={detailState} onRetry={onRetryDetail} />
           )}
+          {can(project, "manage_project") || (can(project, "edit_settings") && enabledKinds(project).length > 1) ? (
+            <DocumentTypesSection
+              key={`document-types-${project.id}`}
+              api={api}
+              project={project}
+              canManage={can(project, "manage_project") && detailState === "ready"}
+              canEditSettings={can(project, "edit_settings")}
+              onChanged={onProjectChanged}
+              onToast={toast}
+            />
+          ) : null}
           {can(project, "manage_members") ? <SyncHistorySection key={`sync-history-${project.id}`} api={api} /> : null}
           <PeopleSection
             key={`people-${project.id}`}
@@ -301,7 +331,8 @@ export default function ProjectSetupPage({
           />
           {can(project, "manage_members") ? (
             <FieldsSection
-              key={`fields-${project.id}`}
+              key={`fields-${project.id}-${ui.kind}`}
+              kind={ui.kind}
               api={api}
               canEdit={can(project, "edit_settings")}
               onToast={toast}
@@ -309,14 +340,15 @@ export default function ProjectSetupPage({
             />
           ) : null}
           {can(project, "edit_settings") ? (
-            <ArchivedColumnsSection key={`archived-${project.id}`} api={api} projectId={project.id} onToast={toast} />
+            <ArchivedColumnsSection key={`archived-${project.id}-${ui.kind}`} kind={ui.kind} api={api} projectId={project.id} onToast={toast} />
           ) : null}
           {can(project, "edit_settings") ? (
-            <LogLayoutsSection key={`log-formats-${project.id}`} api={api} onToast={toast} />
+            <LogLayoutsSection key={`log-formats-${project.id}-${ui.kind}`} kind={ui.kind} api={api} onToast={toast} />
           ) : null}
           {canManageMembers ? (
             <ViewsSection
-              key={`views-${project.id}`}
+              key={`views-${project.id}-${ui.kind}`}
+              starters={isRfi}
               api={api}
               project={project}
               listingState={viewsState}
@@ -327,7 +359,8 @@ export default function ProjectSetupPage({
               onToast={toast}
             />
           ) : null}
-          {conditionSettings ? (
+          {/* scope / received / tags: the RFI settings (another kind's come with its views) */}
+          {conditionSettings && isRfi ? (
             <React.Suspense fallback={null}>
               <ConditionSettings key={`conditions-${project.id}`} api={api} canEdit={can(project, "edit_settings")} onToast={toast} />
             </React.Suspense>
@@ -336,7 +369,7 @@ export default function ProjectSetupPage({
           {onOpenHighlights ? (
             <Section
               title="Highlight rules"
-              description="Which RFIs get marked for attention, with a named color, in the table and the export."
+              description={`Which ${ui.countMany} get marked for attention, with a named color, in the table and the export.`}
               actions={
                 <Button variant="outline" onClick={onOpenHighlights}>
                   Manage highlights

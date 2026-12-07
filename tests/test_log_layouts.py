@@ -88,3 +88,72 @@ def test_merge_team_value_cases(case):
     layout = LL.LAYOUTS[CASES["layout"]]
     assert LL.merge_team_value(case["header"], layout, case["team"],
                                case["server"]) == case["expect"]
+
+
+# ====================================================================== Submittals log (Task 13)
+
+SUBMITTAL_HEADERS = (
+    "Submittal No.", "Spec No.", "version", "Priority", "Description", "Rec'd",
+    "Due (+21 days)", "Due (ACC)", "Returned", "Days Held", "Approval Response", "Addl Notes",
+    "Bluebeam Studio", "Engr", "Drawing/ Spec Impact", "INFO/NMA/ ACD",
+)
+
+
+def _previous_release_project_layouts(config_value):
+    """`project_layouts` as on release/next2 (before item kinds): what a rollback or a slot
+    swap overlap reads from the stored `log_layouts` value."""
+    ids = ("inc3-log",) if config_value is None else config_value
+    if not isinstance(ids, (list, tuple)):
+        return []
+    return [i for i in ids if i == "inc3-log"]
+
+
+def test_submittal_log_headers_and_kind():
+    sub = LL.LAYOUTS["inc3-submittals"]
+    assert sub.headers == SUBMITTAL_HEADERS and len(sub.headers) == 16
+    assert (sub.item_kind, INC3.item_kind) == ("submittal", "rfi")
+    assert sub.name == "Submittals log"
+    assert sub.review_days_default == 21 and INC3.review_days_default is None
+    # the NYA columns are the team's, matched by name
+    assert set(sub.team) == {"Addl Notes", "Bluebeam Studio", "Engr", "Drawing/ Spec Impact",
+                             "INFO/NMA/ ACD"}
+    cols = LL.preset_columns(sub)
+    assert [c["name"] for c in cols] == ["Addl Notes", "Bluebeam Studio", "Engr",
+                                         "Drawing/ Spec Impact", "INFO/NMA/ ACD"]
+    for c in cols:
+        ic.check_new_column({"name": c["name"], "type": c["type"], "scope": "view",
+                             "viewId": "v1", "options": c["options"] or None})
+
+
+def test_view_layouts_by_kind():
+    both = ["inc3-log", "inc3-submittals"]
+    assert [x.id for x in LL.view_layouts(both, "rfi")] == ["inc3-log"]
+    assert [x.id for x in LL.view_layouts(both, "submittal")] == ["inc3-submittals"]
+    # absent setting: the INC 3 log for RFI views, nothing for other kinds
+    assert [x.id for x in LL.view_layouts(None, "rfi")] == ["inc3-log"]
+    assert LL.view_layouts(None, "submittal") == []
+    assert [x.id for x in LL.layouts_of_kind("submittal")] == ["inc3-submittals"]
+    assert [x.id for x in LL.layouts_of_kind("rfi")] == ["inc3-log"]
+
+
+def test_replace_kind_ids_keeps_the_other_kind():
+    assert LL.replace_kind_ids(["inc3-log"], "submittal", ["inc3-submittals"]) == \
+        ["inc3-log", "inc3-submittals"]
+    assert LL.replace_kind_ids(["inc3-log", "inc3-submittals"], "rfi", []) == \
+        ["inc3-submittals"]
+    assert LL.replace_kind_ids(["inc3-submittals", "inc3-log"], "rfi", ["inc3-log"]) == \
+        ["inc3-log", "inc3-submittals"]
+
+
+def test_review_days_values():
+    assert LL.review_days(None, "inc3-submittals") == 21
+    assert LL.review_days({}, "inc3-submittals") == 21
+    assert LL.review_days({"inc3-submittals": 14}, "inc3-submittals") == 14
+    assert LL.review_days("bad", "inc3-submittals") == 21
+    assert LL.review_days({"inc3-submittals": 0}, "inc3-submittals") == 21
+
+
+def test_both_kinds_stored_list_still_reads_in_the_previous_release():
+    stored = LL.replace_kind_ids(["inc3-log"], "submittal", ["inc3-submittals"])
+    assert isinstance(stored, list)
+    assert _previous_release_project_layouts(stored) == ["inc3-log"]

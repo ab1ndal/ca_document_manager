@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse
 from openpyxl.utils.exceptions import InvalidFileException
 from starlette.concurrency import run_in_threadpool
 
+from backend import item_kinds
 from backend.access import allowed
 from backend.acc.fields import BUILTIN_RFI_FIELDS
 from backend.api_deps import DB_ERRORS, ProjectCtx, project_access
@@ -46,6 +47,16 @@ _UNREADABLE = (ValueError, KeyError, zipfile.BadZipFile, csv.Error, InvalidFileE
 def _coded(code: str, status: int, **extra) -> JSONResponse:
     return JSONResponse(jsonable_encoder({"error": code, "code": code, **extra}),
                         status_code=status)
+
+
+def _kind_refused(kind: str, project) -> JSONResponse | None:
+    """An unknown document kind -> 400 `bad_request`; a kind the project has not switched on
+    -> 404 `kind_not_enabled`; else None."""
+    if kind not in item_kinds.ALL_KINDS:
+        return _coded("bad_request", 400, detail="unknown item kind")
+    if kind not in item_kinds.enabled_kinds(project or {}):
+        return _coded("kind_not_enabled", 404)
+    return None
 
 
 def _truthy(value: Any) -> bool:
@@ -142,8 +153,9 @@ def add_field_routes(app: FastAPI) -> None:
                    ctx: ProjectCtx = Depends(project_access("view"))):
         """The project's field catalog: visible fields and named options for consumers;
         `all=1` (edit_settings) every field and option with usage, for the setup page."""
-        if kind != "rfi":
-            return _coded("bad_request", 400, detail="unknown item kind")
+        refused = _kind_refused(kind, ctx.project)
+        if refused is not None:
+            return refused
         store = request.app.state.store
         if not _truthy(all_):
             return catalog_json(load_catalog(store, ctx.pid, kind))
@@ -156,8 +168,9 @@ def add_field_routes(app: FastAPI) -> None:
                     ctx: ProjectCtx = Depends(project_access("edit_settings"))):
         """Name (null/blank clears the manual name) or hide one field; version-checked,
         audited `field_updated` by the store."""
-        if kind != "rfi":
-            return _coded("bad_request", 400, detail="unknown item kind")
+        refused = _kind_refused(kind, ctx.project)
+        if refused is not None:
+            return refused
         parsed = _patch_changes(body)
         if isinstance(parsed, JSONResponse):
             return parsed
@@ -172,8 +185,9 @@ def add_field_routes(app: FastAPI) -> None:
                      ctx: ProjectCtx = Depends(project_access("edit_settings"))):
         """As PATCH /fields/{key} for one option of a custom field (built-in -> 404);
         audited `option_updated`."""
-        if kind != "rfi":
-            return _coded("bad_request", 400, detail="unknown item kind")
+        refused = _kind_refused(kind, ctx.project)
+        if refused is not None:
+            return refused
         parsed = _patch_changes(body)
         if isinstance(parsed, JSONResponse):
             return parsed

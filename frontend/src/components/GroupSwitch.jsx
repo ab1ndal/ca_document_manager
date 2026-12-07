@@ -1,5 +1,6 @@
 import React, { useId, useRef } from "react";
 import { DEFAULT_GROUP, GROUPS, count, groupCountText, isGroup, nextGroupKey } from "@/lib/viewGroups";
+import { useItemKind } from "@/hooks/useItemKind";
 
 /**
  * Which part of the view's RFIs is shown: With NYA now / Open, with others / Closed / All.
@@ -7,6 +8,7 @@ import { DEFAULT_GROUP, GROUPS, count, groupCountText, isGroup, nextGroupKey } f
  * count of RFIs NYA took part in. `counts` = the response's `groupCounts`.
  */
 export default function GroupSwitch({ value, counts, onChange, disabled = false }) {
+  const ui = useItemKind();
   const labelId = useId();
   const refs = useRef({});
   const current = isGroup(value) ? value : DEFAULT_GROUP;
@@ -28,7 +30,7 @@ export default function GroupSwitch({ value, counts, onChange, disabled = false 
         role="radiogroup"
         aria-labelledby={labelId}
         onKeyDown={onKeyDown}
-        title="Counts are RFIs NYA took part in"
+        title={`Counts are ${ui.countMany} NYA took part in`}
         className="inline-flex flex-wrap gap-0.5 rounded-lg border border-slate-200 bg-slate-100/70 p-0.5"
       >
         {GROUPS.map(({ key, label }) => {
@@ -56,7 +58,7 @@ export default function GroupSwitch({ value, counts, onChange, disabled = false 
               <span className="text-xs leading-4 tabular-nums text-slate-600" aria-hidden="true">
                 {count(counts?.[key])}
               </span>
-              <span className="sr-only">{groupCountText(counts?.[key])}</span>
+              <span className="sr-only">{groupCountText(counts?.[key], ui.kind)}</span>
             </button>
           );
         })}

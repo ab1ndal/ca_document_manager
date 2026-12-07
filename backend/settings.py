@@ -132,6 +132,10 @@ class Settings:
     pg_password: str | None = field(default=None, repr=False)
     # server log lines: "json" (one JSON object per line) or "text" (the rollback lever)
     log_format: Literal["json", "text"] = "json"
+    # LIVE_UPDATES (default on; "0" / "false" / "off" / "no" = off): the live stream and the
+    # NYA cell locks (docs/superpowers/plans/2026-12-06-cell-lock-live-updates.md). Off: both
+    # answer 503 live_off, no live pool or listener is started and value writes ignore locks.
+    live_updates: bool = True
 
     @property
     def frontend_url(self) -> str:
@@ -235,4 +239,6 @@ class Settings:
             pg_port=pg_port,
             pg_password=pg_password,
             log_format=log_format,
+            live_updates=(_get("LIVE_UPDATES") or "1").strip().lower()
+            not in ("0", "false", "off", "no"),
         )

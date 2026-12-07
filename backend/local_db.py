@@ -54,6 +54,12 @@ LOCAL_FORBIDDEN_KEYS = ("PG_ALLOW_REMOTE",)
 SCHEMA = "public"  # the app's tables (always named with it: no search_path decides)
 # Deleted from the local copy: tokens / OAuth states of the live ACC connection.
 SCRUB_TABLES = ("acc_credentials", "oauth_states")
+# Left out of the dump's data: the scrubbed tables plus the NYA cell locks (migration 24; their
+# rows name the holders). pg_dump ignores a pattern that matches no table (no --strict-names),
+# so a live database without migration 24 dumps fine. Not in SCRUB_TABLES: those must exist.
+DUMP_EXCLUDE_DATA = (*SCRUB_TABLES, "cell_locks")
+# Emptied after the restore when the table exists (a second line of defence, as the scrub).
+CLEARED_IF_PRESENT = ("cell_locks",)
 COUNT_TABLES = ("projects", "project_members", "rfis", "rfi_derived", "people", "views",
                 "view_decisions", "review_decisions", "audit_log", "acc_identity",
                 "acc_credentials", "oauth_states")
@@ -379,12 +385,12 @@ def refresh_plan(local: Mapping[str, str | None], live: Mapping[str, str | None]
 
 
 def dump_command(pg_dump: str, live: Mapping, path: str) -> list[str]:
-    # The live ACC tokens and OAuth states never leave the server: their rows are left out
-    # of the dump (an interrupted refresh can not leave them locally); the post-restore
-    # scrub stays as the second line of defence.
+    # The live ACC tokens, OAuth states and cell locks never leave the server: their rows are
+    # left out of the dump (an interrupted refresh can not leave them locally); the
+    # post-restore scrub stays as the second line of defence.
     return [pg_dump, "-Fc", "-w", "-h", live["host"], "-p", str(live["port"]),
             "-U", live["user"], "-d", live["db"],
-            *(f"--exclude-table-data={SCHEMA}.{t}" for t in SCRUB_TABLES), "-f", path]
+            *(f"--exclude-table-data={SCHEMA}.{t}" for t in DUMP_EXCLUDE_DATA), "-f", path]
 
 
 def dump_env(base: Mapping[str, str], token: str) -> dict[str, str]:
@@ -516,8 +522,8 @@ def refresh_main(argv: list[str] | None = None, *, root: Path | None = None,
 
 
 def _scrub_and_count(connect: Callable, local: Mapping) -> list[tuple[str, int]]:
-    """Delete the token / OAuth state rows (schema-qualified: no search_path decides which
-    tables) and count the main tables. Fails closed (raises; the caller drops the copy) when
+    """Delete the token / OAuth state rows and any cell lock rows (schema-qualified: no
+    search_path decides which tables) and count the main tables. Fails closed (raises; the caller drops the copy) when
     a token table is missing or still has rows."""
     conn = connect(**_local_params(local, local["db"]))
     try:
@@ -531,6 +537,9 @@ def _scrub_and_count(connect: Callable, local: Mapping) -> list[tuple[str, int]]
                                " found in the restored copy")
         for table in SCRUB_TABLES:
             conn.execute(delete_sql(table))
+        for table in CLEARED_IF_PRESENT:  # absent before migration 24: nothing to clear
+            if exists(table):
+                conn.execute(delete_sql(table))
         conn.commit()
         counts = [(t, conn.execute(count_sql(t)).fetchone()[0])
                   for t in COUNT_TABLES if exists(t)]

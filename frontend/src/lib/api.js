@@ -1,3 +1,4 @@
+import { DEFAULT_KIND, normalizeKind } from "./itemKinds.js";
 
 export const API_BASE = import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000";
 
@@ -29,6 +30,20 @@ export class ConflictError extends ApiError {
 export class NotFoundError extends ApiError {
   constructor(body) { super(404, body); this.name = "NotFoundError"; }
 }
+/**
+ * 423: someone else is editing the NYA cell (`body` = {error: "locked", name, ttlMs, otherTab}).
+ * `holder` = their display name (`name` is the error class's own field), `otherTab` = it is the
+ * caller's own other tab.
+ */
+export class LockedError extends ApiError {
+  constructor(body) {
+    super(423, body);
+    this.name = "LockedError";
+    this.holder = body?.name || null;
+    this.ttlMs = Number.isFinite(body?.ttlMs) ? body.ttlMs : null;
+    this.otherTab = !!body?.otherTab;
+  }
+}
 /** The request did not finish within its timeout. status 0 = treated like "offline". */
 export class TimeoutError extends ApiError {
   constructor(timeoutMs) {
@@ -50,12 +65,14 @@ export function unavailableText(err) {
 }
 
 /**
- * Report a browser-built export (kind "excel" | "inc3_log" | "dashboard") for the project's audit log.
+ * Report a browser-built export (kind "excel" | "inc3_log" | "dashboard" | "submittal_log") for
+ * the project's audit log; `itemKind` is sent for a kind other than RFIs (the RFI body as before).
  * Fire and forget: never throws, never delays or blocks the export.
  */
-export function auditExport(api, { kind, view, group = null, rows = 0 }) {
+export function auditExport(api, { kind, view, group = null, rows = 0, itemKind = null }) {
   if (typeof api?.post !== "function") return;
   const body = { kind, view: String(view ?? "").slice(0, 200), group: group || null, rows: Math.max(0, Number(rows) || 0) };
+  if (itemKind && itemKind !== "rfi") body.itemKind = itemKind;
   Promise.resolve()
     .then(() => api.post("/audit/export", body, { timeoutMs: 10000 }))
     .catch(() => {});
@@ -74,6 +91,7 @@ function toError(status, body) {
   if (status === 401) return new AuthError(body);
   if (status === 403) return new ForbiddenError(body);
   if (status === 404) return new NotFoundError(body);
+  if (status === 423) return new LockedError(body);
   if (status === 409) {
     if (body?.error === "acc_disconnected") return new AccDisconnectedError(body);
     return new ConflictError(body?.row, body);
@@ -121,10 +139,21 @@ function abortError() {
 }
 
 export function createApi(getToken) {
+  // The last token a request used: a release on `pagehide` can't wait for MSAL (async), so it
+  // sends this one (best effort; the lock's 20 s lease is the guarantee).
+  let lastToken = null;
+  const fetchToken = async (...args) => {
+    const token = await getToken(...args);
+    if (token) lastToken = token;
+    return token;
+  };
+
   // read: how to consume the successful response (inside the deadline, so slow bodies time out too).
+  // opts.fireAndForget: no deadline race (a keepalive request on pagehide must never be aborted);
+  // opts.cachedToken: send the last token when there is one, without asking for a new one.
   function send(path, init, opts, read) {
-    return withDeadline(async (signal) => {
-      const token = await getToken();
+    const work = async (signal) => {
+      const token = opts?.cachedToken && lastToken ? lastToken : await fetchToken();
       const headers = { ...(init.headers || {}), Authorization: `Bearer ${token}` };
       let res;
       try {
@@ -141,7 +170,9 @@ export function createApi(getToken) {
         // ignored
       }
       return read(res);
-    }, opts);
+    };
+    if (opts?.fireAndForget) return work(opts?.signal);
+    return withDeadline(work, opts);
   }
 
   const jsonInit = (body, method = "POST") => ({
@@ -151,7 +182,14 @@ export function createApi(getToken) {
   });
 
   const base = {
-    /** opts: {timeoutMs, signal, keepalive, onResponse(res) (before the body is read)} */
+    /** The app's bearer token (the live stream fetches one per connection attempt). */
+    getToken: fetchToken,
+    /** An absolute URL of an API path (the live stream fetches it itself). */
+    url: (path) => `${API_BASE}${path}`,
+    /**
+     * opts: {timeoutMs, signal, keepalive, onResponse(res) (before the body is read),
+     * fireAndForget, cachedToken}
+     */
     get: (path, opts) => send(path, {}, opts, (res) => res.json()),
     post: (path, body, opts) => send(path, jsonInit(body), opts, (res) => res.json()),
     // 204 No Content (e.g. /api/client-events): the body is never read
@@ -179,6 +217,9 @@ export function createApi(getToken) {
       api = {
         get: (path, opts) => base.get(prefix + path, opts),
         post: (path, body, opts) => base.post(prefix + path, body, opts),
+        postNoContent: (path, body, opts) => base.postNoContent(prefix + path, body, opts),
+        getToken: fetchToken,
+        url: (path) => base.url(prefix + path),
         put: (path, body, opts) => base.put(prefix + path, body, opts),
         patch: (path, body, opts) => base.patch(prefix + path, body, opts),
         del: (path, opts) => base.del(prefix + path, opts),
@@ -212,10 +253,17 @@ export const viewPath = (view) => `/views/${encodeURIComponent(view)}`;
 
 const isNotFound = (e) => e instanceof NotFoundError || e?.status === 404;
 
-/** GET /internal-columns[?all=1] -> columns. 404 (a server without NYA columns) -> []. */
-export async function listInternalColumns(api, { all = false } = {}, opts) {
+/**
+ * GET /internal-columns[?all=1][&kind=] -> columns. 404 (a server without NYA columns) -> [].
+ * RFIs ask today's URL (no kind); another kind adds `kind=`.
+ */
+export async function listInternalColumns(api, { all = false, kind = null } = {}, opts) {
+  const params = new URLSearchParams();
+  if (all) params.set("all", "1");
+  if (kind && normalizeKind(kind) !== DEFAULT_KIND) params.set("kind", normalizeKind(kind));
+  const qs = params.toString();
   try {
-    const out = await api.get(all ? "/internal-columns?all=1" : "/internal-columns", opts);
+    const out = await api.get(qs ? `/internal-columns?${qs}` : "/internal-columns", opts);
     return Array.isArray(out?.columns) ? out.columns : [];
   } catch (e) {
     if (isNotFound(e)) return [];
@@ -263,9 +311,76 @@ export async function viewLogLayouts(api, viewId, opts) {
   }
 }
 
-export const projectLogLayouts = (api, opts) => api.get("/log-layouts", opts);
-export const setProjectLogLayouts = (api, ids, opts) => api.put("/log-layouts", { layouts: ids }, opts);
+// the project's log formats of one document kind (RFIs: the paths as before kinds)
+const kindQuery = (kind) => (kind && kind !== "rfi" ? `?kind=${encodeURIComponent(kind)}` : "");
+export const projectLogLayouts = (api, opts, kind = null) => api.get(`/log-layouts${kindQuery(kind)}`, opts);
+export const setProjectLogLayouts = (api, ids, opts, kind = null) =>
+  api.put(`/log-layouts${kindQuery(kind)}`, { layouts: ids }, opts);
+/** {reviewDays: {layout id: days}}: the "Due (+N days)" days of the kind's log layouts. */
+export const logReviewDays = (api, kind, opts) => api.get(`/log-review-days${kindQuery(kind)}`, opts);
+export const setLogReviewDays = (api, kind, days, opts) => api.put(`/log-review-days${kindQuery(kind)}`, days, opts);
 
-/** One cell, compare-and-set: {rfiId, columnId, value, expectedVersion} -> {value, version, updatedAt, updatedBy}. */
-export const setInternalValue = (api, viewId, { rfiId, columnId, value, expectedVersion }, opts) =>
-  api.put(`${viewPath(viewId)}/internal-values`, { rfiId, columnId, value, expectedVersion }, opts);
+/**
+ * One cell, compare-and-set: {rfiId, columnId, value, expectedVersion[, lease, session]} ->
+ * {value, version, updatedAt, updatedBy}. `lease` / `session` (the caller's cell edit lock) are
+ * sent only when given; 423 (someone else is editing the cell) -> LockedError.
+ */
+export function setInternalValue(api, viewId, { rfiId, columnId, value, expectedVersion, lease, session }, opts) {
+  const body = { rfiId, columnId, value, expectedVersion };
+  if (lease) body.lease = lease;
+  if (session) body.session = session;
+  return api.put(`${viewPath(viewId)}/internal-values`, body, opts);
+}
+
+// ---------------------------------------------------------------- cell edit locks + live
+// Project-relative (`api` = api.forProject(id)). Bodies speak of items and columns, never of
+// RFIs: every document kind uses the same calls.
+
+const LOCK_TIMEOUT_MS = 4000;
+const locksPath = (viewId) => `${viewPath(viewId)}/cell-locks`;
+
+/**
+ * Reserve one NYA cell for this tab's editor -> Lock + {lease, maxHoldMs}. 4 s timeout (the
+ * editor is open already; nothing waits on it). 423 -> LockedError.
+ */
+export const acquireCellLock = (api, viewId, { itemId, columnId, session }, opts) =>
+  api.post(locksPath(viewId), { itemId, columnId, session }, { timeoutMs: LOCK_TIMEOUT_MS, ...opts });
+
+/** Heartbeat -> {ttlMs}; 410 {error: "lock_lost", reason: expired | taken_over | max_hold}. */
+export const renewCellLock = (api, viewId, { itemId, columnId, lease }, opts) =>
+  api.post(`${locksPath(viewId)}/renew`, { itemId, columnId, lease }, { timeoutMs: LOCK_TIMEOUT_MS, ...opts });
+
+/**
+ * Free the cell (204, idempotent). Best effort and safe on `pagehide`: keepalive, no deadline,
+ * the last token the api used (no async token call). -> true when the server answered 2xx,
+ * false otherwise; never throws.
+ */
+export function releaseCellLock(api, viewId, { itemId, columnId, lease }, opts) {
+  try {
+    return api
+      .postNoContent(`${locksPath(viewId)}/release`, { itemId, columnId, lease }, {
+        keepalive: true,
+        fireAndForget: true,
+        cachedToken: true,
+        ...opts,
+      })
+      .then(
+        () => true,
+        () => false
+      );
+  } catch {
+    return Promise.resolve(false);
+  }
+}
+
+/** Take over someone's lock (or one's own from another tab) -> Lock + {lease}; 404 = free now. */
+export const takeOverCellLock = (api, viewId, { itemId, columnId, session }, opts) =>
+  api.post(`${locksPath(viewId)}/take-over`, { itemId, columnId, session }, { timeoutMs: 8000, ...opts });
+
+/** The view's current locks -> {locks: [Lock]} (`session` marks this tab's own). */
+export const cellLocks = (api, viewId, session, opts) =>
+  api.get(session ? `${locksPath(viewId)}?session=${encodeURIComponent(session)}` : locksPath(viewId), opts);
+
+/** The absolute URL of the view's live stream for this tab (`since` is added by the reader). */
+export const liveUrl = (api, viewId, session) =>
+  api.url(`${viewPath(viewId)}/live?session=${encodeURIComponent(session)}`);

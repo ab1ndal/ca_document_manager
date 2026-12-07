@@ -1,8 +1,8 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AllCommunityModule, ModuleRegistry, themeQuartz } from 'ag-grid-community';
 import { AgGridReact } from 'ag-grid-react';
 import { Button } from "@/components/ui/button";
-import { Badge, NewStateBadge } from "@/components/Badges";
+import { Badge, NewStateBadge, NyaBadge } from "@/components/Badges";
 import { formatDate, formatDateTime } from "@/lib/dates";
 import { statusLabel, userName } from "@/lib/labels";
 import { formatCell } from "@/lib/cellFormat";
@@ -10,20 +10,22 @@ import { makeFieldComparator, makeTextComparator } from "@/lib/sortCompare";
 import { NAME_MISSING, NAME_MISSING_HINT, columnHeader } from "@/lib/fieldCatalog";
 import { activeFlagDefs, flagChip, rowFlagDefs, topFlagDef } from "@/lib/flags";
 import { paletteEntry } from "@/lib/highlightPalette";
-import { downloadErrorText, fetchRfiZip, isBusyError, saveBlob } from "@/lib/attachments";
+import { downloadErrorText, fetchItemZip, isBusyError, saveBlob } from "@/lib/attachments";
+import { isDownloadUnavailable } from "@/lib/submittalDetail";
 import { sameInternalValue } from "@/lib/internalColumns";
-import { BACK_PILL, EDIT_HELP, backTip } from "@/lib/internalEditing";
-import { cutEditable, fromEditor, internalColumn, internalEditable } from "@/components/internal/internalColumnDef";
+import { BACK_PILL, FLASH_FADE_MS, FLASH_MS, backTip, editHelp } from "@/lib/internalEditing";
+import { EDIT_HERE, OTHER_TAB_TOAST, cellKey, focusedChangeLine, lockedToast } from "@/lib/cellLocks";
+import { cellLockOf, cutEditable, fromEditor, internalColumn, internalEditable } from "@/components/internal/internalColumnDef";
+import TakeOverDialog from "@/components/internal/TakeOverDialog.jsx";
+import IdleCountdown from "@/components/internal/IdleCountdown.jsx";
+import { useItemKind } from "@/hooks/useItemKind";
+import { DEFAULT_KIND, kindUi, rowTint } from "@/lib/itemKinds";
 
 ModuleRegistry.registerModules([AllCommunityModule]);
 const STATUS_KEYS = new Set(["status", "previousStatus"]);
 
-// Row tints by RFI status; the legend uses the same Tailwind colours (emerald-50 / amber-50).
-const ROW_TINT = {
-  open: { background: "#ecfdf5" },
-  openrev1: { background: "#fffbeb" },
-  openrev2: { background: "#fffbeb" },
-};
+// Row tints and their legend come from the page's kind (lib/itemKinds.js `statusTint` /
+// `legend`: RFIs by status, submittals by state; the legend uses the same colours).
 
 const fieldType = (field) => String(field?.type || "string").toLowerCase();
 const isDateType = (t) => t === "date" || t === "datetime";
@@ -47,14 +49,17 @@ const TextCell = ({ value, valueFormatted, clamp, tooltip }) => {
 };
 
 /**
- * The RFI number, plus a "Back with NYA" pill (in words, never colour alone) when the RFI is a
- * new round of one NYA answered before (`_backWithNya` = the date it came back).
+ * The item's number (the kind's `numberKey`; "No number", muted, for an unnumbered submittal),
+ * plus a "Back with NYA" pill (in words, never colour alone) when an RFI is a new round of one
+ * NYA answered before (`_backWithNya` = the date it came back; never set on submittals).
  */
 export const RfiNumberCell = (props) => {
+  const ui = useItemKind();
   const back = props.data?._backWithNya;
+  const unnumbered = ui.kind !== DEFAULT_KIND && isEmpty(props.value);
   return (
     <div>
-      <TextCell {...props} />
+      {unnumbered ? <div className="text-slate-500">{ui.noNumber}</div> : <TextCell {...props} />}
       {back ? (
         <span
           className="mt-1 inline-block whitespace-nowrap rounded-full border border-violet-300 bg-violet-50 px-1.5 py-px text-[11px] font-semibold leading-4 text-violet-900"
@@ -67,40 +72,73 @@ export const RfiNumberCell = (props) => {
   );
 };
 
-// Every file of the RFI as one zip (the server resolves the folder from the RFI id).
+/**
+ * Every file of the item as one zip (the server resolves the files from the item id). The
+ * column is the kind's `downloadKey` (RFIs: the folder; submittals: the file count), so the
+ * value only tells whether there is anything to download. A refused download (409) also shows
+ * its words in the cell, next to the toast.
+ */
 export const DownloadCell = (props) => {
-  const hasFolder = !!props.value; // virtualFolderUrn: only tells whether there is a folder
-  const rfiId = props.data?.id;
-  const number = props.data?.customIdentifier || "";
-  const customIdentifier = number || "RFI";
+  const ui = useItemKind();
+  const hasFiles = ui.kind === DEFAULT_KIND ? !!props.value : Number(props.value) > 0;
+  const itemId = props.data?.id;
+  const number = props.data?.[ui.numberKey] || "";
+  const shownNumber = number || ui.noun;
   const { api, onToast, canDownload } = props.context || {};
   const [loading, setLoading] = useState(false);
+  const [refused, setRefused] = useState("");
 
-  if (!hasFolder || !rfiId || !canDownload) return <span>-</span>;
+  if (!hasFiles || !itemId || !canDownload) return <span>-</span>;
 
   const handleDownload = async () => {
     try {
       setLoading(true);
-      saveBlob(await fetchRfiZip(api, { rfiId }), `${customIdentifier}.zip`);
+      setRefused("");
+      saveBlob(await fetchItemZip(api, { kind: ui.kind, id: itemId }), `${shownNumber}.zip`);
     } catch (e) {
+      const text = downloadErrorText(e, number, ui.kind);
+      if (isDownloadUnavailable(e)) setRefused(text);
       // busy is temporary: a warning that says when to retry, not an error
-      onToast?.(downloadErrorText(e, number), isBusyError(e) ? "warning" : "error");
+      onToast?.(text, isBusyError(e) ? "warning" : "error");
     } finally {
       setLoading(false);
     }
   };
 
   return (
-    <Button
-      type="button"
-      variant="outline"
-      size="sm"
-      onClick={handleDownload}
-      disabled={loading}
-      aria-label={`Download all attachments of RFI ${customIdentifier} as a zip`}
-    >
-      {loading ? "Preparing…" : "Download all"}
-    </Button>
+    <div className="space-y-1">
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        onClick={handleDownload}
+        disabled={loading}
+        aria-label={`Download all attachments of ${ui.noun} ${shownNumber} as a zip`}
+      >
+        {loading ? "Preparing…" : "Download all"}
+      </Button>
+      {refused ? <p role="status" className="text-xs leading-snug text-amber-800">{refused}</p> : null}
+    </div>
+  );
+};
+
+/**
+ * A submittal party list (`partylist`: `[{name, isNya, response?, open?}]`, names only): one
+ * line per party, NYA's marked, a reviewer's response word after its name.
+ */
+export const PartyListCell = ({ value }) => {
+  const parties = Array.isArray(value) ? value.filter((p) => p && typeof p === "object" && p.name) : [];
+  if (!parties.length) return <span>-</span>;
+  return (
+    <ul className="space-y-0.5">
+      {parties.map((p, i) => (
+        <li key={`${p.name}-${i}`} className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+          <span className={p.isNya ? "font-semibold text-slate-900" : undefined}>{p.name}</span>
+          {p.isNya ? <NyaBadge /> : null}
+          {p.response ? <span className="text-xs text-slate-500">{p.response}</span> : null}
+        </li>
+      ))}
+    </ul>
   );
 };
 
@@ -200,7 +238,39 @@ function displayedRows(gridApi) {
 
 const passesBackFilter = (node) => !!node.data?._backWithNya;
 
-const getRowStyle = (params) => ROW_TINT[String(params.data?.status || "").toLowerCase()];
+/** Keys of two cell maps ("<itemId>|nya:<id>" -> anything) whose entries differ. */
+function changedKeys(prev, next) {
+  const out = [];
+  for (const k of Object.keys(next || {})) if (prev?.[k] !== next[k]) out.push(k);
+  for (const k of Object.keys(prev || {})) if (!(k in (next || {}))) out.push(k);
+  return out;
+}
+
+/** Redraw only these cells ("<itemId>|nya:<id>"), never the whole grid. */
+function refreshCellKeys(gridApi, keys) {
+  if (!gridApi || gridApi.isDestroyed?.() || !keys.length) return;
+  for (const k of keys) {
+    const i = k.indexOf("|nya:");
+    if (i < 0) continue;
+    const node = gridApi.getRowNode(k.slice(0, i));
+    const colId = k.slice(i + 1);
+    if (node && gridApi.getColumn(colId)) gridApi.refreshCells({ rowNodes: [node], columns: [colId], force: true });
+  }
+}
+
+// Keys refused on a cell someone else edits: Enter, F2, Backspace, Delete and printable keys.
+const isEditKey = (e) =>
+  e.key === "Enter" || e.key === "F2" || e.key === "Backspace" || e.key === "Delete" ||
+  (typeof e.key === "string" && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey);
+/** A refused key or double-click says who is editing at most this often per cell. */
+const LOCKED_TOAST_EVERY_MS = 5000;
+/** A cell just taken over stays editable here until the stream's own lock event arrives. */
+const CLAIM_MS = 5000;
+
+/** The open editor's element (inline or Notes' popup). */
+const editorElement = (root) =>
+  root?.querySelector?.(".ag-popup-editor, .ag-cell-inline-editing") ?? document.querySelector(".ag-popup-editor");
+
 
 const escapeHtml = (s) =>
   String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -229,7 +299,8 @@ export function UnnamedHeader({ displayName }) {
 }
 
 /** Column sizing and rendering by field key/type: narrow fixed columns for short values. */
-function fieldColumn(field, lookups, canEditInternal) {
+function fieldColumn(field, lookups, canEditInternal, kind = DEFAULT_KIND) {
+  const ui = kindUi(kind);
   if (field.internal && !field.notLoaded) return internalColumn(field, canEditInternal);
   const key = field.key;
   const t = fieldType(field);
@@ -255,10 +326,14 @@ function fieldColumn(field, lookups, canEditInternal) {
   if (t === "array[object]") {
     return { ...col, valueFormatter: undefined, filterValueGetter: undefined, cellRenderer: ResponsesCell, flex: 3, minWidth: 380 };
   }
-  if (key === "virtualFolderUrn") {
+  if (t === "partylist") {
+    // the filter and sort read the shown names (formatCell / sortKey), never ids
+    return { ...col, valueFormatter: undefined, cellRenderer: PartyListCell, minWidth: 200 };
+  }
+  if (key === ui.downloadKey) {
     return { ...col, valueFormatter: undefined, filterValueGetter: undefined, cellRenderer: DownloadCell, filter: false, flex: 0, width: 150 };
   }
-  if (key === "customIdentifier") return { ...col, flex: 0, width: 130, pinned: "left", cellRenderer: RfiNumberCell };
+  if (key === ui.numberKey) return { ...col, flex: 0, width: 130, pinned: "left", cellRenderer: RfiNumberCell };
   if (key === "title") return { ...col, flex: 2, minWidth: 260, cellRendererParams: { clamp: 2 } };
   if (key === "question") return { ...col, flex: 3, minWidth: 380, cellRendererParams: { clamp: 4 } };
   if (isDateType(t)) {
@@ -272,11 +347,6 @@ function fieldColumn(field, lookups, canEditInternal) {
   return col;
 }
 
-const LEGEND = [
-  { label: "Open", swatch: "border-emerald-300 bg-emerald-50" },
-  { label: "Revision requested (Open Rev. 1/2)", swatch: "border-amber-300 bg-amber-50" },
-];
-
 const RFITable = ({
   data,
   fields,
@@ -285,7 +355,7 @@ const RFITable = ({
   api,
   onToast,
   canDownload = true,
-  emptyMessage = "No RFIs in this list",
+  emptyMessage,
   flagDefs,
   onOpenRfi,
   canEditInternal = false,
@@ -295,7 +365,23 @@ const RFITable = ({
   onRetryInternal,
   onEditCut,
   backOnly = false,
+  // live updates (plan 2026-12-06-cell-lock-live-updates.md): cells others edit, values that
+  // just arrived, this tab's cell reservation and the table's one status line
+  locks,
+  flash,
+  edits,
+  canTakeOver = false,
+  cellLock,
+  lockEditing,
+  onTakeOver,
+  takeOverRef,
+  onFlashExpire,
+  onReviewInternal,
+  announcement,
 }) => {
+  const ui = useItemKind();
+  const shownEmpty = emptyMessage ?? `No ${ui.countMany} in this list`;
+  const getRowStyle = useMemo(() => (params) => rowTint(ui.kind, params.data), [ui.kind]);
   const [gridApi, setGridApi] = useState(null);
   // "Back with NYA" toolbar filter: an external filter, so header filters keep working with it.
   const backOnlyRef = useRef(backOnly);
@@ -303,6 +389,21 @@ const RFITable = ({
     backOnlyRef.current = backOnly;
     if (gridApi && !gridApi.isDestroyed()) gridApi.onFilterChanged();
   }, [gridApi, backOnly]);
+
+  const rootRef = useRef(null);
+  const statusRef = useRef(null);
+  // the open NYA editor: what it started from ({id, key, value, version}) and its reservation
+  const editorBaseRef = useRef(null);
+  const editorLockRef = useRef(null);
+  // cells this tab just took over: editable here before the stream says so
+  const claimed = useRef({});
+  const lockedSaidAt = useRef(new Map());
+  const [takeOver, setTakeOver] = useState(null); // {row, column, lock} while the dialog asks
+  const afterClose = useRef(null);
+  const latest = useRef({});
+  useEffect(() => {
+    latest.current = { onToast, onTakeOver, cellLock, onFlashExpire };
+  });
 
   const handleGridReady = (params) => {
     setGridApi(params.api);
@@ -351,22 +452,145 @@ const RFITable = ({
         pinned: "left",
       });
     }
-    cols.push(...enabledFields.map((f) => fieldColumn(f, lookups, canEditInternal)));
+    cols.push(...enabledFields.map((f) => fieldColumn(f, lookups, canEditInternal, ui.kind)));
     return cols;
-  }, [enabledFields, lookups, showFlags, flagDefs, canEditInternal]);
+  }, [enabledFields, lookups, showFlags, flagDefs, canEditInternal, ui.kind]);
+
+  // Open the editor of this RFI's cell, found by id (sort / filter may have moved its row).
+  const editCellOf = useCallback(
+    (row, column) => {
+      if (!gridApi || gridApi.isDestroyed()) return;
+      const node = gridApi.getRowNode(String(row.id));
+      if (!node || node.rowIndex == null) return;
+      gridApi.ensureNodeVisible?.(node);
+      gridApi.setFocusedCell(node.rowIndex, column.key);
+      gridApi.startEditingCell({ rowIndex: node.rowIndex, colKey: column.key });
+    },
+    [gridApi]
+  );
+  const focusCellOf = useCallback(
+    (row, column) => {
+      if (!gridApi || gridApi.isDestroyed()) return;
+      const node = gridApi.getRowNode(String(row.id));
+      if (node && node.rowIndex != null) gridApi.setFocusedCell(node.rowIndex, column.key);
+    },
+    [gridApi]
+  );
+  // Take over (or continue here from my other tab): the server moves the cell to this tab, then
+  // the editor opens on it. A refusal is said by the page (onTakeOver -> false).
+  const runTakeOver = useCallback(
+    async (row, column) => {
+      const ok = await latest.current.onTakeOver?.(row, column);
+      if (!ok) return false;
+      const k = cellKey(row.id, column.key);
+      claimed.current[k] = Date.now() + CLAIM_MS;
+      refreshCellKeys(gridApi, [k]);
+      editCellOf(row, column);
+      return true;
+    },
+    [claimed, editCellOf, gridApi]
+  );
+  useEffect(() => {
+    if (takeOverRef) takeOverRef.current = runTakeOver;
+  }, [takeOverRef, runTakeOver]);
+  const askTakeOver = useCallback((row, column, lock) => setTakeOver({ row, column, lock }), []);
+  const editHere = useCallback((row, column) => void runTakeOver(row, column), [runTakeOver]);
 
   const gridContext = useMemo(
-    () => ({ lookups, api, onToast, canDownload, flagDefs, canEditInternal, readOnlyInternal, lastChange, onRetryInternal }),
-    [lookups, api, onToast, canDownload, flagDefs, canEditInternal, readOnlyInternal, lastChange, onRetryInternal]
+    () => ({
+      lookups, api, onToast, canDownload, flagDefs, canEditInternal, readOnlyInternal, lastChange, onRetryInternal,
+      locks, flash, edits, canTakeOver, claimed, onAskTakeOver: askTakeOver, onEditHere: editHere, onReviewInternal,
+    }),
+    [lookups, api, onToast, canDownload, flagDefs, canEditInternal, readOnlyInternal, lastChange, onRetryInternal,
+      locks, flash, edits, canTakeOver, claimed, askTakeOver, editHere, onReviewInternal]
   );
   const editableShown = canEditInternal && enabledFields.some((f) => f.internal && !f.notLoaded);
 
-  // Editability and the "Changed by" tooltips read the context: redraw NYA cells when it changes.
+  // Editability reads the context: redraw NYA columns when who may edit changes.
   useEffect(() => {
     if (!gridApi || gridApi.isDestroyed()) return;
     const columns = enabledFields.filter((f) => f.internal).map((f) => f.key);
     if (columns.length) gridApi.refreshCells({ columns, force: true });
-  }, [gridApi, enabledFields, readOnlyInternal, lastChange]);
+  }, [gridApi, enabledFields, readOnlyInternal, canTakeOver]);
+  // "Changed by" tooltips, locks, held edits and updated marks: only the cells that changed.
+  const seen = useRef({ lastChange: {}, locks: {}, flash: {}, edits: {} });
+  useEffect(() => {
+    if (!gridApi || gridApi.isDestroyed()) return;
+    const prev = seen.current;
+    const next = { lastChange: lastChange || {}, locks: locks || {}, flash: flash || {}, edits: edits || {} };
+    seen.current = next;
+    const keys = new Set([
+      ...changedKeys(prev.lastChange, next.lastChange),
+      ...changedKeys(prev.locks, next.locks),
+      ...changedKeys(prev.flash, next.flash),
+      ...changedKeys(prev.edits, next.edits),
+    ]);
+    refreshCellKeys(gridApi, [...keys]);
+  }, [gridApi, lastChange, locks, flash, edits]);
+  // The updated mark: redraw each marked cell when it starts to fade, then let it go.
+  useEffect(() => {
+    if (!gridApi || gridApi.isDestroyed() || !flash) return undefined;
+    const timers = [];
+    const now = Date.now();
+    for (const [k, at] of Object.entries(flash)) {
+      const fadeIn = at + FLASH_MS - now;
+      const doneIn = at + FLASH_MS + FLASH_FADE_MS - now;
+      if (fadeIn > 0) timers.push(setTimeout(() => refreshCellKeys(gridApi, [k]), fadeIn + 1));
+      timers.push(
+        setTimeout(() => {
+          refreshCellKeys(gridApi, [k]);
+          latest.current.onFlashExpire?.(k);
+        }, Math.max(0, doneIn) + 1)
+      );
+    }
+    return () => timers.forEach(clearTimeout);
+  }, [gridApi, flash]);
+
+  // One polite status line for the table: the hook's words (countdown, idle save) and a
+  // teammate's change to the focused cell (never row by row: too noisy).
+  const say = useCallback((text) => {
+    if (statusRef.current && text) statusRef.current.textContent = text;
+  }, []);
+  useEffect(() => {
+    if (announcement?.text) say(announcement.text);
+  }, [announcement, say]);
+  const focusRef = useRef(null); // {id, colId} of the focused cell, by RFI
+  const flashSeen = useRef({});
+  useEffect(() => {
+    const prev = flashSeen.current;
+    flashSeen.current = flash || {};
+    const f = focusRef.current;
+    if (!f || !flash || !gridApi || gridApi.isDestroyed()) return;
+    const k = `${f.id}|${f.colId}`;
+    if (!flash[k] || prev[k] === flash[k]) return;
+    const name = gridApi.getColumn(f.colId)?.getColDef()?.context?.internal?.name;
+    say(focusedChangeLine(name, lastChange?.[k]?.updatedBy));
+  }, [flash, lastChange, gridApi, say]);
+
+  // Focus follows the RFI, not the row index: a live value may re-sort or re-filter the rows.
+  // The focused cell is read by RFI before the grid takes new rows (layout effects run before
+  // the grid's own update), then put back on that RFI once the grid has re-sorted.
+  useLayoutEffect(() => {
+    if (!gridApi || gridApi.isDestroyed()) return;
+    const f = gridApi.getFocusedCell();
+    const node = f && f.rowIndex != null && !f.rowPinned ? gridApi.getDisplayedRowAtIndex(f.rowIndex) : null;
+    const colId = f?.column?.getColId?.();
+    focusRef.current = node?.id != null && colId ? { id: node.id, colId, rowIndex: f.rowIndex } : null;
+  }, [gridApi, data, flash]);
+  const handleModelUpdated = (e) => {
+    const f = focusRef.current;
+    const grid = e.api;
+    if (!f || grid.isDestroyed?.()) return;
+    if (grid.getEditingCells?.().length) return; // the grid keeps an open editor on its row
+    const focused = grid.getFocusedCell?.();
+    // only when the rows moved under the focus (the user didn't move it meanwhile)
+    if (!focused || focused.rowIndex !== f.rowIndex || focused.column?.getColId?.() !== f.colId) return;
+    const node = grid.getRowNode(f.id);
+    if (!node || node.rowIndex == null || node.rowIndex === focused.rowIndex) return;
+    focusRef.current = { ...f, rowIndex: node.rowIndex };
+    grid.setFocusedCell(node.rowIndex, f.colId);
+  };
+
 
   // readOnlyEdit: the grid never writes into the row (the rows are also the cached copy); the
   // value goes to the hook, which keeps it as a pending edit until the server settles it.
@@ -374,9 +598,62 @@ const RFITable = ({
     const column = e.colDef?.context?.internal;
     if (!column || !e.data) return;
     const value = fromEditor(column, e.newValue);
-    if (sameInternalValue(e.oldValue ?? null, value)) return;
-    onEditInternal?.(e.data, column, value);
+    // the value and version the editor opened with: a live update meanwhile changes e.data,
+    // and saving against that would skip the conflict check (typed text over a teammate's)
+    const opened = editorBaseRef.current;
+    const base = opened && opened.id === e.data.id && opened.key === column.key ? opened : null;
+    if (sameInternalValue((base ? base.value : e.oldValue) ?? null, value)) return;
+    const baseOpts = base ? { baseVersion: base.version, baseValue: base.value } : {};
+    // a save with this tab's reservation: the server frees the cell with it
+    const lockOpts = cellLock?.saveOptions ? cellLock.saveOptions(e.data.id, column.id) : null;
+    onEditInternal?.(e.data, column, value, { ...baseOpts, ...(lockOpts || {}) });
   };
+  // The editor opened (the grid allowed it): reserve the cell; nothing waits on that.
+  const handleEditingStarted = (e) => {
+    const column = e.colDef?.context?.internal;
+    if (!column || !e.data) return;
+    editorBaseRef.current = {
+      id: e.data.id,
+      key: column.key,
+      value: e.data[column.key] ?? null,
+      version: e.data._internal?.[column.key] ?? null,
+    };
+    const lock = latest.current.cellLock;
+    if (!lock?.begin) return;
+    const gridApi2 = e.api;
+    editorLockRef.current = lock.begin({
+      row: e.data,
+      column,
+      readEditorValue: () => {
+        const inst = gridApi2.getCellEditorInstances?.({ rowNodes: [e.node], columns: [e.column] })?.[0];
+        return inst ? fromEditor(column, inst.getValue()) : undefined;
+      },
+      cancelEditor: () => gridApi2.stopEditing(true),
+      commitEditor: () => gridApi2.stopEditing(false),
+      editorEl: () => editorElement(rootRef.current),
+    });
+  };
+  const handleEditingStopped = (e) => {
+    if (!e.colDef?.context?.internal) return;
+    const handle = editorLockRef.current;
+    editorLockRef.current = null;
+    latest.current.cellLock?.end?.(handle ?? undefined);
+  };
+  // Someone else edits this cell: say who (toast only, at most once per cell every 5 s).
+  const sayLocked = (params, lock) => {
+    const k = cellKey(params.data.id, params.colDef.field);
+    const now = Date.now();
+    if (now - (lockedSaidAt.current.get(k) ?? -Infinity) < LOCKED_TOAST_EVERY_MS) return;
+    lockedSaidAt.current.set(k, now);
+    const column = params.colDef.context.internal;
+    if (lock.otherTab && !lock.saving) {
+      latest.current.onToast?.(OTHER_TAB_TOAST, "info", { action: { label: EDIT_HERE, onClick: () => editHere(params.data, column) } });
+    } else {
+      latest.current.onToast?.(lockedToast(lock.name), "info");
+    }
+  };
+  const lockedCell = (params) =>
+    !!params.data && !!params.colDef?.context?.internal && !!params.context?.canEditInternal ? cellLockOf(params) : null;
 
   // Names arrive in the background: redraw cells (incl. response authors) when they change, and
   // re-sort, since columns sort by the shown names.
@@ -404,6 +681,17 @@ const RFITable = ({
   };
   const handleCellKeyDown = (params) => {
     const e = params.event;
+    // a cell someone else is editing: its edit keys say who; Enter never opens the RFI here
+    if (e && isEditKey(e) && !(params.api.getEditingCells?.().length > 0)) {
+      const lock = lockedCell(params);
+      if (lock) {
+        if (!e.defaultPrevented) {
+          e.preventDefault();
+          sayLocked(params, lock);
+        }
+        return;
+      }
+    }
     if (params.data && e?.key === "F2" && !e.defaultPrevented && editCut(params)) {
       e.preventDefault();
       return;
@@ -416,24 +704,33 @@ const RFITable = ({
       e.preventDefault();
       return;
     }
+    if (!onOpenRfi) return;
     e.preventDefault();
     openRow(params);
+  };
+  const handleCellDoubleClicked = (params) => {
+    const lock = lockedCell(params);
+    if (lock) {
+      sayLocked(params, lock);
+      return;
+    }
+    editCut(params);
   };
 
   const isBackFilterPresent = useMemo(() => () => backOnlyRef.current, []);
   const overlay = useMemo(
-    () => `<span style="color:#64748b;font-size:14px">${escapeHtml(emptyMessage)}</span>`,
-    [emptyMessage]
+    () => `<span style="color:#64748b;font-size:14px">${escapeHtml(shownEmpty)}</span>`,
+    [shownEmpty]
   );
 
   return (
     <div className="flex h-full flex-col">
       <div className="flex shrink-0 flex-wrap items-center gap-x-5 gap-y-1 border-b border-slate-100 px-4 pb-1.5 text-xs text-slate-600">
         {onOpenRfi ? (
-          <span className="text-slate-500">{editableShown ? EDIT_HELP : "Click a row (or press Enter) to read the full RFI."}</span>
+          <span className="text-slate-500">{editableShown ? editHelp(ui.kind) : `Click a row (or press Enter) to read the full ${ui.countOne}.`}</span>
         ) : null}
         <span className="font-semibold text-slate-700">Row colour</span>
-        {LEGEND.map((l) => (
+        {ui.legend.map((l) => (
           <span key={l.label} className="flex items-center gap-1.5">
             <span className={`h-3 w-3 shrink-0 rounded-full border ${l.swatch}`} aria-hidden="true" />
             {l.label}
@@ -441,7 +738,7 @@ const RFITable = ({
         ))}
       </div>
 
-      <div className="min-h-0 w-full flex-1 overflow-hidden">
+      <div ref={rootRef} className="min-h-0 w-full flex-1 overflow-hidden">
         <AgGridReact
           rowData={data || []}
           columnDefs={colDefs}
@@ -456,18 +753,44 @@ const RFITable = ({
           getRowStyle={getRowStyle}
           onGridReady={handleGridReady}
           onRowClicked={onOpenRfi ? handleRowClicked : undefined}
-          onCellKeyDown={onOpenRfi ? handleCellKeyDown : undefined}
+          onCellKeyDown={handleCellKeyDown}
           rowClass={onOpenRfi ? "cursor-pointer" : undefined}
           context={gridContext}
           overlayNoRowsTemplate={overlay}
           readOnlyEdit={true}
           onCellEditRequest={handleEditRequest}
-          onCellDoubleClicked={editCut}
+          onCellDoubleClicked={handleCellDoubleClicked}
+          onCellEditingStarted={handleEditingStarted}
+          onCellEditingStopped={handleEditingStopped}
+          onModelUpdated={handleModelUpdated}
           isExternalFilterPresent={isBackFilterPresent}
           doesExternalFilterPass={passesBackFilter}
           stopEditingWhenCellsLoseFocus={true}
         />
       </div>
+      <span ref={statusRef} role="status" data-table-status="" className="sr-only" />
+      <IdleCountdown editing={lockEditing} />
+      <TakeOverDialog
+        open={!!takeOver}
+        name={takeOver?.lock?.name}
+        onConfirm={() => {
+          const t = takeOver;
+          afterClose.current = { ...t, take: true };
+          setTakeOver(null);
+          void runTakeOver(t.row, t.column);
+        }}
+        onCancel={() => {
+          afterClose.current = takeOver;
+          setTakeOver(null);
+        }}
+        onCloseAutoFocus={(e) => {
+          // the cell that opened it was redrawn meanwhile: focus goes back by RFI, not by index
+          e.preventDefault();
+          const t = afterClose.current;
+          afterClose.current = null;
+          if (t && !t.take) focusCellOf(t.row, t.column);
+        }}
+      />
     </div>
   );
 };

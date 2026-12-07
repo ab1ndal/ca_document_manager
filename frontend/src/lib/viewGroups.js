@@ -3,6 +3,8 @@
 // (absent = the default); the rows request carries it as `group`. Words for the counts and the
 // coverage notices live here so the page, the switch and the export say the same thing.
 
+import { DEFAULT_KIND, countWords } from "./itemKinds.js";
+
 export const DEFAULT_GROUP = "with_nya";
 
 export const GROUPS = [
@@ -52,7 +54,10 @@ export const count = (n) => Number(n ?? 0).toLocaleString("en-US");
 const one = (n) => Number(n) === 1;
 export const rfis = (n) => (one(n) ? "1 RFI" : `${count(n)} RFIs`);
 
-export const groupCountText = (n) => `${rfis(n)} NYA took part in`;
+/** "1 RFI", "3 submittals": a count of a kind's items in running text. */
+export const itemsCount = (n, kind = DEFAULT_KIND) => countWords(kind, n);
+
+export const groupCountText = (n, kind = DEFAULT_KIND) => `${itemsCount(n, kind)} NYA took part in`;
 
 export const coverageText = (n) => `${rfis(n)} not checked yet — closed RFIs NYA took part in may be missing`;
 
@@ -64,6 +69,17 @@ export const detailWaitingText = (n) =>
 // GET /coverage/unlisted failed: said quietly (the view itself is fine), never dropped
 export const UNLISTED_FAILED_TEXT = "Couldn't check RFIs outside views";
 export const unlistedText = (n) => `${rfis(n)} NYA took part in ${one(n) ? "isn't" : "aren't"} in any view`;
+
+// Another kind's coverage notices (GET rows `coverage.detailUnread`, managers' `notices`):
+// `source` = the project's source name for that kind (e.g. "ACC"), never hard-coded here.
+const from = (source) => source || "the source";
+export const detailUnreadText = (n, kind) => `${itemsCount(n, kind)} not read yet`;
+export const detailFailingText = (n, kind, source) => `${itemsCount(n, kind)} could not be read from ${from(source)}`;
+export const filesFailingText = (n, kind) => `The files of ${itemsCount(n, kind)} could not be listed`;
+export const goneFromSourceText = (n, kind, source) =>
+  `${itemsCount(n, kind)} NYA took part in ${one(n) ? "is" : "are"} gone from ${from(source)}`;
+export const companyUnknownText = (kind) =>
+  `Only ${countWords(kind, 2).replace(/^2 /, "")} assigned to the connected person are matched; add NYA's company or role in setup`;
 
 export const ungroupedText = (n) => `${rfis(n)} not sorted into a group yet — missing from every group until the next full sync`;
 

@@ -15,6 +15,19 @@ export const arrayText = (value) =>
   listLabel(value.map((v) => (v && typeof v === "object" ? v.name ?? v.id ?? JSON.stringify(v) : v)));
 
 /**
+ * A submittal party list (`partylist`: `[{name, isNya, response?, open?}]`, names only, never
+ * ids) as one line: "Jane Doe (NYA) – Approved; Unnamed company 1". The table filter and the
+ * Excel export read the same text. Not the RFI responses (`array[object]`).
+ */
+export function formatPartyListForExport(value) {
+  if (!Array.isArray(value)) return "";
+  return value
+    .filter((p) => p && typeof p === "object" && p.name)
+    .map((p) => `${p.name}${p.isNya ? " (NYA)" : ""}${p.response ? ` – ${p.response}` : ""}`)
+    .join("; ");
+}
+
+/**
  * Display text for a cell; also used for column filters so they match what is shown.
  * lookups: {people, locations} from GET /api/lookups.
  */
@@ -23,6 +36,7 @@ export function formatCell(value, field, lookups) {
   const nya = baseType(field?.type);
   if (nya) return displayInternal(field.internal ?? { type: nya }, value) ?? '-';
   const t = fieldType(field);
+  if (t === "partylist") return formatPartyListForExport(value) || '-';
   if (t === "date") return formatCalendarDate(value);
   if (isDateType(t)) return formatDate(value);
   const looked = formatLookupValue(value, t, lookups);
@@ -73,6 +87,7 @@ export function makeExportFormatter(lookups) {
     if (t === "boolean") return value ? "Yes" : "No";
     if (t === "number" || t === "int") return String(Number(value));
     if (t === "array[object]") return formatResponsesForExport(value);
+    if (t === "partylist") return formatPartyListForExport(value) || "-";
     if (Array.isArray(value)) return arrayText(value) || "-";
     return String(value);
   };

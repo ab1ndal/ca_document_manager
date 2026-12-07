@@ -3,6 +3,8 @@
 // detail panel.
 import { AccDisconnectedError, ApiError, NotFoundError, TimeoutError } from "./api.js";
 import { formatDate } from "./dates.js";
+import { DEFAULT_KIND, kindUi } from "./itemKinds.js";
+import { DOWNLOAD_UNAVAILABLE_TEXT, isDownloadUnavailable } from "./submittalDetail.js";
 
 // A zip of every file (up to 500 MB) is cut off by the server at ~200 s (Azure ends requests
 // at ~230 s), so wait a little longer than that and no more.
@@ -10,16 +12,30 @@ export const ZIP_TIMEOUT_MS = 220000;
 export const FILE_TIMEOUT_MS = 120000;
 export const LIST_TIMEOUT_MS = 15000;
 
-const rfiPath = (rfiId) => `/rfis/${encodeURIComponent(rfiId)}/attachments`;
+const itemPath = (kind, id) => `/${kindUi(kind).path}/${encodeURIComponent(id)}/attachments`;
+const rfiPath = (rfiId) => itemPath(DEFAULT_KIND, rfiId);
+
+/**
+ * Every file of one item of `kind` as a zip (`refs`: only those files). `api` is the
+ * project-scoped api (`api.forProject(id)`). Resolves to the zip Blob.
+ */
+export function fetchItemZip(api, { kind = DEFAULT_KIND, id, refs } = {}) {
+  return api.blob(`${itemPath(kind, id)}/zip`, { body: refs ? { refs } : {}, timeoutMs: ZIP_TIMEOUT_MS });
+}
+
+/** One file of an item of `kind` by the opaque `ref` the server gave. */
+export function fetchItemFile(api, { kind = DEFAULT_KIND, id, ref } = {}) {
+  return api.blob(`${itemPath(kind, id)}/file`, { body: { ref }, timeoutMs: FILE_TIMEOUT_MS });
+}
 
 /** `api` is the project-scoped api (`api.forProject(id)`). Resolves to the zip Blob. */
 export function fetchRfiZip(api, { rfiId }) {
-  return api.blob(`${rfiPath(rfiId)}/zip`, { body: {}, timeoutMs: ZIP_TIMEOUT_MS });
+  return fetchItemZip(api, { kind: DEFAULT_KIND, id: rfiId });
 }
 
 /** One file by the opaque `ref` the server gave (detail payload or live listing). */
 export function fetchRfiFile(api, { rfiId, ref }) {
-  return api.blob(`${rfiPath(rfiId)}/file`, { body: { ref }, timeoutMs: FILE_TIMEOUT_MS });
+  return fetchItemFile(api, { kind: DEFAULT_KIND, id: rfiId, ref });
 }
 
 export const REFRESHED_TEXT = "The file list was refreshed — try again.";
@@ -90,7 +106,9 @@ export function formatBytes(n) {
 export function fileMeta(file, { origin = true } = {}) {
   const fromResponse = origin && file?.kind === "response";
   const day = file?.modifiedAt || (fromResponse ? file?.addedAt : null);
-  return [fromResponse ? "From a response" : "", formatBytes(file?.size), day ? formatDate(day) : ""]
+  // a file the source lists but has not received yet (submittals): said first, in words
+  const pending = file?.uploaded === false ? "Not uploaded yet" : "";
+  return [pending, fromResponse ? "From a response" : "", formatBytes(file?.size), day ? formatDate(day) : ""]
     .filter(Boolean)
     .join(" · ");
 }
@@ -117,22 +135,25 @@ function busyText(e) {
   return `Downloads are busy right now. Try again ${when}.`;
 }
 
-export function downloadErrorText(e, customIdentifier) {
-  if (e instanceof TimeoutError) return `Download of ${customIdentifier || "the attachments"} timed out — please try again.`;
+export function downloadErrorText(e, number, kind = DEFAULT_KIND) {
+  if (isDownloadUnavailable(e)) return DOWNLOAD_UNAVAILABLE_TEXT;
+  if (e instanceof TimeoutError) return `Download of ${number || "the attachments"} timed out — please try again.`;
   if (e instanceof AccDisconnectedError) return DISCONNECTED;
   if (isBusyError(e)) return busyText(e);
+  const noun = kindUi(kind).countOne;
   if (tooLarge(e)) {
-    const who = customIdentifier || "This RFI";
-    return `${who} has too many or too large files for one zip (limit ${e.body.maxFiles} files, ${e.body.maxMb} MB). Download the files one at a time from the RFI's details.`;
+    const who = number || `This ${noun}`;
+    return `${who} has too many or too large files for one zip (limit ${e.body.maxFiles} files, ${e.body.maxMb} MB). Download the files one at a time from the ${noun}'s details.`;
   }
-  return customIdentifier ? `Couldn't download ${customIdentifier}.` : "Couldn't download this RFI's attachments.";
+  return number ? `Couldn't download ${number}.` : `Couldn't download this ${noun}'s attachments.`;
 }
 
-export function fileErrorText(e, name) {
+export function fileErrorText(e, name, kind = DEFAULT_KIND) {
+  if (isDownloadUnavailable(e)) return DOWNLOAD_UNAVAILABLE_TEXT;
   if (e instanceof TimeoutError) return `Download of ${name} timed out — please try again.`;
   if (e instanceof AccDisconnectedError) return DISCONNECTED;
   if (isBusyError(e)) return busyText(e);
-  if (e instanceof NotFoundError) return `${name} is no longer in ACC. Reopen the RFI to see its current files.`;
+  if (e instanceof NotFoundError) return `${name} is no longer in ACC. Reopen the ${kindUi(kind).countOne} to see its current files.`;
   if (tooLarge(e)) return `${name} is larger than ${e.body.maxMb} MB and can't be downloaded here. Open it in ACC.`;
   return `Couldn't download ${name}. Please try again.`;
 }

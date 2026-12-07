@@ -196,13 +196,14 @@ function StarterCard({ card, busy, otherBusy, error, onCreate, onConfirmWithout,
  * {state: "loading" | "error" | "ready", listing}. `onChanged` re-reads the listing (resolves
  * when it is back); `onEditViews` opens the RFI page with the views editor.
  */
-export default function ViewsSection({ api, project, listingState, canEditSettings, canEditRules, onChanged, onEditViews, onToast }) {
+export default function ViewsSection({ api, project, listingState, canEditSettings, canEditRules, onChanged, onEditViews, onToast, starters = true }) {
   const listing = listingState?.listing ?? null;
   const rows = sharedViewRows(listing);
   const legacyNote = legacyModeNote(listing);
   const ready = listingState?.state === "ready" && !legacyNote;
   const [adding, setAdding] = useState(false); // the "Add increment views" form is open
-  const showStarters = ready && (rows.length === 0 || adding);
+  // `starters` false (another kind than RFIs): no presets here (their views come with the kind)
+  const showStarters = starters && ready && (rows.length === 0 || adding);
   const hasAllView = rows.some((v) => String(v.name || "").trim().toLowerCase() === "all rfis");
   const [tagSets, setTagSets] = useState(null); // [{id, name, word}] | null while loading
   const [form, setForm] = useState(DEFAULT_FORM);
@@ -229,7 +230,7 @@ export default function ViewsSection({ api, project, listingState, canEditSettin
   }, [showStarters, canEditSettings, loadTagSets]);
 
   const cards = starterCards({
-    canEditSettings,
+    canEditSettings: canEditSettings && starters,
     tagSets: tagSets || [],
     syncDone: firstSyncDone(project),
     withAll: form.withAll,
@@ -281,7 +282,7 @@ export default function ViewsSection({ api, project, listingState, canEditSettin
     }
   };
 
-  const notice = incrementRulesNotice(listing, canEditSettings);
+  const notice = starters ? incrementRulesNotice(listing, canEditSettings) : null;
   const tooMany = tooManyPhasesNotice(listing);
   const rebuildRules = async () => {
     if (!notice || rebuild.busy) return;

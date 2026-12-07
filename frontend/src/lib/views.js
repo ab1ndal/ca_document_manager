@@ -7,8 +7,9 @@ import { conditionLines, emptyCondition, nodeGroup } from "./conditions.js";
 import { isOpaqueId } from "./fieldCatalog.js";
 import { can, isProjectGoneError } from "./projects.js";
 import { describeSetupError } from "./setup.js";
+import { DEFAULT_KIND, kindCacheName, kindUi, normalizeKind } from "./itemKinds.js";
 import { projectKey } from "./viewCache.js";
-import { count, rfis, viewQuery } from "./viewGroups.js";
+import { count, itemsCount, viewQuery } from "./viewGroups.js";
 
 const CACHE_KIND = "views";
 const MAX_EXAMPLES = 10;
@@ -42,20 +43,21 @@ export function saveAsOptions(project, listing) {
   return { canShared, sharedReason: canShared ? null : SHARED_REASON };
 }
 
-export function readCachedViews(projectId) {
+/** The cached views listing of a project's `kind` (RFIs: today's key; never another kind's). */
+export function readCachedViews(projectId, kind = DEFAULT_KIND) {
   try {
-    const raw = localStorage.getItem(projectKey(projectId, CACHE_KIND));
+    const raw = localStorage.getItem(projectKey(projectId, kindCacheName(CACHE_KIND, kind)));
     return raw ? normalizeViews(JSON.parse(raw)) : null;
   } catch {
     return null;
   }
 }
 
-export function saveCachedViews(projectId, listing) {
+export function saveCachedViews(projectId, listing, kind = DEFAULT_KIND) {
   const next = normalizeViews(listing);
   if (!next) return;
   try {
-    localStorage.setItem(projectKey(projectId, CACHE_KIND), JSON.stringify(next));
+    localStorage.setItem(projectKey(projectId, kindCacheName(CACHE_KIND, kind)), JSON.stringify(next));
   } catch {
     /* storage full or blocked: the in-memory listing still applies */
   }
@@ -138,22 +140,24 @@ export function createTryIt(api, { delayMs = 400 } = {}) {
 
 /**
  * A Try-it reply in words: {headline, split?, delta?, pending?, examples, errors}. Examples
- * carry the RFI number, title and why (the id is only a list key, never shown).
+ * carry the item number, title and why (the id is only a list key, never shown). `kind`: whose
+ * words (RFIs by default).
  */
-export function tryItText(result, target) {
+export function tryItText(result, target, kind = DEFAULT_KIND) {
   const n = result?.count ?? 0;
+  const items = (k) => itemsCount(k, kind);
   const out = {
     headline:
       target === "received"
-        ? `${rfis(n)} would get a different received date`
-        : `${rfis(n)} ${Number(n) === 1 ? "matches" : "match"}`,
+        ? `${items(n)} would get a different received date`
+        : `${items(n)} ${Number(n) === 1 ? "matches" : "match"}`,
   };
   if (result?.counts) out.split = `${count(result.counts.items)} included · ${count(result.counts.review)} to review`;
   if (result?.delta) out.delta = `+${count(result.delta.added)} / −${count(result.delta.removed)} vs saved`;
-  if (result?.pending) out.pending = `${rfis(result.pending)} ${Number(result.pending) === 1 ? "has" : "have"} no history yet`;
+  if (result?.pending) out.pending = `${items(result.pending)} ${Number(result.pending) === 1 ? "has" : "have"} no history yet`;
   out.examples = (Array.isArray(result?.examples) ? result.examples : []).slice(0, MAX_EXAMPLES).map((e) => ({
     key: e.id,
-    number: e.customIdentifier,
+    number: "customIdentifier" in e ? e.customIdentifier : e.number,
     title: e.title,
     why: e.why,
   }));
@@ -182,6 +186,8 @@ const SELECTED_KIND = "selectedView";
 const URL_PARAM = "view";
 const MAX_NAME = 120; // same rule as the server's check_catalog_name
 export const EMPTY_FILTER_TEXT = "All RFIs in scope";
+/** The filter summary of a view without conditions, in the kind's words. */
+export const emptyFilterText = (kind = DEFAULT_KIND) => `All ${kindUi(kind).countMany} in scope`;
 
 /**
  * The view to open: the URL's `?view=` when the listing has it, else the one remembered for the
@@ -206,17 +212,17 @@ export function searchWithView(search, id) {
   return qs ? `?${qs}` : "";
 }
 
-export function readRememberedView(projectId) {
+export function readRememberedView(projectId, kind = DEFAULT_KIND) {
   try {
-    return localStorage.getItem(projectKey(projectId, SELECTED_KIND)) || null;
+    return localStorage.getItem(projectKey(projectId, kindCacheName(SELECTED_KIND, kind))) || null;
   } catch {
     return null;
   }
 }
 
-export function rememberView(projectId, id) {
+export function rememberView(projectId, id, kind = DEFAULT_KIND) {
   try {
-    localStorage.setItem(projectKey(projectId, SELECTED_KIND), id);
+    localStorage.setItem(projectKey(projectId, kindCacheName(SELECTED_KIND, kind)), id);
   } catch {
     /* storage blocked: the URL still carries the view */
   }
@@ -306,15 +312,17 @@ export function saveAsNameError(name, visibility, views) {
 export const saveViewBody = (view, draft) => ({ version: view.version, filter: draft });
 
 /** POST /views body for Save as: the filter (or its edit), saved search and columns of `view`. */
-export function saveAsBody(view, draft, { name, visibility, copyInternalColumns = false }) {
+export function saveAsBody(view, draft, { name, visibility, copyInternalColumns = false, kind = DEFAULT_KIND }) {
+  const k = normalizeKind(kind);
   const body = {
     name: String(name ?? "").trim(),
     visibility,
-    filter: draft ?? view?.filter ?? emptyCondition(),
+    filter: draft ?? view?.filter ?? emptyCondition(k),
     query: typeof view?.query === "string" ? view.query : "",
     columns: Array.isArray(view?.columns) ? view.columns : [],
   };
   if (view?.id) body.fromViewId = view.id;
+  if (k !== DEFAULT_KIND) body.kind = k; // RFIs: today's body (the server's default kind)
   // fresh, empty copies of the source view's own NYA columns (a shared copy only)
   if (view?.id && copyInternalColumns && visibility === "shared") body.copyInternalColumns = true;
   return body;
@@ -354,9 +362,10 @@ export function saveViewErrorText(err) {
 }
 
 /** The table's empty text for a view. */
-export function viewEmptyMessage({ hasReview, reviewCount = 0, q = "" }) {
-  if (hasReview) return reviewCount ? "No RFIs included yet. Check Needs review above." : "No RFIs in this view yet.";
-  return q ? "No RFIs match this search. Try fewer words, or OR between alternatives." : "No RFIs match this view's filters.";
+export function viewEmptyMessage({ hasReview, reviewCount = 0, q = "", kind = DEFAULT_KIND }) {
+  const items = kindUi(kind).countMany;
+  if (hasReview) return reviewCount ? `No ${items} included yet. Check Needs review above.` : `No ${items} in this view yet.`;
+  return q ? `No ${items} match this search. Try fewer words, or OR between alternatives.` : `No ${items} match this view's filters.`;
 }
 
 /** A failed rows load in words, by the view's name (never its id). */

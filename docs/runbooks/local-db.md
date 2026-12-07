@@ -68,10 +68,11 @@ refuses and changes nothing. Inherited `PG*` variables (`PGHOSTADDR`, `PGSERVICE
 ignored: every local connection names its host, loopback address, port, user and database.
 
 It asks before replacing `cadocmgr_dev` (`--yes` skips the question). Steps: read-only
-`pg_dump` of the live database without the rows of `acc_credentials` (ACC tokens) and
-`oauth_states` (they never leave the server), drop and recreate `cadocmgr_dev`, `pg_restore`
-into it, then delete any rows of those two tables again (second line of defence), and print
-row counts.
+`pg_dump` of the live database without the rows of `acc_credentials` (ACC tokens),
+`oauth_states` (they never leave the server) and `cell_locks` (migration 24; they name who is
+editing), drop and recreate `cadocmgr_dev`, `pg_restore` into it, then delete any rows of those
+tables again (second line of defence; `cell_locks` only when the table exists), and print row
+counts.
 
 - If the dump fails, the local database is left as it was.
 - If deleting the tokens fails, either table is missing or still has rows, the local copy is

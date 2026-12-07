@@ -779,3 +779,133 @@ def test_route_errors_name_no_ids(env):
     col(env)
     r = create(env)
     assert r.status_code == 409 and not re.search(r"nya:|oid-", r.text)
+
+
+# ====================================================================== log layouts per kind (Task 13)
+
+@pytest.fixture
+def subenv(clock):
+    """A project with Submittals on, a few synced submittals and the seeded submittal views."""
+    from tests.test_app_conditions_submittal import _env
+    from tests.test_app_submittals import boot
+    e = _env(clock)
+    boot(e)
+    return e
+
+
+def _audits(env, action):
+    return [x for x in env.store.list_audit(P, limit=1000) if x["action"] == action]
+
+
+def test_rfi_view_never_lists_submittal_layout(subenv):
+    subenv.store.set_config(P, "log_layouts", ["inc3-log", "inc3-submittals"])
+    rfi = subenv.http.get(f"{BASE}/views/inc-3/log-layouts", headers=AUTH).json()
+    sub = subenv.http.get(f"{BASE}/views/sub-inc-3/log-layouts", headers=AUTH).json()
+    assert [x["id"] for x in rfi["layouts"]] == ["inc3-log"]
+    assert [x["id"] for x in sub["layouts"]] == ["inc3-submittals"]
+    assert sub["layouts"][0]["reviewDays"] == 21
+    assert "reviewDays" not in rfi["layouts"][0]
+    subenv.store.set_config(P, "log_layouts", None)
+    rfi = subenv.http.get(f"{BASE}/views/inc-3/log-layouts", headers=AUTH).json()
+    sub = subenv.http.get(f"{BASE}/views/sub-inc-3/log-layouts", headers=AUTH).json()
+    assert [x["id"] for x in rfi["layouts"]] == ["inc3-log"]
+    assert sub == {"layouts": []}
+
+
+def test_submittal_preset_columns_kind(subenv):
+    subenv.store.set_config(P, "log_layouts", ["inc3-log", "inc3-submittals"])
+    v = subenv.store.get_view_def(P, "sub-inc-3")
+    r = subenv.http.post(f"{BASE}/views/sub-inc-3/internal-columns/preset", headers=PM_AUTH,
+                         json={"layout": "inc3-submittals", "version": v["version"]})
+    assert r.status_code == 201, r.text
+    created = r.json()["created"]
+    assert created and all(c["itemKind"] == "submittal" for c in created)
+    v = subenv.store.get_view_def(P, "inc-3")
+    r = subenv.http.post(f"{BASE}/views/inc-3/internal-columns/preset", headers=PM_AUTH,
+                         json={"layout": "inc3-submittals", "version": v["version"]})
+    assert r.status_code == 400 and r.json()["error"] == "layout_other_kind"
+    v = subenv.store.get_view_def(P, "sub-inc-3")
+    r = subenv.http.post(f"{BASE}/views/sub-inc-3/internal-columns/preset", headers=PM_AUTH,
+                         json={"layout": "inc3-log", "version": v["version"]})
+    assert r.status_code == 400 and r.json()["error"] == "layout_other_kind"
+
+
+def test_review_days_setting(subenv):
+    gen = subenv.store.view_generation(P)
+    sgen = subenv.store.view_generation(P, "submittal")
+    got = subenv.http.get(f"{BASE}/log-review-days?kind=submittal", headers=AUTH).json()
+    assert got == {"reviewDays": {"inc3-submittals": 21}}
+    assert subenv.http.put(f"{BASE}/log-review-days?kind=submittal", headers=AUTH,
+                           json={"inc3-submittals": 14}).status_code == 403
+    r = subenv.http.put(f"{BASE}/log-review-days?kind=submittal", headers=PM_AUTH,
+                        json={"inc3-submittals": 14})
+    assert r.status_code == 200 and r.json() == {"reviewDays": {"inc3-submittals": 14}}
+    assert subenv.store.get_config(P, "log_review_days") == {"inc3-submittals": 14}
+    (a,) = _audits(subenv, "log_review_days_set")
+    assert a["detail"] == {"before": {"inc3-submittals": 21}, "after": {"inc3-submittals": 14},
+                           "itemKind": "submittal"}
+    layouts = subenv.store.get_config(P, "log_layouts")
+    assert layouts is None or isinstance(layouts, list)
+    for bad in (0, 91, "x", None):
+        r = subenv.http.put(f"{BASE}/log-review-days?kind=submittal", headers=PM_AUTH,
+                            json={"inc3-submittals": bad})
+        assert r.status_code == 422, bad
+    r = subenv.http.put(f"{BASE}/log-review-days?kind=submittal", headers=PM_AUTH,
+                        json={"inc3-log": 7})
+    assert r.status_code == 400 and r.json()["error"] == "unknown_layout"
+    assert subenv.store.view_generation(P) == gen
+    assert subenv.store.view_generation(P, "submittal") == sgen
+    # the view's layout answer carries the saved value
+    subenv.store.set_config(P, "log_layouts", ["inc3-submittals"])
+    sub = subenv.http.get(f"{BASE}/views/sub-inc-3/log-layouts", headers=AUTH).json()
+    assert sub["layouts"][0]["reviewDays"] == 14
+
+
+def test_review_days_kind_checks(env):
+    assert env.http.get(f"{BASE}/log-review-days?kind=submittal",
+                        headers=AUTH).status_code == 404
+    assert env.http.get(f"{BASE}/log-review-days?kind=bogus", headers=AUTH).status_code == 400
+
+
+def test_log_layouts_stays_plain_list(subenv):
+    r = subenv.http.put(f"{BASE}/log-layouts?kind=submittal", headers=PM_AUTH,
+                        json={"layouts": ["inc3-submittals"]})
+    assert r.status_code == 200, r.text
+    assert r.json() == {"layouts": [{"id": "inc3-submittals", "name": "Submittals log",
+                                     "description": "UCSF's INC 3 Submittals log format",
+                                     "enabled": True}]}
+    subenv.http.put(f"{BASE}/log-review-days?kind=submittal", headers=PM_AUTH,
+                    json={"inc3-submittals": 14})
+    stored = subenv.store.get_config(P, "log_layouts")
+    assert stored == ["inc3-log", "inc3-submittals"]
+    from tests.test_log_layouts import _previous_release_project_layouts
+    assert _previous_release_project_layouts(stored) == ["inc3-log"]
+    (a,) = _audits(subenv, "log_layouts_set")
+    assert a["detail"] == {"before": ["inc3-log"], "after": ["inc3-log", "inc3-submittals"],
+                           "itemKind": "submittal"}
+    # a layout of the other kind is not accepted on this kind's list
+    r = subenv.http.put(f"{BASE}/log-layouts?kind=submittal", headers=PM_AUTH,
+                        json={"layouts": ["inc3-log"]})
+    assert r.status_code == 400 and r.json() == {"error": "unknown_layout"}
+
+
+def test_rfi_log_layouts_route_unchanged(subenv):
+    subenv.store.set_config(P, "log_layouts", ["inc3-log", "inc3-submittals"])
+    got = subenv.http.get(f"{BASE}/log-layouts", headers=AUTH).json()
+    assert got == {"layouts": [{"id": "inc3-log", "name": "INC 3 log",
+                                "description": "UCSF's INC 3 RFI log format",
+                                "enabled": True}]}
+    r = subenv.http.put(f"{BASE}/log-layouts", headers=PM_AUTH, json={"layouts": []})
+    assert r.status_code == 200
+    assert subenv.store.get_config(P, "log_layouts") == ["inc3-submittals"]
+    (a,) = _audits(subenv, "log_layouts_set")
+    assert a["detail"] == {"before": ["inc3-log", "inc3-submittals"],
+                           "after": ["inc3-submittals"]}
+    r = subenv.http.put(f"{BASE}/log-layouts", headers=PM_AUTH,
+                        json={"layouts": ["inc3-submittals"]})
+    assert r.status_code == 400 and r.json() == {"error": "unknown_layout"}
+
+
+def test_log_layouts_kind_checks(env):
+    assert env.http.get(f"{BASE}/log-layouts?kind=submittal", headers=AUTH).status_code == 404
+    assert env.http.get(f"{BASE}/log-layouts?kind=bogus", headers=AUTH).status_code == 400

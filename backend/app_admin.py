@@ -24,7 +24,7 @@ from fastapi import Depends, FastAPI, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from backend import admin_portal as ap
-from backend import obs
+from backend import item_kinds, obs
 from backend import views as views_mod
 from backend.acc import stats as acc_stats
 from backend.access import Access
@@ -74,19 +74,68 @@ def _run_json(row: dict, projects: dict[str, dict]) -> dict:
             "stopped": bool(row.get("stopped"))}
 
 
-def _project_run_json(row: dict, access: Access) -> dict:
+def _project_run_json(row: dict, access: Access, item_kind: str = "rfi") -> dict:
     """One run of the project's own sync history: what happened and when, the error through
-    `public_error` (raw ACC text for Admins only), no ACC call detail."""
-    return {"id": row["id"], "kind": row["kind"], "trigger": row["trigger"],
-            "status": row["status"], "startedAt": iso(row["started_at"]),
-            "finishedAt": iso(row.get("finished_at")), "durationMs": _duration_ms(row),
-            "changed": row.get("changed"), "warningCount": row.get("warning_count", 0),
-            "stopped": bool(row.get("stopped")),
-            "error": public_error(access, row.get("error"))}
+    `public_error` (raw ACC text for Admins only), no ACC call detail. A run of another
+    document kind than RFI names it (`itemKind`)."""
+    out = {"id": row["id"], "kind": row["kind"], "trigger": row["trigger"],
+           "status": row["status"], "startedAt": iso(row["started_at"]),
+           "finishedAt": iso(row.get("finished_at")), "durationMs": _duration_ms(row),
+           "changed": row.get("changed"), "warningCount": row.get("warning_count", 0),
+           "stopped": bool(row.get("stopped")),
+           "error": public_error(access, row.get("error"))}
+    if item_kind != "rfi":
+        out["itemKind"] = item_kind
+    return out
+
+
+def _run_filter(kind: str | None) -> tuple[str | None, str]:
+    """`?kind=` of the run lists: a sync mode (`incremental` / `full`, RFI runs) or a
+    document kind (`rfi` / `submittal`: that kind's runs, every mode); None = RFI runs.
+    Returns (mode, item kind); anything else -> ValueError."""
+    if kind is None:
+        return None, "rfi"
+    if kind in SYNC_KINDS:
+        return kind, "rfi"
+    if kind in item_kinds.ALL_KINDS:
+        return None, kind
+    raise ValueError(kind)
 
 
 def _projects(store) -> dict[str, dict]:
     return {p["id"]: p for p in store.list_projects()}
+
+
+def live_health(app) -> dict:
+    """The live updates part of admin health (docs/runbooks/live-updates.md): this process's
+    hub and listener, plus the lock rows and the NOTIFY queue of the database. A failing read
+    leaves its keys None (logged), never the whole answer."""
+    settings = app.state.settings
+    hub = getattr(app.state, "live", None)
+    listener = getattr(app.state, "live_listener", None)
+    stats = hub.stats() if hub is not None else None
+    status = (listener.status() if listener is not None else None) or {}
+    last = status.get("lastNotifyAt")
+    ago = None
+    if last and hub is not None:
+        ago = round(max(0.0, (hub.now() - datetime.fromisoformat(last)).total_seconds()), 1)
+    try:
+        db = app.state.store.cell_lock_health()
+    except Exception:  # noqa: BLE001 - one part never fails the health answer
+        log.exception("admin health: cell lock counts unavailable")
+        db = {}
+    return {"enabled": bool(getattr(settings, "live_updates", True)
+                            and stats is not None and stats.enabled),
+            "listener": status.get("state") or "stopped",
+            "lastNotifyAgoS": ago,
+            "subscribers": stats.subscribers if stats else 0,
+            "perProject": dict(stats.per_project) if stats else {},
+            "events1h": stats.events_1h if stats else 0,
+            "resyncs1h": stats.resyncs_1h if stats else 0,
+            "overflow1h": stats.overflows_1h if stats else 0,
+            "enrichFailures1h": stats.enrich_failures_1h if stats else 0,
+            "locksActive": db.get("locksActive"),
+            "notifyQueueUsage": db.get("notifyQueueUsage")}
 
 
 def add_admin_routes(app: FastAPI) -> None:
@@ -103,7 +152,8 @@ def add_admin_routes(app: FastAPI) -> None:
                      "conditionsMode": p.get("conditions_mode") or "legacy",
                      "highlightSource": p.get("highlight_source") or "legacy"}
                     for p, ident, syncable in syncable_health(store)]
-        return {"version": APP_VERSION, "db": True, "projects": projects}
+        return {"version": APP_VERSION, "db": True, "projects": projects,
+                "live": live_health(request.app)}
 
     @app.get("/api/admin/metrics")
     async def admin_metrics(request: Request, user: User = Depends(require_admin)):
@@ -125,16 +175,22 @@ def add_admin_routes(app: FastAPI) -> None:
                   limit: int = 50, before: int | None = None,
                   user: User = Depends(require_admin)):
         """Newest first, display columns only (the detail route has counts, warnings,
-        durations and ACC calls). `next`: the `before` of the next page, null at the end."""
-        if kind is not None and kind not in SYNC_KINDS:
+        durations and ACC calls). `next`: the `before` of the next page, null at the end.
+        `kind`: a sync mode (RFI runs) or a document kind (`submittal`: its runs, each
+        with `itemKind`)."""
+        try:
+            mode, item_kind = _run_filter(kind)
+        except ValueError:
             return JSONResponse({"error": "invalid_kind"}, status_code=400)
         store = request.app.state.store
         projects = _projects(store)
         if project is not None and project not in projects:
             raise NotFound()
-        rows = store.list_sync_runs([project] if project is not None else None, kind, limit,
-                                    before)
-        return {"runs": [_run_json(r, projects) for r in rows],
+        rows = store.list_sync_runs([project] if project is not None else None, mode, limit,
+                                    before, item_kind=item_kind)
+        return {"runs": [{**_run_json(r, projects),
+                          **({"itemKind": item_kind} if item_kind != "rfi" else {})}
+                         for r in rows],
                 "next": rows[-1]["id"] if rows and len(rows) == sync_run_limit(limit) else None}
 
     @app.get("/api/projects/{pid}/sync-runs")
@@ -142,11 +198,18 @@ def add_admin_routes(app: FastAPI) -> None:
                           before: int | None = None,
                           ctx: ProjectCtx = Depends(project_access("manage_members"))):
         """The project's own sync history for those managing it (PM, Admin; not Staff):
-        newest first, `next` = the `before` of the next page (null at the end)."""
-        if kind is not None and kind not in SYNC_KINDS:
+        newest first, `next` = the `before` of the next page (null at the end). `kind`: a
+        sync mode (RFI runs, as before) or a document kind (`?kind=submittal`: only the
+        submittal runs; 404 `kind_not_enabled` when off)."""
+        try:
+            mode, item_kind = _run_filter(kind)
+        except ValueError:
             return JSONResponse({"error": "invalid_kind"}, status_code=400)
-        rows = request.app.state.store.list_sync_runs([ctx.pid], kind, limit, before)
-        return {"runs": [_project_run_json(r, ctx.access) for r in rows],
+        if item_kind not in item_kinds.enabled_kinds(ctx.project or ctx.runtime.project):
+            return JSONResponse({"error": "kind_not_enabled"}, status_code=404)
+        rows = request.app.state.store.list_sync_runs([ctx.pid], mode, limit, before,
+                                                      item_kind=item_kind)
+        return {"runs": [_project_run_json(r, ctx.access, item_kind) for r in rows],
                 "next": rows[-1]["id"] if rows and len(rows) == sync_run_limit(limit) else None}
 
     @app.get("/api/admin/sync-runs/summary")  # declared before /{run_id}
@@ -229,10 +292,31 @@ def _sched_snapshot(app) -> dict | None:
 
 
 def _coord_snapshot(registry, pid: str) -> dict:
+    """The RFI coordinator's snapshot (keys unchanged); each other enabled kind's under
+    `kinds[kind]` (with `firstReadRunning`)."""
     rt = registry.peek(pid)
     if rt is None:  # no runtime built in this process: idle
         return {"running": False, "mode": None, "since": None, "last": None, "idle": True}
-    return rt.sync.snapshot()
+    out = rt.sync.snapshot()
+    others = {k: kr.sync.snapshot() for k, kr in (getattr(rt, "kinds", None) or {}).items()
+              if k != "rfi"}
+    if others:
+        out = {**out, "kinds": others}
+    return out
+
+
+def _kind_rows(store, p: dict, coord: dict, sched_entry: dict | None) -> dict:
+    """Per enabled non-RFI kind of `p`: its sync health, scheduler entry (back-off) and
+    coordinator snapshot, for the admin views. {} when only RFIs are on."""
+    out = {}
+    for kind in item_kinds.enabled_kinds(p):
+        if kind == "rfi":
+            continue
+        out[kind] = {"health": store.sync_health(p["id"], item_kind=kind),
+                     "scheduler": ((sched_entry or {}).get("kinds") or {}).get(kind),
+                     "coordinator": (coord.get("kinds") or {}).get(kind)
+                     if isinstance(coord, dict) else None}
+    return out
 
 
 def _coverage(store, project: dict, identity: dict | None) -> dict:
@@ -347,7 +431,7 @@ def _merge_ids(into: dict, more: dict) -> None:
         slot = into.setdefault(pid, {"rfis": set(), "views": set(), "fields": set(),
                                      "options": set()})
         for k, v in sets.items():
-            slot[k] |= v
+            slot[k] = slot.get(k, set()) | v
 
 
 def resolve_names(store, ids: dict, projects: dict[str, dict]) -> ap.AuditNames:
@@ -360,7 +444,10 @@ def resolve_names(store, ids: dict, projects: dict[str, dict]) -> ap.AuditNames:
     for pid, want in ids.items():
         if pid is None:
             continue
-        rfis, views, fields, options, field_options = {}, {}, {}, {}, {}
+        rfis, views, fields, options, field_options, subs = {}, {}, {}, {}, {}, {}
+        if want.get("submittals"):  # decisions on submittal views (itemKind "submittal")
+            subs = {k: v for k, v in store.submittal_numbers(pid, want["submittals"]).items()
+                    if v}
         if want["rfis"]:
             rfis = {k: v for k, v in store.rfi_numbers(pid, want["rfis"]).items() if v}
         if want["views"]:
@@ -380,7 +467,7 @@ def resolve_names(store, ids: dict, projects: dict[str, dict]) -> ap.AuditNames:
                 del options[oid]
         per_project[pid] = ap.AuditNames(projects=project_names, rfis=rfis, views=views,
                                          fields=fields, options=options,
-                                         field_options=field_options)
+                                         field_options=field_options, submittal_numbers=subs)
     return ap.AuditNames(projects=project_names, per_project=per_project)
 
 
@@ -580,6 +667,9 @@ def add_portal_routes(app: FastAPI) -> None:  # noqa: C901 - one route table
                     "scheduler": entry if _ok(sched) else sched,
                     "coordinator": coord,
                     "prewarm": passes.get(pid) if passes is not None else prewarm})
+                kinds = _part("kinds", lambda: _kind_rows(store, p, coord, entry))
+                if kinds:
+                    row["kinds"] = kinds
             rows.append(row)
         rows.sort(key=lambda r: ap.health_sort_key(r["health"]["state"], r["name"]))
         out = {"version": APP_VERSION, "now": ap.utc_iso(now),
@@ -608,28 +698,43 @@ def add_portal_routes(app: FastAPI) -> None:  # noqa: C901 - one route table
         ident = store.get_acc_identity(pid)
         sched = _part("scheduler", lambda: _sched_snapshot(request.app))
         prewarm = st.registry.prewarm
-        return json_response({
+        coord = _part("coordinator", lambda: _coord_snapshot(st.registry, pid))
+        entry = (sched.get("projects") or {}).get(pid) if _ok(sched) else sched
+        out = {
             "project": {"id": pid, "name": project.get("name"),
                         "status": project.get("status")},
             "sync": {k: _state_json(store.get_sync_state(pid, k)) for k in SYNC_KINDS},
             "health": store.sync_health(pid),
-            "coordinator": _part("coordinator", lambda: _coord_snapshot(st.registry, pid)),
-            "scheduler": ((sched.get("projects") or {}).get(pid) if _ok(sched) else sched),
+            "coordinator": coord,
+            "scheduler": entry,
             "prewarm": _part("prewarm", lambda: (
                 (prewarm.stats().get("passes") or {}).get(pid) if prewarm is not None
                 else {"enabled": False})),
-            "coverage": _coverage(store, project, ident)})
+            "coverage": _coverage(store, project, ident)}
+        # other document kinds (absent when only RFIs are on): health, back-off, coordinator
+        kinds = _part("kinds", lambda: _kind_rows(store, project, coord,
+                                                  entry if _ok(sched) else None))
+        if kinds:
+            out["kinds"] = kinds
+        return json_response(out)
 
     @app.post("/api/admin/projects/{pid}/backoff/clear")
-    def admin_clear_backoff(request: Request, pid: str,
+    def admin_clear_backoff(request: Request, pid: str, kind: str = "rfi",
                             user: User = Depends(require_admin)):
+        """`?kind=` (default rfi): the back-off of that kind's scheduled sync only."""
         st = request.app.state
         _project_or_404(st.store, pid)
+        if kind not in item_kinds.ALL_KINDS:
+            return _error("invalid_kind", 400)
         if st.scheduler is None:
             return _error("scheduler_off", 409)
-        failures = int(st.scheduler.request_clear_backoff(pid) or 0)
+        failures = int((st.scheduler.request_clear_backoff(pid) if kind == "rfi"
+                        else st.scheduler.request_clear_backoff(pid, kind)) or 0)
         if failures > 0:
-            st.store.add_audit(pid, user.upn, "sync_backoff_cleared", {"failures": failures})
+            detail = {"failures": failures}
+            if kind != "rfi":
+                detail["itemKind"] = kind
+            st.store.add_audit(pid, user.upn, "sync_backoff_cleared", detail)
         return {"cleared": failures > 0, "failures": failures}
 
     @app.post("/api/admin/projects/{pid}/prewarm")

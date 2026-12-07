@@ -134,6 +134,24 @@ PD = `.../2026-12-05-people-directory.md`.
 63. Text -> Person conversion writes inactive matches (audited)? **Default:** yes. PD Q8.
 64. A Person value is an ordered team (first = lead)? **Default:** yes (blocker before PD Task 5). PD Q9.
 
+**Cell locks + live updates (CL; plan `.../2026-12-06-cell-lock-live-updates.md`, migration 24)**
+65. After a 30 s pause, save and close the editor (vs keep it open)? **Default:** save and close. CL Q1.
+66. Same 30 s pause for long Notes as for short fields? **Default:** yes (alternative: 60 s for Notes). CL Q2.
+67. Who can take over someone else's cell? **Default:** Admins, PMs and assigned Principals (`edit_settings`);
+    anyone continues their own edit from another tab. CL Q3.
+68. Viewers who can't edit see "X is editing"? **Default:** yes. CL Q4.
+69. Accept saves made without reserving the cell while nobody else holds it? **Default:** yes (the version
+    check still catches overwrites). CL Q5.
+70. Live updates for Accept/Reject decisions and view changes too? **Default:** not in this plan. CL Q6.
+71. Brief highlight when a teammate's change arrives? **Default:** on, 1.5 s amber ring (shown without
+    animation under reduced motion). CL Q7.
+72. Show typing as it happens? **Default:** no, saved values only. CL Q8.
+73. Live values filtered by the view's columns only (a viewer may receive values of project items not
+    listed in that view, which other views show anyway)? **Default:** columns only. CL Q9.
+74. OK to run the Azure release checks after the deploy (`http20Enabled`, a `curl -N` stream for 5 min,
+    `az webapp restart` with a stream attached to set `timeout_graceful_shutdown`, `pg_stat_activity`
+    connection count)? **Default:** not run. CL Task 9, `docs/runbooks/live-updates.md`.
+
 Status board for the launch goals: open work only (done items live in git history; pruned 2026-12-04).
 Detail and history: `docs/superpowers/plans/remaining-tasks.md` and the dated plans in `docs/superpowers/plans/`.
 Deploy branch: `main` (PR -> merge = deploy); `v2` is history; v1 only at tag `v1-final`.
@@ -152,6 +170,13 @@ Local `main` is at `origin/main`.
   saved view lists both NYA date columns.
 - [ ] **(you)** Browser check on calog: UX pass (Table columns side panel, setup checklist, Show
   switches), the new NYA date columns, Excel export, config updates (view columns, Project setup -> Fields).
+
+**Cell locks + live updates (`feat/cell-lock`, from `release/next2`; migration 24):**
+- [~] Tasks 1-8 built (lock rules, migration 24 + lock store + NOTIFY, hub + listener, routes + SSE,
+  client stream / lock state, hooks, locked cells / countdown / take over / live status, admin health
+  `live`, local refresh drops lock rows, runbook `docs/runbooks/live-updates.md`). Task 9 (release
+  checks: scale-out simulation, views unchanged, load, two-browser + screen-reader check, reviews) open;
+  Azure checks after the deploy need **(you)** OK (For Monday 74). Kill switch `LIVE_UPDATES=0`.
 
 **Next, in order:**
 1. [ ] **B2 upgrade (approved):** `az appservice plan update -g projectfinder -n cadocmgr-plan --sku B2`

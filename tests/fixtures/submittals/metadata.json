@@ -1,0 +1,16 @@
+{
+  "statuses": [
+    {
+      "id": "1",
+      "value": "Required"
+    },
+    {
+      "id": "2",
+      "value": "Open"
+    },
+    {
+      "id": "3",
+      "value": "Closed"
+    }
+  ]
+}

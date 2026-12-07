@@ -11,6 +11,8 @@ import { viewPath } from "@/lib/api";
 import { columnsDirty, lockedKeys, panelSubtitle, saveScopeText, savedToastText } from "@/lib/columnsPanel";
 import { draftFromView, putBody, saveOutcome } from "@/lib/viewsConfig";
 import { cn } from "@/lib/utils";
+import { useItemKind } from "@/hooks/useItemKind";
+import { kindParam } from "@/lib/itemKinds";
 
 const TIMEOUT_MS = 10000;
 const NOT_EDITABLE = "You can't change this view's columns. Save a view of your own from Filters to pick your own.";
@@ -19,6 +21,7 @@ const NEWER_FAILED = "Couldn't load the newer copy of this view. Close the panel
 
 /** The open view's columns, PUT with only `columns` changed. */
 function useViewTarget({ api, view, onSaved, onChanged }) {
+  const ui = useItemKind();
   // The copy the panel opened on: its version goes with the save (a newer one = stale).
   const [base, setBase] = useState(view);
   const [draft, setDraft] = useState(() => (view ? draftFromView(view).columns : []));
@@ -34,7 +37,7 @@ function useViewTarget({ api, view, onSaved, onChanged }) {
   // panel keeps the old version and every save would be refused).
   const newerCopy = async (id) => {
     try {
-      const listing = await api.get("/views?kind=rfi", { timeoutMs: TIMEOUT_MS });
+      const listing = await api.get(`/views?${kindParam(ui.kind)}`, { timeoutMs: TIMEOUT_MS });
       return (listing?.views || []).find((v) => v?.id === id) || null;
     } catch (err) {
       console.error("Failed to reload the view:", err);
@@ -139,7 +142,8 @@ function ColumnsSheet({
   }, []);
 
   // Locks follow the saved copy: a required column saved as hidden keeps its switch.
-  const locked = useMemo(() => lockedKeys(saved), [saved]);
+  const kindNow = useItemKind().kind;
+  const locked = useMemo(() => lockedKeys(saved, kindNow), [saved, kindNow]);
   const dirty = columnsDirty(draft, saved);
   const editable = canEdit && !!scope;
   // Editing waits for the saved copy and is locked while a save is in flight (a success closes

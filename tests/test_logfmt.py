@@ -193,16 +193,26 @@ def test_settings_rejects_unknown_log_format(env):  # noqa: F811
     assert Settings.from_env().log_format == "json"
 
 
+def test_settings_live_updates_switch(env):  # noqa: F811
+    env(**BASE_ENV)
+    assert Settings.from_env().live_updates is True  # default on
+    for off in ("0", "false", "OFF", "no"):
+        env(LIVE_UPDATES=off)
+        assert Settings.from_env().live_updates is False, off
+    env(LIVE_UPDATES="1")
+    assert Settings.from_env().live_updates is True
+
+
 def test_main_configures_logging_before_uvicorn_run(env, monkeypatch, capsys,  # noqa: F811
                                                     root_restore):
     env(**BASE_ENV)
     seen = {}
 
-    def fake_run(target, **kw):
-        seen.update(kw, target=target)
+    def fake_run(self, sockets=None):
+        seen.update(target=self.config.app, access_log=self.config.access_log)
         logging.getLogger("uvicorn.error").error("bind failed")
 
-    monkeypatch.setattr(main_mod.uvicorn, "run", fake_run)
+    monkeypatch.setattr(main_mod._Server, "run", fake_run)
     main_mod.main()
     assert seen["target"] == "backend.app:create_app" and seen["access_log"] is False
     lines = [json.loads(ln) for ln in capsys.readouterr().out.splitlines()

@@ -1,5 +1,6 @@
 import React, { useId, useState } from "react";
 import { AlertTriangle, ChevronDown, ChevronRight, Info } from "lucide-react";
+import { useItemKind } from "@/hooks/useItemKind";
 
 /**
  * The view's notices on one quiet line: the first notice (attention first) and "Details" to
@@ -8,6 +9,7 @@ import { AlertTriangle, ChevronDown, ChevronRight, Info } from "lucide-react";
  * it in Details; `onOpenRfi(rfi)` (optional) opens one in the detail panel.
  */
 export default function NoticeLine({ notices = [], defaultOpen = false, onOpenRfi }) {
+  const ui = useItemKind();
   const [open, setOpen] = useState(defaultOpen);
   const listId = useId();
   if (!notices.length) return null;
@@ -51,10 +53,10 @@ export default function NoticeLine({ notices = [], defaultOpen = false, onOpenRf
                           title={r.title || undefined}
                           className="rounded-sm px-1 py-0.5 font-medium tabular-nums text-sky-800 underline decoration-sky-300 underline-offset-2 hover:text-sky-950 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-sky-600"
                         >
-                          RFI {r.number || "without a number"}
+                          {ui.noun} {r.number || "without a number"}
                         </button>
                       ) : (
-                        <span className="tabular-nums">RFI {r.number || "without a number"}</span>
+                        <span className="tabular-nums">{ui.noun} {r.number || "without a number"}</span>
                       )}
                     </li>
                   ))}

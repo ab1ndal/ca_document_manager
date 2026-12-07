@@ -2,18 +2,26 @@
 (pure, no I/O; docs/superpowers/specs/2026-12-04-internal-columns-design.md, hardening round 3
 "Log layouts per project"). One entry per known format; a project offers a layout only when
 its config `log_layouts` lists it (absent = the INC 3 log, so the live export never
-disappears; new projects are written `[]`)."""
+disappears; new projects are written `[]`).
+
+Each layout belongs to one document kind (`item_kind`): an RFI view offers only RFI layouts, a
+submittal view only submittal ones (submittals plan Task 13). `log_layouts` stays a plain list
+of ids of every kind (a release that predates kinds reads it unchanged); the review days of a
+layout with a "Due (+N days)" column live under their own key, `log_review_days`."""
 from __future__ import annotations
 
 import logging
 import re
 from dataclasses import dataclass
 
+from backend.item_kinds import ALL_KINDS
 from backend.store import fold_name
 
 log = logging.getLogger(__name__)
 
 CONFIG_KEY = "log_layouts"
+REVIEW_DAYS_KEY = "log_review_days"
+REVIEW_DAYS_MIN, REVIEW_DAYS_MAX = 1, 90
 YN_SUFFIX = "(Y/N)"
 # the INC 3 log column the server fills with a guess, marked "suggested" (`inc3_log`)
 SUGGESTED_COLUMN = "INFO/NMA/ACD/RFI"
@@ -30,6 +38,8 @@ class LogLayout:
     team: dict                    # header -> {type, options?}: columns only the team fills
     overridable: dict             # header -> {type, options?}: a team value wins over the server's
     extra: tuple[dict, ...]       # preset-only columns not in the layout ({name, type, options})
+    item_kind: str = "rfi"        # the document kind whose views offer it
+    review_days_default: int | None = None  # its "Due (+N days)" column's N (None: no such column)
 
 
 def _choice(*labels: str) -> dict:
@@ -67,7 +77,31 @@ INC3_LOG = LogLayout(
     ),
 )
 
-LAYOUTS: dict[str, LogLayout] = {INC3_LOG.id: INC3_LOG}
+# UCSF's INC 3 log, sheet "Submittals" (header row 7). The NYA columns are the team's own, matched
+# by name; "Due (+21 days)" is Rec'd + the project's review days (`log_review_days`).
+SUBMITTAL_LOG = LogLayout(
+    id="inc3-submittals",
+    name="Submittals log",
+    description="UCSF's INC 3 Submittals log format",
+    headers=(
+        "Submittal No.", "Spec No.", "version", "Priority", "Description", "Rec'd",
+        "Due (+21 days)", "Due (ACC)", "Returned", "Days Held", "Approval Response",
+        "Addl Notes", "Bluebeam Studio", "Engr", "Drawing/ Spec Impact", "INFO/NMA/ ACD",
+    ),
+    team={
+        "Addl Notes": {"type": "notes"},
+        "Bluebeam Studio": {"type": "text"},
+        "Engr": {"type": "text"},
+        "Drawing/ Spec Impact": {"type": "text"},
+        "INFO/NMA/ ACD": _choice("INFO", "NMA", "ACD"),
+    },
+    overridable={},
+    extra=(),
+    item_kind="submittal",
+    review_days_default=21,
+)
+
+LAYOUTS: dict[str, LogLayout] = {INC3_LOG.id: INC3_LOG, SUBMITTAL_LOG.id: SUBMITTAL_LOG}
 DEFAULT_LAYOUT_IDS = (INC3_LOG.id,)  # a project without the setting (existing projects)
 
 
@@ -85,6 +119,42 @@ def project_layouts(config_value) -> list[LogLayout]:
         else:
             log.warning("unknown log layout %r ignored", lid)
     return out
+
+
+def layouts_of_kind(kind: str) -> list[LogLayout]:
+    """Every known layout of one document kind, in `LAYOUTS` order."""
+    return [lay for lay in LAYOUTS.values() if lay.item_kind == kind]
+
+
+def view_layouts(config_value, kind: str) -> list[LogLayout]:
+    """The layouts a view of `kind` offers: the project's (`project_layouts`) of that kind
+    (absent setting: the INC 3 log for RFI views, none for other kinds)."""
+    return [lay for lay in project_layouts(config_value) if lay.item_kind == kind]
+
+
+def replace_kind_ids(current: list[str], kind: str, ids: list[str]) -> list[str]:
+    """The stored id list with `kind`'s ids replaced by `ids` (deduplicated) and every other
+    kind's kept; grouped by kind in `item_kinds.ALL_KINDS` order (RFI first), so re-saving the
+    same choice writes the same list."""
+    out: list[str] = []
+    for k in ALL_KINDS:
+        chosen = ids if k == kind else [i for i in current if LAYOUTS[i].item_kind == k]
+        out.extend(i for i in dict.fromkeys(chosen) if i in LAYOUTS and i not in out)
+    return out
+
+
+def valid_review_days(value) -> bool:
+    return (isinstance(value, int) and not isinstance(value, bool)
+            and REVIEW_DAYS_MIN <= value <= REVIEW_DAYS_MAX)
+
+
+def review_days(config_value, layout_id: str) -> int:
+    """A layout's review days from the `log_review_days` setting (`{layout id: days}`); an
+    absent, unusable or out-of-range entry -> the layout's default (21)."""
+    lay = LAYOUTS.get(layout_id)
+    default = (lay.review_days_default if lay is not None else None) or 21
+    value = config_value.get(layout_id) if isinstance(config_value, dict) else None
+    return value if valid_review_days(value) else default
 
 
 def _preset_name(header: str) -> str:

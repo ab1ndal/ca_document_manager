@@ -78,7 +78,8 @@ def sync_pool_size(max_concurrent: int) -> int:
     return 2 * max_concurrent + 1
 
 
-def _conninfo_and_auth(settings, options: str):
+def _conninfo_and_auth(settings, options: str, *,
+                       application_name: str = "ca-document-manager"):
     """(conninfo, connect kwargs). A local host (`is_local_host`): password auth with
     `pg_password` (kept out of the conninfo), `sslmode=prefer`, never an Entra token. Any other
     host is Azure: the Entra token callable and `sslmode=require`, as always."""
@@ -92,7 +93,7 @@ def _conninfo_and_auth(settings, options: str):
         # from PGHOSTADDR / PGPORT / PGDATABASE / PGUSER / PGOPTIONS / a PGSERVICE entry
         conninfo = make_conninfo(
             host=host, hostaddr=loopback_hostaddr(host), port=port, dbname=settings.pg_db,
-            user=settings.pg_user, sslmode="prefer", application_name="ca-document-manager",
+            user=settings.pg_user, sslmode="prefer", application_name=application_name,
             options=options)
         return conninfo, {"password": password}
     if password:
@@ -106,7 +107,7 @@ def _conninfo_and_auth(settings, options: str):
         dbname=settings.pg_db,
         user=settings.pg_user,
         sslmode="require",
-        application_name="ca-document-manager",
+        application_name=application_name,
         options=options,
     )
     return conninfo, _connect_kwargs
@@ -131,6 +132,27 @@ def make_pool(settings, max_size: int = 5, min_size: int = 1,
         reset=_reset,
         name=f"cadocmgr-{settings.pg_db}",
     )
+
+
+PGBOUNCER_PORT = 6432
+
+
+def listen_connection(settings):
+    """One autocommit connection for LISTEN (the live-update listener, `backend.live`): the
+    pools' auth (password on a local host; on Azure the Entra token, fetched here once: the
+    `_connect_kwargs` callable is something only `psycopg_pool` takes as is), application
+    name `ca-document-manager-live`, no statement timeout. Refused on the PgBouncer port:
+    LISTEN does not work through transaction pooling."""
+    import psycopg
+
+    port = int(getattr(settings, "pg_port", DEFAULT_PG_PORT) or DEFAULT_PG_PORT)
+    if port == PGBOUNCER_PORT:
+        raise RuntimeError(f"PG_PORT {port} looks like PgBouncer: live updates need LISTEN,"
+                           " which transaction pooling does not carry; use the server's port")
+    conninfo, kwargs = _conninfo_and_auth(settings, "-c TimeZone=UTC",
+                                          application_name="ca-document-manager-live")
+    kw = kwargs() if callable(kwargs) else dict(kwargs)
+    return psycopg.connect(conninfo, autocommit=True, **kw)
 
 
 # ---------------------------------------------------------------------- migrations
@@ -748,6 +770,166 @@ CREATE INDEX audit_log_by_at ON audit_log (by_user, at DESC, id DESC);
 CREATE INDEX audit_log_action_at ON audit_log (action, at DESC, id DESC);
 """
 
+# Migration 22: submittals (docs/superpowers/plans/2026-12-06-submittals-view.md, Data model).
+# Parallel tables to the RFI ones, no foreign keys (like rfis / rfi_derived / sync_state:
+# unregister_existing keeps them). `submittal_derived` holds view inputs only; the crawl
+# bookkeeping (signatures, read / attempt stamps, errors, the daily last-seen stamp) lives in
+# `submittal_crawl`, outside every generation, so a stamp never moves a view cache.
+# `submittal_sync_state` has the sync_state columns (every sync-state reader works per kind) plus
+# two submittal-only ones on the `full` row. `item_kind_state` holds a non-RFI kind's scope (its
+# own version: submittal settings never touch the projects row) and the account's parties.
+# `sync_runs.item_kind` tells the kinds' runs apart. The four item_kind checks are widened (a value
+# added: old code keeps writing 'rfi'); NOT VALID + VALIDATE: the ADD takes its lock without a
+# scan, VALIDATE scans under SHARE UPDATE EXCLUSIVE. Number 21 is reserved for the people
+# directory (touches no table here); migrate() applies a missing version in list order.
+# lock_timeout as migration 17: it alters four existing tables.
+_MIGRATION_SUBMITTALS = """SET LOCAL lock_timeout = '5s';
+CREATE TABLE submittals (
+    project_id            text NOT NULL,
+    id                    text NOT NULL,
+    source                text NOT NULL DEFAULT 'acc',
+    number                text,
+    number_sort           text,
+    title                 text,
+    state                 text NOT NULL DEFAULT 'unknown',
+    revision              int,
+    spec_section          text,
+    package               text,
+    due_date              date,
+    required_on_site_date date,
+    source_updated_at     timestamptz,
+    first_seen_at         timestamptz NOT NULL DEFAULT now(),
+    last_synced_at        timestamptz NOT NULL DEFAULT now(),
+    deleted_at            timestamptz,
+    has_detail            boolean NOT NULL DEFAULT false,
+    in_scope              boolean NOT NULL DEFAULT true,
+    data                  jsonb NOT NULL DEFAULT '{}',
+    PRIMARY KEY (project_id, id)
+);
+CREATE INDEX submittals_number ON submittals (project_id, number);
+CREATE TABLE submittal_derived (
+    project_id        text NOT NULL,
+    id                text NOT NULL,
+    parties           jsonb NOT NULL DEFAULT '[]',
+    revisions         jsonb,
+    files             jsonb,
+    received_at       timestamptz,
+    responded_at      timestamptz,
+    nya_first_seen_at timestamptz,
+    nya_seen_source   text,
+    nya_seen_account  text,
+    nya_observed_at   timestamptz,
+    nya_seen_by       jsonb,
+    view_group        smallint,
+    inaccessible_at   timestamptz,
+    PRIMARY KEY (project_id, id)
+);
+CREATE INDEX submittal_derived_group ON submittal_derived (project_id, view_group)
+    WHERE nya_first_seen_at IS NOT NULL;
+CREATE TABLE submittal_crawl (
+    project_id          text NOT NULL,
+    id                  text NOT NULL,
+    detail_sig          text,
+    detail_read_at      timestamptz,
+    detail_attempted_at timestamptz,
+    detail_error        text,
+    files_sig           text,
+    files_read_at       timestamptz,
+    files_error         text,
+    nya_last_seen_at    timestamptz,
+    PRIMARY KEY (project_id, id)
+);
+CREATE TABLE submittal_lookups (
+    project_id text NOT NULL,
+    list       text NOT NULL,
+    data       jsonb NOT NULL DEFAULT '{}',
+    read_at    timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (project_id, list)
+);
+CREATE TABLE submittal_sync_state (
+    project_id         text NOT NULL,
+    kind               text NOT NULL CHECK (kind IN ('incremental', 'full')),
+    last_started_at    timestamptz,
+    last_finished_at   timestamptz,
+    last_success_at    timestamptz,
+    heartbeat_at       timestamptz,
+    watermark          timestamptz,
+    status             text,
+    counts             jsonb NOT NULL DEFAULT '{}',
+    warnings           jsonb NOT NULL DEFAULT '[]',
+    error              text,
+    detail_complete_at timestamptz,
+    uncapped_detail_on date,
+    PRIMARY KEY (project_id, kind)
+);
+CREATE TABLE item_kind_state (
+    project_id         text NOT NULL,
+    item_kind          text NOT NULL,
+    scope              jsonb,
+    scope_version      int NOT NULL DEFAULT 0,
+    scope_hash         text,
+    involvement_hash   text,
+    account_parties    jsonb,
+    company_role_known boolean,
+    updated_at         timestamptz,
+    updated_by         text,
+    PRIMARY KEY (project_id, item_kind)
+);
+ALTER TABLE sync_runs ADD COLUMN item_kind text NOT NULL DEFAULT 'rfi';
+CREATE INDEX sync_runs_running_kind ON sync_runs (project_id, item_kind) WHERE status = 'running';
+CREATE INDEX sync_runs_project_item_kind_id ON sync_runs (project_id, item_kind, kind, id DESC);
+ALTER TABLE catalog_fields DROP CONSTRAINT catalog_fields_item_kind_check,
+    ADD CONSTRAINT catalog_fields_item_kind_check
+        CHECK (item_kind IN ('rfi', 'submittal')) NOT VALID;
+ALTER TABLE views DROP CONSTRAINT views_item_kind_check,
+    ADD CONSTRAINT views_item_kind_check CHECK (item_kind IN ('rfi', 'submittal')) NOT VALID;
+ALTER TABLE highlight_rules DROP CONSTRAINT highlight_rules_item_kind_check,
+    ADD CONSTRAINT highlight_rules_item_kind_check
+        CHECK (item_kind IN ('rfi', 'submittal')) NOT VALID;
+ALTER TABLE internal_columns DROP CONSTRAINT internal_columns_item_kind_check,
+    ADD CONSTRAINT internal_columns_item_kind_check
+        CHECK (item_kind IN ('rfi', 'submittal')) NOT VALID;
+ALTER TABLE catalog_fields VALIDATE CONSTRAINT catalog_fields_item_kind_check;
+ALTER TABLE views VALIDATE CONSTRAINT views_item_kind_check;
+ALTER TABLE highlight_rules VALIDATE CONSTRAINT highlight_rules_item_kind_check;
+ALTER TABLE internal_columns VALIDATE CONSTRAINT internal_columns_item_kind_check;
+"""
+
+# Migration 23: the submittal file-listing attempt stamp (review fix round of migration 22's
+# release). `submittal_files_due` rotates on it like the detail crawl on `detail_attempted_at`,
+# so items whose listing keeps failing go behind the ones never tried. Crawl bookkeeping only
+# (`submittal_crawl` is outside every generation).
+_MIGRATION_SUBMITTAL_FILES_ATTEMPTS = """SET LOCAL lock_timeout = '5s';
+ALTER TABLE submittal_crawl ADD COLUMN files_attempted_at timestamptz;
+"""
+
+# Migration 24: NYA cell edit leases (docs/superpowers/plans/2026-12-06-cell-lock-live-updates.md).
+# New table only (expand). Short-lived: a live row lasts seconds to minutes; expired rows are
+# purged on the next acquire in the project (older than 10 min) or by the session sweep. Never
+# a view input, never in internal_stamp, never in PROJECT_DATA_TABLES. holder_key = "oid|upn"
+# (server only). Expiry is judged by database time (now()), never an instance's clock.
+_MIGRATION_CELL_LOCKS = """
+CREATE TABLE cell_locks (
+    project_id   text NOT NULL,
+    column_id    text NOT NULL,
+    item_id      text NOT NULL,
+    lease_id     text NOT NULL,
+    holder_key   text NOT NULL,
+    holder_name  text NULL,
+    session_id   text NOT NULL,
+    view_id      text NULL,
+    acquired_at  timestamptz NOT NULL,
+    renewed_at   timestamptz NOT NULL,
+    expires_at   timestamptz NOT NULL,
+    PRIMARY KEY (project_id, column_id, item_id)
+);
+CREATE UNIQUE INDEX cell_locks_lease ON cell_locks (lease_id);
+CREATE INDEX cell_locks_session ON cell_locks (session_id);
+-- Catch-up reads (internal_changes_since): decided before the first run, never added later
+-- by editing this migration (council C5). New index on an existing table = expand-only.
+CREATE INDEX internal_values_project_updated ON internal_values (project_id, updated_at);
+"""
+
 # (version, sql). Append only; never edit an applied migration.
 MIGRATIONS: list[tuple[int, str]] = [
     (1, _MIGRATION_1),
@@ -770,6 +952,10 @@ MIGRATIONS: list[tuple[int, str]] = [
     (18, _MIGRATION_INTERNAL_COLUMNS),
     (19, _MIGRATION_SYNC_RUNS),
     (20, _MIGRATION_AUDIT_SEARCH),
+    # 21: reserved for the people directory (docs/superpowers/plans/2026-12-05-people-directory.md)
+    (22, _MIGRATION_SUBMITTALS),
+    (23, _MIGRATION_SUBMITTAL_FILES_ATTEMPTS),
+    (24, _MIGRATION_CELL_LOCKS),
 ]
 
 DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",
@@ -777,7 +963,9 @@ DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",
                "attachment_crawl", "rfi_derived", "attribute_labels", "highlight_rules", "projects",
                "project_members", "audit_log", "catalog_options", "catalog_fields",
                "catalog_versions", "views", "view_decisions", "history_attempts",
-               "internal_columns", "internal_values", "sync_runs")
+               "internal_columns", "internal_values", "sync_runs", "submittals",
+               "submittal_derived", "submittal_crawl", "submittal_lookups",
+               "submittal_sync_state", "item_kind_state", "cell_locks")
 
 
 def migrate(pool: ConnectionPool) -> list[int]:

@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, ContextManager, Iterable, Protocol, runtime_checkable
 
+from backend import item_kinds, submittal_rules
 from backend.rfi_columns import extract_columns  # noqa: F401 - re-exported
 from backend.rfi_rules import (  # noqa: F401 - re-exported: backend.store.X keeps working
     OPEN_STATUSES,
@@ -128,6 +129,11 @@ PROJECT_DATA_TABLES = ("app_config", "review_decisions", "rfis", "sync_state", "
                        "catalog_fields", "catalog_options", "catalog_versions", "views",
                        "view_decisions", "highlight_rules", "internal_columns",
                        "internal_values")
+# The submittal tables (migration 22; `project_id` on every one). Not in PROJECT_DATA_TABLES:
+# `register_existing` reports today's table set (submittals only exist after a project row
+# does, so registering never finds any), and unregister keeps them like `rfis`.
+SUBMITTAL_DATA_TABLES = ("submittals", "submittal_derived", "submittal_crawl",
+                         "submittal_lookups", "submittal_sync_state", "item_kind_state")
 # The connection row (`acc_credentials`/`acc_identity`) of the single pre-projects install,
 # until `register_existing` relabels it to the project's id.
 LEGACY_CONNECTION_ID = "global"
@@ -149,9 +155,18 @@ def default_scope() -> dict:
 # The legacy and shadow modes are retired: `conditions` is the only mode written; rows still
 # on a retired value (the column default until the schema contract) are served as conditions.
 CONDITIONS_MODES = ("legacy", "shadow", "conditions")
-SETTINGS_KEYS = ("scope", "received:rfi", "tag_sets:rfi")
+# Submittal settings never touch the `projects` row: `scope:submittal` lives in
+# `item_kind_state` (its own version), the other two in app_config like the RFI documents.
+SUBMITTAL_SCOPE_KEY = "scope:submittal"
+SETTINGS_KEYS = ("scope", "received:rfi", "tag_sets:rfi", SUBMITTAL_SCOPE_KEY,
+                 "tag_sets:submittal", "nya_parties:submittal")
 SETTINGS_AUDIT_ACTIONS = {"scope": "scope_updated", "received:rfi": "received_updated",
-                          "tag_sets:rfi": "tag_sets_updated"}
+                          "tag_sets:rfi": "tag_sets_updated",
+                          SUBMITTAL_SCOPE_KEY: "submittal_scope_updated",
+                          "tag_sets:submittal": "tag_sets_updated",
+                          "nya_parties:submittal": "nya_parties_updated"}
+# settings documents that cannot be emptied (a scope always has a condition)
+SETTINGS_REQUIRED = ("scope", SUBMITTAL_SCOPE_KEY)
 ScopeFn = Callable[[dict], bool]
 
 
@@ -346,6 +361,283 @@ class DiscoveredField:
             self.name = other.name
 
 
+# ---------------------------------------------------------------- submittals (migration 22)
+# Parallel tables to the RFI ones: `submittals` (the neutral record), `submittal_derived` (view
+# inputs only: parties, revisions, files, received / responded, the sticky NYA mark, group,
+# 403 mark) and `submittal_crawl` (bookkeeping: signatures, read / attempt stamps, errors; never
+# a view input, so a stamp never moves a cache). Every write is guarded by IS DISTINCT FROM.
+
+@dataclass(frozen=True)
+class StoredSubmittal:
+    id: str
+    data: dict
+    number: str | None
+    title: str | None
+    state: str
+    revision: int | None
+    first_seen_at: datetime
+    source_updated_at: datetime | None
+    deleted_at: datetime | None
+    has_detail: bool
+    in_scope: bool
+    view_group: int | None
+    nya_first_seen_at: datetime | None
+    inaccessible_at: datetime | None
+
+    @property
+    def ignored(self) -> bool:
+        """Void / draft, or refused by the source (403): in no group, count or notice."""
+        return submittal_rules.is_ignored(self.state, self.inaccessible_at is not None)
+
+
+@dataclass(frozen=True)
+class SubmittalUpsert:
+    """One listed item as the sync writes it (`upsert_submittals`). `parties`: the list-level
+    parties (stored shape); `took_part` / `view_group` / `in_scope` computed by the caller from
+    `submittal_rules`; `seen_by`: the NYA party keys that matched (each tagged by the caller,
+    e.g. "account:company:<id>"), unioned into `nya_seen_by`."""
+    id: str
+    data: dict
+    number: str | None
+    number_sort: str | None
+    title: str | None
+    state: str
+    revision: int | None
+    spec_section: str | None
+    package: str | None
+    due_date: Any
+    required_on_site_date: Any
+    source_updated_at: datetime | None
+    parties: list[dict]
+    in_scope: bool
+    took_part: bool
+    view_group: int | None
+    seen_by: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class SubmittalDerivation:
+    """A store-only re-derivation of one stored item (`apply_submittal_derivations`): sets the
+    sticky mark when `took_part`, clears it only when `unmark` (the setup-party undo; never a
+    sync), and writes the group, scope flag and Received / Responded dates."""
+    id: str
+    took_part: bool
+    seen_by: list[str]
+    view_group: int | None
+    in_scope: bool
+    received_at: datetime | None
+    responded_at: datetime | None
+    unmark: bool = False
+
+
+# `submittal_lookups` lists (no "parties" list: the NYA-parties picker reads stored parties)
+SUBMITTAL_LOOKUP_LISTS = ("responses", "types", "specs", "packages", "states",
+                          "company_names", "role_names")
+# `item_kind_state` columns `set_kind_state` may write (`scope` / `scope_version` go through
+# the `scope:submittal` settings document)
+KIND_STATE_FIELDS = ("scope_hash", "involvement_hash", "account_parties", "company_role_known")
+KIND_STATE_COLS = ("scope", "scope_version", "scope_hash", "involvement_hash",
+                   "account_parties", "company_role_known", "updated_at", "updated_by")
+# `get_submittal_derived` keys: the derived row, then the crawl bookkeeping row
+SUBMITTAL_DERIVED_COLS = ("parties", "revisions", "files", "received_at", "responded_at",
+                          "nya_first_seen_at", "nya_seen_source", "nya_seen_account",
+                          "nya_observed_at", "nya_seen_by", "view_group", "inaccessible_at")
+SUBMITTAL_CRAWL_COLS = ("detail_sig", "detail_read_at", "detail_attempted_at", "detail_error",
+                        "files_sig", "files_read_at", "files_error", "nya_last_seen_at")
+# the submittal-only columns of `submittal_sync_state` (one row carries them: kind = 'full')
+SUBMITTAL_SYNC_EXTRA_COLS = ("detail_complete_at", "uncapped_detail_on")
+SYNC_ITEM_KINDS = item_kinds.ALL_KINDS
+
+
+def check_sync_item_kind(item_kind) -> None:
+    if item_kind not in SYNC_ITEM_KINDS:
+        raise ValueError(f"unknown item kind {item_kind!r}")
+
+
+def check_state_kind(kind) -> None:
+    """`item_kind_state` holds the non-RFI kinds only (RFIs keep the `projects` columns)."""
+    if kind not in item_kinds.ALL_KINDS or kind == item_kinds.RFI:
+        raise ValueError(f"no kind state for {kind!r}")
+
+
+def check_kind_state_fields(fields: dict) -> dict:
+    bad = sorted(set(fields) - set(KIND_STATE_FIELDS))
+    if bad:
+        raise ValueError(f"unknown kind state fields {bad}")
+    out = dict(fields)
+    if "account_parties" in out:
+        out["account_parties"] = normalize_account_parties(out["account_parties"])
+    if "company_role_known" in out and out["company_role_known"] is not None:
+        out["company_role_known"] = bool(out["company_role_known"])
+    return out
+
+
+def normalize_account_parties(parties) -> list[dict] | None:
+    """`[(kind, id)]` or `[{kind, id}]` -> `[{kind, id}]` sorted and de-duplicated (None stays
+    None), so the same set always stores the same JSON."""
+    if parties is None:
+        return None
+    keys = set()
+    for p in parties:
+        kind, pid = (p.get("kind"), p.get("id")) if isinstance(p, dict) else tuple(p)
+        if not (isinstance(kind, str) and kind and isinstance(pid, str) and pid):
+            raise ValueError("an account party needs a kind and an id")
+        keys.add((kind, pid))
+    return [{"kind": k, "id": i} for k, i in sorted(keys)]
+
+
+def check_lookup_lists(lists: dict) -> None:
+    bad = sorted(set(lists) - set(SUBMITTAL_LOOKUP_LISTS))
+    if bad:
+        raise ValueError(f"unknown submittal lookup lists {bad}")
+
+
+def submittal_stored_data(data: dict) -> dict:
+    """The record JSON as stored: the raw payload's per-user keys removed (Task 5 strips them
+    too; the store never keeps them whoever wrote the row)."""
+    from backend.sources.submittals import strip_raw
+
+    out = dict(data or {})
+    source = out.get("source")
+    if isinstance(source, dict) and isinstance(source.get("raw"), dict):
+        out["source"] = {**source, "raw": strip_raw(source["raw"])}
+    return out
+
+
+def submittal_content(data: dict) -> dict:
+    """What the upsert guard compares: the record without `source.raw` (a raw-only change,
+    e.g. an audit date, writes nothing; the raw rides along with a real change)."""
+    out = dict(data or {})
+    source = out.get("source")
+    if isinstance(source, dict):
+        out["source"] = {k: v for k, v in source.items() if k != "raw"}
+    return out
+
+
+def union_seen_by(old, new) -> list[str] | None:
+    """`nya_seen_by` after a write: the sorted union (None when both are empty)."""
+    keys = set(old or ()) | set(new or ())
+    return sorted(keys) or None
+
+
+@dataclass(frozen=True)
+class SubmittalRow:
+    """One submittal as the view path reads it (`item_rows_versioned`, `item_view_rows`,
+    `get_submittal_row`, the decision's `evaluate`): the record (its `data` without
+    `source.raw`) plus the derived view inputs, from one joined read (no per-row derived
+    read on the view path). `files_count` / `file_names`: the stored files list's length and
+    its entries' names (string names only, in stored order)."""
+    item: StoredSubmittal
+    parties: list[dict]
+    revisions: list[dict] | None
+    received_at: datetime | None
+    responded_at: datetime | None
+    files_count: int
+    file_names: tuple[str, ...]
+
+
+def submittal_view_data(data: dict) -> dict:
+    """The record JSON the view path sees: `source.raw` removed (SQL `data #- '{source,raw}'`;
+    the detail route reads the raw payload through `get_submittal`)."""
+    out = dict(data or {})
+    source = out.get("source")
+    if isinstance(source, dict) and "raw" in source:
+        out["source"] = {k: v for k, v in source.items() if k != "raw"}
+    return out
+
+
+def submittal_file_names(files) -> tuple[int, tuple[str, ...]]:
+    """`(files_count, file_names)` of a stored `submittal_derived.files` list (None = [])."""
+    files = files if isinstance(files, list) else []
+    return len(files), tuple(f["name"] for f in files
+                             if isinstance(f, dict) and isinstance(f.get("name"), str))
+
+
+# `item_health(project_id, "submittal")` keys (counts)
+SUBMITTAL_HEALTH_KEYS = ("detail_unread", "detail_failing", "files_failing", "gone",
+                         "inaccessible")
+# app_config keys without a `:submittal` suffix that are submittal view inputs too (moved
+# into the submittal context part of `view_generation`; none in this release)
+SUBMITTAL_SHARED_CONFIG_KEYS: tuple[str, ...] = ()
+
+
+def check_view_kind(kind) -> None:
+    """A kind the kind-addressed reads (`item_*`, `view_generation`, `internal_stamp`,
+    `decide_view_atomic`) know; else ValueError."""
+    if kind not in item_kinds.ALL_KINDS:
+        raise ValueError(f"unknown item kind {kind!r}")
+
+
+def kind_config_key(key: str) -> str | None:
+    """The non-RFI kind an `app_config` key belongs to (`<name>:<kind>`), else None (RFI)."""
+    for kind in item_kinds.ALL_KINDS:
+        if kind != item_kinds.RFI and key.endswith(":" + kind):
+            return kind
+    return None
+
+
+def checked_item_kinds(kinds) -> list[str]:
+    """`set_item_kinds` input -> the stored list (`ALL_KINDS` order, `rfi` always kept);
+    an unknown kind or a non-list -> ValueError."""
+    if isinstance(kinds, (str, bytes)) or not isinstance(kinds, (list, tuple, set, frozenset)):
+        raise ValueError("item kinds must be a list")
+    bad = sorted(str(k) for k in kinds if k not in item_kinds.ALL_KINDS)
+    if bad:
+        raise ValueError(f"unknown item kinds {bad}")
+    return [k for k in item_kinds.ALL_KINDS if k == item_kinds.RFI or k in kinds]
+
+
+def plan_submittal_derivation(row: "SubmittalDerivation", now: datetime, user: str | None,
+                              mark, source, account, observed, seen_by
+                              ) -> tuple[Any, Any, Any, Any, list[str] | None]:
+    """(mark, source, account, observed at, seen_by) after a re-derivation of one item from
+    its stored values: `unmark` clears the mark (and its keys: the new `seen_by` replaces the
+    stored one); a new `took_part` sets it (source "list": the stored parties); otherwise the
+    mark stays and `seen_by` is unioned. Never sets `observed at` (not an observation)."""
+    if row.unmark:
+        return None, None, None, None, union_seen_by((), row.seen_by)
+    keys = union_seen_by(seen_by, row.seen_by)
+    if row.took_part and mark is None:
+        return now, "list", user, observed, keys
+    return mark, source, account, observed, keys
+
+
+def files_sig_base(revision: int | None, source_updated_at: datetime | None) -> str:
+    """The part of a files signature the store can compute (`submittal_rules.files_sig` with
+    no extra times): a stored signature that is this or starts with it + "|" is current."""
+    return submittal_rules.files_sig(revision, source_updated_at)
+
+
+def files_sig_current(stored: str | None, revision, source_updated_at) -> bool:
+    base = files_sig_base(revision, source_updated_at)
+    return stored is not None and (stored == base or stored.startswith(base + "|"))
+
+
+def rank_submittal_matches(rows: Iterable["StoredSubmittal"], text: str,
+                           limit: int = FIND_LIMIT) -> list["StoredSubmittal"]:
+    """Live, not ignored, numbered items matching `text`: exact number first, then number
+    prefix, then title contains (case-folded); within each by number, then id. Unnumbered
+    items are never found (they have no number to link)."""
+    q = (text or "").strip().lower()
+    if not q:
+        return []
+
+    def rank(s: StoredSubmittal) -> int | None:
+        num = (s.number or "").lower()
+        if num == q:
+            return 0
+        if num.startswith(q):
+            return 1
+        if q in (s.title or "").lower():
+            return 2
+        return None
+
+    hits = [(r, s) for s in rows if s.number and s.deleted_at is None and not s.ignored
+            for r in [rank(s)] if r is not None]
+    hits.sort(key=lambda h: (h[0], h[1].number, h[1].id))
+    return [s for _, s in hits[:max(0, int(limit))]]
+
+
 # ---------------------------------------------------------------- field catalog rules
 # Shared by every Store implementation: each one locks the project's catalog (the
 # `catalog_versions` row), reads the rows, plans with the pure functions below, then writes
@@ -360,7 +652,7 @@ class _Unset:
 
 
 UNSET: Any = _Unset()  # "leave unchanged" for update_catalog_field / update_catalog_option
-CATALOG_ITEM_KINDS = ("rfi",)
+CATALOG_ITEM_KINDS = item_kinds.ALL_KINDS
 MAX_CATALOG_NAME_LENGTH = 120
 # set_catalog_names source -> the column it writes (manual names: `update_catalog_field` /
 # `update_catalog_option`, the editor)
@@ -583,23 +875,35 @@ def _visible_name(name: str | None, hidden: bool) -> str | None:
     return fold_name(name) if name and not hidden else None
 
 
+def _kind_builtins(item_kind: str) -> tuple[tuple[dict, ...], Callable[[dict], str]]:
+    """(the kind's built-in fields, built-in -> stored value kind): RFI today's
+    `BUILTIN_RFI_FIELDS` / `builtin_value_kind`; submittal `submittal_fields.BUILTIN_FIELDS`
+    with their written-out value kinds."""
+    if item_kind == "submittal":
+        from backend.submittal_fields import BUILTIN_FIELDS
+        return BUILTIN_FIELDS, lambda spec: spec["value_kind"]
+    from backend.acc.fields import BUILTIN_RFI_FIELDS, builtin_value_kind
+    return BUILTIN_RFI_FIELDS, lambda spec: builtin_value_kind(spec["key"], spec["type"])
+
+
 def plan_field_update(fields: dict[str, dict], key: str, name, hidden, by: str,
-                      now: datetime) -> tuple[dict | None, dict, dict]:
+                      now: datetime, *, item_kind: str = "rfi"
+                      ) -> tuple[dict | None, dict, dict]:
     """(row to upsert or None when nothing changes, before, after) for
     `update_catalog_field`; before/after are `{name, hidden}`. Unknown custom key ->
     KeyError; a name for a built-in or an invalid name -> ValueError; a duplicate visible
-    name (folded; built-ins included) -> DuplicateName."""
-    from backend.acc.fields import BUILTIN_KEYS, BUILTIN_RFI_FIELDS, builtin_value_kind
+    name (folded; built-ins included) -> DuplicateName. Built-ins are the `item_kind`'s
+    (a submittal built-in can be hidden, never renamed)."""
     from backend.errors import DuplicateName
 
-    builtin_names = {f["key"]: f["name"] for f in BUILTIN_RFI_FIELDS}
+    builtins, value_kind = _kind_builtins(item_kind)
+    builtin_names = {f["key"]: f["name"] for f in builtins}
     row = fields.get(key)
-    if key in BUILTIN_KEYS:
+    if key in builtin_names:
         if name is not UNSET:
             raise ValueError("builtin_name")
-        spec = next(f for f in BUILTIN_RFI_FIELDS if f["key"] == key)
-        base = row or _new_field(key, now, by, "builtin",
-                                 builtin_value_kind(key, spec["type"]))
+        spec = next(f for f in builtins if f["key"] == key)
+        base = row or _new_field(key, now, by, "builtin", value_kind(spec))
         shown = lambda r: builtin_names[key]  # noqa: E731
     else:
         if row is None or row["origin"] != "custom":
@@ -631,10 +935,11 @@ def plan_field_update(fields: dict[str, dict], key: str, name, hidden, by: str,
 
 
 def plan_option_update(fields: dict[str, dict], options: dict[tuple[str, str], dict],
-                       key: str, option_id: str, name, hidden, by: str, now: datetime
-                       ) -> tuple[dict | None, dict, dict]:
-    """As `plan_field_update` for one option of a custom field. Built-in field, unknown
-    field or option -> KeyError; a duplicate visible name among the field's other options ->
+                       key: str, option_id: str, name, hidden, by: str, now: datetime, *,
+                       item_kind: str = "rfi") -> tuple[dict | None, dict, dict]:
+    """As `plan_field_update` for one option of a custom field. Built-in field (of any kind:
+    submittal built-in options come from the lookups and are not editable), unknown field or
+    option -> KeyError; a duplicate visible name among the field's other options ->
     DuplicateName."""
     from backend.errors import DuplicateName
 
@@ -912,14 +1217,18 @@ DECISION_AUDIT_ACTION = "decision_set"
 
 
 def decision_audit_detail(table: str, key, rfi_id: str, before: str | None,
-                          after: str | None) -> dict:
+                          after: str | None, kind: str = "rfi") -> dict:
     """The audit_log detail of one shared decision write (P3: the decision tables keep only
     the last decided_by/at; the audit row keeps every change, written in the same
     transaction). `table` view_decisions (key = view id; the retired review_decisions was
     keyed by increment); `before`/`after` accepted|rejected|None (None = no decision /
-    cleared)."""
+    cleared). `kind`: the document kind, written as `itemKind` only when it is not `rfi` (so
+    RFI audit rows stay as they were; `kind` already means zip/file or excel/log in other
+    details); the item id stays under `rfi`."""
     detail: dict = ({"increment": key} if table == "review_decisions" else {"view": key})
     detail.update({"rfi": rfi_id, "from": before, "to": after})
+    if kind != "rfi":
+        detail["itemKind"] = kind
     return detail
 
 
@@ -1154,7 +1463,7 @@ def split_generation(gen: str) -> tuple[str, str]:
 PREWARM_RECENT_KEY = "view_prewarm_recent"
 VIEW_GENERATION_SKIP_CONFIG = ("rfi_types_at", "locations_at", "open_detail_cursor",
                                "shadow:conditions", PREWARM_RECENT_KEY,
-                               "log_layouts")
+                               "log_layouts", "log_review_days")
 
 
 # ---------------------------------------------------------------- cross-project audit search
@@ -1325,12 +1634,16 @@ class Store(Protocol):
     def decide_view_atomic(self, project_id: str, view_id: str, rfi_id: str,
                            decision: str | None, expected_version: int | None,
                            expected_signature: str,
-                           evaluate: Callable[[StoredRfi | None], tuple[str | None, bool]],
-                           decided_by: str) -> ViewDecision:
-        """One transaction with the RFI row locked: `evaluate(row)` must return
-        (`expected_signature`, True) and the stored version must equal `expected_version`
-        (None = no row ever), else Conflict and nothing is written. Writes `view_decisions`
-        only (the retired `review_decisions` is never written)."""
+                           evaluate: Callable[[StoredRfi | SubmittalRow | None],
+                                              tuple[str | None, bool]],
+                           decided_by: str, *, kind: str = "rfi") -> ViewDecision:
+        """One transaction with the item's row locked (`kind` "rfi": the RFI row, as
+        `get_rfi` returns it; "submittal": the `submittals` row, `evaluate` gets the
+        `SubmittalRow` of `get_submittal_row`; None when there is no such row):
+        `evaluate(row)` must return (`expected_signature`, True) and the stored version must
+        equal `expected_version` (None = no row ever), else Conflict and nothing is written.
+        Writes `view_decisions` only (`rfi_id` holds the item id for either kind; the
+        retired `review_decisions` is never written)."""
         ...
 
     def replace_view_decisions(self, project_id: str, view_id: str,
@@ -1405,16 +1718,18 @@ class Store(Protocol):
     # here moves `view_generation`, except a write that also writes a view (`add_to_view`,
     # `add_internal_columns`, `create_view(copy_internal=True)`). Writes lock the project row
     # (value writes only the column row, FOR SHARE) and audit in the same transaction.
-    def list_internal_columns(self, project_id: str, *,
-                              include_archived: bool = False) -> list[dict]:
+    def list_internal_columns(self, project_id: str, *, include_archived: bool = False,
+                              kind: str | None = None) -> list[dict]:
         """Ordered by created_at, id. `orphaned`: a live view-scope column whose view (id +
-        created_at) is gone."""
+        created_at) is gone. `kind`: only the columns of that item kind (None = every
+        kind)."""
         ...
 
-    def internal_stamp(self, project_id: str) -> str:
-        """Opaque fingerprint of the project's NYA columns and values (row count + sum of
-        xmin, as `view_generation`): any committed change moves it, whatever its commit
-        order; reads and no-op writes do not."""
+    def internal_stamp(self, project_id: str, kind: str = "rfi") -> str:
+        """Opaque fingerprint of the project's NYA columns of `kind` and their values (row
+        count + sum of xmin, as `view_generation`): any committed change moves it, whatever
+        its commit order; reads, no-op writes and the other kinds' columns / values do
+        not."""
         ...
 
     def get_view_decision(self, project_id: str, view_id: str,
@@ -1460,8 +1775,9 @@ class Store(Protocol):
 
     def get_internal_values(self, project_id: str, column_ids: list[str], view_id: str,
                             view_created_at, rfi_ids: list[str] | None = None, *,
-                            preview: int | None = None) -> dict[str, Any]:
-        """{column_id: `internal_columns.ColumnValues`} of the live columns listable on the
+                            preview: int | None = None, kind: str = "rfi") -> dict[str, Any]:
+        """{column_id: `internal_columns.ColumnValues`} of the live `kind` columns listable on
+        the
         view (project scope, or owned by `view_id` created at `view_created_at`) holding a
         stored cell (of `rfi_ids` when given): tombstones ("null") included; `preview`: Notes
         values longer than that many characters come cut (`internal_columns.preview_text`)
@@ -1470,13 +1786,21 @@ class Store(Protocol):
 
     def set_internal_value(self, project_id: str, *, column_id: str, rfi_id: str, value,
                            expected_version: int | None, by: str, by_name: str | None,
-                           audit: dict) -> dict:
+                           audit: dict, lease_id: str | None = None,
+                           session_id: str | None = None,
+                           ignore_locks: bool = False) -> dict:
         """One cell, compare-and-set (`internal_columns.plan_value`, re-validated against
         the column as locked): unknown column -> KeyError; archived ->
         ValueError("archived"); InvalidValue; InternalValueConflict(current). A value equal
         to the stored one is a success with no write. Audit `internal_value_set`
         {**audit, before, after, version}. -> {value, version, updatedAt, updatedBy,
-        updatedByName}."""
+        updatedByName}.
+        Cell locks (migration 24), unless `ignore_locks` (the kill switch): a live lock of
+        someone else (neither `lease_id` + `by` nor `session_id` + `by` match its lease /
+        session + holder key) -> CellLocked(lock row), nothing written. The caller's own lock
+        is deleted with the write (also on the no-op path), sending `unlock` (r "saved",
+        v = the cell's version) after the `cell` notify of a write (v = the new version).
+        No live lock: written as before (the CAS is the guarantee)."""
         ...
 
     def get_internal_value_times(self, project_id: str, column_ids: list[str],
@@ -1506,6 +1830,94 @@ class Store(Protocol):
     def reorder_views(self, project_id: str, kind: str, ids: list[str], by: str) -> None:
         """Positions of the shared views = their index in `ids` (exactly the shared ids, else
         ValueError); versions unchanged. Audit `views_reordered` `{before, after}` (ids)."""
+        ...
+
+    # NYA cell edit locks + live updates (migration 24,
+    # docs/superpowers/plans/2026-12-06-cell-lock-live-updates.md). Lock rows are never a view
+    # input and never in `internal_stamp`. Expiry is judged by the database's time (the
+    # in-memory store: its clock). Every write below sends its live event (`cell_locks.encode`
+    # payload on channel `cell_locks.CHANNEL`) in the same transaction, so it is delivered at
+    # commit only. Also sent by the writes above: `cell` (a value written), `columns` (an NYA
+    # column written: create, update, archive / restore, add, a view's copies; scope + view
+    # id) and `view` (one per written view: create, update(s), delete, reorder). A lock row
+    # dict: {project_id, column_id, item_id, lease_id, holder_key, holder_name, session_id,
+    # view_id, acquired_at, renewed_at, expires_at, ttl_ms}.
+    def acquire_cell_lock(self, project_id: str, *, column_id: str, item_id: str,
+                          lease_id: str, holder_key: str, holder_name: str | None,
+                          session_id: str, view_id: str | None, ttl_s: float,
+                          max_hold_s: float, max_per_user: int) -> dict:
+        """One transaction: purge the project's rows expired over 10 min ago (no event);
+        release this session's other lock of this holder (one lock per session; `unlock`
+        r "released"); `max_per_user` live locks of `holder_key` elsewhere -> TooManyLocks;
+        insert, or take the row when it is expired or the same session + holder's (which
+        keeps its lease and acquired_at, unless past `max_hold_s`). Refused ->
+        CellLocked(current row, or None when it went in between: one retry first).
+        Sends `lock`. -> the row + `ttl_ms` + `max_hold_ms` (hold left)."""
+        ...
+
+    def renew_cell_lock(self, project_id: str, *, column_id: str, item_id: str,
+                        lease_id: str, holder_key: str, ttl_s: float,
+                        max_hold_s: float) -> int | None:
+        """Extend the live lock of this lease + holder (not past `max_hold_s` since it was
+        acquired): its ttl in ms, sending `lock`; None when it is gone, expired, someone
+        else's or past the max hold (nothing written)."""
+        ...
+
+    def release_cell_lock(self, project_id: str, *, column_id: str, item_id: str,
+                          lease_id: str, holder_key: str, reason: str = "released") -> bool:
+        """Delete the lock of this lease + holder; `unlock` only when a row went."""
+        ...
+
+    def take_over_cell_lock(self, project_id: str, *, column_id: str, item_id: str,
+                            by_key: str, by_name: str | None, session_id: str,
+                            view_id: str | None, lease_id: str, ttl_s: float,
+                            max_per_user: int, audit: dict, may_take_others: bool = True
+                            ) -> tuple[dict | None, dict | None]:
+        """One transaction: no live lock -> (None, None). A live lock of another holder and
+        not `may_take_others` -> Forbidden (judged on the row as locked, so a lock that
+        changed hands after the caller looked is never taken without the right). Else release the taker session's
+        other lock (`unlock` released), TooManyLocks at `max_per_user`, delete the old row
+        (`unlock` r "taken_over", b = by_name, y = 1 when the taker has the old holder's
+        key), insert the new lease (`lock`) and, between different people only, audit
+        `cell_lock_taken_over` {**audit, from, to}. -> (previous row, new row)."""
+        ...
+
+    def release_session_locks(self, session_id: str, *, holder_key: str,
+                              grace_s: float) -> list[dict]:
+        """Delete this session + holder's locks not renewed in the last `grace_s` seconds
+        (database time), each with `unlock` r "session_closed". -> the deleted rows."""
+        ...
+
+    def list_cell_locks(self, project_id: str, column_ids: list[str]) -> list[dict]:
+        """The live locks of those columns (rows with `ttl_ms`)."""
+        ...
+
+    def cell_lock_health(self) -> dict:
+        """Ops only (admin health): {locksActive: live locks of every project,
+        notifyQueueUsage: `pg_notification_queue_usage()` (0..1) on Postgres, else None}."""
+        ...
+
+    def internal_columns_stamp(self, project_id: str, kind: str = "rfi") -> str:
+        """The `internal_columns` half of `internal_stamp`: moved by any column write of
+        `kind` (create, rename, options, archive, restore), never by a value write."""
+        ...
+
+    def internal_columns_changed_since(self, project_id: str, kind: str, since) -> bool:
+        """Any NYA column of `kind` written (updated_at) at or after `since`."""
+        ...
+
+    def internal_cells(self, project_id: str, pairs: list[tuple[str, str]],
+                       preview: int | None) -> dict[tuple[str, str], dict]:
+        """{(column id, item id): {columnId, itemId, value, version, updatedAt,
+        updatedByName, trunc}} of the stored cells among `pairs` (tombstones included; Notes
+        cut to `preview` as `get_internal_values` does). Items the store ignores (RFIs:
+        `is_ignored`; submittals: their rule) are left out. One statement."""
+        ...
+
+    def internal_changes_since(self, project_id: str, column_ids: list[str], since,
+                               limit: int, preview: int | None) -> list[dict] | None:
+        """The cells of those columns written at or after `since` (`internal_cells` dicts,
+        ignored items left out), oldest first; None when more than `limit`."""
         ...
 
     # highlight rules (`kind` must be in CATALOG_ITEM_KINDS, else ValueError; unknown project
@@ -1692,15 +2104,16 @@ class Store(Protocol):
     def get_settings_doc(self, project_id: str, key: str) -> dict:
         """`{"version": int, "value": Any | None}` of a SETTINGS_KEYS document (else
         ValueError). `scope` is the project row's `scope`/`scope_version` (unknown project ->
-        KeyError); the others an app_config row (absent -> version 0, value None)."""
+        KeyError); `scope:submittal` the `item_kind_state` row's (never the project row); the
+        others an app_config row (absent -> version 0, value None)."""
         ...
 
     def put_settings_doc(self, project_id: str, key: str, value: Any, expected_version: int,
                          by: str) -> int:
         """One transaction with the document's row locked: version != `expected_version` ->
         StaleSettings(current version, current value), nothing written; else write `value`
-        with version + 1 and audit SETTINGS_AUDIT_ACTIONS[key] `{before, after}`. A `scope`
-        of None -> ValueError. Unknown project -> KeyError. Returns the new version."""
+        with version + 1 and audit SETTINGS_AUDIT_ACTIONS[key] `{before, after}`. A
+        SETTINGS_REQUIRED document (`scope`, `scope:submittal`) of None -> ValueError. Unknown project -> KeyError. Returns the new version."""
         ...
 
     # received-by v2 (beside the legacy `receivedAt`, which it never touches)
@@ -1747,20 +2160,39 @@ class Store(Protocol):
         ...
 
     # sync state
-    def get_sync_state(self, project_id: str, kind: str) -> dict | None: ...
-    def start_sync(self, project_id: str, kind: str) -> None: ...
-    def heartbeat(self, project_id: str, kind: str) -> None: ...
+    # sync state per document kind (`item_kind`: "rfi" -> sync_state, "submittal" ->
+    # submittal_sync_state, same columns; an unknown kind -> ValueError)
+    def get_sync_state(self, project_id: str, kind: str, *,
+                       item_kind: str = "rfi") -> dict | None:
+        """The (project, mode) row; a submittal row also has SUBMITTAL_SYNC_EXTRA_COLS."""
+        ...
+
+    def start_sync(self, project_id: str, kind: str, *, item_kind: str = "rfi") -> None: ...
+    def heartbeat(self, project_id: str, kind: str, *, item_kind: str = "rfi") -> None: ...
     def finish_sync(self, project_id: str, kind: str, status: str, counts: dict,
                     warnings: list[str], error: str | None,
-                    watermark: datetime | None) -> None: ...
-    def sync_health(self, project_id: str) -> dict: ...
+                    watermark: datetime | None, *, item_kind: str = "rfi") -> None: ...
 
-    # sync run history (migration 19; ops only: never a view input, never pins a pick)
+    def sync_health(self, project_id: str, *, item_kind: str = "rfi") -> dict:
+        """`running`, last successes, `lastError`, `stale` over the kind's state rows; the
+        RFI result is today's; a submittal one adds `detailCompleteAt` (ISO or None)."""
+        ...
+
+    def set_submittal_detail_state(self, project_id: str, *, detail_complete_at=UNSET,
+                                   uncapped_detail_on=UNSET) -> None:
+        """Write the submittal-only columns of the `full` submittal_sync_state row (created
+        when missing; UNSET leaves a column). Not a view input."""
+        ...
+
+    # sync run history (migration 19; ops only: never a view input, never pins a pick).
+    # `item_kind` (migration 22): the document kind of the run; reads default to RFI runs
+    # only, `item_kind=None` reads every kind and adds an `item_kind` key to each row.
     def begin_sync_run(self, project_id: str, kind: str, trigger: str,
-                       app_version: str | None) -> int:
+                       app_version: str | None, *, item_kind: str = "rfi") -> int:
         """Insert a `running` row at now (platform project id from the project's
-        connector_settings) and mark the project's other `running` incremental/full rows
-        `interrupted` (the caller holds the project's sync lock, so they are dead)."""
+        connector_settings) and mark the project's other `running` incremental/full rows of
+        the same `item_kind` `interrupted` (the caller holds that kind's sync lock, so they are
+        dead; another kind's run is never touched)."""
         ...
 
     def finish_sync_run(self, run_id: int, status: str, changed: int | None, counts: dict,
@@ -1773,26 +2205,197 @@ class Store(Protocol):
     def set_sync_run_acc(self, run_id: int, total: int, by_template: dict[str, int]) -> None: ...
 
     def list_sync_runs(self, project_ids: list[str] | None, kind: str | None, limit: int,
-                       before_id: int | None) -> list[dict]:
+                       before_id: int | None, *, item_kind: str | None = "rfi") -> list[dict]:
         """Newest first (by id; `before_id`: keyset page), limit clamped 1..200. Display
         columns only (SYNC_RUN_LIST_KEYS) incl. `warning_count` and `stopped` (a `running` row
-        that is not the newest of its (project, kind), or whose sync_state row is not
-        `running` or has no heartbeat within RUNNING_HEARTBEAT_SECONDS)."""
+        that is not the newest of its (project, item kind, kind), or whose sync state row of
+        its kind is not `running` or has no heartbeat within RUNNING_HEARTBEAT_SECONDS)."""
         ...
 
-    def get_sync_run(self, run_id: int) -> dict | None:
-        """One row: the list keys plus counts, warnings, durations_ms, acc."""
+    def get_sync_run(self, run_id: int, *, item_kind: str | None = "rfi") -> dict | None:
+        """One row: the list keys plus counts, warnings, durations_ms, acc (None when the run
+        is of another kind)."""
         ...
 
     def sync_run_summary(self, project_ids: list[str] | None, since: datetime,
-                         tz: str = SYNC_TZ_NAME) -> list[dict]:
-        """Per (project, local day of `tz`, kind) since `since`: `runs`, `errors`, `changed`
-        (sum over full runs, else None) and `p95_ms` (percentile_disc of finished runs)."""
+                         tz: str = SYNC_TZ_NAME, *,
+                         item_kind: str | None = "rfi") -> list[dict]:
+        """Per (project, local day of `tz`, item kind, kind) since `since`: `item_kind`,
+        `runs`, `errors`, `changed` (sum over full runs, else None) and `p95_ms`
+        (percentile_disc of finished runs)."""
         ...
 
-    def prune_sync_runs(self, project_id: str, now: datetime) -> int:
+    def prune_sync_runs(self, project_id: str, now: datetime, *,
+                        item_kind: str | None = "rfi") -> int:
         """Delete incremental rows older than SYNC_RUN_KEEP_DAYS["incremental"] and full rows
-        older than SYNC_RUN_KEEP_DAYS["full"]; returns the count."""
+        older than SYNC_RUN_KEEP_DAYS["full"] (of `item_kind`; None = every kind); returns
+        the count."""
+        ...
+
+    # submittals (migration 22); no foreign keys: rows outlive an unregister, as rfis do
+    def upsert_submittals(self, project_id: str, rows: list[SubmittalUpsert], *,
+                          now: datetime) -> dict[str, int]:
+        """`{"inserted", "updated", "unchanged"}`. The record row is written only when its
+        content (`submittal_content`: everything but `source.raw`) or a neutral column
+        changed, or it was deleted (cleared); the derived row (list parties, group, the
+        sticky mark: `COALESCE(existing, now)` with `nya_seen_source` "list", the account and
+        `nya_observed_at`; `nya_seen_by` unioned) only when those differ. Never clears the
+        mark. `submittal_crawl.nya_last_seen_at` moves at most once per UTC day. An item
+        counts `unchanged` only when neither row was written."""
+        ...
+
+    def submittal_rederive_rows(self, project_id: str
+                                ) -> list[tuple[StoredSubmittal, dict]]:
+        """Every stored, not-deleted item with its derived row (`get_submittal_derived`
+        keys), by id: the input of a store-only re-derivation."""
+        ...
+
+    def apply_submittal_derivations(self, project_id: str, rows: list[SubmittalDerivation],
+                                    *, now: datetime) -> dict[str, int]:
+        """`{"marked", "unmarked", "regrouped", "rescoped", "unchanged"}`; each row written
+        only when something differs (see SubmittalDerivation)."""
+        ...
+
+    def set_submittal_detail(self, project_id: str, sid: str, *, revisions: list[dict],
+                             parties: list[dict], received_at: datetime | None,
+                             responded_at: datetime | None, took_part: bool,
+                             view_group: int | None, sig: str, now: datetime,  # noqa: F811
+                             seen_by: list[str] | None = None) -> bool:
+        """A detail read: view inputs (revisions, parties, dates, mark with source "detail",
+        group, 403 mark cleared, `has_detail`) written only when they differ; True then. The
+        bookkeeping (`detail_sig`, read + attempt stamps, error cleared) goes to
+        `submittal_crawl`. Unknown item -> KeyError."""
+        ...
+
+    def set_submittal_detail_error(self, project_id: str, sid: str, error: str, *,
+                                   inaccessible: bool, now: datetime) -> None:
+        """Stamp the attempt and the error (`submittal_crawl`); `inaccessible` (403) also
+        marks the item ignored (`inaccessible_at`, group None), once."""
+        ...
+
+    def submittal_detail_unattempted(self, project_id: str, *, limit: int) -> list[str]:
+        """Live, not ignored items never attempted (by id): "first read done" when empty."""
+        ...
+
+    def submittal_detail_due(self, project_id: str, *, limit: int, open_slice: int,
+                             now: datetime) -> list[str]:
+        """Up to `limit` live, not ignored items never read (never attempted first, then
+        by oldest attempt) or changed (stored detail signature != the current one), then up to
+        `open_slice` other open items by oldest read."""
+        ...
+
+    def submittal_current_sigs(self, project_id: str) -> dict[str, str]:
+        """Each live item's current detail signature as the store computes it (equal to
+        `submittal_rules.detail_sig` of its columns)."""
+        ...
+
+    def set_submittal_files(self, project_id: str, sid: str, files: list[dict], sig: str, *,
+                            error: str | None = None, now: datetime) -> bool:
+        """A files read: `submittal_derived.files` written only when it differs (True then);
+        `files_sig` / `files_read_at` / error cleared in `submittal_crawl`. With `error`: the
+        earlier files and signature are kept, only `files_error` is written."""
+        ...
+
+    def submittal_files_due(self, project_id: str, *, limit: int) -> list[str]:
+        """Live, not ignored items whose files were never read, failed, or whose stored files
+        signature is not current (`files_sig_current`): never read first (by id), then by
+        oldest read."""
+        ...
+
+    def submittal_live_ids(self, project_id: str) -> set[str]: ...
+    def mark_submittals_deleted(self, project_id: str, ids: Iterable[str], *,
+                                now: datetime) -> int: ...
+    def get_submittal(self, project_id: str, sid: str) -> StoredSubmittal | None: ...
+
+    def get_submittal_row(self, project_id: str, sid: str) -> SubmittalRow | None:
+        """The item as `item_rows_versioned` returns it (same join, same `source.raw`
+        stripping, same row builder), deleted or not; None when unknown or another
+        project's. The decision and internal-column paths read through it."""
+        ...
+
+    # kind-addressed view reads (Task 3). For kind "rfi" each returns today's method's result
+    # unchanged (RFI callers keep calling today's names); unknown kind -> ValueError.
+    def item_versions(self, project_id: str, kind: str) -> dict[str, str]:
+        """`rfi_versions` per kind. Submittal: live item id -> version of its `submittals`
+        and `submittal_derived` rows (never `submittal_crawl`: stamps move no version)."""
+        ...
+
+    def item_rows_versioned(self, project_id: str, kind: str, ids
+                            ) -> dict[str, tuple[str, StoredRfi | SubmittalRow, bool]]:
+        """`rfi_rows_versioned` per kind. Submittal: one joined read per chunk returning
+        `SubmittalRow`s (record without `source.raw` + derived values)."""
+        ...
+
+    def item_view_rows(self, project_id: str, kind: str, group: int | None
+                       ) -> list[StoredRfi | SubmittalRow]:
+        """`view_rows` per kind. Submittal: live, in-scope, NYA-marked, not ignored items
+        with `view_group = group` (None = the three groups), ordered by id (byte order)."""
+        ...
+
+    def item_group_counts(self, project_id: str, kind: str) -> dict[int, int]:
+        """`view_group_counts` per kind (`item_view_rows` sizes)."""
+        ...
+
+    def item_scope_ids(self, project_id: str, kind: str) -> set[str]:
+        """`scope_ids` per kind (live in-scope ids)."""
+        ...
+
+    def item_health(self, project_id: str, kind: str) -> dict:
+        """`view_health` per kind. Submittal: `detail_unread` = live, not ignored items
+        without a current detail read (never read, or read under another signature),
+        marked or not; `detail_failing` / `files_failing` = live, marked, not ignored items
+        whose last detail / files read failed; `gone` = marked, not ignored items deleted
+        at the source; `inaccessible` = live items the source refuses (ops only)."""
+        ...
+
+    def get_submittal_derived(self, project_id: str, sid: str) -> dict | None:
+        """SUBMITTAL_DERIVED_COLS + SUBMITTAL_CRAWL_COLS of the item (None where a row is
+        missing); None when the item has no row at all."""
+        ...
+
+    def find_submittals_by_number(self, project_id: str, text: str, *,
+                                  limit: int = FIND_LIMIT) -> list[StoredSubmittal]:
+        """`rank_submittal_matches` over the project's live items."""
+        ...
+
+    def submittal_numbers(self, project_id: str, ids: Iterable[str]) -> dict[str, str | None]:
+        """Stored submittal id -> number (None when unnumbered); ids not stored are absent."""
+        ...
+
+    def submittal_heads(self, project_id: str, ids: Iterable[str]
+                        ) -> dict[str, tuple[str | None, str | None]]:
+        """Stored submittal id -> (number, title) in one read (None when empty); ids not
+        stored are absent."""
+        ...
+
+    def set_submittal_scope(self, project_id: str, in_scope_ids: set[str], *,
+                            scope_hash: str) -> int:
+        """`submittals.in_scope` = id in `in_scope_ids` (changed rows only; returns their
+        count) and the kind state's `scope_hash`."""
+        ...
+
+    def get_submittal_lookups(self, project_id: str) -> dict[str, dict]: ...
+
+    def set_submittal_lookups(self, project_id: str, lists: dict[str, dict], *,
+                              now: datetime) -> bool:
+        """Replace the given SUBMITTAL_LOOKUP_LISTS (others ValueError); True when one
+        changed (an unchanged list writes nothing)."""
+        ...
+
+    def get_kind_state(self, project_id: str, kind: str) -> dict:
+        """KIND_STATE_COLS of the kind (defaults without a row); `rfi` -> ValueError."""
+        ...
+
+    def set_kind_state(self, project_id: str, kind: str, **fields) -> bool:
+        """Upsert KIND_STATE_FIELDS (others ValueError; `account_parties` normalized by
+        `normalize_account_parties`); True only when a value changed."""
+        ...
+
+    def set_item_kinds(self, project_id: str, kinds: list[str], by: str) -> dict:
+        """The project's enabled kinds (`item_kinds.ALL_KINDS` order, `rfi` always kept; an
+        unknown kind -> ValueError, unknown project -> KeyError) with `updated_at` /
+        `updated_by` under the project row lock, audited `item_kinds_set` {before, after}
+        when it changed. Returns the project row."""
         ...
 
     # visits
@@ -1997,13 +2600,22 @@ class Store(Protocol):
         stamps `row_updated_at`), and stays the same when a sync wrote nothing."""
         ...
 
-    def view_generation(self, project_id: str) -> str:
-        """An opaque version of everything a view result is built from (one cheap read): it
+    def view_generation(self, project_id: str, kind: str = "rfi") -> str:
+        """An opaque version of everything a `kind` view result is built from (one cheap
+        read). Per kind (Task 3): a write of one kind's items, views, decisions, highlight
+        rules, catalog or `:<kind>` config never moves another kind's value; the shared
+        people, project row and ACC identity move every kind's. Submittal: rows part =
+        `submittals`, `submittal_derived` and the decisions of submittal views; context part
+        = submittal views / highlight rules / catalog, `submittal_lookups`, its
+        `item_kind_state` row, `:submittal` config keys (+ `SUBMITTAL_SHARED_CONFIG_KEYS`)
+        and the shared inputs (`submittal_crawl` and internal columns never). RFI: it
         changes after any committed write to the project's RFIs, derived rows, decisions,
         views, settings / config (sync bookkeeping keys aside), catalog, labels, people,
         highlight rules, project row or ACC identity, and stays the same after reads and
-        after writes views never read (sync state, visits, tokens, audit, crawl signatures).
-        Process caches of view inputs and results key on it.
+        after writes views never read (sync state, visits, tokens, audit, crawl signatures),
+        other kinds' writes and `:<kind>` config keys. A decision of a view that no longer
+        exists stays in the RFI rows part. Process caches of view inputs and results key on
+        it.
         Format: `<rows part>#<context part>` (`split_generation`): the rows part moves with
         writes to RFI rows, derived rows and view decisions only, the context part with
         every other view input."""

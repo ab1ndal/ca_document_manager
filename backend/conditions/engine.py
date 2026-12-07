@@ -59,11 +59,13 @@ class _Tags:
     def _findings(self, data: dict) -> list[Finding]:
         if self.dropdown:
             labels = F.option_labels_for(data, self.key, self.ctx.catalog,
-                                         memo=self.memo.setdefault(("labels", self.key), {}))
+                                         memo=self.memo.setdefault(("labels", self.key), {}),
+                                         kind=self.ctx.kind)
             return [f for label in labels for f in self._find(label, clean_only=True)]
         # Keyed by the stored text (`find` normalises on a miss), so a hit costs no
         # normalisation; same result as `find` over `F.text_values`.
-        return [f for v in F.raw_values(data, self.key) if not isinstance(v, (dict, list))
+        return [f for v in F.raw_values(data, self.key, kind=self.ctx.kind)
+                if not isinstance(v, (dict, list))
                 for f in self._find(v)]
 
     def _find(self, text, clean_only: bool = False) -> tuple[Finding, ...]:
@@ -112,6 +114,7 @@ def _true(_data: dict) -> bool:
 def _leaf_test(leaf: Leaf, kind: str | None, ctx: ConditionContext,
                tags: _Tags | None, people_match: str = "ids") -> Predicate:
     key, op, catalog = leaf.field, leaf.op, ctx.catalog
+    ik = ctx.kind  # the document kind (`F.raw_values` reads its keys)
     if kind is None:
         # A field the catalog doesn't know holds no data: "has no tag" and "is empty" hold,
         # every other test fails (else a project without, say, the Increment field would
@@ -138,7 +141,7 @@ def _leaf_test(leaf: Leaf, kind: str | None, ctx: ConditionContext,
 
     if kind == "people":
         if op == "is_empty":
-            return lambda d: not F.person_ids(F.raw_values(d, key))
+            return lambda d: not F.person_ids(F.raw_values(d, key, kind=ik))
         if op != "in":
             raise AssertionError(op)  # validate rejects it
         ids = set()
@@ -151,8 +154,9 @@ def _leaf_test(leaf: Leaf, kind: str | None, ctx: ConditionContext,
         if not ids:
             return _false
         if people_match == "mentions":  # activity-history semantics (`activity._mentions`)
-            return lambda d: any(_mentions(v, i) for v in F.raw_values(d, key) for i in ids)
-        return lambda d: not ids.isdisjoint(F.person_ids(F.raw_values(d, key)))
+            return lambda d: any(_mentions(v, i) for v in F.raw_values(d, key, kind=ik)
+                                 for i in ids)
+        return lambda d: not ids.isdisjoint(F.person_ids(F.raw_values(d, key, kind=ik)))
 
     if kind == "date":
         return _date_test(leaf, ctx)
@@ -165,7 +169,7 @@ def _leaf_test(leaf: Leaf, kind: str | None, ctx: ConditionContext,
                 return () if x is None else (x,)
         else:
             def numbers(d):
-                return [v for v in F.raw_values(d, key)
+                return [v for v in F.raw_values(d, key, kind=ik)
                         if isinstance(v, (int, float)) and not isinstance(v, bool)]
         if op == "more_than":
             return lambda d: any(x > n for x in numbers(d))
@@ -174,24 +178,25 @@ def _leaf_test(leaf: Leaf, kind: str | None, ctx: ConditionContext,
         raise AssertionError(op)  # validate rejects it
 
     if op == "has_value":
-        return lambda d: bool(F.raw_values(d, key))
+        return lambda d: bool(F.raw_values(d, key, kind=ik))
     if op == "is_empty":
-        return lambda d: not F.raw_values(d, key)
+        return lambda d: not F.raw_values(d, key, kind=ik)
 
     if op == "contains":
         phrases = tuple(normalize(p).casefold() for p in leaf.values)
-        return lambda d: any(p in t.casefold() for t in F.text_values(d, key) for p in phrases)
+        return lambda d: any(p in t.casefold() for t in F.text_values(d, key, kind=ik)
+                             for p in phrases)
 
     if op == "in":
         if kind == "status":
             wanted_status = frozenset(leaf.values)
-            return lambda d: any(v in wanted_status for v in F.raw_values(d, key))
+            return lambda d: any(v in wanted_status for v in F.raw_values(d, key, kind=ik))
         field = catalog.field(key)
         if field is None:
             return _false
         ids = tuple(leaf.values)
         return lambda d: any(field.matches_option(oid, _option_value(v))
-                             for v in F.raw_values(d, key) for oid in ids)
+                             for v in F.raw_values(d, key, kind=ik) for oid in ids)
 
     raise AssertionError(op)  # validate rejects every other op
 
@@ -199,14 +204,16 @@ def _leaf_test(leaf: Leaf, kind: str | None, ctx: ConditionContext,
 def _date_test(leaf: Leaf, ctx: ConditionContext) -> Predicate:
     key, op, catalog = leaf.field, leaf.op, ctx.catalog
     today = F.today(ctx)
+    ik = ctx.kind
 
     def dates(d):
-        return F.date_values(d, key, catalog)
+        return F.date_values(d, key, catalog, kind=ik)
 
     if op == "is_empty":
         return lambda d: not dates(d)
-    if op == "overdue":  # never for an RFI that has ended (closed, void, rejected)
-        return lambda d: not is_terminal(d.get("status")) and any(x < today for x in dates(d))
+    if op == "overdue":  # never for an item that has ended (closed, void, rejected)
+        ended = _ended(ik)
+        return lambda d: not ended(d) and any(x < today for x in dates(d))
     if op in ("before", "after"):
         day = date.fromisoformat(leaf.value)
         if op == "before":
@@ -222,6 +229,15 @@ def _date_test(leaf: Leaf, ctx: ConditionContext) -> Predicate:
         limit = today - timedelta(days=leaf.value)
         return lambda d: any(x < limit for x in dates(d))
     raise AssertionError(op)  # validate rejects every other op
+
+
+def _ended(kind: str) -> Predicate:
+    """Has the item ended (RFI: closed / void / rejected; submittal: closed / void)?"""
+    if kind == "rfi":
+        return lambda d: is_terminal(d.get("status"))
+    from backend.item_kinds import spec
+    terminal = spec(kind).rules.terminal_states
+    return lambda d: d.get("state") in terminal
 
 
 def _remember_last(test: Predicate) -> Predicate:
@@ -298,7 +314,7 @@ def _true_leaves(node, data: dict, out: list[_LeafEval]) -> None:
 
 # ---------------------------------------------------------------- signature
 
-def _signature(evals: list[_LeafEval], data: dict) -> str:
+def _signature(evals: list[_LeafEval], data: dict, kind: str = "rfi") -> str:
     tagged: dict[tuple[str, str], list] = {}
     other: set[str] = set()
     for ev in evals:
@@ -309,7 +325,7 @@ def _signature(evals: list[_LeafEval], data: dict) -> str:
         elif ev.leaf.op != "has_tag":
             other.add(ev.leaf.field)
     payload = [SIGNATURE_VERSION, sorted(tagged.values()),
-               sorted([key, sorted(repr(v) for v in F.raw_values(data, key))]
+               sorted([key, sorted(repr(v) for v in F.raw_values(data, key, kind=kind))]
                       for key in other)]
     raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False, default=str)
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
@@ -320,9 +336,10 @@ def _signature(evals: list[_LeafEval], data: dict) -> str:
 class Compiled:
     """A compiled condition. Build with `compile`; `matches` is the hot path."""
 
-    def __init__(self, root, evals: list[_LeafEval]):
+    def __init__(self, root, evals: list[_LeafEval], kind: str = "rfi"):
         self._root = root
         self._evals = evals
+        self.kind = kind
         self.matches: Predicate = root.test
         self.reads: frozenset[str] = frozenset(ev.leaf.field for ev in evals)
         self.time_dependent: bool = any(
@@ -348,7 +365,7 @@ class Compiled:
     def signature(self, data: dict) -> str:
         """Changes when a tag the condition looks for, or any other field it reads, changes;
         words outside tags don't count."""
-        return _signature(self._evals, data)
+        return _signature(self._evals, data, self.kind)
 
 
 def _collect(node, out: list[_LeafEval]) -> list[_LeafEval]:
@@ -367,7 +384,7 @@ def _compile(cond, ctx: ConditionContext, memo: dict, *, require_leaf: bool = Fa
         return CompileError(tuple(messages))
     _kind, root = parse(cond)
     built = _build(root, ctx, memo, people_match)
-    return Compiled(built, _collect(built, []))
+    return Compiled(built, _collect(built, []), ctx.kind)
 
 
 def compile(cond: dict, ctx: ConditionContext, *,  # noqa: A001
@@ -394,7 +411,7 @@ class CompiledBase:
 
     def signature(self, data: dict) -> str:
         evals = self.include._evals + (self.review._evals if self.review is not None else [])
-        return _signature(evals, data)
+        return _signature(evals, data, self.include.kind)
 
 
 def compile_base(base: dict, ctx: ConditionContext) -> CompiledBase | CompileError:

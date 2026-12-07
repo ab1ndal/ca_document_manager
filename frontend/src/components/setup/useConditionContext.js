@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { settingsErrorText } from "@/lib/conditionsSetup";
+import { DEFAULT_KIND, kindParam } from "@/lib/itemKinds";
 
 const TIMEOUT_MS = 8000;
 
@@ -8,7 +9,7 @@ const TIMEOUT_MS = 8000;
  * fetched once for all the condition settings sections on the setup page.
  * state: loading | ready | error.
  */
-export default function useConditionContext(api) {
+export default function useConditionContext(api, kind = DEFAULT_KIND) {
   const [state, setState] = useState("loading");
   const [error, setError] = useState("");
   const [mode, setMode] = useState(null);
@@ -19,7 +20,7 @@ export default function useConditionContext(api) {
   useEffect(() => {
     alive.current = true;
     const opts = { timeoutMs: TIMEOUT_MS };
-    Promise.all([api.get("/views", opts), api.get("/conditions/schema?kind=rfi", opts)]).then(
+    Promise.all([api.get("/views", opts), api.get(`/conditions/schema?${kindParam(kind)}`, opts)]).then(
       ([views, sch]) => {
         if (!alive.current) return;
         setMode(typeof views?.mode === "string" ? views.mode : null);
@@ -35,7 +36,7 @@ export default function useConditionContext(api) {
     return () => {
       alive.current = false;
     };
-  }, [api, tick]);
+  }, [api, tick, kind]);
 
   const reload = useCallback(() => {
     setState("loading");
