@@ -427,23 +427,33 @@ const RFITable = ({
   const shownEmpty = emptyMessage ?? `No ${ui.countMany} in this list`;
   const getRowStyle = useMemo(() => (params) => rowTint(ui.kind, params.data), [ui.kind]);
   const [gridApi, setGridApi] = useState(null);
-  // "Back with NYA" toolbar filter: an external filter, so header filters keep working with it.
+  const apiRef = useRef(null); // the same grid, at once (the state lands a render later)
+  // "Back with NYA" toolbar filter and the tally strip's ids: external filters, so header
+  // filters keep working with them. Re-filter only when one changed since the grid last
+  // filtered: a re-filter closes an open editor, and the grid's arrival (gridApi set) is not a
+  // change (it was created with these refs, so an Enter pressed meanwhile keeps its editor).
   const backOnlyRef = useRef(backOnly);
+  const idSetRef = useRef(null);
+  const filteredWith = useRef({ backOnly, idFilter: null });
   useEffect(() => {
     backOnlyRef.current = backOnly;
-    if (gridApi && !gridApi.isDestroyed()) gridApi.onFilterChanged();
-  }, [gridApi, backOnly]);
-  const idSetRef = useRef(null);
-  useEffect(() => {
     idSetRef.current = idFilter ? new Set(idFilter.map(String)) : null;
-    if (gridApi && !gridApi.isDestroyed()) gridApi.onFilterChanged();
-  }, [gridApi, idFilter]);
+    if (!gridApi || gridApi.isDestroyed()) return;
+    const was = filteredWith.current;
+    const ids = idFilter ?? null;
+    if (was.backOnly === backOnly && was.idFilter === ids) return;
+    filteredWith.current = { backOnly, idFilter: ids };
+    gridApi.onFilterChanged();
+  }, [gridApi, backOnly, idFilter]);
 
   const rootRef = useRef(null);
   const statusRef = useRef(null);
   // the open NYA editor: what it started from ({id, key, value, version}) and its reservation
   const editorBaseRef = useRef(null);
   const editorLockRef = useRef(null);
+  // the names the grid last drew and sorted with; a re-sort they need while an editor is open
+  const namesDrawn = useRef(lookups);
+  const resortAfterEdit = useRef(false);
   // cells this tab just took over: editable here before the stream says so
   const claimed = useRef({});
   const lockedSaidAt = useRef(new Map());
@@ -455,6 +465,7 @@ const RFITable = ({
   });
 
   const handleGridReady = (params) => {
+    apiRef.current = params.api;
     setGridApi(params.api);
     onGridReadyApi?.(params.api);
   };
@@ -515,25 +526,23 @@ const RFITable = ({
   }, [enabledFields, lookups, showFlags, flagDefs, canEditInternal, ui.kind, getPeople]);
 
   // Open the editor of this RFI's cell, found by id (sort / filter may have moved its row).
-  const editCellOf = useCallback(
-    (row, column) => {
-      if (!gridApi || gridApi.isDestroyed()) return;
-      const node = gridApi.getRowNode(String(row.id));
-      if (!node || node.rowIndex == null) return;
-      gridApi.ensureNodeVisible?.(node);
-      gridApi.setFocusedCell(node.rowIndex, column.key);
-      gridApi.startEditingCell({ rowIndex: node.rowIndex, colKey: column.key });
-    },
-    [gridApi]
-  );
-  const focusCellOf = useCallback(
-    (row, column) => {
-      if (!gridApi || gridApi.isDestroyed()) return;
-      const node = gridApi.getRowNode(String(row.id));
-      if (node && node.rowIndex != null) gridApi.setFocusedCell(node.rowIndex, column.key);
-    },
-    [gridApi]
-  );
+  // These read the grid from a ref set as it becomes ready: a key handled (or a take over
+  // answered) before the gridApi state lands must not find no grid and silently do nothing.
+  const editCellOf = useCallback((row, column) => {
+    const grid = apiRef.current;
+    if (!grid || grid.isDestroyed()) return;
+    const node = grid.getRowNode(String(row.id));
+    if (!node || node.rowIndex == null) return;
+    grid.ensureNodeVisible?.(node);
+    grid.setFocusedCell(node.rowIndex, column.key);
+    grid.startEditingCell({ rowIndex: node.rowIndex, colKey: column.key });
+  }, []);
+  const focusCellOf = useCallback((row, column) => {
+    const grid = apiRef.current;
+    if (!grid || grid.isDestroyed()) return;
+    const node = grid.getRowNode(String(row.id));
+    if (node && node.rowIndex != null) grid.setFocusedCell(node.rowIndex, column.key);
+  }, []);
   // Take over (or continue here from my other tab): the server moves the cell to this tab, then
   // the editor opens on it. A refusal is said by the page (onTakeOver -> false).
   const runTakeOver = useCallback(
@@ -542,11 +551,11 @@ const RFITable = ({
       if (!ok) return false;
       const k = cellKey(row.id, column.key);
       claimed.current[k] = Date.now() + CLAIM_MS;
-      refreshCellKeys(gridApi, [k]);
+      refreshCellKeys(apiRef.current, [k]);
       editCellOf(row, column);
       return true;
     },
-    [claimed, editCellOf, gridApi]
+    [claimed, editCellOf]
   );
   useEffect(() => {
     if (takeOverRef) takeOverRef.current = runTakeOver;
@@ -701,6 +710,12 @@ const RFITable = ({
     });
   };
   const handleEditingStopped = (e) => {
+    // Tab / Enter navigation opens the next editor before this (async) event arrives: re-sort
+    // only once no editor is open, else the pending sort waits for that editor's stop.
+    if (resortAfterEdit.current && !e.api.isDestroyed() && e.api.getEditingCells().length === 0) {
+      resortAfterEdit.current = false;
+      e.api.onSortChanged(); // names that arrived while the editor was open
+    }
     if (!e.colDef?.context?.internal) return;
     const handle = editorLockRef.current;
     editorLockRef.current = null;
@@ -723,11 +738,14 @@ const RFITable = ({
     !!params.data && !!params.colDef?.context?.internal && !!params.context?.canEditInternal ? cellLockOf(params) : null;
 
   // Names arrive in the background: redraw cells (incl. response authors) when they change, and
-  // re-sort, since columns sort by the shown names.
+  // re-sort, since columns sort by the shown names. Only on a change since the grid last drew
+  // them (its arrival is not one), and the re-sort waits for an open editor: it would close it.
   useEffect(() => {
-    if (!gridApi || gridApi.isDestroyed()) return;
+    if (!gridApi || gridApi.isDestroyed() || namesDrawn.current === lookups) return;
+    namesDrawn.current = lookups;
     gridApi.refreshCells({ force: true });
-    gridApi.onSortChanged();
+    if (gridApi.getEditingCells().length > 0) resortAfterEdit.current = true;
+    else gridApi.onSortChanged();
   }, [gridApi, lookups]);
 
   // Row click or Enter on a focused cell opens the RFI; Previous / Next follow the shown order.
