@@ -119,6 +119,30 @@ export function describeNyaPartiesError(err, { saving = false } = {}) {
   return describeSetupError(err, saving ? "Couldn't save NYA's company or role. Try again." : "Couldn't count what this changes. Try again.");
 }
 
+// The NYA review time (PM, Admin; submittals): business days after "Received by NYA" for the
+// "NYA review due" date. Computed when rows are read, so a save rewrites nothing.
+export const REVIEW_TIME_WORDS = {
+  title: "NYA review time",
+  description: "When NYA's review of a submittal revision is due.",
+  label: "Business days",
+  suffix: "business days (Mon-Fri)",
+  help: "Due date = Received by NYA + this many business days. Holidays are not skipped.",
+  invalid: "Enter a whole number of business days from 1 to 90.",
+  save: "Save review time",
+  loadFailed: "Couldn't load the NYA review time.",
+  saveFailed: "Couldn't save the NYA review time. Try again.",
+};
+
+/** After a save: the new time and who it reaches. */
+export const reviewTimeSavedText = (n) =>
+  `NYA review time saved: ${n} business ${Number(n) === 1 ? "day" : "days"}. Everyone on this project sees the new due dates.`;
+
+/** A failed review-time save in words (never the code). */
+export function describeReviewTimeError(err) {
+  if (err?.body?.error === "bad_review_days") return REVIEW_TIME_WORDS.invalid;
+  return describeSetupError(err, REVIEW_TIME_WORDS.saveFailed);
+}
+
 /** The "Seen with … · e.g. …" line under a picker option (names and numbers only). */
 export function partyContext(option) {
   const seen = Array.isArray(option?.seenWith) ? option.seenWith.filter((x) => typeof x === "string" && x) : [];
