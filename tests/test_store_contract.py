@@ -1937,22 +1937,22 @@ def test_update_project_allowed_keys(store, clock):
 
 def test_unknown_project_raises_keyerror(store):
     with pytest.raises(KeyError):
-        store.upsert_member("nope-1", "a@nyase.com", "pm", "x@nyase.com")
+        store.upsert_member("nope-1", "a@nyase.com", "pm", "x@nyase.com", create_firm_person=True)
     with pytest.raises(KeyError):
         store.update_project("nope-1", {"name": "N"}, "x@nyase.com")
 
 
 def test_upsert_member_add_then_role_change_audited(store):
     store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
-    m = store.upsert_member("ucsf-1", "A.B@nyase.com", "staff", "x@nyase.com")
+    m = store.upsert_member("ucsf-1", "A.B@nyase.com", "staff", "x@nyase.com", create_firm_person=True)
     assert m["email"] == "a.b@nyase.com" and m["role"] == "staff"
-    m = store.upsert_member("ucsf-1", "a.b@nyase.com", "pm", "y@nyase.com")
+    m = store.upsert_member("ucsf-1", "a.b@nyase.com", "pm", "y@nyase.com", create_firm_person=True)
     assert m["role"] == "pm"
     assert len(store.list_members("ucsf-1")) == 1
     audit = store.list_audit("ucsf-1")
     assert [a["action"] for a in audit] == ["role_changed", "member_added", "project_created"]
     with pytest.raises(ValueError):
-        store.upsert_member("ucsf-1", "a@nyase.com", "admin", "x@nyase.com")
+        store.upsert_member("ucsf-1", "a@nyase.com", "admin", "x@nyase.com", create_firm_person=True)
 
 
 @pytest.mark.parametrize("bad", ["", "  ", "no-at-sign", "a@b", "a b@nyase.com", "@nyase.com",
@@ -1960,14 +1960,14 @@ def test_upsert_member_add_then_role_change_audited(store):
 def test_upsert_member_rejects_bad_email(store, bad):
     store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
     with pytest.raises(ValueError) as e:
-        store.upsert_member("ucsf-1", bad, "staff", "x@nyase.com")
+        store.upsert_member("ucsf-1", bad, "staff", "x@nyase.com", create_firm_person=True)
     assert "email" in str(e.value)
     assert store.list_members("ucsf-1") == []
 
 
 def test_member_role_matches_alias_and_links_oid(store):
     store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
-    store.upsert_member("ucsf-1", "A.B@nyase.com", "pm", "x@nyase.com")
+    store.upsert_member("ucsf-1", "A.B@nyase.com", "pm", "x@nyase.com", create_firm_person=True)
     assert store.member_role("ucsf-1", "oid-1", {"a.b@nyase.com", "ab@nyase.com"},
                              "Ann B") == "pm"
     assert store.member_role("ucsf-1", "oid-1", set()) == "pm"
@@ -1979,7 +1979,7 @@ def test_member_role_matches_alias_and_links_oid(store):
 
 def test_member_email_match_ignored_when_linked_to_other_oid(store):
     store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
-    store.upsert_member("ucsf-1", "a@nyase.com", "pm", "x@nyase.com")
+    store.upsert_member("ucsf-1", "a@nyase.com", "pm", "x@nyase.com", create_firm_person=True)
     assert store.member_role("ucsf-1", "o1", {"a@nyase.com"}) == "pm"  # links o1
     assert store.member_role("ucsf-1", "o2", {"a@nyase.com"}) is None
     assert store.memberships("o2", {"a@nyase.com"}) == {}
@@ -1989,19 +1989,26 @@ def test_member_email_match_ignored_when_linked_to_other_oid(store):
 
 def test_member_lookup_skips_blank_emails(store):
     store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
-    store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com")
+    store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com", create_firm_person=True)
     emails = [None, "", "  ", "A@nyase.com"]
     assert store.member_role("ucsf-1", "o1", emails) == "staff"
     assert store.memberships("o1", emails) == {"ucsf-1": "staff"}
     assert store.memberships("o9", [None, ""]) == {}
 
 
-def test_list_members_shape_has_no_ids(store, clock):
+def test_list_members_shape(store, clock):
+    """The old keys plus the directory ones (Task 3); `personId` is the staff row id (the
+    routes return it to managers only), never an object id or a firm person id."""
     store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
-    store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com")
+    store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com",
+                        create_firm_person=True)
     (m,) = store.list_members("ucsf-1")
-    assert set(m) == {"email", "name", "initials", "role", "status", "addedAt", "addedBy"}
+    assert set(m) == {"email", "name", "initials", "role", "status", "addedAt", "addedBy",
+                      "personId", "projectStatus", "firmStatus", "signIn", "addressable"}
     assert m["status"] == "Invited" and m["addedBy"] == "x@nyase.com"
+    assert (m["projectStatus"], m["firmStatus"], m["signIn"], m["addressable"]) == (
+        "active", "active", "invited", True)
+    assert m["personId"] == store.list_directory("ucsf-1")[0]["id"]
     assert store.list_members("nope-1") == []
 
 
@@ -2009,20 +2016,32 @@ def test_memberships(store):
     store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
     store.create_project("abc-2", "ABC", "acc", "x@nyase.com")
     store.create_project("zzz-3", "ZZZ", "acc", "x@nyase.com")
-    store.upsert_member("ucsf-1", "a@nyase.com", "pm", "x@nyase.com")
-    store.upsert_member("abc-2", "a@nyase.com", "staff", "x@nyase.com")
-    store.upsert_member("zzz-3", "other@nyase.com", "pm", "x@nyase.com")
+    store.upsert_member("ucsf-1", "a@nyase.com", "pm", "x@nyase.com", create_firm_person=True)
+    store.upsert_member("abc-2", "a@nyase.com", "staff", "x@nyase.com", create_firm_person=True)
+    store.upsert_member("zzz-3", "other@nyase.com", "pm", "x@nyase.com", create_firm_person=True)
     assert store.memberships("oid-1", {"a@nyase.com"}) == {"ucsf-1": "pm", "abc-2": "staff"}
     assert store.memberships("oid-9", {"nobody@nyase.com"}) == {}
 
 
-def test_remove_member(store):
+def test_remove_member_marks_inactive_keeps_row_and_initials(store):
     store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
-    store.upsert_member("ucsf-1", "a@nyase.com", "pm", "x@nyase.com")
+    store.upsert_member("ucsf-1", "a@nyase.com", "pm", "x@nyase.com", name="Ann Bee",
+                        create_firm_person=True)
     assert store.remove_member("ucsf-1", "A@nyase.com", "y@nyase.com") is True
-    assert store.remove_member("ucsf-1", "a@nyase.com", "y@nyase.com") is False
-    assert store.list_members("ucsf-1") == []
-    assert store.list_audit("ucsf-1")[0]["action"] == "member_removed"
+    n = len(store.list_audit("ucsf-1"))
+    assert store.remove_member("ucsf-1", "a@nyase.com", "y@nyase.com") is True  # no write
+    assert len(store.list_audit("ucsf-1")) == n
+    assert store.remove_member("ucsf-1", "zz@nyase.com", "y@nyase.com") is False
+    (m,) = store.list_members("ucsf-1")
+    assert (m["email"], m["projectStatus"], m["initials"]) == ("a@nyase.com", "inactive", "AB")
+    entry = store.list_audit("ucsf-1")[0]
+    assert (entry["action"], entry["detail"]) == (
+        "person_inactivated", {"person": m["personId"], "kind": "staff", "initials": "AB"})
+    assert store.member_role("ucsf-1", "o1", {"a@nyase.com"}) is None  # no role while inactive
+    # the initials stay reserved for them: an outside person cannot take AB
+    with pytest.raises(ValueError, match="initials_taken"):
+        store.add_directory_person("ucsf-1", "outside_person", name="Al Bix", initials="AB",
+                                   by="pm@nyase.com")
 
 
 def test_list_audit_newest_first(store, clock):
@@ -2154,7 +2173,7 @@ def test_set_platform_project_change_clears_lookups_when_unlocked(store, clock):
         "people": 0, "attachment_crawl": 0, "rfi_derived": 0, "attribute_labels": 0,
         "catalog_fields": 0, "catalog_options": 0, "catalog_versions": 0, "views": 0,
         "view_decisions": 0, "highlight_rules": 0, "internal_columns": 0,
-        "internal_values": 0}
+        "internal_values": 0, "directory_initials": 0, "directory_people": 0}
 
 
 def test_set_platform_project_locked_while_sync_lock_held(store):
@@ -2269,7 +2288,8 @@ def test_register_existing_changes_no_data_rows(store, clock, rfi_factory):
                            "user_visits", "people", "attachment_crawl", "rfi_derived",
                            "attribute_labels", "catalog_fields", "catalog_options",
                            "catalog_versions", "views", "view_decisions", "highlight_rules",
-                           "internal_columns", "internal_values"}
+                           "internal_columns", "internal_values", "directory_initials",
+                           "directory_people"}
     assert counts["rfis"] == 2 and counts["view_decisions"] == 1
     assert counts["people"] == 3 and counts["sync_state"] == 1
     # candidates are still stamped with the (relabeled) connected user
@@ -2327,12 +2347,6 @@ def test_unregister_restores_global_row(store, clock, rfi_factory):
     creds, ident = store.get_credentials("global"), store.get_acc_identity("global")
     before = _dump(store, LEGACY)
     store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
-
-    store.upsert_member(LEGACY, "pm@nya.com", "pm", "admin@nya.com")
-    with pytest.raises(ValueError):  # the project has members
-        store.unregister_existing(LEGACY, "admin@nya.com")
-    store.remove_member(LEGACY, "pm@nya.com", "admin@nya.com")
-
     store.unregister_existing(LEGACY, "admin@nya.com")
     assert store.get_project(LEGACY) is None
     assert store.get_credentials("global") == creds
@@ -2396,13 +2410,14 @@ def _initials(store, pid="ucsf-1") -> dict[str, str]:
 
 def test_member_added_with_name_gets_default_initials(store):
     store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
-    m = store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com", name=" Ann  Bee ")
+    m = store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com", name=" Ann  Bee ", create_firm_person=True)
     assert m["name"] == "Ann  Bee" and m["initials"] == "AB"
-    assert store.list_audit("ucsf-1")[0]["detail"] == {"email": "a@nyase.com", "role": "staff",
+    assert store.list_audit("ucsf-1")[0]["detail"] == {"person": m["personId"], "role": "staff",
                                                        "initials": "AB"}
-    m = store.upsert_member("ucsf-1", "b@nyase.com", "staff", "x@nyase.com")
+    m = store.upsert_member("ucsf-1", "b@nyase.com", "staff", "x@nyase.com",
+                            create_firm_person=True)
     assert m["name"] == "" and m["initials"] == ""
-    assert store.list_audit("ucsf-1")[0]["detail"] == {"email": "b@nyase.com", "role": "staff"}
+    assert store.list_audit("ucsf-1")[0]["detail"] == {"person": m["personId"], "role": "staff"}
 
 
 def test_member_initials_conflict_chain(store):
@@ -2410,22 +2425,22 @@ def test_member_initials_conflict_chain(store):
     store.create_project("abc-2", "ABC", "acc", "x@nyase.com")
     for email in ["a", "b", "c", "d"]:
         store.upsert_member("ucsf-1", f"{email}@nyase.com", "staff", "x@nyase.com",
-                            name="Eleanor Siow")
+                            name="Eleanor Siow", create_firm_person=True)
     assert _initials(store) == {"a@nyase.com": "ES", "b@nyase.com": "ESI",
                                 "c@nyase.com": "ESIO", "d@nyase.com": "ES2"}
     # per project: another project starts over
-    m = store.upsert_member("abc-2", "a@nyase.com", "staff", "x@nyase.com", name="Eleanor Siow")
+    m = store.upsert_member("abc-2", "a@nyase.com", "staff", "x@nyase.com", name="Eleanor Siow", create_firm_person=True)
     assert m["initials"] == "ES"
 
 
 def test_existing_member_name_and_initials_never_overwritten(store):
     store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
-    store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com", name="Ann Bee")
-    m = store.upsert_member("ucsf-1", "a@nyase.com", "pm", "x@nyase.com", name="Zed Yu")
+    store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com", name="Ann Bee", create_firm_person=True)
+    m = store.upsert_member("ucsf-1", "a@nyase.com", "pm", "x@nyase.com", name="Zed Yu", create_firm_person=True)
     assert (m["name"], m["initials"], m["role"]) == ("Ann Bee", "AB", "pm")
     # an unnamed member gets the name (and initials) on a later add
-    store.upsert_member("ucsf-1", "b@nyase.com", "staff", "x@nyase.com")
-    m = store.upsert_member("ucsf-1", "b@nyase.com", "staff", "y@nyase.com", name="Zed Yu")
+    store.upsert_member("ucsf-1", "b@nyase.com", "staff", "x@nyase.com", create_firm_person=True)
+    m = store.upsert_member("ucsf-1", "b@nyase.com", "staff", "y@nyase.com", name="Zed Yu", create_firm_person=True)
     assert (m["name"], m["initials"]) == ("Zed Yu", "ZY")
     entry = store.list_audit("ucsf-1")[0]
     assert (entry["by"], entry["action"], entry["detail"]) == (
@@ -2435,8 +2450,8 @@ def test_existing_member_name_and_initials_never_overwritten(store):
 
 def test_sign_in_name_derives_initials_once(store):
     store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
-    store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com", name="Ann Bee")
-    store.upsert_member("ucsf-1", "b@nyase.com", "staff", "x@nyase.com")
+    store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com", name="Ann Bee", create_firm_person=True)
+    store.upsert_member("ucsf-1", "b@nyase.com", "staff", "x@nyase.com", create_firm_person=True)
     assert store.member_role("ucsf-1", "o2", {"b@nyase.com"}, "Alan Brown") == "staff"
     assert _initials(store)["b@nyase.com"] == "ABR"  # AB is taken
     # a later sign-in never changes either
@@ -2447,20 +2462,20 @@ def test_sign_in_name_derives_initials_once(store):
 
 def test_sign_in_without_name_leaves_initials_empty(store):
     store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
-    store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com")
+    store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com", create_firm_person=True)
     assert store.member_role("ucsf-1", "o1", {"a@nyase.com"}, "") == "staff"
     assert _initials(store)["a@nyase.com"] == ""
 
 
 def test_set_member_initials_manual_unique_and_audited(store):
     store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
-    store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com", name="Ann Bee")
-    store.upsert_member("ucsf-1", "b@nyase.com", "staff", "x@nyase.com", name="Cy Dee")
+    store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com", name="Ann Bee", create_firm_person=True)
+    store.upsert_member("ucsf-1", "b@nyase.com", "staff", "x@nyase.com", name="Cy Dee", create_firm_person=True)
     m = store.set_member_initials("ucsf-1", "B@nyase.com", " xy ", "y@nyase.com")
     assert m["initials"] == "XY" and m["email"] == "b@nyase.com"
     entry = store.list_audit("ucsf-1")[0]
-    assert entry["action"] == "member_initials_set"
-    assert entry["detail"] == {"email": "b@nyase.com", "from": "CD", "to": "XY"}
+    assert entry["action"] == "person_initials_override"
+    assert entry["detail"] == {"person": m["personId"], "kind": "staff", "initials": "XY"}
     with pytest.raises(ValueError, match="initials_taken"):
         store.set_member_initials("ucsf-1", "b@nyase.com", "ab", "y@nyase.com")
     for bad in ["", "ABCDE", "A1"]:
@@ -2475,14 +2490,14 @@ def test_set_member_initials_manual_unique_and_audited(store):
     with pytest.raises(KeyError):
         store.set_member_initials("nope-1", "a@nyase.com", "ZZ", "y@nyase.com")
     # a manual value is never changed; a new member with that default gets the extended form
-    m = store.upsert_member("ucsf-1", "c@nyase.com", "staff", "x@nyase.com", name="Xavier Yates")
+    m = store.upsert_member("ucsf-1", "c@nyase.com", "staff", "x@nyase.com", name="Xavier Yates", create_firm_person=True)
     assert m["initials"] == "XYA" and _initials(store)["b@nyase.com"] == "XY"
 
 
 def test_fill_member_name(store):
     store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
-    store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com")
-    store.upsert_member("ucsf-1", "b@nyase.com", "staff", "x@nyase.com", name="Ann Bee")
+    store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com", create_firm_person=True)
+    store.upsert_member("ucsf-1", "b@nyase.com", "staff", "x@nyase.com", name="Ann Bee", create_firm_person=True)
     out = store.fill_member_name("ucsf-1", "A@nyase.com", "Al Bo", "cli@nyase.com")
     assert out == {"email": "a@nyase.com", "nameSet": True, "initials": "ABO"}
     entry = store.list_audit("ucsf-1")[0]
@@ -2501,8 +2516,8 @@ def test_fill_member_name(store):
 
 def test_fill_member_name_derives_from_the_stored_name(store):
     store.create_project("ucsf-1", "UCSF", "acc", "x@nyase.com")
-    store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com")
-    store.upsert_member("ucsf-1", "b@nyase.com", "staff", "x@nyase.com")
+    store.upsert_member("ucsf-1", "a@nyase.com", "staff", "x@nyase.com", create_firm_person=True)
+    store.upsert_member("ucsf-1", "b@nyase.com", "staff", "x@nyase.com", create_firm_person=True)
     # a sign-in name with no letters gives no initials
     store.member_role("ucsf-1", "o1", {"a@nyase.com"}, "123")
     assert _initials(store)["a@nyase.com"] == ""
@@ -3946,7 +3961,7 @@ def test_migration_11_attachment_files_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[10] == (11, db._MIGRATION_ATTACHMENT_FILES)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25]
     sql = db._MIGRATION_ATTACHMENT_FILES
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "NOT NULL"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -3974,7 +3989,7 @@ def test_migration_14_history_inaccessible_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[13] == (14, db._MIGRATION_HISTORY_INACCESSIBLE)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25]
     sql = db._MIGRATION_HISTORY_INACCESSIBLE
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -3987,7 +4002,7 @@ def test_migration_16_history_attempts_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[15] == (16, db._MIGRATION_HISTORY_ATTEMPTS)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25]
     sql = db._MIGRATION_HISTORY_ATTEMPTS
     # older code still running during a deploy keeps writing rfi_derived.history_attempted_at
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER"):
@@ -4006,7 +4021,7 @@ def test_migration_17_audit_append_only_shape():
 
     sql = db._MIGRATION_AUDIT_APPEND_ONLY
     assert db.MIGRATIONS[16] == (17, sql)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25]
     assert problems(sql) == []
     for part in ("BEFORE UPDATE OR DELETE ON audit_log", "FOR EACH ROW",
                  "BEFORE TRUNCATE ON audit_log", "FOR EACH STATEMENT",
@@ -4030,7 +4045,7 @@ def test_migration_12_closed_rfis_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[11] == (12, db._MIGRATION_CLOSED_RFIS)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25]
     sql = db._MIGRATION_CLOSED_RFIS
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -6340,7 +6355,7 @@ def test_migrations_list_includes_sync_runs():
     from backend import db
     from tests.test_migrations_lint import problems
     assert db.MIGRATIONS[18] == (19, db._MIGRATION_SYNC_RUNS)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25]
     assert problems(db._MIGRATION_SYNC_RUNS) == []
     from backend.pg_store import _VIEW_GENERATION_SQL
     assert "sync_runs" not in _VIEW_GENERATION_SQL
@@ -6421,6 +6436,19 @@ def test_search_audit_by_is_exact_match(store, clock):
     assert len(store.search_audit(_aq(by="Ann.Lee@Firm.com"), 100)) == 2
     assert store.search_audit(_aq(by="ann.lee@firm.com"), 100) == []
     assert store.search_audit(_aq(by="Ann.Lee"), 100) == []
+
+
+def test_search_audit_person_filter(store, clock):
+    """One NYA-list person's firm-wide rows (people-directory Task 8b "Recent changes")."""
+    _audit_rows(store, clock)
+    store.add_audit(None, "admin@firm.com", "firm_person_kept", {"person": "f1"})
+    store.add_audit(None, "admin@firm.com", "firm_person_kept", {"person": "f2"})
+    store.add_audit(None, "system", "firm_directory_refreshed", {"counts": {}})
+    rows = store.search_audit(_aq(firm_only=True, person="f1"), 100)
+    assert [(r["action"], r["detail"]) for r in rows] == [
+        ("firm_person_kept", {"person": "f1"})]
+    assert store.search_audit(_aq(firm_only=True, person="nope"), 100) == []
+    assert store.count_audit(_aq(firm_only=True, person="f2"), 100)[0] == 1
 
 
 def test_search_audit_firm_only_rows(store, clock):
@@ -6593,7 +6621,7 @@ def test_migration_20_audit_search_shape():
 
     sql = db._MIGRATION_AUDIT_SEARCH
     assert dict(db.MIGRATIONS)[20] == sql
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25]
     assert problems(sql) == []
     for name in AUDIT_SEARCH_INDEXES:
         assert f"CREATE INDEX {name} ON audit_log" in sql
@@ -6629,7 +6657,7 @@ def test_migration_20_lock_timeout_fails_fast_and_retries():
             assert holder.execute(
                 "SELECT max(version) FROM schema_migrations").fetchone()[0] == 19
             holder.rollback()
-        assert db.migrate(pool) == [20, 22, 23, 24]
+        assert db.migrate(pool) == [20, 22, 23, 24, 25]
         with pool.connection() as conn:
             assert _audit_indexes(conn) == set(AUDIT_SEARCH_INDEXES)
 
@@ -6811,7 +6839,7 @@ def test_migration_22_shape():
     sql = dict(db.MIGRATIONS)[22]
     assert sql is db._MIGRATION_SUBMITTALS
     assert sql.startswith("SET LOCAL lock_timeout")
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25]
     assert problems(sql) == []
     assert "REFERENCES" not in sql  # no foreign keys on the new tables
     for t in ("submittals", "submittal_derived", "submittal_crawl", "submittal_lookups",
@@ -8558,3 +8586,2855 @@ def test_cell_lock_health_counts_live_locks_only(store, clock):
         assert isinstance(usage, float) and 0.0 <= usage <= 1.0
     else:
         assert usage is None
+
+
+# ====================================================================== NYA firm list (migration 25)
+# docs/superpowers/plans/2026-12-05-people-directory.md, Task 2 (+ revisions 2 and 3).
+
+FP_BY = "admin@nyase.com"
+
+
+def _oid(n: int) -> str:
+    return f"{n:08x}-0000-4000-8000-{n:012x}"
+
+
+def _eu(n, *, upn=None, mail=None, given="Ada", surname=None, display=None, enabled=True,
+        created=None, job="Engineer"):
+    from backend.entra_people import EntraUser
+
+    surname = f"Example{n}" if surname is None else surname
+    upn = upn or f"user{n}@nyase.com"
+    return EntraUser(oid=_oid(n), upn=upn, mail=upn if mail is None else mail,
+                     display_name=display or f"{given} {surname}".strip(), given_name=given,
+                     surname=surname, job_title=job, department="Structural",
+                     account_enabled=enabled, user_type="Member", created_at=created)
+
+
+def _plan(store, users, *, complete=True, source="entra"):
+    from backend.entra_people import plan_refresh
+
+    return plan_refresh(store.firm_refresh_rows(), users, complete=complete,
+                        source="graph" if source == "entra" else "csv")
+
+
+def _fp_refresh(store, users, *, complete=True, source="entra", holder="h-1", plan=None):
+    assert store.claim_firm_refresh(holder, trigger="admin")
+    plan = plan or _plan(store, users, complete=complete, source=source)
+    out = store.apply_firm_refresh(plan, holder=holder, source=source, by="system")
+    assert out["status"] == "applied", out
+    assert store.finish_firm_refresh(holder, status="ok", counts=out["counts"])
+    return out
+
+
+def _firm_audit(store):
+    from backend.store import AuditQuery
+
+    return list(reversed(store.search_audit(AuditQuery(firm_only=True), 500)))
+
+
+def _by_upn(store, upn):
+    hit = [p for p in store.list_firm_people() if p["upn"] == upn or p["email"] == upn]
+    assert len(hit) == 1, hit
+    return hit[0]
+
+
+def _put_member(store, pid, key, *, oid=None, name=None, initials=None, at=None, role="staff"):
+    """A member row as written before migration 25 (raw: no firm link, no directory row)."""
+    if hasattr(store, "_pool"):
+        with store._pool.connection() as conn:
+            conn.execute("INSERT INTO project_members (project_id, user_key, entra_oid,"
+                         " display_name, initials, role, added_at, added_by)"
+                         " VALUES (%s, %s, %s, %s, %s, %s, %s, 'seed')",
+                         (pid, key, oid, name, initials, role, at))
+    else:
+        store._members[(pid, key)] = {"user_key": key, "entra_oid": oid, "display_name": name,
+                                      "initials": initials, "role": role, "added_at": at,
+                                      "added_by": "seed"}
+
+
+def _put_outside(store, pid, did, name, initials, *, at):
+    """An outside person directory row holding `initials` in project `pid` (raw)."""
+    if hasattr(store, "_pool"):
+        with store._pool.connection() as conn:
+            conn.execute("INSERT INTO directory_people (project_id, id, kind, name, initials,"
+                         " created_at, created_by, updated_at, updated_by)"
+                         " VALUES (%s, %s, 'outside_person', %s, %s, %s, 'pm', %s, 'pm')",
+                         (pid, did, name, initials, at, at))
+            conn.execute("INSERT INTO directory_initials (project_id, initials, person_id,"
+                         " reserved_at, reserved_by) VALUES (%s, %s, %s, %s, 'pm')",
+                         (pid, initials, did, at))
+    else:
+        store._directory[(pid, did)] = {
+            "project_id": pid, "id": did, "kind": "outside_person", "firm_person_id": None,
+            "name": name, "company": None, "email": None, "initials": initials,
+            "conflict_initials": None, "inactive_at": None, "inactive_by": None, "version": 1,
+            "created_at": at, "created_by": "pm", "updated_at": at, "updated_by": "pm"}
+        store._dir_initials[(pid, initials)] = {"person_id": did, "reserved_at": at,
+                                                "reserved_by": "pm"}
+
+
+def _migrate_25(store):
+    """Run migration 25's data steps (Postgres: the exact migration statements)."""
+    if hasattr(store, "_pool"):
+        from backend import db
+
+        with store._pool.connection() as conn:
+            conn.execute(db._BACKFILL_FIRM_PEOPLE)
+            conn.execute(db._BACKFILL_DIRECTORY)
+            conn.execute(db._CHECK_PEOPLE_BACKFILL)
+    else:
+        store._migrate_25()
+
+
+def _ppl(store):
+    """(firm {id: row subset}, member links {(pid, key): firm id}, staff rows {(pid, firm id):
+    {id, override, conflict}}, project reservations {(pid, initials): directory id}, firm
+    reservations {initials: firm id}, member initials {(pid, key): initials})."""
+    if hasattr(store, "_pool"):
+        with store._pool.connection() as conn:
+            firm = {r[0]: {"oid": r[1], "upn": r[2], "initials": r[3], "review": r[4],
+                           "source": r[5], "name": r[6], "oid_source": r[7]}
+                    for r in conn.execute(
+                        "SELECT id, entra_oid, upn, initials, review_state, source,"
+                        " display_name, oid_source FROM firm_people")}
+            members = conn.execute("SELECT project_id, user_key, firm_person_id, initials"
+                                   " FROM project_members").fetchall()
+            staff = {(r[0], r[1]): {"id": r[2], "override": r[3], "conflict": r[4]}
+                     for r in conn.execute(
+                         "SELECT project_id, firm_person_id, id, initials, conflict_initials"
+                         " FROM directory_people WHERE kind = 'staff'")}
+            res = {(r[0], r[1]): r[2] for r in conn.execute(
+                "SELECT project_id, initials, person_id FROM directory_initials")}
+            fres = {r[0]: r[1] for r in conn.execute(
+                "SELECT initials, firm_person_id FROM firm_initials")}
+    else:
+        firm = {i: {"oid": r["entra_oid"], "upn": r["upn"], "initials": r["initials"],
+                    "review": r["review_state"], "source": r["source"],
+                    "name": r["display_name"], "oid_source": r["oid_source"]}
+                for i, r in store._firm.items()}
+        members = [(pid, k, m.get("firm_person_id"), m["initials"])
+                   for (pid, k), m in store._members.items()]
+        staff = {(pid, d["firm_person_id"]): {"id": d["id"], "override": d["initials"],
+                                              "conflict": d["conflict_initials"]}
+                 for (pid, _), d in store._directory.items() if d["kind"] == "staff"}
+        res = {k: v["person_id"] for k, v in store._dir_initials.items()}
+        fres = {k: v["firm_person_id"] for k, v in store._firm_initials.items()}
+    links = {(p, k): f for p, k, f, _ in members}
+    minis = {(p, k): i for p, k, _, i in members}
+    return firm, links, staff, res, fres, minis
+
+
+def test_migration_25_is_additive():
+    import re
+
+    from backend import db, local_db
+    from backend.pg_store import _INTERNAL_STAMP_SQL, _SUB_GENERATION_SQL, _VIEW_GENERATION_SQL
+    from backend.store import PROJECT_DATA_TABLES
+    from tests.test_migrations_lint import problems
+
+    sql = db._MIGRATION_PEOPLE_DIRECTORY
+    assert db.MIGRATIONS[-1] == (25, sql)
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25]
+    assert problems(sql) == []
+    for word in ("DROP", "RENAME", "TRUNCATE", "DELETE FROM", "ALTER TYPE", "ALTER COLUMN"):
+        assert re.search(rf"\b{word}\b", sql, re.I) is None, word
+    for part in (db._PEOPLE_DIRECTORY_DDL, db._BACKFILL_FIRM_PEOPLE, db._BACKFILL_DIRECTORY,
+                 db._CHECK_PEOPLE_BACKFILL):
+        assert part in sql
+    assert sql.index(db._BACKFILL_FIRM_PEOPLE) < sql.index(db._BACKFILL_DIRECTORY) < sql.index(
+        db._CHECK_PEOPLE_BACKFILL)
+    assert "RAISE EXCEPTION" not in sql and "RAISE NOTICE" in sql  # reports, never fails
+    assert "ADD COLUMN firm_person_id text REFERENCES firm_people (id)" in sql
+    tables = ("firm_people", "firm_initials", "firm_directory_sync", "directory_people",
+              "directory_initials")
+    assert db.DATA_TABLES[-5:] == tables
+    assert "directory_people" in PROJECT_DATA_TABLES
+    assert "directory_initials" in PROJECT_DATA_TABLES
+    assert "firm_people" not in PROJECT_DATA_TABLES  # firm tables have no project_id
+    assert {"firm_people", "directory_people"} <= set(local_db.COUNT_TABLES)
+    for t in tables:
+        for gen in (_VIEW_GENERATION_SQL, _SUB_GENERATION_SQL, _INTERNAL_STAMP_SQL):
+            assert t not in gen, t
+
+
+def test_migration_25_sets_lock_timeout():
+    from backend import db
+
+    assert dict(db.MIGRATIONS)[25].startswith("SET LOCAL lock_timeout = '5s';")
+
+
+def test_migration_list_has_gap_at_21():
+    from backend import db
+
+    assert 21 not in dict(db.MIGRATIONS)
+
+
+@pytest.mark.db
+def test_migration_25_objects_exist(pg_store):
+    with pg_store._pool.connection() as conn:
+        for t in ("firm_people", "firm_initials", "firm_directory_sync", "directory_people",
+                  "directory_initials", "firm_people_oid", "directory_people_staff",
+                  "firm_initials_holder", "directory_initials_holder", "project_members_firm"):
+            assert conn.execute("SELECT to_regclass(%s)", (t,)).fetchone()[0] is not None, t
+        assert conn.execute(
+            "SELECT 1 FROM information_schema.columns WHERE table_name = 'project_members'"
+            " AND column_name = 'firm_person_id'").fetchone()
+        cols = {r[0] for r in conn.execute(
+            "SELECT column_name FROM information_schema.columns"
+            " WHERE table_name = 'firm_people'")}
+        assert {"oid_source", "link_candidate_oid", "link_blocked"} <= cols
+        assert conn.execute(
+            "SELECT 1 FROM information_schema.columns WHERE table_name = 'directory_people'"
+            " AND column_name = 'conflict_initials'").fetchone()
+        assert conn.execute("SELECT 1 FROM schema_migrations WHERE version = 25").fetchone()
+        assert conn.execute("SELECT 1 FROM schema_migrations WHERE version = 21").fetchone() is None
+
+
+@pytest.mark.db
+def test_firm_backfill_id_matches_sql_md5(pg_store):
+    from backend import db
+
+    oid, key = "ABCDEF01-0000-4000-8000-000000000001", "Ann@NYASE.com"
+    with pg_store._pool.connection() as conn:
+        by_oid, by_key = conn.execute(
+            "SELECT substr(md5('firm/oid/' || lower(%s)), 1, 12),"
+            " substr(md5('firm/key/' || lower(%s)), 1, 12)", (oid, key)).fetchone()
+    assert db.firm_backfill_id(oid=oid) == by_oid
+    assert db.firm_backfill_id(key=key) == by_key
+    assert "md5('firm/oid/' || lower(m.entra_oid))" in db._BACKFILL_FIRM_PEOPLE
+    assert "md5('firm/key/' || lower(m.user_key))" in db._BACKFILL_FIRM_PEOPLE
+
+
+@pytest.mark.db
+def test_member_person_id_matches_sql_md5(pg_store):
+    from backend import db
+
+    with pg_store._pool.connection() as conn:
+        got = conn.execute("SELECT substr(md5(%s || '/' || %s), 1, 12)",
+                           ("proj-a", "Ann@nyase.com")).fetchone()[0]
+    assert db.member_person_id("proj-a", "Ann@nyase.com") == got
+    assert "md5(m.project_id || '/' || m.user_key)" in db._BACKFILL_DIRECTORY
+
+
+def _backfill_world(store, clock):
+    """The backfill scenarios (R2.2, R3.2) in projects pa / pb / pc."""
+    t0 = clock()
+    h = timedelta(hours=1)
+    for pid, name in (("pa", "Project A"), ("pb", "Project B"), ("pc", "Project C")):
+        store.create_project(pid, name, "acc", FP_BY)
+    E, R, C, D1, D2, P, Q, F = (_oid(n) for n in (1, 2, 3, 4, 5, 6, 7, 8))
+    # Eleanor signed in to A (ES, first) and B (ESI); oid casing differs between rows
+    _put_member(store, "pa", "eleanor@nyase.com", oid=E.upper(), name="Eleanor Siow",
+                initials="ES", at=t0)
+    _put_member(store, "pb", "eleanor@nyase.com", oid=E, name="Eleanor Siow", initials="ESI",
+                at=t0 + h)
+    # Bob: invited only
+    _put_member(store, "pa", "bob@nyase.com", name="Bob Stone", initials="BS", at=t0 + h)
+    # Eric: a different person also "ES", later, in B
+    _put_member(store, "pb", "eric@nyase.com", oid=R, name="Eric Sand", initials="ES",
+                at=t0 + 2 * h)
+    # Carl: signed in to A, invited only to B with the same email, no initials in B
+    _put_member(store, "pa", "carl@nyase.com", oid=C, name="Carl Kent", initials="CK", at=t0)
+    _put_member(store, "pb", "carl@nyase.com", name="Carl Kent", at=t0 + h)
+    # Dave: one email, two oids (account re-created), plus an invited-only row in C
+    _put_member(store, "pa", "dave@nyase.com", oid=D1, name="Dave Old", at=t0)
+    _put_member(store, "pb", "dave@nyase.com", oid=D2, name="Dave New", at=t0 + 3 * h)
+    _put_member(store, "pc", "dave@nyase.com", at=t0 + 4 * h)
+    # Fiona: 6-letter initials (project-only); Zed: 10 characters (never reserved)
+    _put_member(store, "pa", "fiona@nyase.com", oid=F, name="Fiona Hale", initials="FIONAX",
+                at=t0)
+    _put_member(store, "pc", "zed@nyase.com", name="Zed Long", initials="ABCDEFGHIJ", at=t0)
+    # Paul: PQ in A first; invited only to B without initials, where Quinn shows PQ
+    _put_member(store, "pa", "paul@nyase.com", oid=P, name="Paul Quist", initials="PQ", at=t0)
+    _put_member(store, "pb", "paul@nyase.com", name="Paul Quist", at=t0 + 2 * h)
+    _put_member(store, "pb", "quinn@nyase.com", oid=Q, name="Quinn Park", initials="PQ",
+                at=t0 + h)
+    return {"E": E, "R": R, "C": C, "D1": D1, "D2": D2, "P": P, "Q": Q, "F": F}
+
+
+def test_migration_25_backfill_people(store, clock):
+    from backend import db
+
+    o = _backfill_world(store, clock)
+    _migrate_25(store)
+    firm, links, staff, res, fres, minis = _ppl(store)
+    fid = {k: db.firm_backfill_id(oid=v) for k, v in o.items()}
+    fid["bob"] = db.firm_backfill_id(key="bob@nyase.com")
+    fid["zed"] = db.firm_backfill_id(key="zed@nyase.com")
+    # one firm person per oid and per never-signed-in email; nothing else
+    assert set(firm) == set(fid.values())
+    assert all(f["review"] == "kept" and f["source"] == "member" for f in firm.values())
+    assert firm[fid["E"]]["oid"] == o["E"] and firm[fid["E"]]["oid_source"] == "member"
+    assert firm[fid["bob"]]["oid"] is None and firm[fid["bob"]]["oid_source"] is None
+    assert firm[fid["E"]]["upn"] == "eleanor@nyase.com"
+    # every member linked: by oid; invited-only rows by email (signed-in, newest first)
+    assert links == {
+        ("pa", "eleanor@nyase.com"): fid["E"], ("pb", "eleanor@nyase.com"): fid["E"],
+        ("pa", "bob@nyase.com"): fid["bob"], ("pb", "eric@nyase.com"): fid["R"],
+        ("pa", "carl@nyase.com"): fid["C"], ("pb", "carl@nyase.com"): fid["C"],
+        ("pa", "dave@nyase.com"): fid["D1"], ("pb", "dave@nyase.com"): fid["D2"],
+        ("pc", "dave@nyase.com"): fid["D2"], ("pa", "fiona@nyase.com"): fid["F"],
+        ("pc", "zed@nyase.com"): fid["zed"], ("pa", "paul@nyase.com"): fid["P"],
+        ("pb", "paul@nyase.com"): fid["P"], ("pb", "quinn@nyase.com"): fid["Q"]}
+    # a staff row per membership, with the deterministic id
+    assert len(staff) == len(links)
+    for (pid, key), f in links.items():
+        assert staff[(pid, f)]["id"] == db.member_person_id(pid, key)
+    # firm initials: first come (earliest membership); later holders keep a project override
+    assert {k: v for k, v in fres.items()} == {"ES": fid["E"], "BS": fid["bob"],
+                                               "CK": fid["C"], "PQ": fid["P"]}
+    assert firm[fid["E"]]["initials"] == "ES" and firm[fid["R"]]["initials"] is None
+    assert firm[fid["F"]]["initials"] is None and firm[fid["zed"]]["initials"] is None
+
+    def row(pid, k):
+        return staff[(pid, fid[k])]
+
+    assert row("pa", "E")["override"] is None and res[("pa", "ES")] == row("pa", "E")["id"]
+    assert row("pb", "E")["override"] == "ESI" and res[("pb", "ESI")] == row("pb", "E")["id"]
+    assert row("pb", "R")["override"] == "ES" and res[("pb", "ES")] == row("pb", "R")["id"]
+    assert row("pa", "F")["override"] == "FIONAX"
+    # invited only in B without initials, CK free there: firm initials reserved for the row
+    assert row("pb", "C")["override"] is None and res[("pb", "CK")] == row("pb", "C")["id"]
+    # Paul's PQ is Quinn's in B: Paul shows nothing there and is flagged; never two PQ in B
+    assert res[("pb", "PQ")] == row("pb", "Q")["id"] and row("pb", "Q")["override"] == "PQ"
+    assert row("pb", "P")["override"] is None and row("pb", "P")["conflict"] == "PQ"
+    # 10 characters: neither override nor reservation; flagged
+    assert row("pc", "zed")["override"] is None and row("pc", "zed")["conflict"] == "ABCDEFGHIJ"
+    assert not any(k[1] == "ABCDEFGHIJ" for k in res)
+    # every member's own stored initials (<= 8) is reserved in its project by its own row,
+    # unless someone else holds it (then flagged)
+    for (pid, key), ini in minis.items():
+        if ini and len(ini) <= 8:
+            holder = res.get((pid, ini.upper()))
+            mine = staff[(pid, links[(pid, key)])]
+            assert holder == mine["id"] or mine["conflict"] == ini.upper(), (pid, key)
+    assert store.people_backfill_gaps() == {"unlinked": 0, "noDirectoryRow": 0,
+                                            "initialsNotReserved": 2}
+    # a rerun adds nothing
+    before = _ppl(store)
+    _migrate_25(store)
+    assert _ppl(store) == before
+    # the backfilled list reads back (kept, active, their projects)
+    e = store.firm_person(fid["E"])
+    assert (e["name"], e["initials"], e["reviewState"], e["firmStatus"]) == (
+        "Eleanor Siow", "ES", "kept", "active")
+    assert [p["name"] for p in e["projects"]] == ["Project A", "Project B"]
+    assert {p["projectStatus"] for p in e["projects"]} == {"active"}
+    assert e["linked"] is True and "entra_oid" not in e and o["E"] not in str(e)
+
+
+@pytest.mark.db
+def test_migration_25_reports_gaps_without_failing(pg_store, clock):
+    """A foreign reservation of a member's initials (old code during the deploy) never fails
+    the migration: the member's row is flagged and counted; an unlinked member is counted."""
+    from backend import db
+
+    pg_store.create_project("pa", "Project A", "acc", FP_BY)
+    _put_outside(pg_store, "pa", "a1b2c3d4e5f6", "Ann Brown", "AB", at=clock())
+    _put_member(pg_store, "pa", "max@nyase.com", oid=_oid(9), name="Max Bell", initials="AB",
+                at=clock())
+    with pg_store._pool.connection() as conn:
+        notices = []
+        conn.add_notice_handler(lambda d: notices.append(d.message_primary))
+        with conn.transaction():
+            conn.execute(db._BACKFILL_FIRM_PEOPLE)
+            conn.execute(db._BACKFILL_DIRECTORY)
+            conn.execute(db._CHECK_PEOPLE_BACKFILL)
+    assert notices == ["migration 25: 0 members not linked, 0 without directory row,"
+                       " 1 initials not reserved"]
+    firm, links, staff, res, fres, _ = _ppl(pg_store)
+    max_id = links[("pa", "max@nyase.com")]
+    assert staff[("pa", max_id)] == {"id": db.member_person_id("pa", "max@nyase.com"),
+                                     "override": None, "conflict": "AB"}
+    assert res[("pa", "AB")] == "a1b2c3d4e5f6"
+    # Max's firm initials AB are NYA-wide (no one at the firm holds AB): kept as firm initials
+    assert fres == {"AB": max_id}
+    _put_member(pg_store, "pa", "late@nyase.com", name="Late Comer", at=clock())  # old code
+    assert pg_store.people_backfill_gaps() == {"unlinked": 1, "noDirectoryRow": 0,
+                                               "initialsNotReserved": 1}
+
+
+@pytest.mark.db
+def test_initials_fk_refuses_unreserved_value(pg_store, clock):
+    import psycopg
+
+    _fp_refresh(pg_store, [_eu(1)])
+    pid = pg_store.list_firm_people()[0]["id"]
+    with pytest.raises(psycopg.errors.ForeignKeyViolation):
+        with pg_store._pool.connection() as conn:
+            conn.execute("UPDATE firm_people SET initials = 'ZZ' WHERE id = %s", (pid,))
+    pg_store.create_project("pa", "Project A", "acc", FP_BY)
+    with pytest.raises(psycopg.errors.ForeignKeyViolation):
+        with pg_store._pool.connection() as conn:
+            conn.execute("INSERT INTO directory_people (project_id, id, kind, firm_person_id,"
+                         " initials, created_at, created_by, updated_at, updated_by)"
+                         " VALUES ('pa', 'aaaaaaaaaaaa', 'staff', %s, 'QQ', now(), 'x', now(),"
+                         " 'x')", (pid,))
+
+
+# ------------------------------------------------------------------ refresh
+
+def test_apply_refresh_adds_new_people_unreviewed_without_initials(store, clock):
+    out = _fp_refresh(store, [_eu(1), _eu(2, enabled=False), _eu(3, given="", surname="",
+                                                                   display="Conference Room 3")])
+    assert out["counts"]["adds"] == 3
+    people = {p["upn"]: p for p in store.list_firm_people()}
+    a = people["user1@nyase.com"]
+    assert (a["reviewState"], a["firmStatus"], a["initials"], a["source"], a["entraState"]) == (
+        "new", "active", "", "entra", "enabled")
+    assert a["linked"] and a["jobTitle"] == "Engineer" and a["projects"] == []
+    assert a["entraSeenAt"] == clock().isoformat()
+    assert people["user2@nyase.com"]["entraState"] == "disabled"
+    assert people["user2@nyase.com"]["suggestion"] == {"code": "disabled"}
+    assert people["user3@nyase.com"]["suggestion"] == {"code": "no_person_name"}
+    assert a["suggestion"] is None
+    assert store.firm_initials_taken() == set()
+    actions = [a["action"] for a in _firm_audit(store)]
+    assert actions == ["firm_person_imported"] * 3 + ["firm_directory_refreshed"]
+
+
+def test_apply_refresh_links_member_by_upn_and_keeps_review_state(store, clock):
+    store.create_project("pa", "Project A", "acc", FP_BY)
+    _put_member(store, "pa", "user1@nyase.com", name="Ada Example1", initials="AE", at=clock())
+    _migrate_25(store)
+    before = _by_upn(store, "user1@nyase.com")
+    assert not before["linked"] and before["entraState"] == "unknown"
+    out = _fp_refresh(store, [_eu(1)])
+    assert out["counts"]["links"] == 1 and out["counts"]["adds"] == 0
+    after = _by_upn(store, "user1@nyase.com")
+    assert after["id"] == before["id"] and after["linked"]
+    assert (after["reviewState"], after["source"], after["initials"], after["entraState"]) == (
+        "kept", "member", "AE", "enabled")
+    assert after["version"] == before["version"]  # the refresh never bumps it
+    firm, *_ = _ppl(store)
+    assert firm[after["id"]]["oid_source"] == "graph"
+
+
+def test_apply_refresh_never_changes_status_or_review(store, clock):
+    _fp_refresh(store, [_eu(1)])
+    p = _by_upn(store, "user1@nyase.com")
+    p = store.set_firm_review([{"id": p["id"], "state": "kept", "version": p["version"]}],
+                              by=FP_BY)[0]
+    p = store.set_firm_status(p["id"], "left", expected_version=p["version"], by=FP_BY)
+    clock.advance(days=1)
+    out = _fp_refresh(store, [_eu(1, enabled=False)])
+    assert out["counts"]["disabled"] == 1
+    after = store.firm_person(p["id"])
+    assert (after["firmStatus"], after["reviewState"], after["entraState"]) == (
+        "left", "kept", "disabled")
+    assert after["version"] == p["version"]
+
+
+def test_apply_refresh_updates_entra_fields_only_when_changed(store, clock):
+    _fp_refresh(store, [_eu(1), _eu(2)])
+    p = _by_upn(store, "user1@nyase.com")
+    p = store.set_firm_person(p["id"], expected_version=p["version"], by=FP_BY,
+                              name_override="Ada (NYA)")
+    n_audit = len(_firm_audit(store))
+    out = _fp_refresh(store, [_eu(1), _eu(2)])  # same list again
+    assert set(out["counts"].values()) == {0}
+    audit = _firm_audit(store)
+    assert [a["action"] for a in audit[n_audit:]] == ["firm_directory_refreshed"]
+    out = _fp_refresh(store, [_eu(1, job="Principal"), _eu(2)])
+    assert out["counts"]["updates"] == 1
+    got = store.firm_person(p["id"])
+    assert (got["jobTitle"], got["name"], got["version"]) == ("Principal", "Ada (NYA)",
+                                                              p["version"])
+    upd = [a for a in _firm_audit(store) if a["action"] == "firm_person_entra_updated"]
+    assert upd[-1]["detail"] == {"person": p["id"], "fields": ["job_title"]}
+
+
+def test_refresh_twice_writes_once(store, clock):
+    store.create_project("pa", "Project A", "acc", FP_BY)
+    _put_member(store, "pa", "user5@nyase.com", name="Ada Example5", at=clock())
+    _migrate_25(store)
+    users = [_eu(1), _eu(2, enabled=False), _eu(5)]
+    plan = _plan(store, users)
+    first = _fp_refresh(store, users, plan=plan)
+    assert first["counts"]["adds"] == 2 and first["counts"]["links"] == 1
+    n_people, n_audit = len(store.list_firm_people()), len(_firm_audit(store))
+    second = _fp_refresh(store, users, plan=plan, holder="h-2")  # the same (stale) plan again
+    assert set(second["counts"].values()) == {0}
+    assert len(store.list_firm_people()) == n_people
+    assert [a["action"] for a in _firm_audit(store)[n_audit:]] == ["firm_directory_refreshed"]
+
+
+def test_refresh_missing_and_back(store, clock):
+    users = [_eu(n) for n in range(1, 8)]
+    _fp_refresh(store, users)
+    out = _fp_refresh(store, users[1:])  # user 1 gone from a complete list
+    assert out["counts"]["missing"] == 1
+    assert _by_upn(store, "user1@nyase.com")["entraState"] == "missing"
+    out = _fp_refresh(store, users[1:], complete=False)  # partial: nothing marked
+    assert out["counts"]["missing"] == 0
+    out = _fp_refresh(store, users)
+    assert out["counts"]["back"] == 1
+    assert _by_upn(store, "user1@nyase.com")["entraState"] == "enabled"
+    actions = [a["action"] for a in _firm_audit(store)]
+    assert actions.count("firm_person_missing_in_entra") == 1
+    assert actions.count("firm_person_back_in_entra") == 1
+
+
+def test_apply_refresh_blocks_left_row_on_upn_reuse(store, clock):
+    """R3.1(a): a new Entra account reusing a departed, never-signed-in person's email is added
+    as a new person and the old row is blocked from email matches."""
+    store.create_project("pa", "Project A", "acc", FP_BY)
+    _put_member(store, "pa", "user1@nyase.com", name="Old Holder", at=clock())
+    _migrate_25(store)
+    old = _by_upn(store, "user1@nyase.com")
+    store.set_firm_status(old["id"], "left", expected_version=old["version"], by=FP_BY)
+    out = _fp_refresh(store, [_eu(1)])
+    assert out["counts"]["adds"] == 1 and out["counts"]["blocks"] == 1
+    assert "upn_reused" in out["warnings"]
+    rows = {r.id: r for r in store.firm_refresh_rows()}
+    assert rows[old["id"]].link_blocked and rows[old["id"]].oid is None
+    assert store.find_firm_person(emails=["user1@nyase.com"])["id"] != old["id"]
+    refused = [a for a in _firm_audit(store) if a["action"] == "firm_person_link_refused"]
+    assert [a["detail"] for a in refused] == [{"person": old["id"]}]
+    again = _fp_refresh(store, [_eu(1)])  # idempotent
+    assert again["counts"]["blocks"] == 0 and again["counts"]["adds"] == 0
+
+
+def test_resolve_firm_link_same_and_new(store, clock):
+    store.create_project("pa", "Project A", "acc", FP_BY)
+    for n in (1, 2):
+        _put_member(store, "pa", f"user{n}@nyase.com", name=f"Ada Example{n}", at=clock())
+    _migrate_25(store)
+    late = clock() + timedelta(days=30)  # Entra accounts created long after the rows
+    out = _fp_refresh(store, [_eu(1, created=late), _eu(2, created=late)])
+    assert out["counts"]["linkCandidates"] == 2 and out["counts"]["links"] == 0
+    assert "upn_reused_candidate" in out["warnings"]
+    a, b = _by_upn(store, "user1@nyase.com"), _by_upn(store, "user2@nyase.com")
+    assert a["linkCheck"] and not a["linked"]
+    a = store.resolve_firm_link(a["id"], "same", expected_version=a["version"], by=FP_BY)
+    assert a["linked"] and not a["linkCheck"]
+    b = store.resolve_firm_link(b["id"], "new", expected_version=b["version"], by=FP_BY)
+    assert not b["linked"] and not b["linkCheck"]
+    from backend.store import PersonConflict, StalePerson
+
+    with pytest.raises(PersonConflict, match="no_link_candidate"):
+        store.resolve_firm_link(b["id"], "same", expected_version=b["version"], by=FP_BY)
+    with pytest.raises(StalePerson):
+        store.resolve_firm_link(a["id"], "new", expected_version=a["version"] - 1, by=FP_BY)
+    out = _fp_refresh(store, [_eu(1, created=late), _eu(2, created=late)])
+    assert out["counts"]["adds"] == 1  # user 2 arrives as a new person to review
+    assert len([p for p in store.list_firm_people() if p["upn"] == "user2@nyase.com"]) == 2
+    actions = [x["action"] for x in _firm_audit(store)]
+    assert "firm_person_linked" in actions and "firm_person_link_refused" in actions
+
+
+def test_two_fenced_appliers_one_applies(store, clock):
+    users = [_eu(1)]
+    assert store.claim_firm_refresh("h-1", trigger="schedule")
+    assert not store.claim_firm_refresh("h-2", trigger="admin")
+    plan = _plan(store, users)
+    assert store.apply_firm_refresh(plan, holder="h-2", source="entra", by="system") == {
+        "status": "lease_lost"}
+    assert store.apply_firm_refresh(plan, holder="h-1", source="entra",
+                                    by="system")["counts"]["adds"] == 1
+    assert len(store.list_firm_people()) == 1
+
+
+def test_apply_refused_after_lease_lost(store, clock):
+    assert store.claim_firm_refresh("h-1", lease_seconds=0, trigger="admin")
+    clock.advance(seconds=1)
+    time.sleep(0.01)
+    plan = _plan(store, [_eu(1)])
+    assert store.renew_firm_refresh("h-1") is False
+    assert store.apply_firm_refresh(plan, holder="h-1", source="entra", by="system") == {
+        "status": "lease_lost"}
+    assert store.list_firm_people() == [] and _firm_audit(store) == []
+    store.record_firm_refresh_outcome("warning", "lease_lost")
+    state = store.firm_refresh_state()
+    assert (state["lastStatus"], state["lastError"], state["running"]) == (
+        "warning", "lease_lost", False)
+    assert state["lastSuccessAt"] is None
+
+
+def test_claim_firm_refresh_lease(store, clock):
+    assert store.claim_firm_refresh("h-1", trigger="admin")
+    assert not store.claim_firm_refresh("h-2", trigger="schedule")
+    state = store.firm_refresh_state()
+    assert state["running"] and state["lastTrigger"] == "admin"
+    assert store.renew_firm_refresh("h-1") and not store.renew_firm_refresh("h-2")
+    assert store.finish_firm_refresh("h-2", status="ok", counts={}) is False  # not the holder
+    assert store.firm_refresh_state()["running"]
+    assert store.finish_firm_refresh("h-1", status="ok", counts={"adds": 2})
+    state = store.firm_refresh_state()
+    assert (state["running"], state["lastStatus"], state["lastCounts"]) == (
+        False, "ok", {"adds": 2})
+    assert state["lastSuccessAt"] is not None and state["lastError"] is None
+    ok_at = state["lastSuccessAt"]
+    assert store.claim_firm_refresh("h-2", lease_seconds=0, trigger="cli")
+    clock.advance(seconds=1)
+    time.sleep(0.01)
+    assert not store.firm_refresh_state()["running"]  # expired
+    assert store.claim_firm_refresh("h-3", trigger="admin")  # reclaimable after lease_until
+    assert store.finish_firm_refresh("h-3", status="error", counts={}, error="graph_forbidden")
+    state = store.firm_refresh_state()
+    assert (state["lastStatus"], state["lastError"], state["lastSuccessAt"]) == (
+        "error", "graph_forbidden", ok_at)
+    with pytest.raises(ValueError):
+        store.finish_firm_refresh("h-3", status="bogus", counts={})
+
+
+def test_claim_after_truncate_works(store):
+    """No `firm_directory_sync` row (the test fixture empties every table): never ran, and a
+    claim still works (an upsert)."""
+    assert store.firm_refresh_state() == {
+        "running": False, "lastTrigger": None, "lastStartedAt": None, "lastFinishedAt": None,
+        "lastStatus": None, "lastError": None, "lastCounts": {}, "lastSuccessAt": None}
+    assert store.claim_firm_refresh("h-1", trigger="admin")
+    assert store.firm_refresh_state()["running"]
+
+
+@pytest.mark.db
+def test_claim_firm_refresh_concurrent(pg_store, clock):
+    from backend import pg_store as pg_store_mod
+
+    second = pg_store_mod.PostgresStore(pg_store._pool, now=clock, box=pg_store._box)
+    barrier = threading.Barrier(2)
+    results, errors = [None, None], []
+
+    def claim(i, s):
+        try:
+            barrier.wait(timeout=20)
+            results[i] = s.claim_firm_refresh(f"h-{i}", trigger="schedule")
+        except Exception as e:  # noqa: BLE001 - reported below
+            errors.append(e)
+
+    threads = [threading.Thread(target=claim, args=(i, s))
+               for i, s in enumerate((pg_store, second))]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=20)
+    assert not errors and sorted(results) == [False, True]
+
+
+@pytest.mark.db
+def test_two_appliers_one_set_of_writes(pg_store, clock):
+    """C6 / O3: both appliers read and plan, then both write (barrier before the first write);
+    the second writes nothing and audits nothing but its summary."""
+    store = pg_store
+    store.create_project("pa", "Project A", "acc", FP_BY)
+    _put_member(store, "pa", "user3@nyase.com", name="Ada Example3", at=clock())
+    _migrate_25(store)
+    users = [_eu(1), _eu(2, enabled=False), _eu(3)]
+    plans = [_plan(store, users), _plan(store, users)]
+    barrier = threading.Barrier(2)
+    results, errors = [None, None], []
+
+    def apply(i):
+        try:
+            with store._pool.connection() as conn, conn.transaction():
+                conn.execute("SET LOCAL lock_timeout = '10s'")
+                barrier.wait(timeout=20)  # both planned; nothing written yet
+                results[i] = store._apply_plan(conn, plans[i], source="entra", by="system")
+        except Exception as e:  # noqa: BLE001 - reported below
+            errors.append(e)
+
+    threads = [threading.Thread(target=apply, args=(i,)) for i in (0, 1)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=20)
+    assert not errors and all(r is not None for r in results)
+    assert sorted(r["adds"] for r in results) == [0, 2]
+    assert sorted(r["links"] for r in results) == [0, 1]
+    assert len(store.list_firm_people()) == 3
+    actions = [a["action"] for a in _firm_audit(store)]
+    assert actions.count("firm_person_imported") == 2
+    assert actions.count("firm_person_linked") == 1
+    assert actions.count("firm_directory_refreshed") == 2
+
+
+@pytest.mark.db
+@pytest.mark.timing
+def test_apply_refresh_quiet_500_users_under_300ms(pg_store, clock):
+    users = [_eu(n) for n in range(1, 501)]
+    _fp_refresh(pg_store, users)
+    clock.advance(hours=1)  # same Pacific day: entra_seen_at does not move
+    plan = _plan(pg_store, users)
+    assert pg_store.claim_firm_refresh("h-q", trigger="schedule")
+    started = time.perf_counter()
+    out = pg_store.apply_firm_refresh(plan, holder="h-q", source="entra", by="system")
+    elapsed = time.perf_counter() - started
+    assert set(out["counts"].values()) == {0}
+    assert elapsed < 0.3, elapsed
+
+
+def test_firm_audit_details_hold_no_personal_data(store, clock):
+    """R2.7 S4: no name, UPN, email or object id in any firm audit row."""
+    store.create_project("pa", "Project A", "acc", FP_BY)
+    _put_member(store, "pa", "user4@nyase.com", name="Ada Example4", at=clock())
+    _migrate_25(store)
+    users = [_eu(1), _eu(2), _eu(4)]
+    _fp_refresh(store, users)
+    _fp_refresh(store, [_eu(1, job="Principal", enabled=False), _eu(2), _eu(4)])
+    p = _by_upn(store, "user1@nyase.com")
+    p = store.set_firm_review([{"id": p["id"], "state": "kept", "version": p["version"]}],
+                              by=FP_BY)[0]
+    p = store.set_firm_person(p["id"], expected_version=p["version"], by=FP_BY,
+                              name_override="Ada Renamed", initials="ADA")
+    store.set_firm_status(p["id"], "inactive", expected_version=p["version"], by=FP_BY)
+    store.add_firm_person_manual(email="new.hire@nyase.com", name="New Hire", by=FP_BY)
+    audit = _firm_audit(store)
+    assert len(audit) >= 8 and all(a["projectId"] is None for a in audit)
+    text = json.dumps([a["detail"] for a in audit])
+    for secret in ("Ada", "Example", "Renamed", "nyase.com", "New Hire", "@",
+                   *(_oid(n) for n in (1, 2, 4))):
+        assert secret not in text, secret
+    for a in audit:
+        if a["action"] != "firm_directory_refreshed":
+            assert set(a["detail"]) <= {"person", "fields", "from", "to", "projects",
+                                        "initials"}, a
+
+
+# ------------------------------------------------------------------ Admin edits
+
+def test_set_firm_review_keep_derives_initials(store, clock):
+    _fp_refresh(store, [_eu(1), _eu(2), _eu(3, given="", surname="", display="")])
+    a, b, c = (_by_upn(store, f"user{n}@nyase.com") for n in (1, 2, 3))
+    out = store.set_firm_review([{"id": x["id"], "state": "kept", "version": x["version"]}
+                                 for x in (a, b, c)], by=FP_BY)
+    got = {p["upn"]: p for p in out}
+    pair = {got[f"user{n}@nyase.com"]["initials"]: got[f"user{n}@nyase.com"]["id"]
+            for n in (1, 2)}
+    assert set(pair) == {"AE", "AEX"}  # one gets AE, the other AEX (AE taken firm-wide)
+    assert got["user3@nyase.com"]["initials"] == ""  # nothing derivable: "Initials needed"
+    assert all(p["reviewState"] == "kept" and p["version"] == 2 for p in out)
+    assert store.firm_initials_taken() == {"AE", "AEX"}
+    kept = [x for x in _firm_audit(store) if x["action"] == "firm_person_kept"]
+    assert {(x["detail"]["person"], x["detail"].get("initials")) for x in kept} == {
+        (pair["AE"], "AE"), (pair["AEX"], "AEX"), (c["id"], None)}
+    a = store.firm_person(pair["AE"])
+    # unchanged state: nothing written
+    n = len(_firm_audit(store))
+    again = store.set_firm_review([{"id": a["id"], "state": "kept", "version": 2}], by=FP_BY)
+    assert again[0]["version"] == 2 and len(_firm_audit(store)) == n
+    # back to review and out again keep the initials (reserved forever)
+    store.set_firm_review([{"id": a["id"], "state": "new", "version": 2}], by=FP_BY)
+    assert store.firm_person(a["id"])["initials"] == "AE"
+    with pytest.raises(ValueError):
+        store.set_firm_review([{"id": a["id"], "state": "gone", "version": 3}], by=FP_BY)
+    with pytest.raises(ValueError):
+        store.set_firm_review([{"id": a["id"], "state": "kept", "version": 3}] * 2, by=FP_BY)
+
+
+def test_keep_derives_when_project_initials_do_not_fit(store, clock):
+    """S10: keeping prefers the person's project-only initials when they fit firm initials and
+    are free (`firm_rules.derive_firm_initials`, tests/test_firm_rules.py); a 6-letter project
+    value does not fit, so firm initials are derived and the project keeps its own value."""
+    store.create_project("pa", "Project A", "acc", FP_BY)
+    _put_member(store, "pa", "ada@nyase.com", name="Ada Example", initials="ADX", at=clock())
+    _migrate_25(store)
+    p = _by_upn(store, "ada@nyase.com")
+    assert p["initials"] == "ADX"  # backfilled as firm initials (<= 4)
+    # a person whose only project value is 6 letters: derived instead
+    _put_member(store, "pa", "bo@nyase.com", name="Bo Lin", initials="BOLINX", at=clock())
+    _migrate_25(store)
+    q = _by_upn(store, "bo@nyase.com")
+    assert q["initials"] == ""
+    store.set_firm_review([{"id": q["id"], "state": "new", "version": q["version"]}], by=FP_BY)
+    q = store.firm_person(q["id"])
+    q = store.set_firm_review([{"id": q["id"], "state": "kept", "version": q["version"]}],
+                              by=FP_BY)[0]
+    assert q["initials"] == "BL"
+    _, _, staff, res, _, minis = _ppl(store)
+    assert minis[("pa", "bo@nyase.com")] == "BOLINX"  # the override row keeps its own value
+    assert staff[("pa", q["id"])]["override"] == "BOLINX"
+    assert ("pa", "BL") not in res
+
+
+def test_set_firm_review_stale_all_or_nothing(store, clock):
+    from backend.store import StalePerson
+
+    _fp_refresh(store, [_eu(1), _eu(2)])
+    a, b = (_by_upn(store, f"user{n}@nyase.com") for n in (1, 2))
+    with pytest.raises(StalePerson) as e:
+        store.set_firm_review([{"id": a["id"], "state": "kept", "version": a["version"]},
+                               {"id": b["id"], "state": "kept", "version": b["version"] + 5}],
+                              by=FP_BY)
+    assert [p["id"] for p in e.value.current] == [b["id"]]
+    assert all(p["reviewState"] == "new" for p in store.list_firm_people())
+    assert store.firm_initials_taken() == set()
+    with pytest.raises(KeyError):
+        store.set_firm_review([{"id": "0123456789ab", "state": "kept", "version": 1}],
+                              by=FP_BY)
+
+
+def test_leave_out_person_on_projects_refused(store, clock):
+    from backend.store import PersonConflict
+
+    store.create_project("pa", "Project A", "acc", FP_BY)
+    _put_member(store, "pa", "ada@nyase.com", name="Ada Example", at=clock())
+    _migrate_25(store)
+    p = _by_upn(store, "ada@nyase.com")
+    with pytest.raises(PersonConflict) as e:
+        store.set_firm_review([{"id": p["id"], "state": "excluded", "version": p["version"]}],
+                              by=FP_BY)
+    assert e.value.code == "person_on_projects" and e.value.person["id"] == p["id"]
+    assert store.firm_person(p["id"])["reviewState"] == "kept"
+    _fp_refresh(store, [_eu(7)])
+    q = _by_upn(store, "user7@nyase.com")
+    out = store.set_firm_review([{"id": q["id"], "state": "excluded", "version": q["version"]}],
+                                by=FP_BY)
+    assert out[0]["reviewState"] == "excluded"
+    assert _firm_audit(store)[-1]["action"] == "firm_person_left_out"
+
+
+def test_set_firm_status_audited_noop_when_same(store, clock):
+    from backend.store import StalePerson
+
+    store.create_project("pa", "Project A", "acc", FP_BY)
+    _put_member(store, "pa", "ada@nyase.com", name="Ada Example", at=clock())
+    _migrate_25(store)
+    p = _by_upn(store, "ada@nyase.com")
+    n = len(_firm_audit(store))
+    same = store.set_firm_status(p["id"], "active", expected_version=p["version"], by=FP_BY)
+    assert same["version"] == p["version"] and len(_firm_audit(store)) == n
+    out = store.set_firm_status(p["id"], "left", expected_version=p["version"], by=FP_BY)
+    assert (out["firmStatus"], out["statusBy"], out["version"]) == ("left", FP_BY,
+                                                                     p["version"] + 1)
+    assert out["statusAt"] == clock().isoformat()
+    assert out["projects"][0]["projectStatus"] == "former"
+    assert _firm_audit(store)[-1]["detail"] == {"person": p["id"], "from": "active",
+                                                "to": "left", "projects": 1}
+    with pytest.raises(StalePerson):
+        store.set_firm_status(p["id"], "active", expected_version=p["version"], by=FP_BY)
+    with pytest.raises(ValueError):
+        store.set_firm_status(p["id"], "gone", expected_version=None, by=FP_BY)
+    with pytest.raises(KeyError):
+        store.set_firm_status("0123456789ab", "left", expected_version=None, by=FP_BY)
+
+
+def test_set_firm_person_initials_reserved_firm_and_projects(store, clock):
+    from backend.store import InitialsTaken
+
+    store.create_project("pa", "Project A", "acc", FP_BY)
+    store.create_project("pb", "Project B", "acc", FP_BY)
+    _put_member(store, "pa", "eleanor@nyase.com", oid=_oid(1), name="Eleanor Siow",
+                initials="ES", at=clock())
+    _put_member(store, "pb", "eleanor@nyase.com", oid=_oid(1), name="Eleanor Siow",
+                at=clock() + timedelta(hours=1))
+    _put_member(store, "pb", "ann@nyase.com", name="Ann Bell", initials="AB", at=clock())
+    _migrate_25(store)
+    e = _by_upn(store, "eleanor@nyase.com")
+    assert e["initials"] == "ES"
+    e = store.set_firm_person(e["id"], expected_version=e["version"], by=FP_BY, initials="esi")
+    assert (e["initials"], sorted(e["initialsHistory"])) == ("ESI", ["ES", "ESI"])
+    _, links, staff, res, fres, minis = _ppl(store)
+    assert fres["ES"] == fres["ESI"] == e["id"]
+    for pid in ("pa", "pb"):
+        mine = staff[(pid, e["id"])]["id"]
+        assert res[(pid, "ESI")] == mine and minis[(pid, "eleanor@nyase.com")] == "ESI"
+    assert res[("pa", "ES")] == staff[("pa", e["id"])]["id"]  # old value stays hers
+    # another firm person typing ES -> taken (old values are reserved forever)
+    ann = _by_upn(store, "ann@nyase.com")
+    with pytest.raises(InitialsTaken) as ex:
+        store.set_firm_person(ann["id"], expected_version=ann["version"], by=FP_BY,
+                              initials="ES")
+    assert str(ex.value) == "initials_taken" and ex.value.holder == "Eleanor Siow (ESI)"
+    assert ex.value.project is None
+    # she can take her own old value back
+    e = store.set_firm_person(e["id"], expected_version=e["version"], by=FP_BY, initials="ES")
+    assert e["initials"] == "ES"
+    audit = [a for a in _firm_audit(store) if a["action"] == "firm_person_initials_set"]
+    assert [a["detail"] for a in audit] == [
+        {"person": e["id"], "from": "ES", "to": "ESI"},
+        {"person": e["id"], "from": "ESI", "to": "ES"}]
+    with pytest.raises(ValueError):
+        store.set_firm_person(e["id"], expected_version=e["version"], by=FP_BY, initials="E5")
+
+
+def test_firm_initials_refused_when_held_in_a_project(store, clock):
+    from backend.store import InitialsTaken
+
+    store.create_project("pa", "Project A", "acc", FP_BY)
+    _put_member(store, "pa", "eleanor@nyase.com", name="Eleanor Siow", initials="ES",
+                at=clock())
+    _migrate_25(store)
+    _put_outside(store, "pa", "a1b2c3d4e5f6", "Ann Brown", "AB", at=clock())
+    e = _by_upn(store, "eleanor@nyase.com")
+    with pytest.raises(InitialsTaken) as ex:
+        store.set_firm_person(e["id"], expected_version=e["version"], by=FP_BY, initials="AB")
+    assert (ex.value.holder, ex.value.project) == ("Ann Brown (AB)", "Project A")
+    assert store.firm_person(e["id"])["initials"] == "ES"
+
+
+def test_firm_initials_allowed_when_held_in_unrelated_project(store, clock):
+    store.create_project("pa", "Project A", "acc", FP_BY)
+    store.create_project("pb", "Project B", "acc", FP_BY)
+    _put_member(store, "pb", "eleanor@nyase.com", name="Eleanor Siow", initials="ES",
+                at=clock())
+    _migrate_25(store)
+    _put_outside(store, "pa", "a1b2c3d4e5f6", "Ann Brown", "AB", at=clock())
+    e = _by_upn(store, "eleanor@nyase.com")
+    e = store.set_firm_person(e["id"], expected_version=e["version"], by=FP_BY, initials="AB")
+    assert e["initials"] == "AB"
+
+
+def test_set_firm_person_name_override(store, clock):
+    from backend.store import StalePerson
+
+    _fp_refresh(store, [_eu(1)])
+    p = _by_upn(store, "user1@nyase.com")
+    p = store.set_firm_person(p["id"], expected_version=p["version"], by=FP_BY,
+                              name_override="  Ada E.  ")
+    assert (p["name"], p["nameOverride"], p["displayName"]) == ("Ada E.", "Ada E.",
+                                                                "Ada Example1")
+    p = store.set_firm_person(p["id"], expected_version=p["version"], by=FP_BY,
+                              name_override="")
+    assert (p["name"], p["nameOverride"]) == ("Ada Example1", "")
+    v = p["version"]
+    same = store.set_firm_person(p["id"], expected_version=v, by=FP_BY, name_override="")
+    assert same["version"] == v  # nothing changed: nothing written
+    with pytest.raises(ValueError):
+        store.set_firm_person(p["id"], expected_version=v, by=FP_BY, name_override="x" * 201)
+    with pytest.raises(StalePerson):
+        store.set_firm_person(p["id"], expected_version=v - 1, by=FP_BY, name_override="Z")
+
+
+def test_add_firm_person_manual_duplicate_email(store, clock):
+    from backend.store import PersonConflict
+
+    p = store.add_firm_person_manual(email="  New.Hire@NYASE.com ", name="New Hire", by=FP_BY)
+    assert (p["email"], p["source"], p["reviewState"], p["initials"], p["linked"]) == (
+        "new.hire@nyase.com", "manual", "kept", "NH", False)
+    with pytest.raises(PersonConflict) as e:
+        store.add_firm_person_manual(email="new.hire@nyase.com", name="Again", by=FP_BY)
+    assert e.value.code == "person_exists" and e.value.person["id"] == p["id"]
+    q = store.add_firm_person_manual(email="nora@nyase.com", name="Nora Hale", initials="nrh",
+                                     by=FP_BY)
+    assert q["initials"] == "NRH"
+    r = store.add_firm_person_manual(email="ned@nyase.com", name="Ned Hill", by=FP_BY)
+    assert r["initials"] == "NHI"  # NH taken firm-wide
+    from backend.store import InitialsTaken
+    with pytest.raises(InitialsTaken):
+        store.add_firm_person_manual(email="nat@nyase.com", name="Nat", initials="NH",
+                                     by=FP_BY)
+    with pytest.raises(ValueError):
+        store.add_firm_person_manual(email="not-an-email", name="X", by=FP_BY)
+    with pytest.raises(ValueError):
+        store.add_firm_person_manual(email="x@nyase.com", name="  ", by=FP_BY)
+    assert [a["action"] for a in _firm_audit(store)] == ["firm_person_added"] * 3
+
+
+def test_add_firm_person_manual_finds_signed_in_person(store, clock):
+    from backend.store import PersonConflict
+
+    store.create_project("pa", "Project A", "acc", FP_BY)
+    _put_member(store, "pa", "ada@nyase.com", oid=_oid(1), name="Ada Example", at=clock())
+    _migrate_25(store)
+    with pytest.raises(PersonConflict, match="person_exists"):
+        store.add_firm_person_manual(email="ada@nyase.com", name="Ada", by=FP_BY)
+
+
+@pytest.mark.db
+def test_concurrent_manual_adds_one_row(pg_store, clock):
+    from backend import pg_store as pg_store_mod
+    from backend.store import PersonConflict
+
+    second = pg_store_mod.PostgresStore(pg_store._pool, now=clock, box=pg_store._box)
+    barrier = threading.Barrier(2)
+    results, errors = [], []
+
+    def add(s):
+        try:
+            barrier.wait(timeout=20)
+            results.append(s.add_firm_person_manual(email="dup@nyase.com", name="Dup Person",
+                                                    by=FP_BY))
+        except PersonConflict as e:
+            errors.append(e.code)
+        except Exception as e:  # noqa: BLE001 - reported below
+            errors.append(repr(e))
+
+    threads = [threading.Thread(target=add, args=(s,)) for s in (pg_store, second)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=20)
+    assert len(results) == 1 and errors == ["person_exists"]
+    assert len(pg_store.list_firm_people()) == 1
+
+
+def test_review_after_refresh_still_succeeds(store, clock):
+    _fp_refresh(store, [_eu(1)])
+    p = _by_upn(store, "user1@nyase.com")
+    _fp_refresh(store, [_eu(1, job="Principal", enabled=False)])  # the daily refresh
+    out = store.set_firm_review([{"id": p["id"], "state": "kept", "version": p["version"]}],
+                                by=FP_BY)
+    assert out[0]["reviewState"] == "kept"
+
+
+@pytest.mark.db
+def test_refresh_apply_and_bulk_review_no_deadlock(pg_store, clock):
+    """R3.5: a refresh over 200 rows and a bulk review over 50 of them at once both finish;
+    the review's versions are not moved by the refresh."""
+    import psycopg
+
+    from backend import pg_store as pg_store_mod
+
+    store = pg_store
+    users = [_eu(n) for n in range(1, 201)]
+    _fp_refresh(store, users)
+    people = store.list_firm_people()[:50]
+    changed = [_eu(n, job="Lead") for n in range(1, 201)] + [_eu(n) for n in range(201, 231)]
+    plan = _plan(store, changed)
+    assert store.claim_firm_refresh("h-r", trigger="schedule")
+    second = pg_store_mod.PostgresStore(store._pool, now=clock, box=store._box)
+    barrier = threading.Barrier(2)
+    errors, results = [], {}
+
+    def refresh():
+        try:
+            barrier.wait(timeout=20)
+            results["refresh"] = store.apply_firm_refresh(plan, holder="h-r", source="entra",
+                                                          by="system")
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+
+    def review():
+        try:
+            barrier.wait(timeout=20)
+            results["review"] = second.set_firm_review(
+                [{"id": p["id"], "state": "kept", "version": p["version"]} for p in people],
+                by=FP_BY)
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+
+    threads = [threading.Thread(target=refresh), threading.Thread(target=review)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=20)
+    assert not errors, errors
+    assert not any(isinstance(e, psycopg.errors.DeadlockDetected) for e in errors)
+    assert results["refresh"]["counts"]["updates"] == 200
+    assert results["refresh"]["counts"]["adds"] == 30
+    assert {p["version"] for p in results["review"]} == {2}
+    assert {store.firm_person(p["id"])["version"] for p in people} == {2}
+
+
+# ------------------------------------------------------------------ lookups
+
+def test_find_firm_person_oid_first_email_only_without_oid(store, clock):
+    """UPN re-use: row A has oid 1 and UPN x; a token with oid 2 and email x finds nobody."""
+    _fp_refresh(store, [_eu(1, upn="x@nyase.com")])
+    a = _by_upn(store, "x@nyase.com")
+    assert store.find_firm_person(oid=_oid(2), emails=["x@nyase.com"]) is None
+    assert store.find_firm_person(oid=_oid(1).upper(), emails=[])["id"] == a["id"]
+    assert store.find_firm_person(oid="", emails=[]) is None
+    # an oid-less row is found by email at sign-in, unless left, excluded or blocked
+    store.add_firm_person_manual(email="y@nyase.com", name="Yan Moss", by=FP_BY)
+    y = _by_upn(store, "y@nyase.com")
+    assert store.find_firm_person(oid=_oid(3), emails=["Y@nyase.com"])["id"] == y["id"]
+    store.set_firm_status(y["id"], "left", expected_version=y["version"], by=FP_BY)
+    assert store.find_firm_person(oid=_oid(3), emails=["y@nyase.com"]) is None
+    assert store.find_firm_person(emails=["y@nyase.com"])["id"] == y["id"]  # invites: all rows
+
+
+def test_find_firm_person_email_only_matches_row_with_oid(store, clock):
+    _fp_refresh(store, [_eu(1, upn="x@nyase.com")])
+    a = _by_upn(store, "x@nyase.com")
+    assert store.find_firm_person(emails=["X@nyase.com"])["id"] == a["id"]
+
+
+def test_find_firm_person_prefers_current_and_skips_blocked(store, clock, caplog):
+    store.create_project("pa", "Project A", "acc", FP_BY)
+    _put_member(store, "pa", "x@nyase.com", name="Old Holder", at=clock())
+    _migrate_25(store)
+    old = _by_upn(store, "x@nyase.com")
+    store.set_firm_status(old["id"], "left", expected_version=old["version"], by=FP_BY)
+    _fp_refresh(store, [_eu(1, upn="x@nyase.com")])  # adds the new person, blocks the old row
+    new = [p for p in store.list_firm_people() if p["id"] != old["id"]][0]
+    assert store.find_firm_person(emails=["x@nyase.com"])["id"] == new["id"]
+    # two current rows sharing an email: ambiguous, nobody (counts only in the log)
+    _fp_refresh(store, [_eu(1, upn="x@nyase.com"),
+                        _eu(2, upn="z2@nyase.com", mail="z@nyase.com"),
+                        _eu(3, upn="z3@nyase.com", mail="z@nyase.com")])
+    caplog.clear()
+    assert store.find_firm_person(emails=["z@nyase.com"]) is None
+    assert "ambiguous_firm_match" in caplog.text and "nyase" not in caplog.text
+
+
+def test_list_firm_people_projects(store, clock):
+    _backfill_world(store, clock)
+    _migrate_25(store)
+    people = store.list_firm_people()
+    assert [p["name"] for p in people] == sorted((p["name"] for p in people), key=str.casefold)
+    paul = next(p for p in people if p["name"] == "Paul Quist")
+    assert paul["projects"] == [
+        {"projectId": "pa", "name": "Project A", "role": "staff", "projectStatus": "active"},
+        {"projectId": "pb", "name": "Project B", "role": "staff", "projectStatus": "active"}]
+    unnamed = next(p for p in people if p["upn"] == "dave@nyase.com" and p["name"] == "Dave New")
+    assert [x["projectId"] for x in unnamed["projects"]] == ["pb", "pc"]
+
+
+@pytest.mark.db
+def test_list_firm_people_projects_two_queries(pg_store, clock, monkeypatch):
+    import psycopg
+
+    _backfill_world(pg_store, clock)
+    _migrate_25(pg_store)
+    executed = []
+    real = psycopg.Connection.execute
+
+    def counting(self, query, *a, **kw):
+        executed.append(str(query))
+        return real(self, query, *a, **kw)
+
+    monkeypatch.setattr(psycopg.Connection, "execute", counting)
+    people = pg_store.list_firm_people()
+    monkeypatch.undo()
+    assert len(people) == 10
+    assert len([q for q in executed if "firm_people" in q or "directory_people" in q]) == 2
+
+
+def test_firm_writes_do_not_move_view_generation(store, clock):
+    store.create_project(P, "Proj", "acc", FP_BY)
+    store.create_project("pa", "Project A", "acc", FP_BY)
+    _put_member(store, "pa", "ada@nyase.com", name="Ada Example", at=clock())
+    _migrate_25(store)
+    before = store.view_generation(P)
+    _fp_refresh(store, [_eu(1), _eu(2)])
+    p = _by_upn(store, "user1@nyase.com")
+    p = store.set_firm_review([{"id": p["id"], "state": "kept", "version": p["version"]}],
+                              by=FP_BY)[0]
+    p = store.set_firm_person(p["id"], expected_version=p["version"], by=FP_BY,
+                              name_override="Ada", initials="AXE")
+    store.set_firm_status(p["id"], "inactive", expected_version=p["version"], by=FP_BY)
+    store.add_firm_person_manual(email="m@nyase.com", name="Man Ual", by=FP_BY)
+    store.list_firm_people()
+    store.find_firm_person(emails=["m@nyase.com"])
+    store.firm_refresh_state()
+    store.people_backfill_gaps()
+    store.record_firm_refresh_outcome("ok")
+    assert store.view_generation(P) == before
+
+
+# ====================================================================== project directory (Task 3)
+# docs/superpowers/plans/2026-12-05-people-directory.md, Task 3 (+ R2.3, R2.5-R2.7, R2.9, R3.1-R3.4)
+
+PJ = "pj-1"
+
+
+def _proj(store, pid=PJ, name="Project J"):
+    store.create_project(pid, name, "acc", FP_BY)
+    return pid
+
+
+def _kept(store, email, name, *, initials=None):
+    """A reviewed NYA person (an Admin's manual add: kept, firm initials derived)."""
+    return store.add_firm_person_manual(email=email, name=name, initials=initials, by=FP_BY)
+
+
+def _keep(store, person):
+    return store.set_firm_review([{"id": person["id"], "state": "kept",
+                                   "version": person["version"]}], by=FP_BY)[0]
+
+
+def _named(store, pid=PJ) -> dict:
+    return {p["name"]: p for p in store.list_directory(pid)}
+
+
+def _sql_rows(store, sql, params=()):
+    with store._pool.connection() as conn:
+        return conn.execute(sql, params).fetchall()
+
+
+def _member_oid(store, pid, key):
+    if hasattr(store, "_pool"):
+        return _sql_rows(store, "SELECT entra_oid FROM project_members WHERE project_id = %s"
+                    " AND user_key = %s", (pid, key))[0][0]
+    return store._members[(pid, key)]["entra_oid"]
+
+
+def _set_firm_raw(store, fid, **cols):
+    if hasattr(store, "_pool"):
+        sets = ", ".join(f"{c} = %({c})s" for c in cols)
+        with store._pool.connection() as conn:
+            conn.execute(f"UPDATE firm_people SET {sets} WHERE id = %(id)s", {**cols, "id": fid})
+    else:
+        store._firm[fid].update(cols)
+
+
+def _drop_member_raw(store, pid, key):
+    if hasattr(store, "_pool"):
+        with store._pool.connection() as conn:
+            conn.execute("DELETE FROM project_members WHERE project_id = %s AND user_key = %s",
+                         (pid, key))
+    else:
+        del store._members[(pid, key)]
+
+
+# ------------------------------------------------------------------ assignment
+
+def test_assign_firm_person_creates_member_directory_row_and_reservation(store, clock):
+    pid = _proj(store)
+    p = _kept(store, "ann.bee@nyase.com", "Ann Bee")
+    assert p["initials"] == "AB"
+    e = store.assign_firm_person(pid, p["id"], "staff", by=FP_BY)
+    assert (e["kind"], e["name"], e["initials"], e["role"], e["status"], e["signIn"]) == (
+        "staff", "Ann Bee", "AB", "staff", "active", "invited")
+    assert (e["firmPersonId"], e["initialsOverride"], e["email"]) == (
+        p["id"], False, "ann.bee@nyase.com")
+    (m,) = store.list_members(pid)
+    assert (m["email"], m["initials"], m["personId"], m["status"]) == (
+        "ann.bee@nyase.com", "AB", e["id"], "Invited")
+    _firm, links, _staff, res, _fres, minis = _ppl(store)
+    assert res[(pid, "AB")] == e["id"] and links[(pid, "ann.bee@nyase.com")] == p["id"]
+    assert minis[(pid, "ann.bee@nyase.com")] == "AB"  # mirrored for old readers
+    entry = store.list_audit(pid)[0]
+    assert (entry["action"], entry["detail"]) == (
+        "member_added", {"person": e["id"], "role": "staff", "initials": "AB"})
+    # again: a role change only
+    e2 = store.assign_firm_person(pid, p["id"], "pm", by=FP_BY)
+    assert (e2["id"], e2["role"]) == (e["id"], "pm")
+    entry = store.list_audit(pid)[0]
+    assert (entry["action"], entry["detail"]) == (
+        "role_changed", {"person": e["id"], "from": "staff", "to": "pm"})
+    assert len(store.list_directory(pid)) == 1
+    with pytest.raises(KeyError):
+        store.assign_firm_person(pid, "0" * 12, "staff", by=FP_BY)
+    with pytest.raises(KeyError):
+        store.assign_firm_person("nope-1", p["id"], "staff", by=FP_BY)
+    with pytest.raises(ValueError):
+        store.assign_firm_person(pid, p["id"], "admin", by=FP_BY)
+
+
+def test_assign_new_person_stays_new_with_project_initials(store, clock):
+    """S10: a PM's assignment does not review; a new person gets project-only initials."""
+    pid = _proj(store)
+    _fp_refresh(store, [_eu(1, given="Eleanor", surname="Siow")])
+    p = _by_upn(store, "user1@nyase.com")
+    assert (p["reviewState"], p["initials"]) == ("new", "")
+    e = store.assign_firm_person(pid, p["id"], "staff", by=FP_BY)
+    assert (e["initials"], e["initialsOverride"], e["reviewState"]) == ("ES", True, "new")
+    assert (store.firm_person(p["id"])["reviewState"],
+            store.firm_person(p["id"])["initials"]) == ("new", "")
+    firm_acts = [(a["action"], a["detail"]) for a in _firm_audit(store)]
+    assert ("firm_person_assigned_unreviewed", {"person": p["id"], "project": pid}) in firm_acts
+    assert [a["action"] for a in store.list_audit(pid)[:2]] == [
+        "person_initials_override", "member_added"]
+
+
+def test_keep_prefers_project_initials(store, clock):
+    pid = _proj(store)
+    store.add_directory_person(pid, "outside_person", name="Eric Snow", initials="ES", by=FP_BY)
+    _fp_refresh(store, [_eu(1, given="Eleanor", surname="Siow")])
+    p = _by_upn(store, "user1@nyase.com")
+    e = store.assign_firm_person(pid, p["id"], "staff", by=FP_BY)
+    assert e["initials"] == "ESI"  # ES is Eric Snow's here
+    p = _keep(store, store.firm_person(p["id"]))
+    assert p["initials"] == "ESI"  # the value the project already shows, not ES
+    e = store.directory_person(pid, e["id"])
+    assert (e["initials"], e["initialsOverride"]) == ("ESI", False)
+
+
+def test_assign_left_out_or_firm_inactive_or_former_refused(store, clock):
+    from backend.store import PersonConflict
+
+    pid = _proj(store)
+    _fp_refresh(store, [_eu(1), _eu(2), _eu(3)])
+    a, b, c = (_by_upn(store, f"user{n}@nyase.com") for n in (1, 2, 3))
+    store.set_firm_review([{"id": a["id"], "state": "excluded", "version": a["version"]}],
+                          by=FP_BY)
+    store.set_firm_status(b["id"], "inactive", expected_version=b["version"], by=FP_BY)
+    store.set_firm_status(c["id"], "left", expected_version=c["version"], by=FP_BY)
+    n = len(store.list_audit(pid))
+    for person, code in ((a, "person_left_out"), (b, "person_firm_inactive"),
+                         (c, "person_former")):
+        with pytest.raises(PersonConflict) as e:
+            store.assign_firm_person(pid, person["id"], "staff", by=FP_BY)
+        assert e.value.code == code and e.value.person["id"] == person["id"]
+    assert store.list_directory(pid) == [] and store.list_members(pid) == []
+    assert len(store.list_audit(pid)) == n
+
+
+def test_assign_initials_taken_needs_override(store, clock):
+    from backend.store import InitialsTaken
+
+    pid = _proj(store)
+    p = _kept(store, "ab@nyase.com", "Ann Brook")  # AB NYA-wide
+    store.add_directory_person(pid, "outside_person", name="Ann Brown", initials="AB", by=FP_BY)
+    n = len(store.list_audit(pid))
+    with pytest.raises(InitialsTaken) as e:
+        store.assign_firm_person(pid, p["id"], "staff", by=FP_BY)
+    assert (str(e.value), e.value.holder, e.value.project) == (
+        "initials_taken", "Ann Brown (AB)", "Project J")
+    assert [x["name"] for x in store.list_directory(pid)] == ["Ann Brown"]  # nothing written
+    assert len(store.list_audit(pid)) == n and store.list_members(pid) == []
+    e = store.assign_firm_person(pid, p["id"], "staff", by=FP_BY, initials="abx")
+    assert (e["initials"], e["initialsOverride"]) == ("ABX", True)
+    assert store.firm_person(p["id"])["initials"] == "AB"
+    _firm, _links, _staff, res, fres, _minis = _ppl(store)
+    assert res[(pid, "ABX")] == e["id"] and "ABX" not in fres
+    assert [a["action"] for a in store.list_audit(pid)[:2]] == [
+        "person_initials_override", "member_added"]
+    assert store.list_audit(pid)[0]["detail"] == {"person": e["id"], "kind": "staff",
+                                                  "initials": "ABX"}
+    # a typed override must be free here and not another NYA person's initials
+    q = _kept(store, "cd@nyase.com", "Cy Dee")
+    _kept(store, "zq@nyase.com", "Zed Quill")  # ZQ NYA-wide, not on this project
+    with pytest.raises(InitialsTaken):
+        store.assign_firm_person(pid, q["id"], "staff", by=FP_BY, initials="ABX")
+    with pytest.raises(InitialsTaken) as e:
+        store.assign_firm_person(pid, q["id"], "staff", by=FP_BY, initials="ZQ")
+    assert (e.value.holder, e.value.project) == ("Zed Quill (ZQ)", None)
+
+
+def test_assign_inactive_needs_reactivate(store, clock):
+    from backend.store import PersonConflict
+
+    pid = _proj(store)
+    p = _kept(store, "ann.bee@nyase.com", "Ann Bee")
+    e = store.assign_firm_person(pid, p["id"], "staff", by=FP_BY)
+    store.set_directory_active(pid, e["id"], False, expected_version=e["version"], by=FP_BY)
+    with pytest.raises(PersonConflict) as ex:
+        store.assign_firm_person(pid, p["id"], "pm", by=FP_BY)
+    assert ex.value.code == "person_inactive" and ex.value.person["id"] == e["id"]
+    e = store.assign_firm_person(pid, p["id"], "pm", by=FP_BY, reactivate=True)
+    assert (e["status"], e["role"], e["initials"]) == ("active", "pm", "AB")
+    assert [a["action"] for a in store.list_audit(pid)[:2]] == [
+        "role_changed", "person_reactivated"]
+
+
+def test_assign_inactive_writes_no_access_and_allows_former(store, clock):
+    """people_cli import (Task 6): an inactive assignment in one transaction, also for a
+    person who left NYA or is inactive at NYA; left out stays refused; no access ever."""
+    from backend.store import PersonConflict
+
+    pid = _proj(store)
+    a = _kept(store, "ann.bee@nyase.com", "Ann Bee")
+    b = _kept(store, "bo.cy@nyase.com", "Bo Cy")
+    c = _kept(store, "cy.dee@nyase.com", "Cy Dee")
+    store.set_firm_status(b["id"], "left", expected_version=b["version"], by=FP_BY)
+    store.set_firm_review([{"id": c["id"], "state": "excluded",
+                            "version": store.firm_person(c["id"])["version"]}], by=FP_BY)
+    e = store.assign_firm_person(pid, a["id"], "staff", by=FP_BY, inactive=True,
+                                 initials="NR")
+    assert (e["status"], e["initials"], e["role"]) == ("inactive", "NR", "staff")
+    assert [x["action"] for x in store.list_audit(pid)[:3]] == [
+        "person_inactivated", "person_initials_override", "member_added"]
+    assert store.member_access(pid, "", ["ann.bee@nyase.com"]) == (None, False)
+    f = store.assign_firm_person(pid, b["id"], "pm", by=FP_BY, inactive=True)
+    assert (f["status"], f["initials"]) == ("former", "BC")
+    assert store.member_access(pid, "", ["bo.cy@nyase.com"])[0] is None
+    with pytest.raises(PersonConflict) as ex:
+        store.assign_firm_person(pid, c["id"], "staff", by=FP_BY, inactive=True)
+    assert ex.value.code == "person_left_out"
+    # already listed: unchanged, nothing written
+    n = len(store.list_audit(pid))
+    again = store.assign_firm_person(pid, a["id"], "pm", by=FP_BY, inactive=True)
+    assert (again["id"], again["role"], again["status"]) == (e["id"], "staff", "inactive")
+    assert len(store.list_audit(pid)) == n
+    with pytest.raises(ValueError):
+        store.assign_firm_person(pid, a["id"], "staff", by=FP_BY, inactive=True,
+                                 reactivate=True)
+
+
+def test_upsert_member_email_not_in_firm_list_refused(store, clock):
+    from backend.store import PersonConflict
+
+    pid = _proj(store)
+    with pytest.raises(PersonConflict) as e:
+        store.upsert_member(pid, "new@nyase.com", "staff", FP_BY)
+    assert e.value.code == "not_in_firm_list"
+    assert store.list_members(pid) == [] and store.list_firm_people() == []
+    # someone on the list (linked to Entra) is assigned through the old route
+    _fp_refresh(store, [_eu(1)])
+    m = store.upsert_member(pid, "USER1@nyase.com", "pm", FP_BY)
+    assert (m["email"], m["role"], m["signIn"]) == ("user1@nyase.com", "pm", "invited")
+
+
+def test_upsert_member_email_not_in_firm_list_admin_creates_manual_firm_person(store, clock):
+    pid = _proj(store)
+    m = store.upsert_member(pid, "new@nyase.com", "staff", FP_BY, name="New Person",
+                            create_firm_person=True)
+    p = _by_upn(store, "new@nyase.com")
+    assert (p["source"], p["reviewState"], p["initials"], p["name"]) == (
+        "manual", "kept", "NP", "New Person")
+    assert (m["initials"], m["name"]) == ("NP", "New Person") and m["personId"]
+    assert [a["action"] for a in _firm_audit(store)] == ["firm_person_added"]
+
+
+def test_set_member_initials_sets_project_override_only(store, clock):
+    from backend.store import InitialsTaken
+
+    pa, pb = _proj(store, "pa", "Project A"), _proj(store, "pb", "Project B")
+    p = _kept(store, "ann.bee@nyase.com", "Ann Bee")
+    store.assign_firm_person(pa, p["id"], "staff", by=FP_BY)
+    store.assign_firm_person(pb, p["id"], "staff", by=FP_BY)
+    m = store.set_member_initials(pa, "ann.bee@nyase.com", "anb", FP_BY)
+    assert m["initials"] == "ANB"
+    assert store.firm_person(p["id"])["initials"] == "AB"
+    assert _named(store, pb)["Ann Bee"]["initials"] == "AB"
+    _kept(store, "cy.dee@nyase.com", "Cy Dee")  # CD NYA-wide, not on project A
+    with pytest.raises(InitialsTaken) as e:
+        store.set_member_initials(pa, "ann.bee@nyase.com", "cd", FP_BY)
+    assert (e.value.holder, e.value.project) == ("Cy Dee (CD)", None)
+    # the firm initials clear the override; ANB stays reserved for her
+    store.set_member_initials(pa, "ann.bee@nyase.com", "ab", FP_BY)
+    e = _named(store, pa)["Ann Bee"]
+    assert (e["initials"], e["initialsOverride"], e["initialsHistory"]) == ("AB", False, ["ANB"])
+
+
+# ------------------------------------------------------------------ the heal
+
+def test_list_directory_heals_member_without_row(store, clock):
+    """Old code's invites written after migration 25 (no firm link, no staff row): linked to the
+    person signed in with that object id, else a new firm person (kept, source member)."""
+    pid = _proj(store)
+    _fp_refresh(store, [_eu(1)])
+    known = _by_upn(store, "user1@nyase.com")
+    _put_member(store, pid, "x1@nyase.com", oid=_oid(1).upper(), name="Ada Example1",
+                at=clock())
+    _put_member(store, pid, "new.person@nyase.com", name="New Person", at=clock())
+    assert store.people_backfill_gaps()["unlinked"] == 2
+    people = _named(store, pid)
+    assert set(people) == {"Ada Example1", "New Person"}
+    assert all(p["kind"] == "staff" and not p["memberRowMissing"] for p in people.values())
+    firm, links, *_ = _ppl(store)
+    assert links[(pid, "x1@nyase.com")] == known["id"]
+    newp = firm[links[(pid, "new.person@nyase.com")]]
+    assert (newp["source"], newp["review"], newp["upn"]) == (
+        "member", "kept", "new.person@nyase.com")
+    assert store.people_backfill_gaps() == {"unlinked": 0, "noDirectoryRow": 0,
+                                            "initialsNotReserved": 0}
+    assert len(store.list_firm_people()) == 2
+
+
+def test_heal_links_old_invite_to_signed_in_person(store, clock):
+    pid = _proj(store)
+    _fp_refresh(store, [_eu(1)])
+    _put_member(store, pid, "user1@nyase.com", at=clock())  # invited by old code, no oid
+    (p,) = store.list_directory(pid)
+    assert p["name"] == "Ada Example1"
+    assert len(store.list_firm_people()) == 1  # no second firm person
+
+
+def test_heal_reports_initials_clash(store, clock):
+    """R3.3: old code gave a member initials an outside person holds: both listed, both
+    flagged, the member shows no initials (never an unreserved value), nothing dropped."""
+    pid = _proj(store)
+    _put_outside(store, pid, "a" * 12, "Eric Snow", "ES", at=clock())
+    _put_member(store, pid, "es@nyase.com", name="Eleanor Siow", initials="ES", at=clock())
+    people = _named(store, pid)
+    assert set(people) == {"Eric Snow", "Eleanor Siow"}
+    assert (people["Eleanor Siow"]["initials"], people["Eleanor Siow"]["initialsConflict"]) == (
+        "", True)
+    assert (people["Eric Snow"]["initials"], people["Eric Snow"]["initialsConflict"]) == (
+        "ES", True)
+    assert _named(store, pid) == people  # a second read succeeds and changes nothing
+    assert store.people_backfill_gaps()["initialsNotReserved"] == 1
+    # a PM picks project-only initials: the flag clears
+    e = store.set_directory_initials(pid, people["Eleanor Siow"]["id"], "ESW",
+                                     expected_version=people["Eleanor Siow"]["version"], by=FP_BY)
+    assert (e["initials"], e["initialsConflict"]) == ("ESW", False)
+    assert not _named(store, pid)["Eric Snow"]["initialsConflict"]
+
+
+@pytest.mark.db
+def test_heal_initials_clash_commits_and_flags(pg_store, clock):
+    """R3.3 under the deferred initials foreign keys: the heal commits, the member's override
+    stays NULL and the wanted value is in `conflict_initials`."""
+    store = pg_store
+    pid = _proj(store)
+    _put_outside(store, pid, "b" * 12, "Ann Brown", "AB", at=clock())
+    _put_member(store, pid, "m@nyase.com", name="Mo Bee", initials="AB", at=clock())
+    for _ in range(2):
+        people = _named(store, pid)
+        assert people["Mo Bee"]["initialsConflict"] and people["Ann Brown"]["initialsConflict"]
+    _firm, links, staff, *_ = _ppl(store)
+    row = staff[(pid, links[(pid, "m@nyase.com")])]
+    assert (row["override"], row["conflict"]) == (None, "AB")
+
+
+def test_list_directory_keeps_member_without_member_row(store, clock):
+    pid = _proj(store)
+    p = _kept(store, "ann.bee@nyase.com", "Ann Bee")
+    store.assign_firm_person(pid, p["id"], "staff", by=FP_BY)
+    _drop_member_raw(store, pid, "ann.bee@nyase.com")  # old code's hard delete
+    (e,) = store.list_directory(pid)
+    assert (e["memberRowMissing"], e["status"], e["name"], e["initials"]) == (
+        True, "inactive", "Ann Bee", "AB")
+
+
+def test_effective_initials_reserved_after_heal(store, clock):
+    """R3.2: P invited-only in B without initials, firm initials ES from A, ES held in B by Ed:
+    after the migration P shows nothing (flagged); after the first heal, a derived
+    project-only override. Never two ES in B."""
+    t0 = clock()
+    for pid, name in (("pa", "Project A"), ("pb", "Project B")):
+        _proj(store, pid, name)
+    _put_member(store, "pa", "es@nyase.com", oid=_oid(1), name="Eleanor Siow", initials="ES",
+                at=t0)
+    _put_member(store, "pb", "es@nyase.com", name="Eleanor Siow", at=t0)
+    _put_member(store, "pb", "ed@nyase.com", name="Ed Smith", initials="ES",
+                at=t0 + timedelta(minutes=1))
+    _migrate_25(store)
+    _firm, links, staff, *_ = _ppl(store)
+    p_row = staff[("pb", links[("pb", "es@nyase.com")])]
+    assert (p_row["override"], p_row["conflict"]) == (None, "ES")
+    people = _named(store, "pb")
+    assert people["Ed Smith"]["initials"] == "ES"
+    assert (people["Eleanor Siow"]["initials"], people["Eleanor Siow"]["initialsOverride"],
+            people["Eleanor Siow"]["initialsConflict"]) == ("ESI", True, False)
+    assert _named(store, "pa")["Eleanor Siow"]["initials"] == "ES"
+    assert store.people_backfill_gaps()["initialsNotReserved"] == 0
+
+
+def test_outside_person_cannot_take_staff_effective_initials(store, clock):
+    from backend.store import InitialsTaken
+
+    pid = _proj(store)
+    p = _kept(store, "es@nyase.com", "Eleanor Siow")
+    store.assign_firm_person(pid, p["id"], "staff", by=FP_BY)
+    e = store.add_directory_person(pid, "outside_person", name="Ed Smith", by=FP_BY)
+    assert e["initials"] not in ("", "ES")
+    with pytest.raises(InitialsTaken) as ex:
+        store.add_directory_person(pid, "outside_person", name="Ed Stone", initials="es",
+                                   by=FP_BY)
+    assert (ex.value.holder, ex.value.project) == ("Eleanor Siow (ES)", "Project J")
+
+
+# ------------------------------------------------------------------ outside people, companies
+
+def test_add_outside_person_and_company_default_initials(store, clock):
+    from backend.people_directory import PersonInputError
+
+    pid = _proj(store)
+    a = store.add_directory_person(pid, "outside_person", name="Side Plate", company="Acme",
+                                   email="SP@acme.com", by=FP_BY)
+    assert (a["kind"], a["name"], a["initials"], a["company"], a["email"], a["status"]) == (
+        "outside_person", "Side Plate", "SP", "Acme", "sp@acme.com", "active")
+    assert (a["role"], a["signIn"], a["firmPersonId"], a["firmStatus"]) == (
+        None, None, None, None)
+    c = store.add_directory_person(pid, "company", name="SCHUFF", by=FP_BY)
+    assert c["initials"] == "SCHUFF"
+    c2 = store.add_directory_person(pid, "company", name="Side Pieces", by=FP_BY)
+    assert c2["initials"] not in ("", "SP")
+    assert store.list_audit(pid)[0]["detail"] == {"person": c2["id"], "kind": "company",
+                                                  "initials": c2["initials"]}
+    for kind, kw, code in (("staff", {}, "kind_not_allowed"),
+                           ("outside_person", {"name": " "}, "name_required"),
+                           ("company", {"email": "x@y.com"}, "field_not_allowed")):
+        with pytest.raises(PersonInputError) as e:
+            store.add_directory_person(pid, kind, **{"name": "Zed", **kw}, by=FP_BY)
+        assert e.value.code == code
+    with pytest.raises(KeyError):
+        store.add_directory_person("nope-1", "company", name="HDR", by=FP_BY)
+
+
+def test_initials_reserved_across_kinds_and_time(store, clock):
+    from backend.store import InitialsTaken
+
+    pid = _proj(store)
+    es = _kept(store, "es@nyase.com", "Eleanor Siow")
+    store.assign_firm_person(pid, es["id"], "staff", by=FP_BY)
+    snow = store.add_directory_person(pid, "outside_person", name="Eric Snow", by=FP_BY)
+    assert snow["initials"] == "ESN"
+    es = store.set_firm_person(es["id"], expected_version=es["version"], by=FP_BY,
+                               initials="ESI")
+    # ES stays hers: nobody else takes it here
+    with pytest.raises(InitialsTaken):
+        store.add_directory_person(pid, "outside_person", name="Ed Sun", initials="ES",
+                                   by=FP_BY)
+    with pytest.raises(InitialsTaken):
+        store.set_directory_initials(pid, snow["id"], "ES", expected_version=snow["version"],
+                                     by=FP_BY)
+    assert _named(store, pid)["Eleanor Siow"]["initials"] == "ESI"
+    # she can take it back
+    store.set_firm_person(es["id"], expected_version=es["version"], by=FP_BY, initials="ES")
+    assert {n: p["initials"] for n, p in _named(store, pid).items()} == {
+        "Eleanor Siow": "ES", "Eric Snow": "ESN"}
+
+
+@pytest.mark.db
+def test_concurrent_adds_get_distinct_initials(pg_store, clock):
+    from backend import pg_store as pg_store_mod
+
+    pid = _proj(pg_store)
+    second = pg_store_mod.PostgresStore(pg_store._pool, now=clock, box=pg_store._box)
+    barrier = threading.Barrier(2)
+    out, errors = [], []
+
+    def add(s, name):
+        try:
+            barrier.wait(timeout=20)
+            out.append(s.add_directory_person(pid, "outside_person", name=name, by=FP_BY))
+        except Exception as e:  # noqa: BLE001 - reported below
+            errors.append(repr(e))
+
+    threads = [threading.Thread(target=add, args=a)
+               for a in ((pg_store, "Eleanor Siow"), (second, "Eric Song"))]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=20)
+    assert not errors and len(out) == 2
+    assert len({p["initials"] for p in out}) == 2
+
+
+def test_add_duplicate_name_needs_confirm(store, clock):
+    from backend.store import PersonConflict
+
+    pid = _proj(store)
+    a = store.add_directory_person(pid, "outside_person", name="Side Plate", company="Acme",
+                                   by=FP_BY)
+    with pytest.raises(PersonConflict) as e:
+        store.add_directory_person(pid, "outside_person", name=" side  PLATE ", company="ACME",
+                                   by=FP_BY)
+    assert e.value.code == "person_exists" and e.value.person["id"] == a["id"]
+    b = store.add_directory_person(pid, "outside_person", name="Side Plate", company="Acme",
+                                   by=FP_BY, confirm_duplicate=True)
+    assert b["id"] != a["id"] and b["initials"] != "SP"
+    store.add_directory_person(pid, "outside_person", name="Side Plate", company="Beta",
+                               by=FP_BY)  # another company: not a duplicate
+    assert len(store.list_directory(pid)) == 3
+
+
+def test_update_person_stale_version(store, clock):
+    from backend.people_directory import PersonInputError
+    from backend.store import StalePerson
+
+    pid = _proj(store)
+    a = store.add_directory_person(pid, "outside_person", name="Side Plate", company="Acme",
+                                   by=FP_BY)
+    a2 = store.update_directory_person(pid, a["id"], expected_version=a["version"], by=FP_BY,
+                                       company="Beta")
+    assert (a2["company"], a2["version"]) == ("Beta", a["version"] + 1)
+    assert store.list_audit(pid)[0]["detail"] == {"person": a["id"], "kind": "outside_person",
+                                                  "fields": ["company"]}
+    n = len(store.list_audit(pid))
+    with pytest.raises(StalePerson) as e:
+        store.update_directory_person(pid, a["id"], expected_version=a["version"], by=FP_BY,
+                                      name="Other")
+    assert e.value.current["company"] == "Beta" and len(store.list_audit(pid)) == n
+    same = store.update_directory_person(pid, a["id"], expected_version=None, by=FP_BY,
+                                         company="Beta")
+    assert same["version"] == a2["version"] and len(store.list_audit(pid)) == n
+    p = _kept(store, "ann.bee@nyase.com", "Ann Bee")
+    s = store.assign_firm_person(pid, p["id"], "staff", by=FP_BY)
+    with pytest.raises(PersonInputError) as e:
+        store.update_directory_person(pid, s["id"], expected_version=None, by=FP_BY, name="X")
+    assert e.value.code == "staff_fields_on_firm_list"
+    with pytest.raises(KeyError):
+        store.update_directory_person(pid, "f" * 12, expected_version=None, by=FP_BY, name="X")
+
+
+def test_set_directory_active_round_trip_audited(store, clock):
+    from backend.store import StalePerson
+
+    pid = _proj(store)
+    a = store.add_directory_person(pid, "outside_person", name="Side Plate", by=FP_BY)
+    x = store.set_directory_active(pid, a["id"], False, expected_version=a["version"],
+                                   by="pm@nyase.com")
+    assert (x["status"], x["inactiveBy"], x["version"]) == (
+        "inactive", "pm@nyase.com", a["version"] + 1)
+    entry = store.list_audit(pid)[0]
+    assert (entry["action"], entry["detail"]) == (
+        "person_inactivated", {"person": a["id"], "kind": "outside_person", "initials": "SP"})
+    n = len(store.list_audit(pid))
+    store.set_directory_active(pid, a["id"], False, expected_version=None, by=FP_BY)  # no-op
+    assert len(store.list_audit(pid)) == n
+    with pytest.raises(StalePerson):
+        store.set_directory_active(pid, a["id"], True, expected_version=a["version"], by=FP_BY)
+    y = store.set_directory_active(pid, a["id"], True, expected_version=x["version"], by=FP_BY)
+    assert (y["status"], y["inactiveAt"], y["inactiveBy"]) == ("active", None, "")
+    assert store.list_audit(pid)[0]["action"] == "person_reactivated"
+
+
+def test_inactive_person_keeps_initials_reserved(store, clock):
+    from backend.store import InitialsTaken
+
+    pid = _proj(store)
+    a = store.add_directory_person(pid, "outside_person", name="Side Plate", by=FP_BY)
+    store.set_directory_active(pid, a["id"], False, expected_version=None, by=FP_BY)
+    b = store.add_directory_person(pid, "outside_person", name="Sam Pike", by=FP_BY)
+    assert b["initials"] not in ("SP", "")
+    with pytest.raises(InitialsTaken) as e:
+        store.add_directory_person(pid, "outside_person", name="Sue Park", initials="SP",
+                                   by=FP_BY)
+    assert e.value.holder == "Side Plate (SP)"
+
+
+def test_directory_writes_do_not_move_view_generation(store, clock):
+    pid = _proj(store)
+    before = store.view_generation(pid)
+    p = _kept(store, "ann.bee@nyase.com", "Ann Bee")
+    e = store.assign_firm_person(pid, p["id"], "staff", by=FP_BY)
+    a = store.add_directory_person(pid, "outside_person", name="Side Plate", by=FP_BY)
+    a = store.update_directory_person(pid, a["id"], expected_version=None, by=FP_BY,
+                                      company="Acme")
+    store.set_directory_initials(pid, a["id"], "SPX", expected_version=None, by=FP_BY)
+    store.set_directory_active(pid, e["id"], False, expected_version=None, by=FP_BY)
+    store.assign_firm_person(pid, p["id"], "pm", by=FP_BY, reactivate=True)
+    store.set_member_initials(pid, "ann.bee@nyase.com", "ANB", FP_BY)
+    store.fill_member_name(pid, "ann.bee@nyase.com", "Ann Bee", FP_BY)
+    store.member_access(pid, _oid(7), {"ann.bee@nyase.com"}, "Ann Bee")
+    store.remove_member(pid, "ann.bee@nyase.com", FP_BY)
+    store.list_directory(pid)
+    store.directory_labels(pid, [e["id"], a["id"]])
+    store.directory_person(pid, a["id"])
+    store.people_stamp(pid)
+    store.list_members(pid)
+    store.memberships(_oid(7), {"ann.bee@nyase.com"})
+    store.firm_left(_oid(7), {"ann.bee@nyase.com"})
+    assert store.view_generation(pid) == before
+
+
+def test_directory_labels(store, clock):
+    pid = _proj(store)
+    p = _kept(store, "ann.bee@nyase.com", "Ann Bee")
+    e = store.assign_firm_person(pid, p["id"], "staff", by=FP_BY)
+    c = store.add_directory_person(pid, "company", name="HDR", by=FP_BY)
+    store.set_directory_active(pid, c["id"], False, expected_version=None, by=FP_BY)
+    assert store.directory_labels(pid, [e["id"], c["id"], "f" * 12, ""]) == {
+        e["id"]: {"label": "Ann Bee (AB)", "initials": "AB", "status": "active"},
+        c["id"]: {"label": "HDR", "initials": "HDR", "status": "inactive"}}
+    assert store.directory_labels(pid, []) == {}
+    store.set_firm_status(p["id"], "left", expected_version=p["version"], by=FP_BY)
+    assert store.directory_labels(pid, [e["id"]])[e["id"]]["status"] == "former"
+
+
+@pytest.mark.db
+def test_directory_labels_one_query(pg_store, clock, monkeypatch):
+    import psycopg
+
+    pid = _proj(pg_store)
+    ids = [pg_store.add_directory_person(pid, "outside_person", name=f"Person {c}", by=FP_BY)["id"]
+           for c in "ABCDE"]
+    executed = []
+    real = psycopg.Connection.execute
+
+    def counting(self, query, *a, **kw):
+        executed.append(str(query))
+        return real(self, query, *a, **kw)
+
+    monkeypatch.setattr(psycopg.Connection, "execute", counting)
+    labels = pg_store.directory_labels(pid, ids)
+    monkeypatch.undo()
+    assert len(labels) == 5
+    assert len([q for q in executed if "directory_people" in q]) == 1
+
+
+def test_unregister_existing_refuses_with_directory_people(store, clock, rfi_factory):
+    _legacy(store, clock, rfi_factory)
+    store.register_existing(LEGACY, "Hospital", "admin@nya.com", {})
+    store.add_directory_person(LEGACY, "company", name="HDR", by="admin@nya.com")
+    with pytest.raises(ValueError, match="has people"):
+        store.unregister_existing(LEGACY, "admin@nya.com")
+    assert store.get_project(LEGACY) is not None
+
+
+# ------------------------------------------------------------------ access
+
+def test_inactive_member_has_no_role(store, clock):
+    pid = _proj(store)
+    store.upsert_member(pid, "a@nyase.com", "pm", FP_BY, create_firm_person=True)
+    assert store.member_access(pid, _oid(1), {"a@nyase.com"}) == ("pm", False)
+    store.remove_member(pid, "a@nyase.com", FP_BY)
+    assert store.member_access(pid, _oid(1), {"a@nyase.com"}) == (None, False)
+    assert store.member_role(pid, _oid(1), {"a@nyase.com"}) is None
+    assert store.memberships(_oid(1), {"a@nyase.com"}) == {}
+
+
+def test_firm_inactive_member_has_no_role_on_any_project(store, clock):
+    pa, pb = _proj(store, "pa", "Project A"), _proj(store, "pb", "Project B")
+    p = _kept(store, "a@nyase.com", "Ann Bee")
+    store.assign_firm_person(pa, p["id"], "pm", by=FP_BY)
+    store.assign_firm_person(pb, p["id"], "staff", by=FP_BY)
+    assert store.memberships(_oid(1), {"a@nyase.com"}) == {"pa": "pm", "pb": "staff"}
+    store.set_firm_status(p["id"], "inactive", expected_version=p["version"], by=FP_BY)
+    for pid in (pa, pb):
+        assert store.member_access(pid, _oid(1), {"a@nyase.com"}) == (None, False)
+    assert store.memberships(_oid(1), {"a@nyase.com"}) == {}
+    assert store.firm_left(_oid(1), {"a@nyase.com"}) is False
+
+
+def test_left_member_has_no_role_anywhere(store, clock):
+    pa, pb = _proj(store, "pa", "Project A"), _proj(store, "pb", "Project B")
+    p = _kept(store, "a@nyase.com", "Ann Bee")
+    store.assign_firm_person(pa, p["id"], "pm", by=FP_BY)
+    assert store.member_access(pa, _oid(1), {"a@nyase.com"}) == ("pm", False)  # links oid 1
+    p = store.firm_person(p["id"])
+    store.set_firm_status(p["id"], "left", expected_version=p["version"], by=FP_BY)
+    assert store.member_access(pa, _oid(1), {"a@nyase.com"}) == (None, True)
+    assert store.member_access(pb, _oid(1), {"a@nyase.com"}) == (None, True)
+    assert store.memberships(_oid(1), {"a@nyase.com"}) == {}
+    assert store.firm_left(_oid(1), set()) is True
+
+
+def test_member_access_nonmember_left_returns_none_true(store, clock):
+    """An env Admin / Principal who left: no member row anywhere, still `left` (S2)."""
+    pid = _proj(store)
+    _fp_refresh(store, [_eu(1)])
+    p = _by_upn(store, "user1@nyase.com")
+    store.set_firm_status(p["id"], "left", expected_version=p["version"], by=FP_BY)
+    assert store.member_access(pid, _oid(1), {"user1@nyase.com"}) == (None, True)
+    assert store.member_access(pid, _oid(9), {"nobody@nyase.com"}) == (None, False)
+    assert store.member_access("nope-1", _oid(1), set()) == (None, True)
+
+
+def test_member_access_left_matches_email_only_without_oid(store, clock):
+    """UPN re-use: a left row with oid 1 and UPN x; a new hire (oid 2) signing in as x is not
+    left. A left row without an oid is matched by email."""
+    _fp_refresh(store, [_eu(1, upn="x@nyase.com")])
+    old = _by_upn(store, "x@nyase.com")
+    store.set_firm_status(old["id"], "left", expected_version=old["version"], by=FP_BY)
+    assert store.firm_left(_oid(2), {"x@nyase.com"}) is False
+    assert store.firm_left(_oid(1), set()) is True
+    y = _kept(store, "y@nyase.com", "Yan Moss")
+    store.set_firm_status(y["id"], "left", expected_version=y["version"], by=FP_BY)
+    assert store.firm_left(_oid(3), {"Y@nyase.com"}) is True
+    assert store.firm_left("", {"y@nyase.com"}) is True
+
+
+def test_member_access_oid_case_insensitive(store, clock):
+    pid = _proj(store)
+    _put_member(store, pid, "a@nyase.com", oid=_oid(5).upper(), name="Ann Bee", initials="AB",
+                at=clock())
+    _migrate_25(store)
+    assert store.member_access(pid, _oid(5).upper(), set()) == ("staff", False)
+    assert store.member_access(pid, _oid(5), set()) == ("staff", False)
+    assert store.memberships(_oid(5).upper(), set()) == {pid: "staff"}
+
+
+@pytest.mark.db
+def test_member_access_single_query(pg_store, clock, monkeypatch):
+    import psycopg
+
+    pid = _proj(pg_store)
+    p = _kept(pg_store, "a@nyase.com", "Ann Bee")
+    pg_store.assign_firm_person(pid, p["id"], "pm", by=FP_BY)
+    assert pg_store.member_access(pid, _oid(1), {"a@nyase.com"}, "Ann Bee") == ("pm", False)
+    executed = []
+    real = psycopg.Connection.execute
+
+    def counting(self, query, *a, **kw):
+        executed.append(str(query))
+        return real(self, query, *a, **kw)
+
+    monkeypatch.setattr(psycopg.Connection, "execute", counting)
+    assert pg_store.member_access(pid, _oid(1), {"a@nyase.com"}, "Ann Bee") == ("pm", False)
+    monkeypatch.undo()
+    assert len([q for q in executed if "project_members" in q or "firm_people" in q]) == 1
+
+
+def test_memberships_skip_inactive_and_firm_inactive(store, clock):
+    pa, pb, pc = (_proj(store, f"p{c}", f"Project {c}") for c in "abc")
+    p = _kept(store, "a@nyase.com", "Ann Bee")
+    q = _kept(store, "q@nyase.com", "Quin Roe")
+    e = store.assign_firm_person(pa, p["id"], "pm", by=FP_BY)
+    store.assign_firm_person(pb, p["id"], "staff", by=FP_BY)
+    store.assign_firm_person(pc, q["id"], "staff", by=FP_BY)
+    store.set_directory_active(pa, e["id"], False, expected_version=None, by=FP_BY)
+    assert store.memberships(_oid(1), {"a@nyase.com"}) == {"pb": "staff"}
+    store.set_firm_status(q["id"], "inactive", expected_version=q["version"], by=FP_BY)
+    assert store.memberships(_oid(2), {"q@nyase.com"}) == {}
+
+
+def test_member_access_and_firm_left_do_not_move_view_generation(store, clock):
+    pid = _proj(store)
+    _put_member(store, pid, "a@nyase.com", at=clock())  # old-code invite: the fill heals it
+    before = store.view_generation(pid)
+    assert store.member_access(pid, _oid(1), {"a@nyase.com"}, "Ann Bee") == ("staff", False)
+    store.firm_left(_oid(1), {"a@nyase.com"})
+    store.memberships(_oid(1), {"a@nyase.com"})
+    assert store.view_generation(pid) == before
+
+
+def test_sign_in_derives_firm_initials_for_member_without_directory_row(store, clock):
+    pid = _proj(store)
+    _put_member(store, pid, "es@nyase.com", at=clock())  # no link, no row, no name
+    assert store.member_access(pid, _oid(1), {"es@nyase.com"}, "Eleanor Siow") == (
+        "staff", False)
+    (e,) = store.list_directory(pid)
+    assert (e["name"], e["initials"], e["signIn"], e["initialsOverride"]) == (
+        "Eleanor Siow", "ES", "signed_in", False)
+    p = store.firm_person(e["firmPersonId"])
+    assert (p["initials"], p["linked"]) == ("ES", True)
+    assert _member_oid(store, pid, "es@nyase.com") == _oid(1)
+
+
+def test_sign_in_name_fill_audits_initials(store, clock):
+    pid = _proj(store)
+    store.upsert_member(pid, "es@nyase.com", "staff", FP_BY, create_firm_person=True)
+    store.member_access(pid, _oid(1), {"es@nyase.com"}, "Eleanor Siow")
+    entry = store.list_audit(pid)[0]
+    assert (entry["action"], entry["by"], entry["detail"]) == (
+        "member_name_filled", "es@nyase.com",
+        {"email": "es@nyase.com", "nameSet": True, "initials": "ES"})
+    n = len(store.list_audit(pid))
+    store.member_access(pid, _oid(1), {"es@nyase.com"}, "Someone Else")  # never again
+    assert len(store.list_audit(pid)) == n
+
+
+def test_sign_in_derived_initials_skip_reserved(store, clock):
+    """An outside person holds ES in the project: member Eleanor Siow gets ESI NYA-wide."""
+    pid = _proj(store)
+    store.add_directory_person(pid, "outside_person", name="Ed Sun", initials="ES", by=FP_BY)
+    store.upsert_member(pid, "es@nyase.com", "staff", FP_BY, create_firm_person=True)
+    store.member_access(pid, _oid(1), {"es@nyase.com"}, "Eleanor Siow")
+    e = _named(store, pid)["Eleanor Siow"]
+    assert (e["initials"], e["initialsOverride"]) == ("ESI", False)
+    assert store.firm_person(e["firmPersonId"])["initials"] == "ESI"
+
+
+# ------------------------------------------------------------------ identity (R3.1, R3.4, S9)
+
+def test_new_hire_with_reused_upn_of_left_unsigned_person_not_locked_out_after_refresh(
+        store, clock):
+    from backend.store import PersonConflict
+
+    pid = _proj(store)
+    _put_member(store, pid, "x@nyase.com", name="Old Holder", at=clock())
+    _migrate_25(store)
+    old = _by_upn(store, "x@nyase.com")
+    store.set_firm_status(old["id"], "left", expected_version=old["version"], by=FP_BY)
+    assert store.member_access(pid, _oid(1), {"x@nyase.com"}) == (None, True)  # 403 for now
+    _fp_refresh(store, [_eu(1, upn="x@nyase.com")])  # adds the new hire, blocks the old row
+    new = next(p for p in store.list_firm_people() if p["id"] != old["id"])
+    assert new["reviewState"] == "new"
+    (m_old,) = store.list_members(pid)
+    assert m_old["addressable"] is False and not m_old["email"].startswith("former:")
+    with pytest.raises(PersonConflict) as e:  # the old route cannot address the retired row
+        store.set_member_initials(pid, "x@nyase.com", "OH", FP_BY)
+    assert e.value.code == "member_not_addressable"
+    assert store.member_access(pid, _oid(1), {"x@nyase.com"}) == (None, False)
+    new = _keep(store, new)
+    store.assign_firm_person(pid, new["id"], "staff", by=FP_BY)
+    assert store.member_access(pid, _oid(1), {"x@nyase.com"}) == ("staff", False)
+    members = store.list_members(pid)
+    assert len(members) == 2 and len(store.list_directory(pid)) == 2
+    assert all(not m["email"].startswith(("former:", "oid:", "fp:")) for m in members)
+
+
+def test_sign_in_never_binds_oid_to_other_firm_persons_member_row(store, clock):
+    pid = _proj(store)
+    _put_member(store, pid, "x@nyase.com", name="Former Holder", at=clock())
+    _migrate_25(store)  # the former holder: no object id, not left
+    _fp_refresh(store, [_eu(1, upn="y@nyase.com")], complete=False)  # the new hire's own row
+    assert store.member_access(pid, _oid(1), {"x@nyase.com", "y@nyase.com"}) == (None, False)
+    assert _member_oid(store, pid, "x@nyase.com") is None
+    assert store.memberships(_oid(1), {"x@nyase.com"}) == {}
+
+
+def test_new_hire_not_refused_by_former_invite_row(store, clock):
+    pid = _proj(store)
+    _put_member(store, pid, "x@nyase.com", name="Former Holder", at=clock())
+    _migrate_25(store)
+    old = _by_upn(store, "x@nyase.com")
+    store.set_firm_status(old["id"], "left", expected_version=old["version"], by=FP_BY)
+    _fp_refresh(store, [_eu(2, upn="z@nyase.com")], complete=False)
+    assert store.member_access(pid, _oid(2), {"x@nyase.com", "z@nyase.com"}) == (None, False)
+    assert store.firm_left(_oid(2), {"x@nyase.com"}) is False
+
+
+def test_email_match_skips_link_blocked_rows(store, clock):
+    pid = _proj(store)
+    _put_member(store, pid, "x@nyase.com", name="Old Holder", at=clock())
+    _migrate_25(store)
+    old = _by_upn(store, "x@nyase.com")
+    store.set_firm_status(old["id"], "left", expected_version=old["version"], by=FP_BY)
+    _fp_refresh(store, [_eu(1, upn="x@nyase.com")])  # blocks the old row
+    # a third account signing in with that email: neither left nor a member through it
+    assert store.firm_left(_oid(9), {"x@nyase.com"}) is False
+    assert store.member_access(pid, _oid(9), {"x@nyase.com"}) == (None, False)
+    assert store.find_firm_person(oid=_oid(9), emails=["x@nyase.com"]) is None
+
+
+def test_member_access_matches_firm_person_id_of_token_oid(store, clock):
+    pid = _proj(store)
+    _fp_refresh(store, [_eu(1)])
+    p = _keep(store, _by_upn(store, "user1@nyase.com"))
+    store.assign_firm_person(pid, p["id"], "pm", by=FP_BY)
+    assert store.member_access(pid, _oid(1), set()) == ("pm", False)  # no email in the token
+    assert store.memberships(_oid(1), set()) == {pid: "pm"}
+    assert _member_oid(store, pid, "user1@nyase.com") == _oid(1)  # filled at first sign-in
+
+
+def test_fp_key_member_signs_in_by_email(store, clock):
+    """R3.4: the member key is not the sign-in email; the firm row's email is."""
+    pid = _proj(store)
+    p = _kept(store, "alias@nyase.com", "Ann Bee")
+    store.assign_firm_person(pid, p["id"], "staff", by=FP_BY)
+    _set_firm_raw(store, p["id"], upn="real@nyase.com", email="real@nyase.com")
+    assert store.member_access(pid, _oid(4), {"real@nyase.com"}) == ("staff", False)
+    assert store.memberships(_oid(4), {"real@nyase.com"}) == {pid: "staff"}
+
+
+def test_assign_reused_upn_on_project_of_former_holder(store, clock):
+    pid = _proj(store)
+    _put_member(store, pid, "x@nyase.com", oid=_oid(1), name="Former Holder", at=clock())
+    _migrate_25(store)
+    _firm, links, *_ = _ppl(store)
+    old_id = links[(pid, "x@nyase.com")]
+    old = store.firm_person(old_id)
+    store.set_firm_status(old_id, "left", expected_version=old["version"], by=FP_BY)
+    _fp_refresh(store, [_eu(2, upn="x@nyase.com")], complete=False)
+    new = _keep(store, next(p for p in store.list_firm_people() if p["id"] != old_id))
+    e = store.assign_firm_person(pid, new["id"], "staff", by=FP_BY)
+    _firm, links, staff, *_ = _ppl(store)
+    old_did = staff[(pid, old_id)]["id"]
+    assert links[(pid, "x@nyase.com")] == new["id"]
+    assert links[(pid, "former:" + old_did)] == old_id
+    assert {p["id"] for p in store.list_directory(pid)} == {e["id"], old_did}
+    assert ("member_key_retired", {"person": old_did}) in [
+        (a["action"], a["detail"]) for a in store.list_audit(pid)]
+    assert all(not m["email"].startswith("former:") for m in store.list_members(pid))
+    assert store.member_access(pid, _oid(2), {"x@nyase.com"}) == ("staff", False)
+    assert store.member_access(pid, _oid(1), {"x@nyase.com"}) == (None, True)
+
+
+def test_list_members_never_returns_synthetic_key(store, clock):
+    pid = _proj(store)
+    _put_member(store, pid, "x@nyase.com", name="Old Holder", at=clock())
+    _migrate_25(store)
+    old = _by_upn(store, "x@nyase.com")
+    store.set_firm_status(old["id"], "left", expected_version=old["version"], by=FP_BY)
+    _fp_refresh(store, [_eu(1, upn="x@nyase.com")])
+    for m in store.list_members(pid):
+        assert "@" in m["email"] or m["email"] == ""
+        assert not m["email"].startswith(("former:", "oid:", "fp:"))
+
+
+def test_no_synthetic_member_key_literals_in_backend():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1] / "backend"
+    for path in root.rglob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        assert '"oid:"' not in text and '"fp:"' not in text, path
+
+
+def test_sign_in_relinks_csv_oid(store, clock):
+    """S9: a users-file row whose object id differs from the token's (same UPN, no row holds
+    the token's) is re-linked at sign-in; Graph / token / backfill links never are."""
+    pid = _proj(store)
+    _fp_refresh(store, [_eu(1)], source="csv")
+    p = _keep(store, _by_upn(store, "user1@nyase.com"))
+    store.assign_firm_person(pid, p["id"], "staff", by=FP_BY)
+    assert store.member_access(pid, _oid(9), {"user1@nyase.com"}) == ("staff", False)
+    firm, *_ = _ppl(store)
+    assert (firm[p["id"]]["oid"], firm[p["id"]]["oid_source"]) == (_oid(9), "token")
+    assert ("firm_person_relinked", {"person": p["id"], "via": "sign_in"}) in [
+        (a["action"], a["detail"]) for a in _firm_audit(store)]
+    # now token-linked: a different account with that UPN is not re-linked
+    assert store.member_access(pid, _oid(8), {"user1@nyase.com"}) == (None, False)
+    assert _ppl(store)[0][p["id"]]["oid"] == _oid(9)
+
+
+def test_people_stamp_moves_on_rename_and_status(store, clock):
+    pid = _proj(store)
+    p = _kept(store, "ann.bee@nyase.com", "Ann Bee")
+    e = store.assign_firm_person(pid, p["id"], "staff", by=FP_BY)
+    s0 = store.people_stamp(pid)
+    assert store.people_stamp(pid) == s0
+    store.member_access(pid, _oid(1), {"ann.bee@nyase.com"})
+    p = store.firm_person(p["id"])
+    store.list_directory(pid)
+    s1 = store.people_stamp(pid)
+    store.set_firm_person(p["id"], expected_version=p["version"], by=FP_BY,
+                          name_override="Ann B. Bee")
+    s2 = store.people_stamp(pid)
+    assert s2 != s1
+    store.set_directory_active(pid, e["id"], False, expected_version=None, by=FP_BY)
+    s3 = store.people_stamp(pid)
+    assert s3 != s2
+    assert store.people_stamp(pid) == s3
+
+
+# ------------------------------------------------------------------ locks (R2.5, R3.5)
+
+def test_lock_initials_only_in_lock_people():
+    """R2.5 / R3.5: `_lock_initials` is called only inside `_lock_people`, and every public
+    Postgres method that writes people takes `_lock_people` (directly or through the heal)
+    before its first such write."""
+    import ast
+    import inspect
+    import textwrap
+
+    from backend import pg_store as pg_store_mod
+
+    src = inspect.getsource(pg_store_mod)
+    tree = ast.parse(src)
+    callers = set()
+    for fn in ast.walk(tree):
+        if isinstance(fn, ast.FunctionDef):
+            for node in ast.walk(fn):
+                if isinstance(node, ast.Call)                         and getattr(node.func, "attr", "") == "_lock_initials":
+                    callers.add(fn.name)
+    assert callers == {"_lock_people"}
+    writers = ("UPDATE firm_people", "INSERT INTO firm_people", "_insert_firm_person(",
+               "_set_firm_initials(", "_ensure_member_rows(", "_assign(", "_fill_name(",
+               "_set_staff_override(", "_set_active(", "_sign_in_fill(", "_apply_plan(",
+               "INSERT INTO directory_people", "INSERT INTO directory_initials",
+               "_reserve(", "_retire_blocked_keys(", "_bump(")
+    cls = pg_store_mod.PostgresStore
+    # helpers that take `_lock_people` first themselves (checked here) count as the lock
+    delegates = ("_sign_in_fill", "_apply_plan", "_heal_if_due")
+    for name in delegates:
+        body = inspect.getsource(getattr(cls, name)).split(chr(10), 1)[1]  # without the def line
+        lock = body.find("_lock_people(")
+        hits = [body.find(w) for w in writers if body.find(w) >= 0]
+        assert lock >= 0 and (not hits or lock < min(hits)), name
+    checked = []
+    for name, fn in vars(cls).items():
+        if name.startswith("_") or not callable(fn):
+            continue
+        body = textwrap.dedent(inspect.getsource(fn))
+        hits = [body.find(w) for w in writers if body.find(w) >= 0]
+        if not hits:
+            continue
+        locks = [body.find(t + "(") for t in ("_lock_people", *delegates)]
+        assert any(i >= 0 for i in locks), name
+        assert min(i for i in locks if i >= 0) <= min(hits), name
+        checked.append(name)
+    assert {"assign_firm_person", "upsert_member", "set_firm_review", "set_firm_status",
+            "set_firm_person", "add_firm_person_manual", "resolve_firm_link",
+            "add_directory_person", "set_directory_active"} <= set(checked)
+
+
+@pytest.mark.db
+def test_leave_out_and_assign_race_one_refused(pg_store, clock):
+    """C4: an Admin leaving a new person out and a PM assigning them at once: exactly one of
+    the two is refused, never both committed."""
+    from backend import pg_store as pg_store_mod
+    from backend.store import PersonConflict
+
+    pid = _proj(pg_store)
+    _fp_refresh(pg_store, [_eu(1)])
+    p = _by_upn(pg_store, "user1@nyase.com")
+    second = pg_store_mod.PostgresStore(pg_store._pool, now=clock, box=pg_store._box)
+    barrier = threading.Barrier(2)
+    codes, errors = [], []
+
+    def run(fn):
+        try:
+            barrier.wait(timeout=20)
+            fn()
+            codes.append("ok")
+        except PersonConflict as e:
+            codes.append(e.code)
+        except Exception as e:  # noqa: BLE001 - reported below
+            errors.append(repr(e))
+
+    threads = [
+        threading.Thread(target=run, args=(lambda: pg_store.set_firm_review(
+            [{"id": p["id"], "state": "excluded", "version": p["version"]}], by=FP_BY),)),
+        threading.Thread(target=run, args=(lambda: second.assign_firm_person(
+            pid, p["id"], "staff", by="pm@nyase.com"),))]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=20)
+    assert not errors
+    assert sorted(codes) in (["ok", "person_left_out"], ["ok", "person_on_projects"])
+    state = pg_store.firm_person(p["id"])
+    assert (state["reviewState"] == "excluded") == (state["projects"] == [])
+
+
+@pytest.mark.db
+def test_firm_and_outside_initials_never_collide_concurrently(pg_store, clock):
+    """A kept person on the project deriving "AB" at sign-in while a PM adds outside "Ann
+    Brown" there: different initials, whichever runs first."""
+    from backend import pg_store as pg_store_mod
+
+    store = pg_store
+    pid = _proj(store)
+    _put_member(store, pid, "ab@nyase.com", at=clock())  # kept on the list, no name yet
+    _migrate_25(store)
+    second = pg_store_mod.PostgresStore(store._pool, now=clock, box=store._box)
+    barrier = threading.Barrier(2)
+    errors = []
+
+    def run(fn):
+        try:
+            barrier.wait(timeout=20)
+            fn()
+        except Exception as e:  # noqa: BLE001 - reported below
+            errors.append(repr(e))
+
+    threads = [
+        threading.Thread(target=run, args=(lambda: store.fill_member_name(
+            pid, "ab@nyase.com", "Ann Bell", "cli@nyase.com"),)),
+        threading.Thread(target=run, args=(lambda: second.add_directory_person(
+            pid, "outside_person", name="Ann Brown", by="pm@nyase.com"),))]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=20)
+    assert not errors
+    shown = {p["name"]: p["initials"] for p in store.list_directory(pid)}
+    assert set(shown) == {"Ann Bell", "Ann Brown"} and "" not in shown.values()
+    assert shown["Ann Bell"] != shown["Ann Brown"]
+
+
+@pytest.mark.db
+def test_lock_order_no_deadlock_initials_and_assignment(pg_store, clock):
+    """R2.5: a sign-in fill, a firm initials change and an assignment of the same person run at
+    once: all finish, no DeadlockDetected."""
+    from backend import pg_store as pg_store_mod
+
+    store = pg_store
+    pa, pb, pc = (_proj(store, f"p{c}", f"Project {c}") for c in "abc")
+    p = _kept(store, "ann.bee@nyase.com", "Ann Bee")
+    store.assign_firm_person(pa, p["id"], "staff", by=FP_BY)
+    store.assign_firm_person(pb, p["id"], "staff", by=FP_BY)
+    _put_member(store, pa, "nameless@nyase.com", at=clock())
+    store.list_directory(pa)
+    stores = [pg_store_mod.PostgresStore(store._pool, now=clock, box=store._box)
+              for _ in range(3)]
+    barrier = threading.Barrier(3)
+    errors = []
+
+    def run(fn):
+        try:
+            barrier.wait(timeout=20)
+            fn()
+        except Exception as e:  # noqa: BLE001 - reported below
+            errors.append(repr(e))
+
+    jobs = [lambda: stores[0].member_access(pa, _oid(3), {"nameless@nyase.com"}, "Zed Quill"),
+            lambda: stores[1].set_firm_person(p["id"], expected_version=p["version"], by=FP_BY,
+                                              initials="ANB"),
+            lambda: stores[2].assign_firm_person(pc, p["id"], "pm", by=FP_BY)]
+    threads = [threading.Thread(target=run, args=(j,)) for j in jobs]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=20)
+    assert not any(th.is_alive() for th in threads)
+    assert not errors, errors
+    assert {n: x["initials"] for n, x in _named(store, pc).items()} == {"Ann Bee": "ANB"}
+
+
+@pytest.mark.db
+@pytest.mark.timing
+def test_member_access_under_3ms_p95(pg_store, clock):
+    """One statement per request: 500 members of a project, 2,000 NYA people."""
+    store = pg_store
+    pid = _proj(store)
+    users = [_eu(n) for n in range(1, 2001)]
+    _fp_refresh(store, users)
+    with store._pool.connection() as conn:
+        conn.cursor().executemany(
+            "INSERT INTO project_members (project_id, user_key, entra_oid, display_name, role,"
+            " added_at, added_by) VALUES (%s, %s, %s, %s, 'staff', %s, 'seed')",
+            [(pid, f"user{n}@nyase.com", _oid(n), f"Ada Example{n}", clock())
+             for n in range(1, 501)])
+    store.list_directory(pid)  # the heal links them once
+    samples = []
+    for n in range(1, 501, 2):
+        started = time.perf_counter()
+        role, left = store.member_access(pid, _oid(n), {f"user{n}@nyase.com"}, "Ada")
+        samples.append(time.perf_counter() - started)
+        assert (role, left) == ("staff", False)
+    samples.sort()
+    p95 = samples[int(len(samples) * 0.95)]
+    assert p95 < 0.003, p95
+
+
+def test_firm_labels(store, clock):
+    """The admin portal's read-time names for audit rows (people-directory Task 8b): the
+    current label (override first), unknown ids absent, one call for many ids."""
+    a = store.add_firm_person_manual(email="ann@nyase.com", name="Ann Lee", initials="AL",
+                                     by="admin@nyase.com")
+    b = store.add_firm_person_manual(email="bo@nyase.com", name="Bo Ray", by="admin@nyase.com")
+    assert store.firm_labels([]) == {}
+    got = store.firm_labels([a["id"], b["id"], "nope", ""])
+    assert got[a["id"]] == "Ann Lee (AL)"
+    assert got[b["id"]].startswith("Bo Ray")
+    assert "nope" not in got and "" not in got
+    store.set_firm_person(a["id"], expected_version=a["version"], by="admin@nyase.com",
+                          name_override="Former employee 12")
+    assert store.firm_labels([a["id"]]) == {a["id"]: "Former employee 12 (AL)"}
+
+
+def test_firm_candidates(store, clock):
+    """The PM picker's read (people-directory Task 4): active at NYA, not left out, without an
+    active staff row in the project; an inactive assignment is flagged; never an object id."""
+    store.create_project("pk", "Project K", "acc", "admin@nyase.com")
+    add = lambda e, n: store.add_firm_person_manual(email=e, name=n, by="admin@nyase.com")
+    kept = add("kim@nyase.com", "Kim Kept")
+    on = add("oli@nyase.com", "Oli On")
+    off = add("ivo@nyase.com", "Ivo Off")
+    new = add("ned@nyase.com", "Ned New")
+    out = add("olga@nyase.com", "Olga Out")
+    inact = add("ina@nyase.com", "Ina Inactive")
+    left = add("lea@nyase.com", "Lea Left")
+    store.set_firm_review([{"id": new["id"], "state": "new", "version": new["version"]},
+                           {"id": out["id"], "state": "excluded", "version": out["version"]}],
+                          by="admin@nyase.com")
+    for p, status in ((inact, "inactive"), (left, "left")):
+        store.set_firm_status(p["id"], status, expected_version=p["version"],
+                              by="admin@nyase.com")
+    store.assign_firm_person("pk", on["id"], "staff", by="admin@nyase.com")
+    d = store.assign_firm_person("pk", off["id"], "staff", by="admin@nyase.com")
+    store.set_directory_active("pk", d["id"], False, expected_version=d["version"],
+                               by="admin@nyase.com")
+    got = store.firm_candidates("pk")
+    assert [(c["name"], c["reviewState"], c["onProject"]) for c in got] == [
+        ("Ivo Off", "kept", "inactive"), ("Kim Kept", "kept", None), ("Ned New", "new", None)]
+    kim = next(c for c in got if c["name"] == "Kim Kept")
+    assert kim == {"firmPersonId": kept["id"], "name": "Kim Kept", "initials": kim["initials"],
+                   "upn": kim["upn"], "email": "kim@nyase.com", "jobTitle": "",
+                   "reviewState": "kept", "onProject": None}
+    assert kim["initials"]
+    # another project: everyone active and not left out
+    store.create_project("pl", "Project L", "acc", "admin@nyase.com")
+    assert [c["name"] for c in store.firm_candidates("pl")] == [
+        "Ivo Off", "Kim Kept", "Ned New", "Oli On"]
+
+
+# ---------------------------------------------------------------- Person values (people Task 5)
+
+def _person_setup(store):
+    """`_ic_setup` + the project-scope Person column "Engr" + Eleanor Siow (ES, active) and
+    Jane Doe (JD, marked inactive on the project)."""
+    _ic_setup(store)
+    engr = _ic_col(store, "Engr", type_="person", scope="project")
+    es = store.add_directory_person(P, "outside_person", name="Eleanor Siow", initials="ES",
+                                    by=IC_BY)["id"]
+    jane = store.add_directory_person(P, "outside_person", name="Jane Doe", initials="JD",
+                                      by=IC_BY)["id"]
+    store.set_directory_active(P, jane, False, expected_version=None, by=IC_BY)
+    return engr, es, jane
+
+
+def _team_set(store, col, rfi, value, expected=None, allow=False, by=IC_BY):
+    return store.set_internal_value(P, column_id=col["id"], rfi_id=rfi, value=value,
+                                    expected_version=expected, by=by, by_name=IC_NAME,
+                                    audit={"column": col["id"], "columnName": col["name"],
+                                           "view": "inc-3", "viewName": "INC 3",
+                                           "rfi": rfi, "rfiNumber": "001"},
+                                    allow_inactive=allow)
+
+
+def test_set_internal_value_person_team_ordered(store, clock):
+    engr, es, jane = _person_setup(store)
+    assert _team_set(store, engr, "r1", es)["value"] == [es]  # a bare id -> [id]
+    two = _team_set(store, engr, "r1", [es, jane], expected=1, allow=True)
+    assert (two["value"], two["version"]) == ([es, jane], 2)
+    assert _team_set(store, engr, "r1", [jane, es], expected=2)["version"] == 3  # lead moved
+    assert _team_set(store, engr, "r1", [jane, es], expected=1)["version"] == 3  # no-op
+    got = store.get_internal_values(P, ["engr"], "inc-3", None)["engr"]
+    assert got.type == "person" and json.loads(got.cells["r1"][0]) == [jane, es]
+
+
+def test_internal_stamp_moves_on_person_set_and_clear(store, clock):
+    """people-directory Task 9b: the dashboard's per-engineer facts are keyed by
+    `internal_stamp` (Person values are no view input): every team write moves it, none
+    moves `view_generation`."""
+    engr, es, jane = _person_setup(store)
+    az = store.add_directory_person(P, "outside_person", name="Ana Zhou", initials="AZ",
+                                    by=IC_BY)["id"]
+    gen = store.view_generation(P)
+    seen = {store.internal_stamp(P)}
+
+    def moved(label):
+        s = store.internal_stamp(P)
+        assert s not in seen, label
+        seen.add(s)
+        assert store.view_generation(P) == gen, label
+
+    _team_set(store, engr, "r1", [es])
+    moved("set")
+    _team_set(store, engr, "r1", [es, az], expected=1)
+    moved("team changed")
+    _team_set(store, engr, "r1", [az, es], expected=2)
+    moved("lead changed")
+    _team_set(store, engr, "r1", None, expected=3)
+    moved("cleared")
+
+
+def test_set_internal_value_person_inactive_refused(store, clock):
+    from backend.store import PersonNotAssignable, UnknownPerson
+
+    engr, es, jane = _person_setup(store)
+    with pytest.raises(PersonNotAssignable) as e:
+        _team_set(store, engr, "r1", [es, jane])
+    assert (e.value.code, e.value.person) == ("person_inactive", {
+        "label": "Jane Doe (JD)", "status": "inactive"})
+    with pytest.raises(UnknownPerson):
+        _team_set(store, engr, "r1", [es, "ffffffffffff"])
+    store.create_project("other-1", "Other", "acc", IC_BY)
+    theirs = store.add_directory_person("other-1", "outside_person", name="Olga Other",
+                                        initials="OO", by=IC_BY)["id"]
+    with pytest.raises(UnknownPerson):
+        _team_set(store, engr, "r1", [theirs])
+    assert store.count_internal_values(P) == {}
+    kept = _kept(store, "fred@nyase.com", "Fred Former")
+    store.assign_firm_person(P, kept["id"], "staff", by=IC_BY)
+    fred = next(p["id"] for p in store.list_directory(P) if p.get("firmPersonId") == kept["id"])
+    assert _team_set(store, engr, "r2", [fred])["version"] == 1  # active at NYA: fine
+    store.set_firm_status(kept["id"], "left", expected_version=None, by=IC_BY)
+    with pytest.raises(PersonNotAssignable) as e:
+        _team_set(store, engr, "r3", [fred])
+    assert e.value.code == "person_former"
+    assert _team_set(store, engr, "r2", [es, fred], expected=1)["version"] == 2  # kept: fine
+    out = _team_set(store, engr, "r3", [fred], allow=True)
+    assert out["value"] == [fred]
+    rows = _ic_audits(store, "inactive_person_assigned")
+    assert [(r["detail"]["person"], r["detail"]["status"], r["detail"]["rfi"])
+            for r in rows] == [(fred, "former", "r3")]
+
+
+def test_set_internal_value_extra_audit_same_tx(store, clock):
+    """The `inactive_person_assigned` rows are written with the value in one transaction: a
+    refused write leaves neither row, an allowed one both."""
+    from backend.errors import InternalValueConflict
+    from backend.store import PersonNotAssignable
+
+    engr, es, jane = _person_setup(store)
+    with pytest.raises(PersonNotAssignable):
+        _team_set(store, engr, "r1", [jane])
+    _team_set(store, engr, "r1", [es])
+    with pytest.raises(InternalValueConflict):  # stale version: refused before anything
+        _team_set(store, engr, "r1", [es, jane], expected=None, allow=True)
+    assert len(_ic_audits(store, "internal_value_set")) == 1
+    assert _ic_audits(store, "inactive_person_assigned") == []
+    _team_set(store, engr, "r1", [es, jane], expected=1, allow=True)
+    assert len(_ic_audits(store, "internal_value_set")) == 2
+    assert len(_ic_audits(store, "inactive_person_assigned")) == 1
+    n = len(store.list_audit(P, 500))
+    _team_set(store, engr, "r1", [es, jane], expected=1, allow=True)  # resave: no-op
+    _team_set(store, engr, "r1", [jane], expected=2)  # removing an active person: fine
+    assert len(store.list_audit(P, 500)) == n + 1
+    assert len(_ic_audits(store, "inactive_person_assigned")) == 1
+
+
+@pytest.mark.db
+def test_inactivate_vs_assign_serialise(pg_store, clock):
+    """A value write holds the person's directory row FOR SHARE until it commits: a PM marking
+    that person inactive waits for it; after the mark commits, a second assignment without
+    `allow_inactive` is refused."""
+    from backend import pg_store as pg_store_mod
+    from backend.store import PersonNotAssignable
+
+    store = pg_store
+    engr, es, _ = _person_setup(store)
+    writer = pg_store_mod.PostgresStore(store._pool, now=clock, box=store._box)
+    holding, release = threading.Event(), threading.Event()
+    real_icell = writer._icell
+
+    def paused_icell(conn, *a):
+        holding.set()  # the person rows are locked by now
+        assert release.wait(timeout=20)
+        return real_icell(conn, *a)
+
+    writer._icell = paused_icell
+    done, errors = {}, []
+
+    def assign():
+        try:
+            done["assign"] = _team_set(writer, engr, "r1", [es])
+        except Exception as e:  # noqa: BLE001 - reported below
+            errors.append(repr(e))
+
+    def inactivate():
+        try:
+            done["inactive"] = store.set_directory_active(P, es, False, expected_version=None,
+                                                          by="pm@nyase.com")
+        except Exception as e:  # noqa: BLE001 - reported below
+            errors.append(repr(e))
+
+    t1 = threading.Thread(target=assign)
+    t1.start()
+    assert holding.wait(timeout=20)
+    t2 = threading.Thread(target=inactivate)
+    t2.start()
+    t2.join(timeout=1.0)
+    assert t2.is_alive() and "inactive" not in done  # waits on the FOR SHARE row lock
+    release.set()
+    t1.join(timeout=20)
+    t2.join(timeout=20)
+    assert not errors and not t1.is_alive() and not t2.is_alive()
+    assert done["assign"]["value"] == [es] and done["inactive"]["status"] == "inactive"
+    with pytest.raises(PersonNotAssignable) as e:
+        _team_set(store, engr, "r2", [es])
+    assert e.value.code == "person_inactive"
+
+
+# ---------------------------------------------------------------- Text -> Person (people Task 5b)
+
+def _cv_setup(store):
+    """`_ic_setup` (shared INC 2, INC 3) + INC 4, view-scope Text "Engr" in INC 2 and INC 3
+    (listed there; INC 3's hidden) and people ES, AZ, AG."""
+    views = _ic_setup(store)
+    store.create_view(P, "rfi", _shared("INC 4", id="inc-4", owner_key="a@nya.com"), IC_BY)
+    e2 = _ic_col(store, "Engr", view="inc-2")
+    e3 = _ic_col(store, "Engr", view="inc-3")
+    for vid, key, enabled in (("inc-2", e2["key"], True), ("inc-3", e3["key"], False)):
+        v = store.get_view_def(P, vid)
+        store.update_view(P, vid, {"columns": [{"key": "title", "enabled": True},
+                                               {"key": key, "enabled": enabled},
+                                               {"key": "status", "enabled": True}]},
+                          v["version"], IC_BY)
+    add = lambda n, i: store.add_directory_person(P, "outside_person", name=n, initials=i,
+                                                  by=IC_BY)["id"]
+    return views, e2, e3, {"ES": add("Eleanor Siow", "ES"), "AZ": add("Ana Zhou", "AZ"),
+                           "AG": add("Al Green", "AG")}
+
+
+def _cv_values(store, cols):
+    return [{"columnId": c["id"], "itemId": v["rfiId"], "value": v["value"],
+             "version": v["version"]}
+            for c in cols for v in store.internal_column_values(P, c["id"])]
+
+
+def _cv_convert(store, cols, values_hash=None, by=IC_BY):
+    from backend import person_convert as pc
+
+    current = {c["id"]: c for c in store.list_internal_columns(P, include_archived=True)}
+    return store.convert_internal_columns_to_person(
+        P, [c["id"] for c in cols],
+        expected_versions={c["id"]: current[c["id"]]["version"] for c in cols},
+        expected_values_hash=(values_hash if values_hash is not None
+                              else pc.values_hash(_cv_values(store, cols))),
+        by=by, by_name=IC_NAME)
+
+
+def _cv_audits(store, action):
+    return [a["detail"] for a in store.list_audit(P, limit=10_000) if a["action"] == action]
+
+
+def test_convert_merges_same_name_view_columns(store, clock):
+    _, e2, e3, ppl = _cv_setup(store)
+    _ic_set(store, e2, "r1", "AG, AZ")
+    _ic_set(store, e3, "r1", "ag, az")
+    _ic_set(store, e2, "r2", "ES")
+    out = _cv_convert(store, [e2, e3])
+    col = out["column"]
+    assert (col["name"], col["type"], col["scope"]) == ("Engr", "person", "project")
+    assert col["archivedAt"] is None and col["version"] == 1
+    listed = {c["id"]: c for c in store.list_internal_columns(P, include_archived=True)}
+    assert listed[e2["id"]]["archivedAt"] is not None
+    assert listed[e3["id"]]["archivedAt"] is not None
+    assert listed[e2["id"]]["version"] == e2["version"] + 1
+    cell = store.get_internal_cell(P, [col["id"]], "r1")[col["id"]]
+    assert (cell["value"], cell["version"]) == ([ppl["AG"], ppl["AZ"]], 1)
+    assert store.get_internal_cell(P, [col["id"]], "r2")[col["id"]]["value"] == [ppl["ES"]]
+    for vid, enabled in (("inc-2", True), ("inc-3", False)):
+        cols = store.get_view_def(P, vid)["columns"]
+        keys = [c["key"] for c in cols]
+        old = e2["key"] if vid == "inc-2" else e3["key"]
+        assert keys == ["title", old, col["key"], "status"], vid
+        assert cols[2]["enabled"] is enabled and cols[2]["type"] == "nya-person"
+    assert "nya:" + col["id"] not in [c["key"] for c in store.get_view_def(P, "inc-4")["columns"]]
+    sets = [a for a in _cv_audits(store, "internal_value_set") if a.get("source") == "convert"]
+    assert sorted(a["rfi"] for a in sets) == ["r1", "r2"]
+    assert all(a["before"] is None and a["column"] == col["id"] for a in sets)
+    assert len([a for a in _cv_audits(store, "internal_column_archived")
+                if a.get("source") == "convert"]) == 2
+    created = [a for a in _cv_audits(store, "internal_column_created")
+               if a["column"] == col["id"]][0]
+    assert created["convertedFrom"] == [{"name": "Engr", "viewName": "INC 2"},
+                                        {"name": "Engr", "viewName": "INC 3"}]
+    summary = _cv_audits(store, "internal_column_converted")
+    assert len(summary) == 1 and summary[0]["matched"] == 2 and summary[0]["to"] == col["id"]
+    assert sorted(out["views"]) == ["inc-2", "inc-3"]
+    assert any(a["id"] == "inc-3" for a in _cv_audits(store, "view_updated"))
+
+
+def test_convert_cross_column_conflict_listed(store, clock):
+    _, e2, e3, ppl = _cv_setup(store)
+    _ic_set(store, e2, "r1", "ES")
+    _ic_set(store, e3, "r1", "AG")
+    out = _cv_convert(store, [e2, e3])
+    col = out["column"]
+    assert store.get_internal_cell(P, [col["id"]], "r1") == {}
+    assert [v["value"] for v in store.internal_column_values(P, e2["id"])] == ["ES"]
+    assert [v["value"] for v in store.internal_column_values(P, e3["id"])] == ["AG"]
+    summary = _cv_audits(store, "internal_column_converted")[0]
+    assert summary["conflicting"] == [{"rfiNumber": "", "texts": [
+        {"viewName": "INC 2", "text": "ES"}, {"viewName": "INC 3", "text": "AG"}]}]
+    assert out["plan"]["items"]["r1"]["result"] == "conflicting"
+
+
+def test_convert_refused_when_a_same_name_column_is_left_out(store, clock):
+    from backend.person_convert import ConversionRefused
+
+    _, e2, e3, _ = _cv_setup(store)
+    _ic_col(store, "ENGR", view="inc-4")
+    _ic_set(store, e2, "r1", "ES")
+    before = store.list_internal_columns(P, include_archived=True)
+    with pytest.raises(ConversionRefused) as e:
+        _cv_convert(store, [e2, e3])
+    assert e.value.code == "same_name_column_left_out"
+    assert e.value.detail["columns"] == [{"name": "ENGR", "type": "text", "viewName": "INC 4"}]
+    assert store.list_internal_columns(P, include_archived=True) == before
+    assert _cv_audits(store, "internal_column_converted") == []
+
+
+def test_convert_refused_for_other_type_same_name(store, clock):
+    from backend.person_convert import ConversionRefused
+
+    _, e2, e3, _ = _cv_setup(store)
+    _ic_col(store, "Engr", type_="choice", view="inc-4", options=[{"label": "A"}])
+    with pytest.raises(ConversionRefused) as e:
+        _cv_convert(store, [e2, e3])
+    assert e.value.detail["columns"][0]["type"] == "choice"
+
+
+def test_convert_single_project_scope_text_column(store, clock):
+    _ic_setup(store)
+    src = _ic_col(store, "Engr", scope="project")
+    es = store.add_directory_person(P, "outside_person", name="Eleanor Siow", initials="ES",
+                                    by=IC_BY)["id"]
+    _ic_set(store, src, "r1", "ES")
+    # a private view listing the project-scope source gets the new key too
+    store.create_view(P, "rfi", _private("Mine", "a@nya.com", id="mine",
+                                         columns=[{"key": src["key"], "enabled": True}]),
+                      "a@nya.com")
+    out = _cv_convert(store, [src])
+    assert out["column"]["name"] == "Engr" and out["column"]["id"] != src["id"]
+    assert store.get_internal_cell(P, [out["column"]["id"]], "r1")[out["column"]["id"]][
+        "value"] == [es]
+    assert [c["key"] for c in store.get_view_def(P, "mine")["columns"]] == [
+        src["key"], out["column"]["key"]]
+    assert "mine" in out["views"]
+
+
+def test_convert_person_column_records_sources(store, clock):
+    _, e2, e3, _ = _cv_setup(store)
+    out = _cv_convert(store, [e2, e3])
+    assert store.internal_columns_converted(P) == {out["column"]["id"]: [
+        {"column": e2["id"], "view": "inc-2"}, {"column": e3["id"], "view": "inc-3"}]}
+    store.create_project("other-1", "Other", "acc", IC_BY)
+    assert store.internal_columns_converted("other-1") == {}
+
+
+def test_convert_stale_values_hash_writes_nothing(store, clock):
+    from backend import person_convert as pc
+    from backend.errors import StaleInternalColumn
+
+    _, e2, e3, _ = _cv_setup(store)
+    _ic_set(store, e2, "r1", "ES")
+    stale = pc.values_hash(_cv_values(store, [e2, e3]))
+    _ic_set(store, e3, "r2", "AZ")
+    before = store.list_internal_columns(P, include_archived=True)
+    audits_before = len(store.list_audit(P, limit=10_000))
+    with pytest.raises(pc.StalePreview):
+        _cv_convert(store, [e2, e3], values_hash=stale)
+    with pytest.raises(StaleInternalColumn):
+        store.convert_internal_columns_to_person(
+            P, [e2["id"], e3["id"]], expected_versions={e2["id"]: 9, e3["id"]: 1},
+            expected_values_hash=stale, by=IC_BY, by_name=IC_NAME)
+    with pytest.raises(KeyError):
+        store.convert_internal_columns_to_person(
+            P, ["nope"], expected_versions={"nope": 1}, expected_values_hash=stale, by=IC_BY,
+            by_name=IC_NAME)
+    assert store.list_internal_columns(P, include_archived=True) == before
+    assert len(store.list_audit(P, limit=10_000)) == audits_before
+
+
+def test_convert_keeps_unmatched_text_in_archived_column(store, clock):
+    _, e2, e3, ppl = _cv_setup(store)
+    _ic_set(store, e2, "r1", "JB w/ XQ")
+    _ic_set(store, e2, "r2", "ES")
+    out = _cv_convert(store, [e2, e3])
+    assert store.get_internal_cell(P, [out["column"]["id"]], "r1") == {}
+    assert {v["rfiId"]: v["value"] for v in store.internal_column_values(P, e2["id"])} == {
+        "r1": "JB w/ XQ", "r2": "ES"}
+    summary = _cv_audits(store, "internal_column_converted")[0]
+    assert summary["unmatched"] == [{"rfiNumber": "", "text": "JB w/ XQ"}]
+    assert out["plan"]["unmatchedTexts"][0]["text"] in ("JB", "XQ")
+
+
+def test_convert_matches_old_reserved_initials(store, clock):
+    _, e2, e3, ppl = _cv_setup(store)
+    store.set_directory_initials(P, ppl["ES"], "ESI", expected_version=None, by=IC_BY)
+    _ic_set(store, e2, "r1", "ES")
+    _ic_set(store, e3, "r1", "ESI")
+    out = _cv_convert(store, [e2, e3])
+    assert store.get_internal_cell(P, [out["column"]["id"]], "r1")[out["column"]["id"]][
+        "value"] == [ppl["ES"]]
+
+
+def test_convert_inactive_match_audited(store, clock):
+    _, e2, e3, ppl = _cv_setup(store)
+    store.set_directory_active(P, ppl["AZ"], False, expected_version=None, by=IC_BY)
+    _ic_set(store, e2, "r1", "AG, AZ")
+    out = _cv_convert(store, [e2, e3])
+    assert store.get_internal_cell(P, [out["column"]["id"]], "r1")[out["column"]["id"]][
+        "value"] == [ppl["AG"], ppl["AZ"]]
+    got = _cv_audits(store, "inactive_person_assigned")
+    assert got == [{"column": out["column"]["id"], "columnName": "Engr", "rfi": "r1",
+                    "rfiNumber": None, "person": ppl["AZ"], "status": "inactive",
+                    "source": "convert"}]
+    assert out["plan"]["counts"]["matchedInactive"] == 1
+
+
+def test_convert_too_many_values_refused(store, clock, monkeypatch):
+    from backend import person_convert as pc
+
+    _, e2, e3, _ = _cv_setup(store)
+    for i in range(3):
+        _ic_set(store, e2, f"r{i}", "ES")
+    monkeypatch.setattr(pc, "MAX_VALUES", 2)
+    with pytest.raises(pc.TooManyValues):
+        _cv_convert(store, [e2, e3])
+    assert all(c["archivedAt"] is None
+               for c in store.list_internal_columns(P, include_archived=True))
+
+
+def _cv_race(pg_store, clock, other):
+    """A convert of "Engr" (INC 2 + INC 3) and `other(second store, e2, e3)` run at once
+    from two connections -> (convert outcome, other outcome); never a deadlock or a 500."""
+    from backend import pg_store as pg_store_mod
+    from backend import person_convert as pc
+    from backend.errors import DuplicateName, StaleInternalColumn
+
+    _, e2, e3, _ = _cv_setup(pg_store)
+    _ic_set(pg_store, e2, "r1", "ES")
+    second = pg_store_mod.PostgresStore(pg_store._pool, now=clock, box=pg_store._box)
+    barrier = threading.Barrier(2)
+    outcome: dict = {}
+    errors: list = []
+    versions = {e2["id"]: e2["version"], e3["id"]: e3["version"]}
+    values_hash = pc.values_hash(_cv_values(pg_store, [e2, e3]))
+
+    def run(name, fn):
+        try:
+            barrier.wait(timeout=20)
+            fn()
+            outcome[name] = "ok"
+        except pc.ConversionRefused as e:
+            outcome[name] = e.code
+        except (StaleInternalColumn, DuplicateName, pc.StalePreview) as e:
+            outcome[name] = type(e).__name__
+        except Exception as e:  # noqa: BLE001 - reported below (DeadlockDetected, ...)
+            errors.append(repr(e))
+
+    threads = [
+        threading.Thread(target=run, args=("convert", lambda: pg_store
+                                           .convert_internal_columns_to_person(
+                                               P, [e2["id"], e3["id"]],
+                                               expected_versions=versions,
+                                               expected_values_hash=values_hash, by=IC_BY,
+                                               by_name=IC_NAME))),
+        threading.Thread(target=run, args=("other", lambda: other(second, e2, e3)))]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=30)
+    assert not errors, errors
+    return outcome, e2, e3
+
+
+@pytest.mark.db
+def test_convert_concurrent_same_name_create_never_500(pg_store, clock):
+    from backend import internal_columns as ic
+
+    def create(s, e2, e3):
+        s.create_internal_column(P, ic.check_new_column(
+            {"name": "engr", "type": "text", "scope": "view", "viewId": "inc-4"}),
+            by=IC_BY, by_name=IC_NAME)
+
+    outcome, e2, e3 = _cv_race(pg_store, clock, create)
+    # either the convert ran first (the create then clashes with the Person "Engr") or the
+    # create did (the convert then names the left-out column); never both written
+    assert sorted(outcome.values()) in (["DuplicateName", "ok"],
+                                        ["ok", "same_name_column_left_out"])
+    live = [c["type"] for c in pg_store.list_internal_columns(P) if c["name"].lower() == "engr"]
+    # converted: only the Person column; refused: nothing archived, the new Text column too
+    assert live == (["person"] if outcome["convert"] == "ok" else ["text"] * 3)
+
+
+@pytest.mark.db
+def test_convert_concurrent_source_rename_no_deadlock(pg_store, clock):
+    def rename(s, e2, e3):
+        s.update_internal_column(P, e3["id"], expected_version=e3["version"], by=IC_BY,
+                                 name="Engineer")
+
+    outcome, e2, e3 = _cv_race(pg_store, clock, rename)
+    # the rename first -> the convert's versions are stale; the convert first -> the rename
+    # finds the source archived at a newer version
+    assert sorted(outcome.values()) == ["StaleInternalColumn", "ok"]
+
+
+@pytest.mark.db
+def test_convert_concurrent_source_archive_no_deadlock(pg_store, clock):
+    def archive(s, e2, e3):
+        s.set_internal_column_archived(P, e3["id"], True, expected_version=e3["version"],
+                                       by=IC_BY)
+
+    outcome, e2, e3 = _cv_race(pg_store, clock, archive)
+    # the archive first -> the convert's versions are stale; the convert first -> the
+    # archive finds the column already archived at a newer version
+    assert sorted(outcome.values()) == ["StaleInternalColumn", "ok"]
+
+
+@pytest.mark.db
+def test_convert_takes_project_lock_before_column_locks(pg_store, clock, monkeypatch):
+    """Lock order project row -> source columns (sorted id), as phase 1's column writes."""
+    _, e2, e3, _ = _cv_setup(pg_store)
+    seen: list[str] = []
+    real = pg_store._lock_project
+
+    def spy(conn, project_id):
+        seen.append("project")
+        return real(conn, project_id)
+
+    monkeypatch.setattr(pg_store, "_lock_project", spy)
+    import psycopg
+
+    real_execute = psycopg.Connection.execute
+
+    def execute(self, query, *a, **kw):
+        if isinstance(query, str) and query.startswith("SELECT id FROM internal_columns") \
+                and "FOR UPDATE" in query:
+            seen.append("columns")
+        return real_execute(self, query, *a, **kw)
+
+    monkeypatch.setattr(psycopg.Connection, "execute", execute)
+    _cv_convert(pg_store, [e2, e3])
+    assert seen[:2] == ["project", "columns"]
+
+
+@pytest.mark.db
+@pytest.mark.timing
+@pytest.mark.timeout(900)
+def test_convert_6500_values_under_3s(pg_store, clock):
+    """Two "Engr" sources over 6,500 real-size stored RFIs (every RFI in INC 2, 3,250 in
+    INC 3, same initials): the convert transaction stays under 3 s."""
+    import time as _time
+
+    import orjson
+
+    from backend import person_convert as pc
+    from tests.test_views_groups_perf import _rows
+    from tests.test_views_groups_perf import N_OPEN_OTHER, N_TOTAL, N_WITH_NYA
+
+    store = pg_store
+    _, e2, e3, ppl = _cv_setup(store)
+    rows = _rows(N_TOTAL, N_WITH_NYA, N_OPEN_OTHER)
+    for i in range(0, len(rows), 500):
+        store.upsert_detail_rows(P, rows[i:i + 500])
+    ids = sorted(r["id"] for r in rows)[:6500]
+    initials = ["ES", "AZ", "AG", "AG, AZ"]
+    now = store.now()
+    with store._pool.connection() as conn, conn.cursor() as cur:
+        with cur.copy("COPY internal_values (project_id, column_id, item_id, value, version,"
+                      " updated_at, updated_by, updated_by_name) FROM STDIN") as cp_:
+            for i, rid in enumerate(ids):
+                cp_.write_row((P, e2["id"], rid, orjson.dumps(initials[i % 4]).decode(), 1,
+                               now, IC_BY, IC_NAME))
+                if i % 2 == 0:
+                    cp_.write_row((P, e3["id"], rid, orjson.dumps(initials[i % 4]).decode(),
+                                   1, now, IC_BY, IC_NAME))
+        conn.execute("ANALYZE internal_values")
+    values = _cv_values(store, [e2, e3])
+    assert len(values) == len(ids) + (len(ids) + 1) // 2
+    started = _time.perf_counter()
+    out = _cv_convert(store, [e2, e3], values_hash=pc.values_hash(values))
+    elapsed = _time.perf_counter() - started
+    print(f"convert of {len(values)} values over {len(ids)} RFIs: {elapsed * 1000:.0f} ms")
+    assert out["plan"]["counts"]["matched"] == len(ids)
+    assert store.count_internal_values(P)[out["column"]["id"]] == len(ids)
+    assert elapsed < 3.0, elapsed

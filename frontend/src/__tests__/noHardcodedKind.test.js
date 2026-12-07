@@ -37,6 +37,9 @@ const KIND_LITERAL_OK = new Set(["lib/itemKinds.js", "pages/DashboardPage.jsx"])
 // kind-aware (Task 12: the detail panel, the table's number / attachments cells; Task 13: the
 // export). Everything else is shared and says its nouns through the kind.
 const RFI_WORDS_OK = new Set([
+  // Text -> Person convert of NYA columns: RFI columns only (people-directory Task 5b)
+  "components/columns/ConvertToPersonDialog.jsx",
+  "lib/convertToPerson.js",
   "lib/itemKinds.js",
   "lib/findRfi.js",
   "components/FindRfi.jsx",
@@ -53,6 +56,10 @@ const RFI_WORDS_OK = new Set([
   "lib/dashboard.js",
   "components/dashboard/AgingBars.jsx",
   "components/dashboard/AssigneeTable.jsx",
+  "components/dashboard/EngineerTable.jsx",
+  // the "Engr" tally strip: RFI views only ("With NYA now" ball rules; the server refuses others)
+  "components/internal/PersonTally.jsx",
+  "lib/personTally.js",
   "components/dashboard/DataQuality.jsx",
   "components/dashboard/KpiTiles.jsx",
   "components/dashboard/RfiListSheet.jsx",
@@ -80,6 +87,7 @@ const RFI_WORDS_OK = new Set([
   "lib/projectPicker.js",
   "components/setup/ConnectionSection.jsx",
   "components/setup/PeopleSection.jsx",
+  "components/setup/LegacyMembersSection.jsx",
   "components/setup/PlatformProjectSection.jsx",
   "components/setup/ProjectStatusSection.jsx",
   "components/setup/SyncHistorySection.jsx",

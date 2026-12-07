@@ -98,6 +98,8 @@ function useViewTarget({ api, view, onSaved, onChanged }) {
  *   onOpenSetupFields  open Project setup → Fields (null when the user may not)
  *   focusFallbacks   () => [elements] for focus on close when the opener is gone
  *   canSettings      the user has project settings rights (project-wide NYA columns)
+ *   canManageMembers the user manages the project's people (with canSettings: Text -> Person)
+ *   onOpenArchived   open Project setup's archived NYA columns (null when the user may not)
  *   views            every listed view ("Add from another view", where a column shows)
  *   onInternalColumns (columns) NYA columns a write returned (merged into the field source)
  */
@@ -122,7 +124,7 @@ function ErrorLines({ lines }) {
 
 function ColumnsSheet({
   open, onClose, target, api, fieldSource, fieldsFailed, onReloadFields, onToast, onMore, onOpenSetupFields, focusFallbacks,
-  canSettings = false, views = [], onInternalColumns,
+  canSettings = false, canManageMembers = false, views = [], onInternalColumns, onOpenArchived = null,
 }) {
   const { scope, draft, setDraft, saved, canEdit, ready, viewId } = target;
   const [editNya, setEditNya] = useState(null); // the NYA column whose edit dialog is open
@@ -233,6 +235,8 @@ function ColumnsSheet({
                 onAdopt={target.adopt}
                 onReloadView={target.reload}
                 onInternal={onInternalColumns}
+                canConvert={canSettings && canManageMembers}
+                onOpenArchived={onOpenArchived ? () => leave(onOpenArchived) : null}
                 idPrefix="columns-panel-nya"
               />
             ) : null}

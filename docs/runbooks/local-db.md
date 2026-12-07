@@ -81,6 +81,15 @@ counts.
 - After a refresh the projects show as connected but cannot sync locally (no tokens). Do not
   reconnect ACC from a local session.
 - `pg_restore` errors are printed and the script exits 1; the tokens are still deleted.
+- The NYA list (`firm_people`, `firm_initials`, migration 25) and every project's people
+  (`directory_people`, `directory_initials`) are copied, so names, initials, assignments and
+  "Left NYA" stay real for local access checks. Employment details stay on the live server: the
+  refresh clears `job_title`, `department`, `entra_created_at` and who set a status and when
+  (`status_by`, `status_at`), and turns "Inactive at NYA" into "Active" (`firm_status = 'left'` is
+  kept). `.env.local` carries over the live `FIRM_*` keys (setup does not change them): if the live
+  `FIRM_DIRECTORY_SOURCE` is `graph`, set it to `off` in `.env.local` unless you mean a local Entra
+  refresh (it reads Graph with your `az login` and writes the local list; only with the user's OK,
+  `docs/runbooks/firm-directory.md`).
 
 ## Tests
 

@@ -2,6 +2,7 @@
 versioned schema migrations."""
 from __future__ import annotations
 
+import hashlib
 import re
 import threading
 import time
@@ -780,8 +781,8 @@ CREATE INDEX audit_log_action_at ON audit_log (action, at DESC, id DESC);
 # own version: submittal settings never touch the projects row) and the account's parties.
 # `sync_runs.item_kind` tells the kinds' runs apart. The four item_kind checks are widened (a value
 # added: old code keeps writing 'rfi'); NOT VALID + VALIDATE: the ADD takes its lock without a
-# scan, VALIDATE scans under SHARE UPDATE EXCLUSIVE. Number 21 is reserved for the people
-# directory (touches no table here); migrate() applies a missing version in list order.
+# scan, VALIDATE scans under SHARE UPDATE EXCLUSIVE. Number 21 stays an unused gap (the people
+# directory took 25); migrate() applies a missing version in list order.
 # lock_timeout as migration 17: it alters four existing tables.
 _MIGRATION_SUBMITTALS = """SET LOCAL lock_timeout = '5s';
 CREATE TABLE submittals (
@@ -930,6 +931,283 @@ CREATE INDEX cell_locks_session ON cell_locks (session_id);
 CREATE INDEX internal_values_project_updated ON internal_values (project_id, updated_at);
 """
 
+# Migration 25: the NYA firm list and the per-project people directory
+# (docs/superpowers/plans/2026-12-05-people-directory.md; 21 stays an unused gap: submittals and
+# cell locks took 22-24 first). New tables plus one nullable column (+ foreign key) on
+# project_members: expand only. lock_timeout as migrations 17 and 20: the foreign keys to
+# `projects` and the new column + foreign key on `project_members` take locks that wait for the
+# old instance's open transactions; with `statement_timeout = 0` during `migrate` they would
+# queue every later write behind them with no limit. The attempt rolls back whole and DbState
+# retries. Initials invariants live in the database (deferred foreign keys; NULL skips them):
+# shown firm initials are reserved for that person in `firm_initials`, a staff row's project
+# override is reserved for that row in `directory_initials`. None of these tables is a view
+# input. The data steps build the firm list from today's members (so the app works before any
+# Entra import); they never raise on a data anomaly (`_CHECK_PEOPLE_BACKFILL` only reports).
+_PEOPLE_DIRECTORY_DDL = """SET LOCAL lock_timeout = '5s';
+CREATE TABLE firm_people (
+    id                 text PRIMARY KEY CHECK (id ~ '^[0-9a-f]{12}$'),
+    entra_oid          text CHECK (entra_oid = lower(entra_oid)),
+    oid_source         text CHECK (oid_source IN ('graph', 'csv', 'token', 'member')),
+    link_candidate_oid text CHECK (link_candidate_oid = lower(link_candidate_oid)),
+    link_blocked       boolean NOT NULL DEFAULT false,
+    upn                text CHECK (upn = lower(upn)),
+    email              text CHECK (email = lower(email)),
+    display_name       text,
+    given_name         text,
+    surname            text,
+    job_title          text,
+    department         text,
+    name_override      text,
+    initials           text CHECK (initials = upper(initials)),
+    review_state       text NOT NULL DEFAULT 'new'
+                       CHECK (review_state IN ('new', 'kept', 'excluded')),
+    firm_status        text NOT NULL DEFAULT 'active'
+                       CHECK (firm_status IN ('active', 'inactive', 'left')),
+    status_at          timestamptz,
+    status_by          text,
+    source             text NOT NULL CHECK (source IN ('entra', 'csv', 'member', 'manual')),
+    entra_state        text NOT NULL DEFAULT 'unknown'
+                       CHECK (entra_state IN ('enabled', 'disabled', 'missing', 'unknown')),
+    entra_seen_at      timestamptz,
+    entra_changed_at   timestamptz,
+    entra_created_at   timestamptz,
+    version            int NOT NULL DEFAULT 1,
+    created_at timestamptz NOT NULL, created_by text NOT NULL,
+    updated_at timestamptz NOT NULL, updated_by text NOT NULL,
+    CHECK ((status_at IS NULL) = (status_by IS NULL)),
+    CHECK ((entra_oid IS NULL) = (oid_source IS NULL))
+);
+CREATE UNIQUE INDEX firm_people_oid ON firm_people (entra_oid) WHERE entra_oid IS NOT NULL;
+CREATE INDEX firm_people_upn ON firm_people (upn) WHERE upn IS NOT NULL;
+CREATE INDEX firm_people_email ON firm_people (email) WHERE email IS NOT NULL;
+CREATE TABLE firm_initials (
+    initials       text PRIMARY KEY CHECK (initials = upper(initials) AND initials <> ''
+                                           AND char_length(initials) <= 4),
+    firm_person_id text NOT NULL REFERENCES firm_people (id),
+    reserved_at    timestamptz NOT NULL,
+    reserved_by    text NOT NULL
+);
+CREATE INDEX firm_initials_person ON firm_initials (firm_person_id);
+CREATE UNIQUE INDEX firm_initials_holder ON firm_initials (firm_person_id, initials);
+ALTER TABLE firm_people ADD FOREIGN KEY (id, initials)
+    REFERENCES firm_initials (firm_person_id, initials) DEFERRABLE INITIALLY DEFERRED;
+CREATE TABLE firm_directory_sync (
+    id               int PRIMARY KEY CHECK (id = 1),
+    lease_holder     text,
+    lease_until      timestamptz,
+    last_trigger     text,
+    last_started_at  timestamptz,
+    last_finished_at timestamptz,
+    last_status      text CHECK (last_status IN ('ok', 'warning', 'error')),
+    last_error       text,
+    last_counts      jsonb NOT NULL DEFAULT '{}',
+    last_success_at  timestamptz
+);
+INSERT INTO firm_directory_sync (id) VALUES (1) ON CONFLICT DO NOTHING;
+CREATE TABLE directory_people (
+    project_id        text NOT NULL REFERENCES projects (id),
+    id                text NOT NULL CHECK (id ~ '^[0-9a-f]{12}$'),
+    kind              text NOT NULL CHECK (kind IN ('staff', 'outside_person', 'company')),
+    firm_person_id    text REFERENCES firm_people (id),
+    name              text,
+    company           text,
+    email             text,
+    initials          text CHECK (initials = upper(initials)),
+    conflict_initials text CHECK (conflict_initials = upper(conflict_initials)),
+    inactive_at       timestamptz,
+    inactive_by       text,
+    version           int NOT NULL DEFAULT 1,
+    created_at timestamptz NOT NULL, created_by text NOT NULL,
+    updated_at timestamptz NOT NULL, updated_by text NOT NULL,
+    PRIMARY KEY (project_id, id),
+    CHECK ((kind = 'staff') = (firm_person_id IS NOT NULL)),
+    CHECK (kind = 'staff' OR (name IS NOT NULL AND initials IS NOT NULL)),
+    CHECK (kind <> 'staff' OR (name IS NULL AND company IS NULL AND email IS NULL)),
+    CHECK (kind = 'staff' OR conflict_initials IS NULL),
+    CHECK ((inactive_at IS NULL) = (inactive_by IS NULL))
+);
+CREATE UNIQUE INDEX directory_people_staff ON directory_people (project_id, firm_person_id)
+    WHERE firm_person_id IS NOT NULL;
+CREATE INDEX directory_people_firm ON directory_people (firm_person_id)
+    WHERE firm_person_id IS NOT NULL;
+CREATE TABLE directory_initials (
+    project_id  text NOT NULL,
+    initials    text NOT NULL CHECK (initials = upper(initials) AND initials <> ''
+                                     AND char_length(initials) <= 8),
+    person_id   text NOT NULL,
+    reserved_at timestamptz NOT NULL,
+    reserved_by text NOT NULL,
+    PRIMARY KEY (project_id, initials),
+    FOREIGN KEY (project_id, person_id) REFERENCES directory_people (project_id, id)
+);
+CREATE INDEX directory_initials_value ON directory_initials (initials);
+CREATE UNIQUE INDEX directory_initials_holder
+    ON directory_initials (project_id, person_id, initials);
+ALTER TABLE directory_people ADD FOREIGN KEY (project_id, id, initials)
+    REFERENCES directory_initials (project_id, person_id, initials) DEFERRABLE INITIALLY DEFERRED;
+ALTER TABLE project_members ADD COLUMN firm_person_id text REFERENCES firm_people (id);
+CREATE INDEX project_members_firm ON project_members (firm_person_id)
+    WHERE firm_person_id IS NOT NULL;
+"""
+
+# One firm person per signed-in account (by object id), then one per never-signed-in email that
+# is not already a firm UPN / email. Ids are deterministic (`firm_backfill_id`; a drift-guard
+# test checks this SQL against it). Existing members are known staff: review 'kept', source
+# 'member', Entra state 'unknown' until the first refresh links them. Member rows are linked by
+# oid, then oid-less rows by email to any firm person with that UPN / email (a signed-in row
+# first, newest, then id: deterministic; a plain UPDATE ... FROM would pick an arbitrary one).
+# Firm initials: each person's initials from their earliest membership with 1-4 letters /
+# digits; a value another person took first stays a project-only override. Rerunnable.
+_BACKFILL_FIRM_PEOPLE = """
+INSERT INTO firm_people (id, entra_oid, oid_source, upn, email, display_name, review_state,
+                         firm_status, source, created_at, created_by, updated_at, updated_by)
+SELECT DISTINCT ON (lower(m.entra_oid))
+       substr(md5('firm/oid/' || lower(m.entra_oid)), 1, 12), lower(m.entra_oid), 'member',
+       lower(m.user_key), lower(m.user_key), NULLIF(m.display_name, ''), 'kept', 'active',
+       'member', m.added_at, m.added_by, now(), 'migration-25'
+FROM project_members m WHERE m.entra_oid IS NOT NULL AND m.entra_oid <> ''
+ORDER BY lower(m.entra_oid), (m.display_name IS NULL OR m.display_name = ''), m.added_at
+ON CONFLICT DO NOTHING;
+INSERT INTO firm_people (id, upn, email, display_name, review_state, firm_status, source,
+                         created_at, created_by, updated_at, updated_by)
+SELECT DISTINCT ON (lower(m.user_key))
+       substr(md5('firm/key/' || lower(m.user_key)), 1, 12), lower(m.user_key),
+       lower(m.user_key), NULLIF(m.display_name, ''), 'kept', 'active', 'member', m.added_at,
+       m.added_by, now(), 'migration-25'
+FROM project_members m
+WHERE (m.entra_oid IS NULL OR m.entra_oid = '')
+  AND NOT EXISTS (SELECT 1 FROM firm_people f
+                  WHERE f.upn = lower(m.user_key) OR f.email = lower(m.user_key))
+ORDER BY lower(m.user_key), (m.display_name IS NULL OR m.display_name = ''), m.added_at
+ON CONFLICT DO NOTHING;
+UPDATE project_members m SET firm_person_id = f.id
+FROM firm_people f
+WHERE m.firm_person_id IS NULL AND m.entra_oid IS NOT NULL AND m.entra_oid <> ''
+  AND f.entra_oid = lower(m.entra_oid);
+UPDATE project_members m SET firm_person_id = c.id
+FROM project_members m2
+CROSS JOIN LATERAL (
+    SELECT f.id FROM firm_people f
+    WHERE f.upn = lower(m2.user_key) OR f.email = lower(m2.user_key)
+    ORDER BY (f.entra_oid IS NOT NULL) DESC, f.created_at DESC, f.id
+    LIMIT 1) c
+WHERE m2.project_id = m.project_id AND m2.user_key = m.user_key
+  AND (m.entra_oid IS NULL OR m.entra_oid = '') AND m.firm_person_id IS NULL;
+INSERT INTO firm_initials (initials, firm_person_id, reserved_at, reserved_by)
+SELECT DISTINCT ON (upper(m.initials)) upper(m.initials), m.firm_person_id, now(), 'migration-25'
+FROM (SELECT DISTINCT ON (firm_person_id) firm_person_id, initials, added_at FROM project_members
+      WHERE firm_person_id IS NOT NULL AND initials IS NOT NULL AND initials <> ''
+        AND char_length(initials) <= 4 AND initials ~ '^[A-Za-z0-9]+$'
+      ORDER BY firm_person_id, added_at, project_id) m
+WHERE NOT EXISTS (SELECT 1 FROM firm_initials h WHERE h.firm_person_id = m.firm_person_id)
+ORDER BY upper(m.initials), m.added_at, m.firm_person_id
+ON CONFLICT DO NOTHING;
+UPDATE firm_people f SET initials = i.initials
+FROM firm_initials i WHERE i.firm_person_id = f.id AND f.initials IS NULL;
+"""
+
+# Every membership gets its staff directory row (id = `member_person_id(pid, key)`). Order is
+# binding: (1) rows without initials; (2) each member's own stored initials (<= 8) reserved for
+# its row (earliest member first), an override set only from a returned reservation whose value
+# differs from the firm initials; (3) rows of members without stored initials reserve the firm
+# initials; (4) a row whose wanted value is not reserved for it (held by someone else, or longer
+# than 8) shows no initials and carries `conflict_initials` ("Initials needed").
+_BACKFILL_DIRECTORY = """
+INSERT INTO directory_people (project_id, id, kind, firm_person_id,
+                              created_at, created_by, updated_at, updated_by)
+SELECT m.project_id, substr(md5(m.project_id || '/' || m.user_key), 1, 12), 'staff',
+       m.firm_person_id, m.added_at, m.added_by, now(), 'migration-25'
+FROM project_members m WHERE m.firm_person_id IS NOT NULL
+ORDER BY m.project_id, m.added_at, m.user_key
+ON CONFLICT DO NOTHING;
+WITH wanted AS (
+    SELECT DISTINCT ON (m.project_id, upper(m.initials))
+           m.project_id, upper(m.initials) AS initials, d.id AS person_id
+    FROM project_members m
+    JOIN directory_people d ON d.project_id = m.project_id
+                           AND d.firm_person_id = m.firm_person_id
+    WHERE m.initials IS NOT NULL AND m.initials <> '' AND char_length(m.initials) <= 8
+    ORDER BY m.project_id, upper(m.initials), m.added_at, m.user_key),
+reserved AS (
+    INSERT INTO directory_initials (project_id, initials, person_id, reserved_at, reserved_by)
+    SELECT project_id, initials, person_id, now(), 'migration-25' FROM wanted
+    ON CONFLICT DO NOTHING
+    RETURNING project_id, initials, person_id)
+UPDATE directory_people d SET initials = r.initials
+FROM reserved r, firm_people f
+WHERE d.project_id = r.project_id AND d.id = r.person_id AND f.id = d.firm_person_id
+  AND d.initials IS NULL AND r.initials IS DISTINCT FROM f.initials;
+INSERT INTO directory_initials (project_id, initials, person_id, reserved_at, reserved_by)
+SELECT d.project_id, f.initials, d.id, now(), 'migration-25'
+FROM directory_people d
+JOIN firm_people f ON f.id = d.firm_person_id
+WHERE d.kind = 'staff' AND d.initials IS NULL AND d.conflict_initials IS NULL
+  AND f.initials IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM directory_initials i
+                  WHERE i.project_id = d.project_id AND i.person_id = d.id)
+  AND NOT EXISTS (SELECT 1 FROM project_members m
+                  WHERE m.project_id = d.project_id AND m.firm_person_id = d.firm_person_id
+                    AND m.initials IS NOT NULL AND m.initials <> '')
+ORDER BY d.project_id, d.id
+ON CONFLICT DO NOTHING;
+UPDATE directory_people d SET conflict_initials = w.want
+FROM (SELECT DISTINCT ON (d2.project_id, d2.id) d2.project_id, d2.id,
+             CASE WHEN m.initials IS NOT NULL AND m.initials <> '' THEN upper(m.initials)
+                  ELSE f.initials END AS want
+      FROM directory_people d2
+      JOIN project_members m ON m.project_id = d2.project_id
+                            AND m.firm_person_id = d2.firm_person_id
+      JOIN firm_people f ON f.id = d2.firm_person_id
+      WHERE d2.kind = 'staff'
+      ORDER BY d2.project_id, d2.id, (m.initials IS NULL OR m.initials = ''), m.added_at) w
+WHERE d.project_id = w.project_id AND d.id = w.id AND w.want IS NOT NULL
+  AND d.initials IS NULL AND d.conflict_initials IS NULL
+  AND NOT EXISTS (SELECT 1 FROM directory_initials i
+                  WHERE i.project_id = d.project_id AND i.person_id = d.id
+                    AND i.initials = w.want);
+"""
+
+# Reports, never raises: a data anomaly must not become an outage (DbState would retry forever,
+# every authed route answering 503). `Store.people_backfill_gaps` reads the same counts live; the
+# directory heal (`list_directory`) fixes them on the next read.
+_CHECK_PEOPLE_BACKFILL = """
+DO $$
+DECLARE unlinked int; no_row int; not_reserved int;
+BEGIN
+  SELECT count(*) INTO unlinked FROM project_members WHERE firm_person_id IS NULL;
+  SELECT count(*) INTO no_row FROM project_members m
+  WHERE m.firm_person_id IS NOT NULL AND NOT EXISTS (
+      SELECT 1 FROM directory_people d
+      WHERE d.project_id = m.project_id AND d.firm_person_id = m.firm_person_id);
+  SELECT count(*) INTO not_reserved FROM directory_people d
+  JOIN firm_people f ON f.id = d.firm_person_id
+  WHERE d.kind = 'staff' AND (d.conflict_initials IS NOT NULL
+     OR (d.initials IS NULL AND f.initials IS NOT NULL AND NOT EXISTS (
+         SELECT 1 FROM directory_initials i
+         WHERE i.project_id = d.project_id AND i.person_id = d.id
+           AND i.initials = f.initials)));
+  RAISE NOTICE 'migration 25: % members not linked, % without directory row, % initials not reserved',
+      unlinked, no_row, not_reserved;
+END $$;
+"""
+
+_MIGRATION_PEOPLE_DIRECTORY = (_PEOPLE_DIRECTORY_DDL + _BACKFILL_FIRM_PEOPLE
+                               + _BACKFILL_DIRECTORY + _CHECK_PEOPLE_BACKFILL)
+
+
+def firm_backfill_id(oid: str = "", key: str = "") -> str:
+    """Migration 25's deterministic firm person id: by object id when there is one, else by the
+    member key (both lower-cased). Must match `_BACKFILL_FIRM_PEOPLE` (drift-guard test)."""
+    text = f"firm/oid/{oid.lower()}" if oid else f"firm/key/{key.lower()}"
+    return hashlib.md5(text.encode()).hexdigest()[:12]
+
+
+def member_person_id(project_id: str, key: str) -> str:
+    """Migration 25's deterministic staff directory id of member `key` (as stored) in a project.
+    Must match `_BACKFILL_DIRECTORY` (drift-guard test)."""
+    return hashlib.md5(f"{project_id}/{key}".encode()).hexdigest()[:12]
+
+
 # (version, sql). Append only; never edit an applied migration.
 MIGRATIONS: list[tuple[int, str]] = [
     (1, _MIGRATION_1),
@@ -952,10 +1230,11 @@ MIGRATIONS: list[tuple[int, str]] = [
     (18, _MIGRATION_INTERNAL_COLUMNS),
     (19, _MIGRATION_SYNC_RUNS),
     (20, _MIGRATION_AUDIT_SEARCH),
-    # 21: reserved for the people directory (docs/superpowers/plans/2026-12-05-people-directory.md)
+    # 21: unused gap (was reserved for the people directory, which took 25)
     (22, _MIGRATION_SUBMITTALS),
     (23, _MIGRATION_SUBMITTAL_FILES_ATTEMPTS),
     (24, _MIGRATION_CELL_LOCKS),
+    (25, _MIGRATION_PEOPLE_DIRECTORY),
 ]
 
 DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",
@@ -965,7 +1244,8 @@ DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",
                "catalog_versions", "views", "view_decisions", "history_attempts",
                "internal_columns", "internal_values", "sync_runs", "submittals",
                "submittal_derived", "submittal_crawl", "submittal_lookups",
-               "submittal_sync_state", "item_kind_state", "cell_locks")
+               "submittal_sync_state", "item_kind_state", "cell_locks", "firm_people",
+               "firm_initials", "firm_directory_sync", "directory_people", "directory_initials")
 
 
 def migrate(pool: ConnectionPool) -> list[int]:

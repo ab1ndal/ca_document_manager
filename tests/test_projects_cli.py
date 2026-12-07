@@ -99,12 +99,12 @@ def team(clock, monkeypatch):
     store = InMemoryStore(now=clock)
     store.create_project("team-1", "Team", "acc", "admin@nya.com")
     by = "admin@nya.com"
-    store.upsert_member("team-1", "named@nya.com", "pm", by, name="Eve Stone")  # ES
-    store.upsert_member("team-1", "manual@nya.com", "staff", by, name="Mo Ng")
+    store.upsert_member("team-1", "named@nya.com", "pm", by, name="Eve Stone", create_firm_person=True)  # ES
+    store.upsert_member("team-1", "manual@nya.com", "staff", by, name="Mo Ng", create_firm_person=True)
     store.set_member_initials("team-1", "manual@nya.com", "YH", by)
-    store.upsert_member("team-1", "blank@nya.com", "staff", by)
-    store.upsert_member("team-1", "blank2@nya.com", "staff", by)
-    store.upsert_member("team-1", "signed@nya.com", "staff", by)
+    store.upsert_member("team-1", "blank@nya.com", "staff", by, create_firm_person=True)
+    store.upsert_member("team-1", "blank2@nya.com", "staff", by, create_firm_person=True)
+    store.upsert_member("team-1", "signed@nya.com", "staff", by, create_firm_person=True)
     # named before initials existed: a name and no initials
     store._members[("team-1", "signed@nya.com")]["display_name"] = "Alex Zha"
     monkeypatch.setattr(projects_cli, "_store_from_env", lambda: (store, None, None))

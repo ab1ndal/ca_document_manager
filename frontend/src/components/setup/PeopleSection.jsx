@@ -1,47 +1,79 @@
-import React, { useCallback, useEffect, useId, useRef, useState } from "react";
-import { Trash2, UserPlus } from "lucide-react";
+import React, { useEffect, useId, useMemo, useRef, useState } from "react";
+import { Search, UserPlus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Badge } from "@/components/Badges";
 import { ConfirmDialog, Note, Section } from "@/components/setup/parts";
-import { formatDate } from "@/lib/dates";
-import { NotFoundError } from "@/lib/api";
+import AddPeopleDialog from "@/components/setup/AddPeopleDialog";
+import LegacyMembersSection from "@/components/setup/LegacyMembersSection";
+import PersonRowMenu from "@/components/setup/PersonRowMenu";
+import { EditPersonDialog, ProjectInitialsDialog } from "@/components/setup/PersonEditDialogs";
+import { usePeople } from "@/hooks/usePeople";
+import { setPersonActive } from "@/lib/api";
+import { fold, searchKey, sortPeople } from "@/lib/people";
 import {
-  MAX_MEMBER_NAME_LENGTH,
+  PEOPLE_FILTERS,
+  PEOPLE_SEARCH_FROM,
   PROJECT_ROLES,
-  addMemberIntent,
-  describeSetupError,
+  describePeopleError,
+  filterPeople,
   isLastPm,
-  isTransientError,
-  normalizeInitials,
+  markInactiveText,
+  markedInactiveToast,
+  peopleFilterCounts,
+  personName,
+  personStatusWords,
+  personTag,
   roleChangeWarnings,
   roleLabel,
   sameEmail,
-  validateEmail,
-  validateInitials,
 } from "@/lib/setup";
 
 const TIMEOUT_MS = 8000;
+export const OLD_API_NOTE = "People is being updated. Reload in a minute to add people from the NYA list.";
+const LAST_PM_WARNING =
+  "They're the only active PM on this project. Without a PM, only Admins can manage its people and settings.";
+const EMPTY_TEXT = {
+  active: "No one is active on this project yet. Add a PM first — they can add the rest of the team.",
+  inactive: "No one is inactive. People marked inactive keep their name and initials and show here.",
+  all: "No one has been added yet. Add a PM first — they can add the rest of the team.",
+};
+const NO_OUTSIDE = "No outside people yet. Add consultants or companies you assign RFIs to.";
 
-function StatusBadge({ status }) {
-  return status === "Active" ? (
-    <Badge className="border-emerald-200 bg-emerald-50 text-emerald-700">Active</Badge>
-  ) : (
-    <Badge className="border-slate-200 bg-slate-50 text-slate-600" title="Hasn't signed in to this app yet">Invited</Badge>
+/** Staff (and old-API members) in the shape the setup checklist counts (`role`). */
+const asMembers = (people) =>
+  people.filter((p) => (p.kind === "staff" || p.kind === "member") && (p.status || "active") === "active").map((p) => ({ email: p.email, role: p.role }));
+
+function InitialsChip({ person }) {
+  const staff = person.kind === "staff";
+  const scope = staff ? (person.initialsOverride ? "project only" : "NYA-wide") : null;
+  return (
+    <span className="inline-flex items-center">
+      <span
+        aria-hidden="true"
+        className="inline-flex h-7 min-w-[2.25rem] items-center justify-center rounded-md bg-slate-100 px-1.5 text-xs font-semibold tracking-wide text-slate-700 tabular-nums"
+      >
+        {person.initials || "—"}
+      </span>
+      <span className="sr-only">
+        {person.initials ? `Initials ${person.initials}${scope ? `, ${scope}` : ""}` : "No initials yet"}
+      </span>
+    </span>
   );
 }
 
-function RoleSelect({ value, onChange, disabled, label, id }) {
+function RoleSelect({ value, onChange, disabled, label }) {
   return (
     <Select value={value ?? ""} onValueChange={onChange} disabled={disabled}>
-      <SelectTrigger id={id} aria-label={label} className="h-8 w-28 bg-white">
+      <SelectTrigger aria-label={label} className="h-8 w-24 bg-white">
         <SelectValue />
       </SelectTrigger>
       <SelectContent>
         {PROJECT_ROLES.map((r) => (
-          <SelectItem key={r.value} value={r.value}>{r.label}</SelectItem>
+          <SelectItem key={r.value} value={r.value}>
+            {r.label}
+          </SelectItem>
         ))}
       </SelectContent>
     </Select>
@@ -49,455 +81,391 @@ function RoleSelect({ value, onChange, disabled, label, id }) {
 }
 
 /**
- * A member's initials, edited in place: saved on Enter or when focus leaves, Escape restores
- * the saved value. `onSave(member, initials)` resolves to null when saved, or `{message, retry}`:
- * a refused value (retry false, e.g. taken) isn't resent until the text changes; a transient
- * failure (retry true: offline, timeout, server error) is resent on the next Enter or blur.
+ * The project's people: NYA staff assigned from the NYA list, outside people and companies, every
+ * status. Managers add people ("Add people"), change a staff role, mark people inactive (never
+ * removed: their name and initials stay on RFIs) and make them active again; the server checks
+ * every change. While the API is older than this page (GET /people 404), the old members section
+ * shows with a note. `onMembers(members)` reports the active staff after a read that succeeded
+ * (the setup checklist's "Add a PM"), null while (re)reading, false when the read failed.
+ * `onOpenFirmList(person)` (Admins): "Open in the NYA list".
  */
-function InitialsInput({ member, who, disabled, onSave }) {
-  const saved = member.initials || "";
-  const errorId = useId();
-  const [draft, setDraft] = useState(saved);
-  const [error, setError] = useState("");
-  const [lastSaved, setLastSaved] = useState(saved);
-  const saving = useRef(false);
-  const rejected = useRef(null); // {value, message}: the last value the server refused
-  if (saved !== lastSaved) {
-    // the server value changed (saved here, or reloaded): show it
-    setLastSaved(saved);
-    setDraft(saved);
-    setError("");
+export default function PeopleSection({ api, me, canManage, onChanged, onToast, onMembers, onOpenFirmList }) {
+  const headingId = useId();
+  const listHeadingRef = useRef(null);
+  const directory = usePeople(api, { canManage });
+  const people = useMemo(() => (directory.people ? sortPeople(directory.people) : null), [directory.people]);
+  const [filter, setFilter] = useState("active");
+  const [query, setQuery] = useState("");
+  const [pending, setPending] = useState(null); // person id being changed
+  const [rowError, setRowError] = useState("");
+  const [announce, setAnnounce] = useState("");
+  const [confirm, setConfirm] = useState(null); // {kind: "inactive"|"demote", person, role?}
+  const [shown, setShown] = useState(null); // what the confirm shows while it animates closed
+  if (confirm && confirm !== shown) setShown(confirm);
+  const [dialog, setDialog] = useState(null); // {kind: "add"|"initials"|"edit", person?}
+  // after a row left the filter: {id} of the person whose menu gets focus, or "#heading" (U11)
+  const [focusTarget, setFocusTarget] = useState(null);
+  const afterRef = useRef(null);
+  const confirmRef = useRef(null);
+  useEffect(() => {
+    confirmRef.current = confirm;
+  }, [confirm]);
+
+  const { reload } = directory;
+  const loading = directory.loading || directory.people === null;
+  const failed = !!directory.error;
+  useEffect(() => {
+    if (directory.oldServer) return; // the old section reports itself
+    onMembers?.(loading ? null : failed ? false : asMembers(directory.people || []));
+  }, [directory.people, directory.oldServer, loading, failed, onMembers]);
+
+  // focus after a row left the filter: the next row's menu, else the list heading (U11)
+  useEffect(() => {
+    if (!focusTarget) return undefined;
+    const { id } = focusTarget;
+    // after the closing confirm's own focus return (Radix restores focus as the dialog unmounts)
+    const timer = setTimeout(() => {
+      const target = id === "#heading" ? null : document.querySelector(`[data-person-menu="${id}"]`);
+      (target || listHeadingRef.current)?.focus?.();
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [focusTarget]);
+
+  if (directory.oldServer) {
+    return (
+      <LegacyMembersSection
+        api={api}
+        me={me}
+        canManage={canManage}
+        onChanged={onChanged}
+        onToast={onToast}
+        onMembers={onMembers}
+        allowRemove={false}
+        notice={<Note>{OLD_API_NOTE}</Note>}
+      />
+    );
   }
 
-  const commit = async () => {
-    const next = normalizeInitials(draft);
-    if (next === saved) {
-      setDraft(saved);
-      setError("");
-      return;
-    }
-    const problem = validateInitials(next);
-    if (problem) {
-      setError(problem);
-      return;
-    }
-    if (saving.current) return; // Enter, then the blur as the field disables: save once
-    if (next === rejected.current?.value) {
-      setError(rejected.current.message); // just refused: don't resend on every blur
-      return;
-    }
-    saving.current = true;
-    setDraft(next);
+  const counts = peopleFilterCounts(people);
+  const folded = fold(query);
+  const rows = filterPeople(people, filter, folded, searchKey);
+  const isMe = (p) => p.kind === "staff" && !!me?.upn && sameEmail(p.email, me.upn);
+  const taken = (people || []).flatMap((p) => [p.initials, ...(p.initialsHistory || [])]);
+  const needInitials = (people || []).filter((p) => p.kind === "staff" && p.initialsConflict && !p.initials);
+  const hasOutside = (people || []).some((p) => p.kind !== "staff");
+
+  /** The row to focus after `person` leaves the shown list: the next one, else the one before. */
+  const nextFocus = (person) => {
+    const i = rows.findIndex((r) => r.id === person.id);
+    if (i < 0) return null; // not shown: nothing leaves
+    const next = rows[i + 1] ?? rows[i - 1];
+    return next ? next.id : "#heading";
+  };
+
+  const setActive = async (person, active, { undo = false } = {}) => {
+    setPending(person.id);
+    setRowError("");
     try {
-      const failure = await onSave(member, next);
-      rejected.current = failure && !failure.retry ? { value: next, message: failure.message } : null;
-      setError(!failure ? "" : failure.retry ? `${failure.message} Press Enter to try again.` : failure.message);
+      const saved = await setPersonActive(api, person.id, active, person.version, { timeoutMs: TIMEOUT_MS });
+      const after = filter !== "all" ? nextFocus(person) : null;
+      afterRef.current = after;
+      if (!active) {
+        const said = markedInactiveToast(person);
+        setAnnounce(said);
+        onToast(said, "success", {
+          action: { label: "Undo", ariaLabel: `Undo: ${personName(person)} marked inactive`, onClick: () => setActive(saved, true, { undo: true }) },
+        });
+      } else {
+        const said = undo ? `${personName(person)} is active again.` : `${personName(person)} is active on this project again.`;
+        setAnnounce(said);
+        onToast(said, "success");
+      }
+      await reload();
+      // the confirm (still open, busy) closes once the list is fresh: its return focus takes the
+      // next row (focusFallbacks); without a confirm (Undo, Make active again) the effect does
+      if (confirmRef.current) setConfirm(null);
+      if (after) setFocusTarget({ id: after }); // a new object: the effect runs for each move
+      if (isMe(person)) await onChanged?.();
+    } catch (err) {
+      setConfirm(null);
+      setRowError(describePeopleError(err, "Couldn't change that — please try again."));
+      reload();
     } finally {
-      saving.current = false;
+      setPending(null);
     }
   };
 
-  return (
-    <div className="flex flex-col gap-1">
-      <Input
-        value={draft}
-        maxLength={4}
-        autoComplete="off"
-        spellCheck={false}
-        placeholder="—"
-        disabled={disabled}
-        onChange={(e) => {
-          setDraft(e.target.value.toUpperCase());
-          setError("");
-        }}
-        onBlur={commit}
-        onKeyDown={(e) => {
-          if (e.key === "Enter") {
-            e.preventDefault();
-            commit();
-          } else if (e.key === "Escape") {
-            setDraft(saved);
-            setError("");
-          }
-        }}
-        aria-label={`Initials for ${who}`}
-        aria-invalid={!!error || undefined}
-        aria-describedby={error ? errorId : undefined}
-        title="Used to suggest who an RFI goes to. Press Enter or click away to save."
-        className="h-8 w-[4.5rem] bg-white font-medium uppercase tracking-wide tabular-nums"
-      />
-      {error ? (
-        <p id={errorId} role="alert" className="max-w-[12rem] text-xs text-rose-700">
-          {error}
-        </p>
-      ) : null}
-    </div>
-  );
-}
-
-const LAST_PM_WARNING =
-  "They're the only PM on this project. Without a PM, only Admins can manage its people and settings.";
-
-/**
- * Who is on the project. Anyone with `manage_members` adds people by email, changes roles and
- * removes people; the server checks every change. Removing anyone asks first; so does demoting
- * the last PM, or a non-Admin PM demoting themselves (they lose project setup).
- * `onMembers(members)` reports the list after a successful read (the setup checklist's "Add a
- * PM"), null while (re)reading, false when the last read failed.
- */
-export default function PeopleSection({ api, me, canManage, onChanged, onToast, onMembers }) {
-  const emailId = useId();
-  const nameId = useId();
-  const roleId = useId();
-  const [members, setMembers] = useState(null); // null = loading
-  const [loadError, setLoadError] = useState("");
-  // The checklist's view of the last read: "loading" (also a reload after a change), "ok" or
-  // "failed". A failed reload keeps the list on screen but no longer counts as checked.
-  const [check, setCheck] = useState("loading");
-  const [email, setEmail] = useState("");
-  const [name, setName] = useState("");
-  const [role, setRole] = useState("staff");
-  const [formError, setFormError] = useState("");
-  const [adding, setAdding] = useState(false);
-  const [pending, setPending] = useState(null); // email being changed
-  const [rowError, setRowError] = useState("");
-  const [confirm, setConfirm] = useState(null); // {kind: "remove"|"demote", member, role?}
-  // what the dialog shows: the last confirm target, kept while it animates closed
-  const [shown, setShown] = useState(null);
-  if (confirm && confirm !== shown) setShown(confirm);
-
-  const load = useCallback(async () => {
-    setLoadError("");
-    setCheck("loading");
-    try {
-      const res = await api.get("/members", { timeoutMs: TIMEOUT_MS });
-      setMembers(Array.isArray(res?.members) ? res.members : []);
-      setCheck("ok");
-    } catch (err) {
-      setCheck("failed");
-      setLoadError(describeSetupError(err, "Couldn't load the people on this project."));
-    }
-  }, [api]);
-
-  useEffect(() => {
-    load();
-  }, [load]);
-
-  useEffect(() => {
-    onMembers?.(check === "ok" ? members : check === "failed" ? false : null);
-  }, [members, check, onMembers]);
-
-  const isMe = (m) => !!me?.upn && sameEmail(m.email, me.upn);
-
-  const add = async (e) => {
-    e.preventDefault();
-    const problem = validateEmail(email);
-    if (problem) {
-      setFormError(problem);
-      return;
-    }
-    const existing = members?.find((m) => sameEmail(m.email, email));
-    const intent = addMemberIntent(existing, role, name);
-    if (intent === "duplicate") {
-      setFormError(
-        existing.name
-          ? `Already on this project as ${roleLabel(role)}.`
-          : `Already on this project as ${roleLabel(role)}. Add a name to save it for them.`
-      );
-      return;
-    }
-    if (existing && intent !== "name" && roleChangeWarnings(members, existing, role, me)) {
-      setConfirm({ kind: "demote", member: existing, role });
-      return;
-    }
-    setAdding(true);
-    setFormError("");
-    try {
-      const body = { email: email.trim(), role };
-      if (name.trim()) body.name = name.trim();
-      const saved = await api.post("/members", body, { timeoutMs: TIMEOUT_MS });
-      const who = saved.name || saved.email;
-      const initials = saved.initials ? ` (${saved.initials})` : "";
-      const message = {
-        add: `${who} added as ${roleLabel(saved.role)}${initials}.`,
-        role: `${who} is now ${roleLabel(saved.role)}.`,
-        name: `Name saved for ${who}${initials}.`,
-        "role+name": `${who} is now ${roleLabel(saved.role)}${initials}.`,
-      }[intent];
-      onToast(message, "success");
-      setEmail("");
-      setName("");
-      await load();
-    } catch (err) {
-      setFormError(describeSetupError(err, "Couldn't add that person — please try again."));
-    } finally {
-      setAdding(false);
-    }
-  };
-
-  const changeRole = async (member, nextRole) => {
+  const changeRole = async (person, nextRole) => {
     setConfirm(null);
-    setPending(member.email);
-    setRowError("");
-    // from the add form (after a confirm): keep the name typed there
-    const fromForm = sameEmail(member.email, email);
-    const typedName = fromForm && !member.name ? name.trim() : "";
-    try {
-      const body = { email: member.email, role: nextRole };
-      if (typedName) body.name = typedName;
-      const saved = await api.post("/members", body, { timeoutMs: TIMEOUT_MS });
-      onToast(`${saved.name || member.email} is now ${roleLabel(nextRole)}.`, "success");
-      if (fromForm) {
-        setEmail("");
-        setName("");
-      }
-      await load();
-      if (isMe(member)) await onChanged(); // your own permissions may have changed
-    } catch (err) {
-      setRowError(describeSetupError(err, "Couldn't change that role — please try again."));
-    } finally {
-      setPending(null);
-    }
-  };
-
-  const remove = async (member) => {
-    setPending(member.email);
+    setPending(person.id);
     setRowError("");
     try {
-      await api.del(`/members/${encodeURIComponent(member.email)}`, { timeoutMs: TIMEOUT_MS });
-      setConfirm(null);
-      onToast(`${member.name || member.email} removed from the project.`, "success");
-      await load();
-      if (isMe(member)) await onChanged();
+      await api.post("/members", { email: person.memberEmail || person.email, role: nextRole }, { timeoutMs: TIMEOUT_MS });
+      onToast(`${personName(person)} is now ${roleLabel(nextRole)}.`, "success");
+      await reload();
+      if (isMe(person)) await onChanged?.();
     } catch (err) {
-      setConfirm(null);
-      setRowError(
-        err instanceof NotFoundError
-          ? "They're no longer on this project."
-          : describeSetupError(err, "Couldn't remove that person — please try again.")
-      );
-      load();
+      setRowError(describePeopleError(err, "Couldn't change that role — please try again."));
     } finally {
       setPending(null);
     }
   };
 
-  /** Save typed initials: null once saved, else `{message, retry}` (retry: worth resending as is). */
-  const saveInitials = async (member, initials) => {
-    setPending(member.email);
-    try {
-      const saved = await api.patch(
-        `/members/${encodeURIComponent(member.email)}`,
-        { initials },
-        { timeoutMs: TIMEOUT_MS }
-      );
-      onToast(`${member.name || member.email} now goes by ${saved.initials}.`, "success");
-      await load();
-      return null;
-    } catch (err) {
-      if (err instanceof NotFoundError) {
-        load();
-        return { message: "They're no longer on this project.", retry: false };
-      }
-      return {
-        message: describeSetupError(err, "Couldn't save those initials."),
-        retry: isTransientError(err),
-      };
-    } finally {
-      setPending(null);
-    }
+  const requestRole = (person, nextRole) => {
+    if (nextRole === person.role) return;
+    if (roleChangeWarnings(people, person, nextRole, me)) setConfirm({ kind: "demote", person, role: nextRole });
+    else changeRole(person, nextRole);
   };
 
-  const requestRole = (member, nextRole) => {
-    if (nextRole === member.role) return;
-    if (roleChangeWarnings(members, member, nextRole, me)) setConfirm({ kind: "demote", member, role: nextRole });
-    else changeRole(member, nextRole);
+  const onAction = (kind, person) => {
+    if (kind === "inactive") setConfirm({ kind: "inactive", person });
+    else if (kind === "active") setActive(person, true);
+    else if (kind === "firm") onOpenFirmList?.(person);
+    else setDialog({ kind, person });
   };
 
-  const confirmMember = shown?.member;
-  const confirmRole = shown?.role;
-  const confirmName = confirmMember ? confirmMember.name || confirmMember.email : "";
-  const lastPm = confirmMember ? isLastPm(members, confirmMember.email) : false;
-  const selfLosesAccess = !!confirmMember && isMe(confirmMember) && !me?.isAdmin;
-  const demoteWarnings = shown?.kind === "demote" ? roleChangeWarnings(members, confirmMember, confirmRole, me) : null;
+  const saved = (verb) => async (person) => {
+    onToast(`${verb} ${personName(person)}.`, "success");
+    await reload();
+  };
+
+  const cPerson = shown?.person;
+  const lastPm = cPerson && cPerson.role === "pm" ? isLastPm(people, cPerson.email) : false;
+  const selfLosesAccess = !!cPerson && isMe(cPerson) && !me?.isAdmin;
+  const demoteWarnings = shown?.kind === "demote" ? roleChangeWarnings(people, cPerson, shown.role, me) : null;
 
   return (
     <Section
       id="people"
       title="People"
-      description="Who can open this project. PMs manage people and settings; Staff review RFIs."
+      description="NYA staff from the NYA list, and the outside people and companies RFIs are assigned to. PMs manage people and settings; Staff review RFIs."
+      actions={
+        canManage ? (
+          <Button onClick={() => setDialog({ kind: "add" })} disabled={loading && !people}>
+            <UserPlus aria-hidden="true" />
+            Add people
+          </Button>
+        ) : null
+      }
     >
       <div className="flex flex-col gap-4">
-        {canManage ? (
-          <form onSubmit={add} noValidate className="flex flex-wrap items-end gap-3">
-            <div className="flex min-w-[16rem] flex-1 flex-col gap-1.5">
-              <Label htmlFor={emailId}>Email</Label>
-              <Input
-                id={emailId}
-                type="email"
-                autoComplete="off"
-                spellCheck={false}
-                placeholder="name@company.com"
-                value={email}
-                onChange={(e) => {
-                  setEmail(e.target.value);
-                  setFormError("");
-                }}
-                aria-invalid={!!formError || undefined}
-                aria-describedby={`${emailId}-help`}
-                className="bg-white"
-              />
-            </div>
-            <div className="flex min-w-[12rem] flex-1 flex-col gap-1.5">
-              <Label htmlFor={nameId}>
-                Name <span className="font-normal text-slate-500">(optional)</span>
-              </Label>
-              <Input
-                id={nameId}
-                autoComplete="off"
-                placeholder="First Last"
-                maxLength={MAX_MEMBER_NAME_LENGTH}
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                aria-describedby={`${emailId}-help`}
-                className="bg-white"
-              />
-            </div>
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor={roleId}>Role</Label>
-              <RoleSelect id={roleId} value={role} onChange={setRole} disabled={adding} label="Role for the new person" />
-            </div>
-            <Button type="submit" disabled={adding || !email.trim()}>
-              <UserPlus aria-hidden="true" />
-              {adding ? "Adding…" : "Add person"}
-            </Button>
-            <p id={`${emailId}-help`} className={`basis-full text-xs ${formError ? "text-rose-700" : "text-slate-500"}`} role={formError ? "alert" : undefined}>
-              {formError ||
-                "Use the email they sign in with. They show as Invited until their first sign-in. A name sets their initials now; otherwise they're set when they first sign in."}
-            </p>
-          </form>
+        <p className="sr-only" role="status" aria-live="polite">
+          {announce}
+        </p>
+        {rowError ? (
+          <Note tone="error" onDismiss={() => setRowError("")}>
+            {rowError}
+          </Note>
         ) : null}
-
-        {rowError ? <Note tone="error" onDismiss={() => setRowError("")}>{rowError}</Note> : null}
-
-        {loadError ? (
+        {failed ? (
           <Note tone="error">
-            {loadError}{" "}
-            <button type="button" className="font-medium underline underline-offset-2" onClick={load}>
+            {describePeopleError(directory.error, "Couldn't load the people on this project.")}{" "}
+            <button type="button" className="font-medium underline underline-offset-2" onClick={reload}>
               Try again
             </button>
           </Note>
         ) : null}
+        {needInitials.length && canManage ? (
+          <Note tone="warning">
+            <p className="font-medium">Initials needed</p>
+            <ul className="mt-1 space-y-1">
+              {needInitials.map((p) => (
+                <li key={p.id}>
+                  {personName(p)}&apos;s NYA initials are used by someone else on this project.{" "}
+                  <button type="button" className="font-medium underline underline-offset-2" onClick={() => setDialog({ kind: "initials", person: p })}>
+                    Pick project-only initials
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </Note>
+        ) : null}
 
-        {members === null && !loadError ? (
+        {people === null && !failed ? (
           <div className="flex flex-col gap-2" aria-busy="true" aria-label="Loading people">
             {[0, 1, 2].map((i) => (
-              <div key={i} className="h-9 animate-pulse rounded-lg bg-slate-100 motion-reduce:animate-none" />
+              <div key={i} className="h-10 animate-pulse rounded-lg bg-slate-100 motion-reduce:animate-none" />
             ))}
           </div>
         ) : null}
 
-        {members && members.length === 0 ? (
-          <p className="rounded-xl border border-dashed border-slate-200 px-4 py-6 text-center text-sm text-slate-500">
-            No one has been added yet. Add a PM first — they can add the rest of the team.
-          </p>
-        ) : null}
+        {people ? (
+          <>
+            <div className="flex flex-wrap items-center gap-3">
+              <h3 id={headingId} ref={listHeadingRef} tabIndex={-1} className="sr-only">
+                People on this project
+              </h3>
+              <div role="group" aria-label="Show" className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5">
+                {PEOPLE_FILTERS.map((f) => (
+                  <button
+                    key={f.value}
+                    type="button"
+                    aria-pressed={filter === f.value}
+                    onClick={() => setFilter(f.value)}
+                    className={
+                      "rounded-md px-3 py-1 text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-sky-600 " +
+                      (filter === f.value ? "bg-white text-slate-900 shadow-sm ring-1 ring-slate-200" : "text-slate-600 hover:text-slate-900")
+                    }
+                  >
+                    {f.label} <span className="tabular-nums text-slate-500">{counts[f.value]}</span>
+                  </button>
+                ))}
+              </div>
+              {people.length > PEOPLE_SEARCH_FROM ? (
+                <div className="relative min-w-[14rem] flex-1 sm:max-w-xs">
+                  <Search aria-hidden="true" className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                  <Input
+                    type="search"
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    placeholder="Name, initials or company"
+                    aria-label="Search people"
+                    className="h-8 bg-white pl-7"
+                  />
+                </div>
+              ) : null}
+            </div>
 
-        {members && members.length > 0 ? (
-          <div className="overflow-x-auto rounded-xl border border-slate-200">
-            <table className="w-full min-w-[46rem] text-sm">
-              <thead className="bg-slate-50 text-left text-xs font-semibold text-slate-500">
-                <tr>
-                  <th scope="col" className="px-3 py-2 font-semibold">Name</th>
-                  <th scope="col" className="px-3 py-2 font-semibold">Initials</th>
-                  <th scope="col" className="px-3 py-2 font-semibold">Email</th>
-                  <th scope="col" className="px-3 py-2 font-semibold">Role</th>
-                  <th scope="col" className="px-3 py-2 font-semibold">Status</th>
-                  <th scope="col" className="px-3 py-2 font-semibold">Added</th>
-                  {canManage ? <th scope="col" className="w-12 px-3 py-2"><span className="sr-only">Actions</span></th> : null}
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {members.map((m) => {
-                  const who = m.name || m.email;
-                  const busy = pending === m.email;
-                  return (
-                    <tr key={m.email} className={busy ? "opacity-60" : undefined}>
-                      <td className="px-3 py-2 font-medium text-slate-800">
-                        {m.name || <span className="font-normal text-slate-500">—</span>}
-                        {isMe(m) ? <span className="ml-1.5 text-xs font-normal text-slate-500">(you)</span> : null}
-                      </td>
-                      <td className="px-3 py-1.5 align-top">
-                        {canManage ? (
-                          <InitialsInput member={m} who={who} disabled={busy} onSave={saveInitials} />
-                        ) : (
-                          <span className="font-medium tracking-wide text-slate-700">
-                            {m.initials || <span className="font-normal text-slate-500">—</span>}
-                          </span>
-                        )}
-                      </td>
-                      <td className="px-3 py-2 text-slate-700">{m.email}</td>
-                      <td className="px-3 py-1.5">
-                        {canManage ? (
-                          <RoleSelect value={m.role} onChange={(r) => requestRole(m, r)} disabled={busy} label={`Role for ${who}`} />
-                        ) : (
-                          roleLabel(m.role)
-                        )}
-                      </td>
-                      <td className="px-3 py-2"><StatusBadge status={m.status} /></td>
-                      <td className="px-3 py-2 text-slate-600">
-                        <span>{formatDate(m.addedAt)}</span>
-                        {m.addedBy ? <span className="block text-xs text-slate-500">by {m.addedBy}</span> : null}
-                      </td>
-                      {canManage ? (
-                        <td className="px-2 py-1.5 text-right">
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            className="h-8 w-8 text-slate-500 hover:bg-rose-50 hover:text-rose-700"
-                            onClick={() => setConfirm({ kind: "remove", member: m })}
-                            disabled={busy}
-                            aria-label={`Remove ${who}`}
-                            title={`Remove ${who}`}
-                          >
-                            <Trash2 aria-hidden="true" />
-                          </Button>
-                        </td>
-                      ) : null}
+            {rows.length === 0 ? (
+              <p className="rounded-xl border border-dashed border-slate-200 px-4 py-6 text-center text-sm text-slate-500">
+                {folded ? `Nobody here matches "${query.trim()}".` : EMPTY_TEXT[filter]}
+              </p>
+            ) : (
+              <div className="overflow-x-auto rounded-xl border border-slate-200">
+                <table className="w-full min-w-[40rem] text-sm" aria-labelledby={headingId}>
+                  <thead className="bg-slate-50 text-left text-xs font-semibold text-slate-500">
+                    <tr>
+                      <th scope="col" className="w-16 px-3 py-2 font-semibold">Initials</th>
+                      <th scope="col" className="px-3 py-2 font-semibold">Name</th>
+                      <th scope="col" className="px-3 py-2 font-semibold">Role</th>
+                      <th scope="col" className="px-3 py-2 font-semibold">Status</th>
+                      {canManage ? <th scope="col" className="w-12 px-3 py-2"><span className="sr-only">Actions</span></th> : null}
                     </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {rows.map((p) => {
+                      const busy = pending === p.id;
+                      const words = personStatusWords(p);
+                      const active = !words;
+                      const staff = p.kind === "staff";
+                      return (
+                        <tr key={p.id} className={busy ? "opacity-60" : undefined}>
+                          <td className="px-3 py-2">
+                            <InitialsChip person={p} />
+                          </td>
+                          <td className="px-3 py-2">
+                            <span className={active ? "font-medium text-slate-900" : "font-medium text-slate-600"}>{personName(p)}</span>
+                            {isMe(p) ? <span className="ml-1.5 text-xs text-slate-500">(you)</span> : null}
+                            <span className="block text-xs text-slate-500">{personTag(p)}</span>
+                          </td>
+                          <td className="px-3 py-1.5">
+                            {staff && canManage && active && p.memberEmail ? (
+                              <RoleSelect value={p.role} onChange={(r) => requestRole(p, r)} disabled={busy} label={`Role for ${personName(p)}`} />
+                            ) : staff ? (
+                              <span className="text-slate-700">{roleLabel(p.role)}</span>
+                            ) : (
+                              <span className="text-slate-400" aria-label="No role">—</span>
+                            )}
+                          </td>
+                          <td className="px-3 py-2">
+                            {words ? <span className="text-slate-700">{words}</span> : null}
+                            {staff && p.signIn === "invited" ? (
+                              <Badge className={`${words ? "ml-2 " : ""}border-slate-200 bg-slate-50 text-slate-600`} title="Hasn't signed in to this app yet">
+                                Invited
+                              </Badge>
+                            ) : null}
+                          </td>
+                          {canManage ? (
+                            <td className="px-2 py-1.5 text-right">
+                              <PersonRowMenu
+                                person={p}
+                                disabled={busy}
+                                isAdmin={!!me?.isAdmin && !!onOpenFirmList}
+                                onAction={onAction}
+                              />
+                            </td>
+                          ) : null}
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            {canManage && !hasOutside && filter !== "inactive" ? <p className="text-xs text-slate-500">{NO_OUTSIDE}</p> : null}
+          </>
         ) : null}
       </div>
 
+      {canManage ? (
+        <AddPeopleDialog
+          open={dialog?.kind === "add"}
+          onOpenChange={(open) => !open && setDialog(null)}
+          api={api}
+          taken={taken}
+          onOpenFirmList={me?.isAdmin && onOpenFirmList ? () => onOpenFirmList(null) : undefined}
+          onAdded={async (person, how) => {
+            onToast(
+              how === "reactivated"
+                ? `${personName(person)} is active on this project again.`
+                : `${personName(person)} added${person.initials ? ` (${person.initials})` : ""}.`,
+              "success"
+            );
+            setFilter((f) => (f === "inactive" ? "active" : f));
+            await reload();
+            if (isMe(person)) await onChanged?.();
+          }}
+        />
+      ) : null}
+      {dialog?.kind === "initials" ? (
+        <ProjectInitialsDialog
+          key={dialog.person.id}
+          api={api}
+          person={dialog.person}
+          open
+          onOpenChange={(open) => !open && setDialog(null)}
+          onSaved={saved("Initials saved for")}
+        />
+      ) : null}
+      {dialog?.kind === "edit" ? (
+        <EditPersonDialog
+          key={dialog.person.id}
+          api={api}
+          person={dialog.person}
+          open
+          onOpenChange={(open) => !open && setDialog(null)}
+          onSaved={saved("Saved")}
+        />
+      ) : null}
+
       <ConfirmDialog
-        open={confirm?.kind === "remove"}
+        open={confirm?.kind === "inactive"}
         onOpenChange={(open) => !open && setConfirm(null)}
-        title={`Remove ${confirmName}?`}
-        confirmLabel={pending ? "Removing…" : "Remove"}
-        destructive
+        title={`Mark ${personName(cPerson)} inactive on this project?`}
+        confirmLabel={pending ? "Marking inactive…" : "Mark inactive"}
         busy={!!pending}
-        onConfirm={() => remove(confirmMember)}
+        onConfirm={() => setActive(cPerson, false)}
+        focusFallbacks={() => {
+          const id = afterRef.current;
+          return [id && id !== "#heading" ? document.querySelector(`[data-person-menu="${id}"]`) : null, listHeadingRef.current];
+        }}
       >
-        <p>They lose access to this project. You can add them again later.</p>
+        <p>{markInactiveText(cPerson)}</p>
         {lastPm ? <p className="font-medium text-amber-800">{LAST_PM_WARNING}</p> : null}
-        {selfLosesAccess ? <p className="font-medium text-amber-800">This is you — you'll lose access to this project.</p> : null}
+        {selfLosesAccess ? <p className="font-medium text-amber-800">This is you — you&apos;ll lose access to this project.</p> : null}
       </ConfirmDialog>
       <ConfirmDialog
         open={confirm?.kind === "demote"}
         onOpenChange={(open) => !open && setConfirm(null)}
-        title={`Make ${confirmName} ${roleLabel(confirmRole)}?`}
-        confirmLabel={`Make ${roleLabel(confirmRole)}`}
+        title={`Make ${personName(cPerson)} ${roleLabel(shown?.role)}?`}
+        confirmLabel={`Make ${roleLabel(shown?.role)}`}
         busy={!!pending}
-        onConfirm={() => changeRole(confirmMember, confirmRole)}
+        onConfirm={() => changeRole(cPerson, shown.role)}
       >
         {demoteWarnings?.lastPm ? <p className="font-medium text-amber-800">{LAST_PM_WARNING}</p> : null}
         {demoteWarnings?.self ? (
           <p className="font-medium text-amber-800">
-            This is you — as Staff you won't be able to open project setup or manage people here.
+            This is you — as Staff you won&apos;t be able to open project setup or manage people here.
           </p>
         ) : null}
       </ConfirmDialog>

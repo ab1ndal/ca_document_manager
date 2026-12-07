@@ -4,7 +4,7 @@
 
 Unattended build since 2026-12-05 on `release/next2`, in order: 1 small-batch (migration 17) -> 2 retire-legacy
 A-D (none) -> 3 internal-columns (18) -> 4 instrumentation (19) -> 5 admin portal (20) -> 6 response dashboard
-(none) -> 7 people-directory (21, plan only; built after Monday). No live DB, deploy or merge to `main`
+(none) -> 7 people-directory (25; built 2026-12-06 on `feat/people-directory`, not merged yet). No live DB, deploy or merge to `main`
 until you answer. Each item: question; **default used meanwhile**; plan. Plans:
 SB = `docs/superpowers/plans/2026-12-05-small-batch.md`, RL = `.../2026-12-05-retire-legacy-mode.md`,
 IC = `.../2026-12-04-internal-columns.md`, IN = `.../2026-12-05-instrumentation.md`,
@@ -89,7 +89,8 @@ PD = `.../2026-12-05-people-directory.md`.
 40. Admins see full audit detail of every project? **Default:** yes (screen summarises, CSV raw). AP Q2.
 41. Audit export: CSV, 20,000 rows and 50 MB cap, refused over either? **Default:** yes. AP Q3, Q10.
 42. People tab waits for people-directory (built after Monday) instead of a plain members list?
-    **Default:** wait (tab hidden until then). AP Q4.
+    **Default:** wait (tab hidden until then). AP Q4. Answered by PD: the Admin -> People tab is the NYA
+    list (built on `feat/people-directory`).
 43. Long backfills stay CLI-only? **Default:** yes. AP Q5.
 44. Response numbers: full dashboard per project plus headline numbers on the portal's Projects overview?
     **Default:** both, split. AP Q6.
@@ -122,7 +123,21 @@ PD = `.../2026-12-05-people-directory.md`.
     once the people directory is set up." (no Person-column prompt; the TODO item stays open)? **Default:**
     yes; the table, picker and Person wiring ship with PD Task 9b. RD Q14.
 
-**People directory (PD; built after Monday)**
+**People directory (PD; built 2026-12-06 on `feat/people-directory`, migration 25; defaults below used)**
+64a. **(IT, once; the build never waits)** Grant the API's managed identity `User.Read.All` on Microsoft
+    Graph (Entra Privileged Role Administrator or Global Administrator; exact PowerShell, verify and
+    revoke in `docs/runbooks/firm-directory.md` section 4). Can take up to a day to work. Until then the
+    NYA list fills from the Entra admin center's "Download users" file. Then, with your OK, App Setting
+    `FIRM_DIRECTORY_SOURCE=graph`. PD Q13.
+64b. Graph via the managed identity + `User.Read.All`, CSV until IT grants it? Admins only review the NYA
+    list? PMs may add not-yet-reviewed people (they stay "To review")? Entra-disabled = a flag only (an
+    Admin marks "Left NYA")? One NYA-wide set of initials per person? Daily refresh 05:00 PT? **Defaults:**
+    yes to all (built that way). PD Q13-Q20.
+64c. **(you, after the deploy)** Admin -> People: "Refresh now" (or "Upload users file") -> prune once
+    ("Select suggested", keep the rest) -> check "Initials needed" / "Possible duplicates". Then UCSF:
+    `people_cli reserve-from-audit --project ucsf` (dry run; put "initials unknown" members in
+    `backups/people-ucsf.json`), `people_cli import` dry run, then `--confirm`; then "Convert to Person
+    column" if Text "Engr" columns were used. Runbook sections 8-9.
 57. Ship "Mark inactive" early as a small fix? **Default:** with the directory. PD Q1.
 58. Person columns project-scope only? **Default:** yes. PD Q2.
 59. Excel export "Name (XX)" or initials only; mark inactive people? **Default:** name + initials, no marker.
@@ -234,11 +249,14 @@ columns (e.g. responsible engineer) -> response written, reviewed, uploaded to A
   (drafting -> in review -> uploaded).
 - [ ] **Internal assignee ("Engr")**: NYA person, outside person (no sign-in; name, company, optional
   email) or outside company/group (label + initials); active/inactive per project; separate from ACC's
-  ball in court.
+  ball in court. Built on `feat/people-directory` (Person column = ordered team, first = lead; Text ->
+  Person convert); done once merged to `main`.
 - [ ] **People active/inactive**, never deleted: firm-level (left the company) and per-project (off
   this project); inactive people keep showing in history/exports; assignable only via "Show inactive /
   former" (PM/Admin, audited). "Remove" -> "Mark inactive". UCSF: NR, JP to add once inactive exists
   (statuses in git-ignored `backups/people-ucsf.md`); companies (HDR, HBW, OTIS, CDC, PNA) are labels.
+  Built on `feat/people-directory` (NYA list from Entra, firm statuses, "Mark inactive on this project");
+  done once merged; NR / JP via `people_cli import` (For Monday 64c).
 - [ ] **Archive a log**: archived view leaves the main picker, read-only, exportable, PM/Admin
   un-archive, audited; RFI list frozen (a new match shows PM/Admin a notice, never silently lost).
 - [ ] **Save RFIs to NYA's Azure storage** (design talk first): server-side upload, SAS keys in Key

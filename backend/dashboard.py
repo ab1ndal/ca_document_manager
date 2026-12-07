@@ -10,9 +10,11 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Callable
 
+from backend import internal_columns as ic
 from backend import views as views_mod
-from backend.dashboard_metrics import (ACC_ASSIGNEE, RESPONDER_INITIALS, WEEK_CHOICES,
-                                       build_fact, summarize)
+from backend.dashboard_metrics import (ACC_ASSIGNEE, BAD_PERSON_VALUE, RESPONDER_INITIALS,
+                                       WEEK_CHOICES, build_fact, summarize)
+from backend.internal_overlay import people_map
 from backend.views import (FOREGROUND_BUILDS, GROUP_BUILD_WAIT_SECONDS, PT, GroupResultCache,
                            RowMemoCache, ViewService, status_words)
 
@@ -31,12 +33,15 @@ _FALLBACK_WAIT_MAX_SECONDS = 60.0
 
 class _Facts:
     """One cached facts build: the facts, the build's warnings, the project-wide "With NYA
-    now" count, the connected NYA account and how it was built (for the timing log)."""
+    now" count, the connected NYA account, how it was built (for the timing log) and the
+    Person column's teams (rfi id -> ids, lead first; None without a Person column)."""
     __slots__ = ("facts", "warnings", "project_with_nya", "evaluated", "reused", "kind",
-                 "user_id")
+                 "user_id", "engineers")
 
-    def __init__(self, facts, warnings, project_with_nya, evaluated, reused, kind, user_id):
+    def __init__(self, facts, warnings, project_with_nya, evaluated, reused, kind, user_id,
+                 engineers=None):
         self.user_id = user_id
+        self.engineers = engineers
         self.facts = facts
         self.warnings = warnings
         self.project_with_nya = project_with_nya
@@ -54,7 +59,38 @@ class DashboardService:
 
     # ------------------------------------------------------------------ facts
 
-    def _build(self, view: dict | None, user, gen: str, *, snapshot: bool = True) -> _Facts:
+    def person_columns(self) -> list[dict]:
+        """The project's live project-scope Person columns, in column order (never found by
+        a name)."""
+        return [c for c in self.store.list_internal_columns(self.project_id, kind="rfi")
+                if c.get("type") == "person" and c.get("scope") == "project"
+                and c.get("archivedAt") is None]
+
+    def engineers(self, column: dict | None) -> dict[str, tuple[str, ...]] | None:
+        """The Person column's teams: rfi id -> its ids, lead first (one read). A value that
+        is not an id list counts as "Unknown person" (one WARNING, never the value)."""
+        if column is None:
+            return None
+        out: dict[str, tuple[str, ...]] = {}
+        bad = 0
+        for cell in self.store.internal_column_values(self.project_id, column["id"]):
+            value = cell.get("value")
+            ids = ic.stored_person_ids(value)
+            malformed = not isinstance(value, (list, str)) or any(
+                not ic.PERSON_ID_RE.match(i) for i in ids) or (
+                isinstance(value, list) and len(ids) != len(value))
+            if malformed:
+                bad += 1
+                ids = [i for i in ids if ic.PERSON_ID_RE.match(i)] + [BAD_PERSON_VALUE]
+            if ids:
+                out[cell["rfiId"]] = tuple(dict.fromkeys(ids))
+        if bad:
+            log.warning("dashboard %s: %d Person value(s) of column %s are not id lists",
+                        self.project_id, bad, column["id"])
+        return out
+
+    def _build(self, view: dict | None, user, gen: str, *, snapshot: bool = True,
+               person_column: dict | None = None) -> _Facts:
         v = self.views
         inp = v.dashboard_members(view, user, gen, snapshot=snapshot)
         ctx, cctx = inp.ctx, inp.cctx
@@ -113,18 +149,24 @@ class DashboardService:
         facts = tuple(f for f in results if f is not None)
         kind = "full" if memo is None or len(todo) == len(inp.rows) else "incremental"
         return _Facts(facts, list(inp.warnings), inp.group_counts.get(1, 0), len(todo),
-                      len(inp.rows) - len(todo), kind, user_id)
+                      len(inp.rows) - len(todo), kind, user_id,
+                      self.engineers(person_column))
 
-    def _facts(self, view: dict | None, user, gen: str) -> tuple[_Facts, bool]:
-        """(facts, built here) through `DASHBOARD_FACTS` (single flight per key)."""
+    def _facts(self, view: dict | None, user, gen: str, *, person_column: dict | None = None,
+               extra_key: tuple = ()) -> tuple[_Facts, bool]:
+        """(facts, built here) through `DASHBOARD_FACTS` (single flight per key). `extra_key`
+        = (Person column id, `Store.internal_stamp`): Person values are no view input, so an
+        assignment rebuilds the facts list (every memo row still a hit) without moving the
+        generation."""
         v = self.views
         key = (id(v._cache_store), self.project_id, view["id"] if view else None,
-               v._ctx_key(gen, "dashboard"), bool(getattr(user, "is_admin", False)))
+               v._ctx_key(gen, "dashboard"), *extra_key,
+               bool(getattr(user, "is_admin", False)))
 
         def build_and_put(flight) -> _Facts:
             try:
                 with FOREGROUND_BUILDS:
-                    built = self._build(view, user, gen)
+                    built = self._build(view, user, gen, person_column=person_column)
                 DASHBOARD_FACTS.put(key, v._cache_store, built)
                 return built
             finally:
@@ -148,21 +190,36 @@ class DashboardService:
     # ------------------------------------------------------------------ payload
 
     def summary(self, view_id: str | None, user, *, weeks: int = 26, detail: bool = False,
-                can_see_people: bool = False, snapshot: bool = True) -> dict:
+                can_see_people: bool = False, snapshot: bool = True,
+                person_column: str | None = None) -> dict:
         """The dashboard payload (Spec "Metrics"). ValueError("invalid_weeks") for a window
-        not in `WEEK_CHOICES`; NotFound for an unknown view or another user's private one.
-        `snapshot` False (the firm builder): rows read directly, no memo, the facts not put
-        in `DASHBOARD_FACTS` (only `FIRM_HEADLINES` is written)."""
+        not in `WEEK_CHOICES`, then ValueError("invalid_person_column") for a `person_column`
+        that is not one of `person_columns` (None: the first); NotFound for an unknown view
+        or another user's private one. `snapshot` False (the firm builder): rows read
+        directly, no memo, the facts not put in `DASHBOARD_FACTS` (only `FIRM_HEADLINES` is
+        written)."""
         if weeks not in WEEK_CHOICES:
             raise ValueError("invalid_weeks")
+        # no people numbers (the firm headlines build): no Person column read at all
+        pcols = self.person_columns() if can_see_people else []
+        if person_column is not None:
+            column = next((c for c in pcols if c["id"] == person_column), None)
+            if column is None:
+                raise ValueError("invalid_person_column")
+        else:
+            column = pcols[0] if pcols else None
         t0 = time.perf_counter()
         v = self.views
         gen = v._generation()  # once, before the view read: never cache older reads as newer
         view = v.dashboard_view(view_id, user)
+        extra_key = ((column["id"], self.store.internal_stamp(self.project_id))
+                     if column is not None else ())
         if snapshot:
-            built, mine = self._facts(view, user, gen)
+            built, mine = self._facts(view, user, gen, person_column=column,
+                                      extra_key=extra_key)
         else:
-            built, mine = self._build(view, user, gen, snapshot=False), True
+            built, mine = self._build(view, user, gen, snapshot=False,
+                                      person_column=column), True
         facts = built.facts
         warnings = list(built.warnings)
         sync = self.store.sync_health(self.project_id)
@@ -176,11 +233,20 @@ class DashboardService:
             warnings.append(WARN_EARLIER_ACCOUNT)
         now = self.now()
         today = now.astimezone(PT).date()
+        engineers = built.engineers
+        labels = None
+        if can_see_people and engineers:  # labels per request: a rename shows at once
+            labels = people_map(self.store, self.project_id,
+                                [i for team in engineers.values() for i in team
+                                 if i != BAD_PERSON_VALUE], column=column["id"])
         body = summarize(facts, today=today, weeks=weeks, dimensions=list(DIMENSIONS),
                          detail=detail, can_see_people=can_see_people,
                          attributable=attributable, status_label=status_words,
-                         project_with_nya_now=built.project_with_nya, engineers=None,
-                         engineer_column=None, engineer_labels=None)
+                         project_with_nya_now=built.project_with_nya,
+                         engineers=engineers if column is not None else None,
+                         engineer_column=column, engineer_labels=labels)
+        if can_see_people:
+            body["personColumns"] = [{"id": c["id"], "name": c["name"]} for c in pcols]
         ms = (time.perf_counter() - t0) * 1000
         how = "hit" if not mine else (f"{built.kind}: {built.evaluated} evaluated, "
                                       f"{built.reused} reused")

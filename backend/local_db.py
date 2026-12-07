@@ -62,7 +62,15 @@ DUMP_EXCLUDE_DATA = (*SCRUB_TABLES, "cell_locks")
 CLEARED_IF_PRESENT = ("cell_locks",)
 COUNT_TABLES = ("projects", "project_members", "rfis", "rfi_derived", "people", "views",
                 "view_decisions", "review_decisions", "audit_log", "acc_identity",
-                "acc_credentials", "oauth_states")
+                "acc_credentials", "oauth_states", "firm_people", "directory_people")
+
+# A local copy keeps who is on the NYA list (access tests stay real: `left` is kept) but not
+# their job, department, who changed their status or why they are inactive (R2.7 S11).
+# `status_at` goes with `status_by` (the table's pair CHECK).
+FIRM_SCRUB_SQL = (f"UPDATE {SCHEMA}.firm_people SET job_title = NULL, department = NULL,"
+                  " status_by = NULL, status_at = NULL, entra_created_at = NULL,"
+                  " firm_status = CASE WHEN firm_status = 'inactive' THEN 'active'"
+                  " ELSE firm_status END")
 
 _SAFE_VALUE = re.compile(r"[A-Za-z0-9_.\-]*")
 
@@ -540,6 +548,8 @@ def _scrub_and_count(connect: Callable, local: Mapping) -> list[tuple[str, int]]
         for table in CLEARED_IF_PRESENT:  # absent before migration 24: nothing to clear
             if exists(table):
                 conn.execute(delete_sql(table))
+        if exists("firm_people"):  # migration 25: employment details stay on the live server
+            conn.execute(FIRM_SCRUB_SQL)
         conn.commit()
         counts = [(t, conn.execute(count_sql(t)).fetchone()[0])
                   for t in COUNT_TABLES if exists(t)]

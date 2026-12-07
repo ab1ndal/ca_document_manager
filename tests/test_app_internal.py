@@ -135,15 +135,17 @@ def test_create_project_scope_requires_edit_settings(env):
     assert create(env, ADMIN_AUTH, name="Other").status_code == 201
 
 
-def test_create_person_type_refused(env):
-    r = create(env, type="person")
-    assert r.status_code == 400 and r.json()["error"] == "type_not_available"
+def test_create_person_column_allowed_now(env):
+    r = create(env, name="Engr", type="person", scope="view", viewId="inc-3")
+    assert r.status_code == 400 and r.json()["error"] == "person_project_scope"
     for body, code in (({"type": "bogus"}, "invalid_type"), ({"name": " "}, "invalid_name"),
                        ({"scope": "x"}, "invalid_scope"),
                        ({"type": "text", "options": [{"label": "A"}]}, "invalid_options")):
         r = create(env, **body)
         assert r.status_code == 400 and r.json()["error"] == code, body
     assert env.store.list_internal_columns(P) == []
+    r = create(env, name="Engr", type="person")  # project scope: allowed now
+    assert r.status_code == 201 and r.json()["column"]["type"] == "person"
 
 
 def test_create_add_to_view_appends_column_and_returns_view(env):
@@ -208,9 +210,9 @@ def test_staff_can_set_value_unassigned_principal_cannot(env):
     r = put(env, "Glen")
     assert r.status_code == 200, r.text
     assert r.json() == {"value": "Glen", "version": 1, "updatedAt": r.json()["updatedAt"],
-                        "updatedBy": "Ursula"}
+                        "updatedBy": "Ursula", "internalPeople": {}}
     assert put(env, "Nope", expected=1, headers=PRINCIPAL_AUTH).status_code == 403
-    env.store.upsert_member(P, PRINCIPAL.upn, "staff", "admin@nya.com")
+    env.store.upsert_member(P, PRINCIPAL.upn, "staff", "admin@nya.com", create_firm_person=True)
     assert put(env, "Pria", expected=1, headers=PRINCIPAL_AUTH).status_code == 200
     a = audits(env, "internal_value_set")[0]["detail"]
     assert (a["column"], a["columnName"], a["view"], a["viewName"]) == (
@@ -909,3 +911,619 @@ def test_rfi_log_layouts_route_unchanged(subenv):
 def test_log_layouts_kind_checks(env):
     assert env.http.get(f"{BASE}/log-layouts?kind=submittal", headers=AUTH).status_code == 404
     assert env.http.get(f"{BASE}/log-layouts?kind=bogus", headers=AUTH).status_code == 400
+
+
+# ====================================================================== Person columns
+# people-directory plan Task 5: a Person value is an ordered team of directory ids (first =
+# lead); every response carrying one carries `internalPeople` (id -> {label, initials, status}).
+
+DIR_BY = "admin@nya.com"
+
+
+def _outside(env, name, initials):
+    return env.store.add_directory_person(P, "outside_person", name=name, initials=initials,
+                                          by=DIR_BY)["id"]
+
+
+def _inactive(env, pid_):
+    env.store.set_directory_active(P, pid_, False, expected_version=None, by=DIR_BY)
+    return pid_
+
+
+def _staff(env, email, name, firm_status=None):
+    """A staff person of the project from the NYA list (`firm_status`: inactive | left)."""
+    f = env.store.add_firm_person_manual(email=email, name=name, by=DIR_BY)
+    env.store.assign_firm_person(P, f["id"], "staff", by=DIR_BY)
+    if firm_status is not None:
+        env.store.set_firm_status(f["id"], firm_status, expected_version=None, by=DIR_BY)
+    return next(p["id"] for p in env.store.list_directory(P) if p.get("firmPersonId") == f["id"])
+
+
+@pytest.fixture
+def penv(env):
+    """`env` with a project-scope Person column "Engr" listed on INC 3, three outside people
+    (Eleanor Siow ES, Ana Zhou AZ, Jane Doe JD inactive) and HDR, a company."""
+    col(env, name="Engr", type="person")
+    list_on(env, "inc-3", "nya:engr")
+    env.es = _outside(env, "Eleanor Siow", "ES")
+    env.az = _outside(env, "Ana Zhou", "AZ")
+    env.jane = _inactive(env, _outside(env, "Jane Doe", "JD"))
+    env.hdr = env.store.add_directory_person(P, "company", name="HDR", by=DIR_BY)["id"]
+    return env
+
+
+def put_team(env, value, *, expected=None, headers=AUTH, allow=None, rfi=R1):
+    body = {"rfiId": rfi, "columnId": "engr", "value": value, "expectedVersion": expected}
+    if allow is not None:
+        body["allowInactive"] = allow
+    return env.http.put(f"{BASE}/views/inc-3/internal-values", headers=headers, json=body)
+
+
+def _labels(body) -> dict:
+    return {k: v["label"] for k, v in body["internalPeople"].items()}
+
+
+def test_staff_assigns_active_person(penv):
+    r = put_team(penv, [penv.es])
+    assert r.status_code == 200, r.text
+    assert r.json()["value"] == [penv.es] and r.json()["version"] == 1
+    assert audits(penv, "inactive_person_assigned") == []
+    a = audits(penv, "internal_value_set")[0]["detail"]
+    assert (a["before"], a["after"]) == (None, [penv.es])
+
+
+def test_person_value_must_be_directory_id_of_project(penv):
+    other = "other-1"
+    penv.store.create_project(other, "Other", "acc", DIR_BY)
+    theirs = penv.store.add_directory_person(other, "outside_person", name="Olga Other",
+                                             initials="OO", by=DIR_BY)["id"]
+    for value in ([theirs], [penv.es, "ffffffffffff"]):
+        r = put_team(penv, value)
+        assert r.status_code == 400 and r.json() == {"error": "unknown_person"}, value
+    r = put_team(penv, ["Eleanor"])
+    assert r.status_code == 400 and r.json() == {"error": "unknown_person"}
+    assert penv.store.count_internal_values(P) == {}
+
+
+def test_person_value_is_ordered_list(penv):
+    r = put_team(penv, [penv.es, penv.az])
+    assert r.json()["value"] == [penv.es, penv.az]
+    row = row_of(rows(penv, fields="title,nya:engr"))
+    assert row["nya:engr"] == [penv.es, penv.az]
+    r = put_team(penv, [penv.az, penv.es], expected=1)  # the lead moved: a change
+    assert r.status_code == 200 and r.json()["version"] == 2
+    assert r.json()["value"] == [penv.az, penv.es]
+
+
+def test_bare_string_person_value_normalised_to_list(penv):
+    r = put_team(penv, penv.es)
+    assert r.status_code == 200 and r.json()["value"] == [penv.es]
+
+
+def test_person_value_duplicate_and_too_many_refused(penv):
+    r = put_team(penv, [penv.es, penv.es])
+    assert r.status_code == 400 and r.json() == {"error": "duplicate_person"}
+    r = put_team(penv, [f"{i:012x}" for i in range(9)])
+    assert r.status_code == 400 and r.json() == {"error": "too_many_people"}
+
+
+def test_staff_cannot_assign_inactive_even_with_flag(penv):
+    for allow in (None, True):
+        r = put_team(penv, [penv.jane], allow=allow)
+        assert r.status_code == 403, r.text
+        assert r.json() == {"error": "person_inactive", "person": {"label": "Jane Doe (JD)"}}
+    assert penv.store.count_internal_values(P) == {}
+    assert audits(penv, "internal_value_set") == []
+
+
+def test_pm_without_flag_refused(penv):
+    r = put_team(penv, [penv.jane], headers=PM_AUTH)
+    assert r.status_code == 403 and r.json()["error"] == "person_inactive"
+
+
+def test_pm_assigns_inactive_with_flag_audited(penv):
+    r = put_team(penv, [penv.es, penv.jane], headers=PM_AUTH, allow=True)
+    assert r.status_code == 200, r.text
+    assert r.json()["internalPeople"][penv.jane] == {
+        "label": "Jane Doe (JD)", "initials": "JD", "status": "inactive"}
+    got = audits(penv, "inactive_person_assigned")
+    assert len(got) == 1
+    d = got[0]["detail"]
+    assert (d["person"], d["status"], d["column"], d["rfi"], d["rfiNumber"]) == (
+        penv.jane, "inactive", "engr", R1, "05887")
+
+
+def test_left_and_firm_inactive_people_refused_without_flag(penv):
+    former = _staff(penv, "fred.former@nya.com", "Fred Former", "left")
+    resting = _staff(penv, "ida.idle@nya.com", "Ida Idle", "inactive")
+    r = put_team(penv, [former], headers=PM_AUTH)
+    assert r.status_code == 403 and r.json()["error"] == "person_former"
+    r = put_team(penv, [resting], headers=PM_AUTH)
+    assert r.status_code == 403
+    assert r.json()["error"] == "person_inactive" and r.json()["scope"] == "firm"
+    r = put_team(penv, [former, resting], headers=PM_AUTH, allow=True)
+    assert r.status_code == 200, r.text
+    assert {a["detail"]["status"] for a in audits(penv, "inactive_person_assigned")} == {
+        "former", "firm_inactive"}
+    assert r.json()["internalPeople"][former]["status"] == "former"
+
+
+def test_anyone_can_clear_inactive_value(penv):
+    assert put_team(penv, [penv.jane], headers=PM_AUTH, allow=True).status_code == 200
+    r = put_team(penv, [], expected=1)  # Staff, no flag
+    assert r.status_code == 200 and r.json()["value"] is None
+    assert r.json()["internalPeople"] == {}
+
+
+def test_resave_same_inactive_value_no_audit(penv):
+    assert put_team(penv, [penv.jane], headers=PM_AUTH, allow=True).status_code == 200
+    n = (len(audits(penv, "internal_value_set")), len(audits(penv, "inactive_person_assigned")))
+    r = put_team(penv, [penv.jane], expected=1)  # Staff re-saves the stored team: no-op
+    assert r.status_code == 200 and r.json()["version"] == 1
+    assert (len(audits(penv, "internal_value_set")),
+            len(audits(penv, "inactive_person_assigned"))) == n
+
+
+def test_staff_keeps_existing_inactive_person_when_adding_active(penv):
+    assert put_team(penv, [penv.jane], headers=PM_AUTH, allow=True).status_code == 200
+    r = put_team(penv, [penv.jane, penv.es], expected=1)
+    assert r.status_code == 200, r.text
+    assert r.json()["value"] == [penv.jane, penv.es]
+    assert len(audits(penv, "inactive_person_assigned")) == 1  # only the PM's
+
+
+def test_staff_cannot_add_inactive_to_team(penv):
+    assert put_team(penv, [penv.es]).status_code == 200
+    r = put_team(penv, [penv.es, penv.jane], expected=1)
+    assert r.status_code == 403 and r.json()["error"] == "person_inactive"
+    assert penv.store.get_internal_cell(P, ["engr"], R1)["engr"]["value"] == [penv.es]
+
+
+def test_person_cell_respects_the_cell_lock(penv):
+    from tests.test_app_live import S3, acquire
+
+    assert acquire(penv, column="engr", session=S3, headers=PM_AUTH).status_code == 200
+    r = put_team(penv, [penv.es])
+    assert r.status_code == 423 and r.json()["error"] == "locked"
+    assert penv.store.count_internal_values(P) == {}
+
+
+# ---------------------------------------------------------------- carriers of internalPeople
+
+def test_rows_response_has_internal_people(penv):
+    assert put_team(penv, [penv.es, penv.hdr]).status_code == 200
+    body = rows(penv, fields="title,nya:engr,nya:hot")
+    assert row_of(body)["nya:engr"] == [penv.es, penv.hdr]
+    assert _labels(body) == {penv.es: "Eleanor Siow (ES)", penv.hdr: "HDR"}
+    assert body["internalPeople"][penv.es]["status"] == "active"
+    assert rows(penv, fields="title,nya:hot")["internalPeople"] == {}
+
+
+def test_decision_response_has_internal_people(penv):
+    assert put_team(penv, [penv.az]).status_code == 200
+    row = row_of(rows(penv, fields="title"))
+    body = {"rfiId": R1, "decision": "accepted", "expectedVersion": row["decisionVersion"],
+            "signature": row["signature"]}
+    r = penv.http.post(f"{BASE}/views/inc-3/decisions", headers=AUTH, json=body)
+    assert r.status_code == 200, r.text
+    assert r.json()["row"]["nya:engr"] == [penv.az]
+    assert _labels(r.json()) == {penv.az: "Ana Zhou (AZ)"}
+    r = penv.http.post(f"{BASE}/views/inc-3/decisions", headers=AUTH, json=body)  # stale
+    assert r.status_code == 409 and _labels(r.json()) == {penv.az: "Ana Zhou (AZ)"}
+
+
+def test_detail_read_has_internal_people(penv):
+    assert put_team(penv, [penv.es]).status_code == 200
+    r = penv.http.get(f"{BASE}/views/inc-3/internal-values?rfiId={R1}", headers=AUTH)
+    assert r.status_code == 200, r.text
+    field = next(f for f in r.json()["fields"] if f["key"] == "nya:engr")
+    assert field["type"] == "person" and field["value"] == [penv.es]
+    assert _labels(r.json()) == {penv.es: "Eleanor Siow (ES)"}
+
+
+def test_put_200_has_internal_people(penv):
+    r = put_team(penv, [penv.az, penv.es])
+    assert _labels(r.json()) == {penv.az: "Ana Zhou (AZ)", penv.es: "Eleanor Siow (ES)"}
+
+
+def test_put_409_has_internal_people_for_theirs(penv):
+    assert put_team(penv, [penv.az], headers=PM_AUTH).status_code == 200
+    r = put_team(penv, [penv.es])  # expected None: the PM wrote first
+    assert r.status_code == 409 and r.json()["error"] == "conflict"
+    assert r.json()["value"] == [penv.az] and r.json()["updatedBy"] == "Pam"
+    assert _labels(r.json()) == {penv.az: "Ana Zhou (AZ)"}
+
+
+def test_archived_values_export_display_is_name_initials_with_status(penv):
+    assert put_team(penv, [penv.es, penv.jane], headers=PM_AUTH, allow=True).status_code == 200
+    r = penv.http.get(f"{BASE}/internal-columns/engr/values", headers=PM_AUTH)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    v = body["values"][0]
+    assert v["value"] == [penv.es, penv.jane]
+    assert v["display"] == "Eleanor Siow (ES); Jane Doe (JD) (inactive)"
+    assert set(body["internalPeople"]) == {penv.es, penv.jane}
+    assert all(i not in v["display"] for i in (penv.es, penv.jane))
+
+
+# ====================================================================== Text -> Person (5b)
+# Same-name Text "Engr" columns (one per INC view) become one project-wide Person column.
+
+R2 = fx.RFI_05891["id"]
+CONVERT = f"{BASE}/internal-columns/convert-to-person"
+
+
+def _text(env, column, rfi, text):
+    env.store.set_internal_value(P, column_id=column, rfi_id=rfi, value=text,
+                                 expected_version=None, by="pm|pm@nya.com", by_name="Pam",
+                                 audit={"column": column, "rfi": rfi}, ignore_locks=True)
+
+
+@pytest.fixture
+def cenv(env):
+    """View-scope Text "Engr" in INC 2 and INC 3 (listed there), people ES, AZ, AG."""
+    env.c2 = col(env, name="Engr", scope="view", viewId="inc-2")
+    env.c3 = col(env, name="Engr", scope="view", viewId="inc-3")
+    list_on(env, "inc-2", env.c2["key"])
+    list_on(env, "inc-3", env.c3["key"], enabled=False)
+    env.es = _outside(env, "Eleanor Siow", "ES")
+    env.az = _outside(env, "Ana Zhou", "AZ")
+    env.ag = _outside(env, "Al Green", "AG")
+    return env
+
+
+def convert(env, cols=None, headers=PM_AUTH, **body):
+    cols = cols if cols is not None else [env.c2, env.c3]
+    current = {c["id"]: c for c in env.store.list_internal_columns(P, include_archived=True)}
+    return env.http.post(CONVERT, headers=headers, json={
+        "columnIds": [c["id"] for c in cols],
+        "versions": {c["id"]: current[c["id"]]["version"] for c in cols}, **body})
+
+
+def test_convert_preview_writes_and_audits_nothing(cenv):
+    _text(cenv, cenv.c2["id"], R1, "AG, AZ")
+    _text(cenv, cenv.c3["id"], R1, "ag,az")
+    _text(cenv, cenv.c2["id"], R2, "JB w/ XQ")
+    _text(cenv, cenv.c2["id"], R3, "ES")
+    _text(cenv, cenv.c3["id"], R3, "AZ")
+    before = len(cenv.store.list_audit(P, limit=10_000))
+    cols_before = cenv.store.list_internal_columns(P, include_archived=True)
+    r = convert(cenv)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["name"] == "Engr"
+    assert body["sources"] == [{"viewName": "INC 2", "values": 3},
+                               {"viewName": "INC 3", "values": 2}]
+    assert body["counts"]["matched"] == 1 and body["counts"]["unmatched"] == 1
+    assert body["counts"]["conflicting"] == 1
+    by_number = {row["rfiNumber"]: row for row in body["rows"]}
+    assert by_number["05891"]["result"] == "unmatched"
+    assert {p["text"] for p in by_number["05891"]["failedParts"]} == {"JB", "XQ"}
+    assert by_number["05819"]["texts"] == [{"viewName": "INC 2", "text": "ES"},
+                                           {"viewName": "INC 3", "text": "AZ"}]
+    assert [t["text"] for t in body["unmatchedTexts"]] == ["JB", "XQ"]
+    assert set(body["internalPeople"]) == {cenv.ag, cenv.az}
+    assert len(cenv.store.list_audit(P, limit=10_000)) == before
+    assert cenv.store.list_internal_columns(P, include_archived=True) == cols_before
+
+
+def test_convert_writes_one_person_column(cenv):
+    _text(cenv, cenv.c2["id"], R1, "AG, AZ")
+    _text(cenv, cenv.c3["id"], R1, "AG, AZ")
+    _text(cenv, cenv.c2["id"], R2, "XQ")
+    preview = convert(cenv).json()
+    r = convert(cenv, valuesHash=preview["valuesHash"], confirm=True)
+    assert r.status_code == 201, r.text
+    body = r.json()
+    column = body["column"]
+    assert column["type"] == "person" and column["scope"] == "project"
+    assert column["name"] == "Engr"
+    assert column["convertedFrom"] == [{"columnId": cenv.c2["id"], "viewName": "INC 2"},
+                                       {"columnId": cenv.c3["id"], "viewName": "INC 3"}]
+    cell = cenv.store.get_internal_cell(P, [column["id"]], R1)[column["id"]]
+    assert cell["value"] == [cenv.ag, cenv.az]
+    assert cenv.store.get_internal_cell(P, [column["id"]], R2) == {}
+    cols3 = cenv.store.get_view_def(P, "inc-3")["columns"]
+    keys = [c["key"] for c in cols3]
+    at = keys.index(cenv.c3["key"])
+    assert keys[at + 1] == column["key"] and cols3[at + 1]["enabled"] is False
+    listed = cenv.http.get(f"{BASE}/internal-columns?all=1", headers=PM_AUTH).json()["columns"]
+    person = next(c for c in listed if c["id"] == column["id"])
+    assert person["convertedFrom"][0]["viewName"] == "INC 2"
+    assert all(c["archivedAt"] for c in listed if c["id"] in (cenv.c2["id"], cenv.c3["id"]))
+    plain = cenv.http.get(f"{BASE}/internal-columns", headers=AUTH).json()["columns"]
+    assert next(c for c in plain if c["id"] == column["id"])["convertedFrom"]
+    summary = audits(cenv, "internal_column_converted")[0]["detail"]
+    assert summary["matched"] == 1
+    assert summary["unmatched"] == [{"rfiNumber": "05891", "text": "XQ"}]
+
+
+def test_convert_needs_edit_settings_and_manage_members(cenv):
+    for headers in (AUTH, PRINCIPAL_AUTH):
+        assert convert(cenv, headers=headers).status_code == 403
+    assert convert(cenv, headers=ADMIN_AUTH).status_code == 200
+
+
+def test_convert_refused_for_non_text(cenv):
+    num = col(cenv, name="Count", type="number")
+    r = convert(cenv, [num])
+    assert r.status_code == 400
+    assert r.json() == {"error": "not_text_column", "column": {"name": "Count"}}
+
+
+def test_convert_names_differ_400(cenv):
+    other = col(cenv, name="Owner", scope="view", viewId="inc-4")
+    r = convert(cenv, [cenv.c2, other])
+    assert r.status_code == 400 and r.json()["error"] == "names_differ"
+
+
+def test_convert_left_out_column_409_named(cenv):
+    col(cenv, name="engr", type="choice", scope="view", viewId="inc-4")
+    r = convert(cenv)
+    assert r.status_code == 409
+    assert r.json() == {"error": "same_name_column_left_out",
+                        "columns": [{"name": "engr", "type": "choice", "viewName": "INC 4"}]}
+
+
+def test_convert_refused_without_people(env, monkeypatch):
+    c = col(env, name="Engr")
+    monkeypatch.setattr(env.store, "list_directory", lambda pid: [])
+    r = convert(env, [c])
+    assert r.status_code == 400 and r.json()["error"] == "no_people"
+
+
+def test_convert_stale_preview_409(cenv):
+    _text(cenv, cenv.c2["id"], R1, "ES")
+    preview = convert(cenv).json()
+    _text(cenv, cenv.c2["id"], R2, "AZ")
+    r = convert(cenv, valuesHash=preview["valuesHash"], confirm=True)
+    assert r.status_code == 409 and r.json() == {"error": "stale_preview"}
+    assert all(c["archivedAt"] is None
+               for c in cenv.store.list_internal_columns(P, include_archived=True))
+
+
+def test_convert_stale_column_version_409_names_view(cenv):
+    r = cenv.http.post(CONVERT, headers=PM_AUTH, json={
+        "columnIds": [cenv.c2["id"], cenv.c3["id"]],
+        "versions": {cenv.c2["id"]: 1, cenv.c3["id"]: 7}})
+    assert r.status_code == 409 and r.json()["error"] == "stale_internal_column"
+    assert r.json()["viewName"] == "INC 3"
+
+
+def test_convert_needs_values_hash(cenv):
+    assert convert(cenv, confirm=True).status_code == 400
+
+
+def test_convert_response_has_no_ids(cenv):
+    _text(cenv, cenv.c2["id"], R1, "ES")
+    _text(cenv, cenv.c3["id"], R1, "AZ")
+    _text(cenv, cenv.c2["id"], R2, "AG")
+    preview = convert(cenv).json()
+    done = convert(cenv, valuesHash=preview["valuesHash"], confirm=True).json()
+    for body in (preview, done):
+        text = json.dumps({k: v for k, v in body.items()
+                           if k not in ("internalPeople", "column", "valuesHash")})
+        for secret in (cenv.es, cenv.az, cenv.ag, R1, R2, cenv.c2["id"], cenv.c3["id"]):
+            assert secret not in text, secret
+
+
+def test_convert_prewarms_only_on_confirm():
+    assert runtime._NO_PREWARM.match("internal-columns/hot")
+    assert not runtime._NO_PREWARM.match("internal-columns/convert-to-person")
+    assert not runtime._adds_to_view(b'{"confirm": false}', "confirm")
+    assert runtime._adds_to_view(b'{"confirm": true}', "confirm")
+    assert runtime._BODY_DECIDES["internal-columns/convert-to-person"] == "confirm"
+
+
+# ====================================================================== converted texts (Task 9)
+# The INC 3 log's "Engr" for RFIs left unassigned by the convert: the old Text values.
+
+def converted_texts(env, column_id, view="inc-3", headers=AUTH):
+    q = f"?view={view}" if view is not None else ""
+    return env.http.get(f"{BASE}/internal-columns/{column_id}/converted-texts{q}",
+                        headers=headers)
+
+
+def _converted(cenv):
+    preview = convert(cenv).json()
+    r = convert(cenv, valuesHash=preview["valuesHash"], confirm=True)
+    assert r.status_code == 201, r.text
+    return r.json()["column"]
+
+
+def test_converted_texts_only_unassigned_rfis(cenv):
+    _text(cenv, cenv.c2["id"], R1, "AG, AZ")       # matched: gets a team, no old text
+    _text(cenv, cenv.c2["id"], R2, "JB w/ XQ")     # unmatched: keeps its old text
+    _text(cenv, cenv.c2["id"], R3, "ES")           # conflicting: one text per view
+    _text(cenv, cenv.c3["id"], R3, "AZ")
+    person = _converted(cenv)
+    r = converted_texts(cenv, person["id"], view="inc-3")
+    assert r.status_code == 200, r.text
+    texts = r.json()["texts"]
+    assert set(texts) == {R2, R3}
+    assert texts[R2] == [{"viewName": "INC 2", "text": "JB w/ XQ", "thisView": False}]
+    # this view's source first
+    assert texts[R3] == [{"viewName": "INC 3", "text": "AZ", "thisView": True},
+                         {"viewName": "INC 2", "text": "ES", "thisView": False}]
+    # once a team is assigned the old text is no longer answered
+    cenv.store.set_internal_value(P, column_id=person["id"], rfi_id=R2, value=[cenv.es],
+                                  expected_version=None, by="pm|pm@nya.com", by_name="Pam",
+                                  audit={"column": person["id"], "rfi": R2}, ignore_locks=True)
+    again = converted_texts(cenv, person["id"]).json()["texts"]
+    assert set(again) == {R3}
+    # no person, column or email in the body beyond the RFI id keys
+    text = json.dumps([v for v in again.values()])
+    for secret in (cenv.es, cenv.az, cenv.c2["id"], cenv.c3["id"], "@nya.com"):
+        assert secret not in text
+
+
+def test_converted_texts_not_converted_column_400(cenv):
+    plain = col(cenv, name="Owner", type="person")
+    r = converted_texts(cenv, plain["id"])
+    assert r.status_code == 400 and r.json() == {"error": "not_converted_column"}
+    r = converted_texts(cenv, cenv.c2["id"])
+    assert r.status_code == 400 and r.json() == {"error": "not_converted_column"}
+    assert converted_texts(cenv, "nope").status_code == 404
+
+
+def test_converted_texts_needs_view(cenv):
+    _text(cenv, cenv.c2["id"], R2, "XQ")
+    person = _converted(cenv)
+    r = converted_texts(cenv, person["id"], view=None)
+    assert r.status_code == 400 and r.json() == {"error": "view_required"}
+    assert converted_texts(cenv, person["id"], view="no-such-view").status_code == 404
+
+
+# ====================================================================== column tally (Task 9b)
+# GET /views/{v}/column-tally: the "Engr" strip over the view's "With NYA now" group.
+
+def tally(env, view="inc-3", headers=AUTH, **params):
+    return env.http.get(f"{BASE}/views/{view}/column-tally", headers=headers, params=params)
+
+
+def _with_nya(env, view="inc-3") -> dict:
+    return rows(env, view=view, fields="title", group="with_nya")
+
+
+def _status_col(env) -> dict:
+    c = col(env, name="NYA status", type="choice",
+            options=[{"label": "Ready for PM review"}, {"label": "DPOR reviewed"},
+                     {"label": "Old"}])
+    list_on(env, "inc-3", c["key"])
+    return c
+
+
+def test_column_tally_route_permissions(penv):
+    from tests.test_app import OUTSIDER_AUTH
+
+    r = tally(penv, person="engr")
+    assert r.status_code == 200, r.text
+    assert r.json()["person"]["column"] == {"name": "Engr"}
+    assert tally(penv, headers=OUTSIDER_AUTH, person="engr").status_code in (403, 404)
+    assert tally(penv, view="no-such-view", person="engr").status_code == 404
+
+
+def test_column_tally_wrong_type_400(penv):
+    col(penv)  # "hot", a Text column
+    status = _status_col(penv)
+    assert tally(penv).json() == {"error": "column_required"}
+    for params, code in (({"person": "hot"}, "not_person_column"),
+                         ({"person": status["id"]}, "not_person_column"),
+                         ({"person": "nope"}, "not_person_column"),
+                         ({"status": "engr"}, "not_choice_column"),
+                         ({"status": "hot"}, "not_choice_column"),
+                         ({"person": "engr", "status": "hot"}, "not_choice_column")):
+        r = tally(penv, **params)
+        assert r.status_code == 400 and r.json() == {"error": code}, params
+    # a view-scope Choice column of another view is not listable on INC 3
+    other = col(penv, name="Own", type="choice", scope="view", viewId="inc-2",
+                options=[{"label": "A"}])
+    r = tally(penv, status=other["id"])
+    assert r.status_code == 400 and r.json() == {"error": "not_choice_column"}
+    r = penv.http.post(f"{BASE}/internal-columns/{status['id']}/archive", headers=PM_AUTH,
+                       json={"version": status["version"]})
+    assert r.status_code == 200, r.text
+    assert tally(penv, status=status["id"]).json() == {"error": "not_choice_column"}
+
+
+def test_column_tally_preparing_202(penv, monkeypatch):
+    from backend.views import ViewService
+
+    monkeypatch.setattr(ViewService, "group_items", lambda self, view, user, group=None: None)
+    r = tally(penv, person="engr")
+    assert r.status_code == 202 and r.json() == {"preparing": True}
+
+
+def _decide_reject(env, view="inc-3") -> str:
+    body = _with_nya(env, view)
+    row = body["review"][0]
+    r = env.http.post(f"{BASE}/views/{view}/decisions", headers=AUTH, json={
+        "rfiId": row["id"], "decision": "rejected",
+        "expectedVersion": row.get("decisionVersion"), "signature": row["signature"]})
+    assert r.status_code == 200, r.text
+    return row["id"]
+
+
+def test_column_tally_counts_match_group(penv):
+    status = _status_col(penv)
+    rejected = _decide_reject(penv)
+    body = _with_nya(penv)
+    listed = [r["id"] for b in ("items", "review") for r in body[b]]
+    assert rejected in {r["id"] for r in body["rejected"]} and len(listed) >= 2
+    badge = body["groupCounts"]["with_nya"]
+    a, b = listed[0], listed[1]
+    assert put_team(penv, [penv.es, penv.az], rfi=a).status_code == 200
+    assert put_team(penv, [penv.az], rfi=b).status_code == 200
+    assert put(penv, "o1", rfi=a, column=status["id"]).status_code == 200
+    assert put(penv, "o2", rfi=rejected, column=status["id"]).status_code == 200  # not listed
+    out = tally(penv, person="engr", status=status["id"]).json()
+    assert out["groupTotal"] == len(set(listed)) != badge
+    p = out["person"]
+    by_name = {x["label"]: x for x in p["people"]}
+    es, az = by_name["Eleanor Siow (ES)"], by_name["Ana Zhou (AZ)"]
+    assert a in es["rfiIds"] + es["answeredIds"]  # a team of two: under both
+    assert a in az["rfiIds"] + az["answeredIds"] and b in az["rfiIds"] + az["answeredIds"]
+    union = set(p["unassigned"]["rfiIds"] + p["unassigned"]["answeredIds"])
+    for x in p["people"] + ([p["unknown"]] if "unknown" in p else []):
+        union |= set(x["rfiIds"] + x["answeredIds"])
+    assert union == set(listed) and rejected not in union
+    s = out["status"]
+    assert [o["label"] for o in s["options"]] == ["Ready for PM review", "DPOR reviewed", "Old"]
+    total = (sum(o["count"] for o in s["options"]) + s["noValue"]["count"]
+             + s.get("unknown", {}).get("count", 0))
+    assert total == out["groupTotal"]
+    assert s["options"][0]["rfiIds"] == [a] and s["options"][1]["count"] == 0
+    assert "internalPeople" not in out  # labels are on the entries; no identity map
+
+
+def test_column_tally_no_ids_outside_rfi_lists(penv):
+    status = _status_col(penv)
+    listed = [r["id"] for b in ("items", "review") for r in _with_nya(penv)[b]]
+    assert put_team(penv, [penv.es, penv.hdr], rfi=listed[0]).status_code == 200
+    assert put(penv, "o2", rfi=listed[0], column=status["id"]).status_code == 200
+    out = tally(penv, person="engr", status=status["id"]).json()
+    ids = set(listed) | {penv.es, penv.hdr, "o1", "o2", "o3", "engr", status["id"]}
+    allowed_lists = {"rfiIds", "overdueIds", "answeredIds"}
+
+    def walk(obj, key=None):
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                assert k not in ids, k  # no id as a key either
+                walk(v, k)
+        elif isinstance(obj, list):
+            for v in obj:
+                walk(v, key)
+        elif isinstance(obj, str):
+            assert obj not in ids or key in allowed_lists, (key, obj)
+
+    walk(out)
+    assert [p["key"] for p in out["person"]["people"]] == ["p1", "p2"]  # response-local
+    assert "internalPeople" not in out
+
+
+def test_column_tally_status_without_person_column(env):
+    status = _status_col(env)
+    listed = [r["id"] for b in ("items", "review") for r in _with_nya(env)[b]]
+    assert put(env, "o1", rfi=listed[0], column=status["id"]).status_code == 200
+    out = tally(env, status=status["id"]).json()
+    assert "person" not in out and "internalPeople" not in out
+    assert out["status"]["column"] == {"name": "NYA status"}
+    assert out["status"]["options"][0]["count"] == 1
+    assert out["status"]["noValue"]["count"] == out["groupTotal"] - 1
+
+
+def test_column_tally_no_account_warns(penv, monkeypatch):
+    from backend.app_internal import TALLY_NO_ACCOUNT
+    from backend.people_tally import Ball
+    from backend.views import ViewService
+
+    real = ViewService.group_items
+
+    def no_account(self, view, user, group="with_nya"):
+        got = real(self, view, user, group)
+        return type(got)(got.items, got.built, got.warnings, Ball(user_id=None))
+
+    monkeypatch.setattr(ViewService, "group_items", no_account)
+    out = tally(penv, person="engr").json()
+    assert TALLY_NO_ACCOUNT in out["warnings"]
+    assert out["person"]["answeredWaiting"]["count"] == 0

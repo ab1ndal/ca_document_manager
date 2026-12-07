@@ -107,6 +107,35 @@ def _origin_is_local(origin: str) -> bool:
     return host in LOOPBACK_HOSTS
 
 
+_DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$")
+
+
+def _firm_directory() -> tuple[str, int, frozenset[str]]:
+    """FIRM_DIRECTORY_SOURCE / FIRM_DIRECTORY_REFRESH_HOUR / FIRM_EMAIL_DOMAINS; a bad value is
+    a startup error naming the variable."""
+    source = (_get("FIRM_DIRECTORY_SOURCE") or "off").lower()
+    if source not in ("off", "graph"):
+        raise RuntimeError(f"FIRM_DIRECTORY_SOURCE must be 'off' or 'graph', got {source!r}")
+    raw_hour = _get("FIRM_DIRECTORY_REFRESH_HOUR")
+    try:
+        hour = 5 if raw_hour is None else int(raw_hour)
+    except ValueError:
+        hour = -1
+    if not 0 <= hour <= 23:
+        raise RuntimeError("FIRM_DIRECTORY_REFRESH_HOUR must be a Pacific hour 0-23,"
+                           f" got {raw_hour!r}")
+    domains = set()
+    for part in (_get("FIRM_EMAIL_DOMAINS") or "").split(","):
+        d = part.strip().lower().lstrip("@")
+        if not d:
+            continue
+        if not _DOMAIN_RE.match(d):
+            raise RuntimeError("FIRM_EMAIL_DOMAINS must be a comma list of email domains"
+                               f" (e.g. example.com), got {part.strip()!r}")
+        domains.add(d)
+    return source, hour, frozenset(domains)
+
+
 @dataclass(frozen=True)
 class Settings:
     app_env: Literal["dev", "prod"]
@@ -136,6 +165,14 @@ class Settings:
     # NYA cell locks (docs/superpowers/plans/2026-12-06-cell-lock-live-updates.md). Off: both
     # answer 503 live_off, no live pool or listener is started and value writes ignore locks.
     live_updates: bool = True
+    # The NYA firm list's Microsoft Entra refresh (docs/runbooks/firm-directory.md):
+    # FIRM_DIRECTORY_SOURCE "off" (default: no Graph call ever; CSV upload and manual adds
+    # still work) | "graph" (the daily loop and "Refresh now" read Entra);
+    # FIRM_DIRECTORY_REFRESH_HOUR the Pacific hour the daily refresh is due from (0-23,
+    # default 5); FIRM_EMAIL_DOMAINS (lower-cased) only feed the review suggestions.
+    firm_directory_source: Literal["off", "graph"] = "off"
+    firm_directory_refresh_hour: int = 5
+    firm_email_domains: frozenset[str] = frozenset()
 
     @property
     def frontend_url(self) -> str:
@@ -219,6 +256,8 @@ class Settings:
                     " database (PG_HOST=localhost, scripts/local_db_setup.py), or for live"
                     " access on purpose ENV_FILE=.env.production with PG_ALLOW_REMOTE=1")
 
+        firm_source, firm_hour, firm_domains = _firm_directory()
+
         return cls(
             app_env=app_env,
             bind_host=bind_host,
@@ -241,4 +280,7 @@ class Settings:
             log_format=log_format,
             live_updates=(_get("LIVE_UPDATES") or "1").strip().lower()
             not in ("0", "false", "off", "no"),
+            firm_directory_source=firm_source,
+            firm_directory_refresh_hour=firm_hour,
+            firm_email_domains=firm_domains,
         )

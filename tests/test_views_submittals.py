@@ -862,6 +862,9 @@ def _clear_view_caches():
 
 @pytest.mark.db
 @pytest.mark.timing
+# ~32 s alone (3,000-row setup + 3 incremental syncs; the budgets apply to the measured builds
+# only); the 60 s default hang guard tripped under a loaded serial suite.
+@pytest.mark.timeout(240)
 def test_all_3000_submittals_within_budget(pg_store, clock):
     from tests.test_submittal_rederive_perf import N, _records
     store = pg_store

@@ -42,6 +42,10 @@ function stubApi({ members = [{ email: "pm@example.com", role: "pm" }], views = 
       if (path === "/settings/tags") return { version: 0, value: [] };
       if (path === "/connection") return { connected: true, accountName: "Jo Doe", lastSyncAt: null };
       if (path === "/members") return { members };
+      if (path === "/people") {
+        const people = members.map((m, i) => ({ id: `p${i}`, kind: "staff", name: m.email, initials: "", role: m.role, status: "active", email: m.email, memberEmail: m.email, version: 1, initialsHistory: [] }));
+        return { people, canSeeInactive: true, canManage: true };
+      }
       if (path.startsWith("/fields")) return catalog;
       throw new Error(`unexpected ${path}`);
     }),

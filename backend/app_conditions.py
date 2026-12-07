@@ -58,7 +58,7 @@ from fastapi.responses import JSONResponse, Response
 from backend import item_kinds, submittal_parties, sync_core
 from backend.access import allowed
 from backend.acc.fields import STATUS_OPTIONS, VIEW_ONLY_KEYS
-from backend.api_deps import ProjectCtx, json_response, project_access, public_error
+from backend.api_deps import ProjectCtx, iso, json_response, project_access, public_error
 from backend.conditions import project as cproject
 from backend.conditions.engine import Compiled, compile_base
 from backend.conditions.engine import compile as compile_condition
@@ -264,6 +264,10 @@ def _view_json(view: dict, ctx: ProjectCtx, cctx: ConditionContext,
         "mine": bool(me) and view.get("owner_key") == me,
         "hasReview": _has_review(view), "position": view["position"],
         "version": view["version"], "canEdit": _can_edit(view, ctx),
+        # matches a view-scope column's `viewCreatedAt` (a view recreated under the same id
+        # is another view: `internal_columns.may_list`)
+        "createdAt": iso(view.get("created_at")) if isinstance(view.get("created_at"),
+                                                               datetime) else None,
         "canEditBase": shared and allowed(ctx.access, "edit_settings"),
         "filter": view["filter"], "baseFilter": view.get("base_filter"),
         "filterSummary": _summary(view["filter"], cctx),

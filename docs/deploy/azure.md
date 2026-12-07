@@ -99,6 +99,9 @@ set`). Values in angle brackets are yours to fill in.
 | `PG_USER` | `<webapp name>` | the managed identity's Postgres role name (see below) |
 | `FIRM_ADMINS` | `a@firm.com,b@firm.com` | |
 | `FIRM_PRINCIPALS` | `c@firm.com` | |
+| `FIRM_DIRECTORY_SOURCE` | `off` (default) or `graph` | the NYA list's Entra refresh; `graph` only after IT granted `User.Read.All` to the web app's managed identity (`docs/runbooks/firm-directory.md`); `off` is the kill switch |
+| `FIRM_DIRECTORY_REFRESH_HOUR` | `5` (default) | Pacific hour the daily refresh is due from |
+| `FIRM_EMAIL_DOMAINS` | optional, e.g. `nyase.com` | review suggestions only |
 | `SYNC_EVERY_SECONDS` | `600` | interval incremental sync; Azure is the one syncing process |
 | `FULL_SYNC_EVERY_SECONDS` | `86400` | full sync, only 01-05 Pacific |
 | `SCM_DO_BUILD_DURING_DEPLOYMENT` | `false` | No server build: dependencies ship in the zip |
@@ -108,7 +111,8 @@ set`). Values in angle brackets are yours to fill in.
 | `APP_VERSION` | optional, e.g. the deployed commit | shown by `/api/health` (default `2.0.0-dev`) |
 
 Do **not** set: `BIND_HOST` (prod default `0.0.0.0` is right), `PG_TEST_DB`, `RUN_LIVE`,
-`WEB_CONCURRENCY` (the sync scheduler and refresh coordinator live in the process: run one
+`AZURE_CLIENT_ID` / `AZURE_CLIENT_SECRET` / `AZURE_TENANT_ID` (Graph must use the system-assigned
+identity), `WEB_CONCURRENCY` (the sync scheduler and refresh coordinator live in the process: run one
 worker, one instance), `ACC_PROJECT_ID` (only for the one-off `projects_cli`). `PORT` is set by
 App Service (8000) and read by `backend/main.py`.
 

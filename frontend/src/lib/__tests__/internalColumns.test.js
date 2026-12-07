@@ -3,7 +3,7 @@ import layoutCases from "../../../../tests/data/log_layout_cases.json";
 import {
   NYA_PREFIX, LIMITS, parseKey, columnsForView, internalField, displayInternal, validateInternal,
   sameInternalValue, internalFilterText, internalComparator, mergeTeamValue, formatInternalForExport,
-  TYPE_WORDS, NOT_LOADED,
+  TYPE_WORDS, NOT_LOADED, displayInternalInitials,
 } from "../internalColumns.js";
 
 const status = {
@@ -44,7 +44,7 @@ describe("keys and scope", () => {
   });
 
   it("type words never show the raw type", () => {
-    expect(TYPE_WORDS).toEqual({ text: "Text", notes: "Notes", date: "Date", choice: "Choice", yesno: "Yes/No", number: "Number" });
+    expect(TYPE_WORDS).toEqual({ text: "Text", notes: "Notes", date: "Date", choice: "Choice", yesno: "Yes/No", number: "Number", person: "Person" });
     expect(LIMITS).toEqual({ text: 500, notes: 10000, name: 80, option: 80, options: 100 });
   });
 });
@@ -190,5 +190,110 @@ describe("formatInternalForExport", () => {
     const d = formatInternalForExport(col("date"), "2026-03-14");
     expect(d).toBeInstanceOf(Date);
     expect(d.toISOString()).toBe("2026-03-14T00:00:00.000Z");
+  });
+});
+
+describe("Person columns (people-directory Task 7)", () => {
+  const team = col("person", { id: "engr", key: "nya:engr" });
+  const ES = "aaaaaaaaaaa1";
+  const AZ = "aaaaaaaaaaa2";
+  const HDR = "aaaaaaaaaaa3";
+  const people = {
+    [ES]: { label: "Eleanor Siow (ES)", initials: "ES", status: "active" },
+    [AZ]: { label: "Ana Zhou (AZ)", initials: "AZ", status: "inactive" },
+    [HDR]: { label: "HDR", initials: "HDR", status: "former" },
+  };
+
+  it("person list displays all labels with the status marker", () => {
+    expect(displayInternal(team, [ES, AZ], people)).toBe("Eleanor Siow (ES); Ana Zhou (AZ) (inactive)");
+    expect(displayInternal(team, [HDR], people)).toBe("HDR (left NYA)");
+    expect(displayInternal(team, ES, people)).toBe("Eleanor Siow (ES)"); // a bare string = one person
+    expect(displayInternal(team, [], people)).toBeNull();
+  });
+
+  it("unknown person shows Unknown person never id", () => {
+    expect(displayInternal(team, [ES, "ffffffffffff"], people)).toBe("Eleanor Siow (ES); Unknown person");
+    expect(displayInternal(team, [ES])).toBe("Unknown person");
+    expect(formatInternalForExport(team, ["ffffffffffff"], people)).toBe("Unknown person");
+  });
+
+  it("person list filters by any member: label or initials", () => {
+    const text = internalFilterText(team, [ES, AZ, HDR], people);
+    for (const needle of ["Eleanor", "AZ", "Ana Zhou", "HDR"]) expect(text).toContain(needle);
+    expect(text).not.toContain(ES);
+    expect(internalFilterText(team, null, people)).toBe("");
+  });
+
+  it("displayInternalInitials gives AG, AZ", () => {
+    const map = { ...people, [ES]: { label: "Ana Garcia (AG)", initials: "AG", status: "active" } };
+    expect(displayInternalInitials(team, [ES, AZ], map)).toBe("AG, AZ");
+    expect(displayInternalInitials(team, [ES, AZ, HDR], map)).toBe("AG, AZ, HDR");
+    expect(displayInternalInitials(team, ["ffffffffffff"], map)).toBe("Unknown person");
+    expect(displayInternalInitials(team, null, map)).toBeNull();
+  });
+
+  it("export person cell is Name (INI) without marker", () => {
+    expect(formatInternalForExport(team, [ES, AZ, HDR], people)).toBe("Eleanor Siow (ES); Ana Zhou (AZ); HDR");
+    expect(formatInternalForExport(team, null, people)).toBe("-");
+  });
+
+  it("no directory id appears in export cells or rendered text", () => {
+    const values = [[ES], [AZ, HDR], ["ffffffffffff", ES]];
+    for (const v of values) {
+      for (const text of [
+        displayInternal(team, v, people),
+        internalFilterText(team, v, people),
+        displayInternalInitials(team, v, people),
+        formatInternalForExport(team, v, people),
+        displayInternal(team, v),
+      ]) {
+        for (const id of [ES, AZ, HDR, "ffffffffffff"]) expect(String(text)).not.toContain(id);
+      }
+    }
+  });
+
+  it("person column sorts by the lead's label, then team size; blanks last", () => {
+    const cmp = internalComparator(team, () => people);
+    const rows = [[AZ], null, [ES, AZ], [ES]];
+    const sorted = [...rows].sort((a, b) => cmp(a, b, null, null, false));
+    expect(sorted).toEqual([[AZ], [ES], [ES, AZ], null]);
+    const desc = [...rows].sort((a, b) => -cmp(a, b, null, null, true));
+    expect(desc[desc.length - 1]).toBeNull();
+  });
+
+  it("the comparator reads the map at sort time (a rename re-sorts without a new column)", () => {
+    let map = people;
+    const cmp = internalComparator(team, () => map);
+    expect(cmp([ES], [AZ], null, null, false)).toBeGreaterThan(0); // Ana < Eleanor
+    map = { ...people, [ES]: { label: "Aaron Siow (AS)", initials: "AS", status: "active" } };
+    expect(cmp([ES], [AZ], null, null, false)).toBeLessThan(0);
+  });
+
+  it("validates a team: ordered distinct ids, 1..8, a bare string read as [id]", () => {
+    expect(validateInternal(team, [ES, AZ])).toEqual({ ok: true, value: [ES, AZ] });
+    expect(validateInternal(team, ES)).toEqual({ ok: true, value: [ES] });
+    expect(validateInternal(team, [])).toEqual({ ok: true, value: null });
+    expect(validateInternal(team, null)).toEqual({ ok: true, value: null });
+    expect(validateInternal(team, [ES, ES]).code).toBe("duplicate_person");
+    expect(validateInternal(team, ["Ana"]).code).toBe("unknown_person");
+    expect(validateInternal(team, { id: ES }).code).toBe("bad_person");
+    const nine = Array.from({ length: 9 }, (_, i) => "aaaaaaaaaab" + i);
+    expect(validateInternal(team, nine).code).toBe("too_many_people");
+    expect(validateInternal(team, nine.slice(0, 8)).ok).toBe(true);
+  });
+
+  it("a team equals the same ids in the same order", () => {
+    expect(sameInternalValue([ES, AZ], [ES, AZ])).toBe(true);
+    expect(sameInternalValue([ES, AZ], [AZ, ES])).toBe(false);
+    expect(sameInternalValue([ES], ES)).toBe(false);
+    expect(sameInternalValue([ES], null)).toBe(false);
+  });
+
+  it("displayInternal reads the value it is given and keeps the two-argument form for non-person columns", () => {
+    expect(displayInternal(status, "o10")).toBe(displayInternal(status, "o10", people));
+    expect(displayInternal(col("date"), "2026-03-02")).toBe("03/02/2026");
+    expect(displayInternal(col("yesno"), true, people)).toBe("Yes");
+    expect(internalFilterText(col("text"), "x", people)).toBe("x");
+    expect(formatInternalForExport(col("number"), 3, people)).toBe("3");
   });
 });

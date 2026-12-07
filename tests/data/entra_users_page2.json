@@ -1,0 +1,14 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#users(id,displayName,givenName,surname,userPrincipalName,mail,accountEnabled,userType,jobTitle,department,createdDateTime)",
+  "value": [
+    {"id": "0a1b2c3d-0000-4000-8000-000000000004", "displayName": "Ben Disabled", "givenName": "Ben",
+     "surname": "Disabled", "userPrincipalName": "ben.disabled@example-test.com", "mail": null,
+     "accountEnabled": false, "userType": "Member", "jobTitle": "Drafter", "department": null,
+     "createdDateTime": "2020-06-01T12:00:00Z"},
+    {"id": "0a1b2c3d-0000-4000-8000-000000000005", "displayName": "Dee Nulltype", "givenName": "Dee",
+     "surname": "Nulltype", "userPrincipalName": "dee.nulltype@example-test.com",
+     "mail": "dee@example-test.com", "accountEnabled": true, "userType": null,
+     "jobTitle": null, "department": null, "createdDateTime": null},
+    {"displayName": "No Id", "userPrincipalName": "noid@example-test.com", "userType": "Member"}
+  ]
+}

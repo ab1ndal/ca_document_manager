@@ -649,3 +649,183 @@ def test_internal_stamp_median(pg_store):
     for _ in range(3):  # a refresh every second costs one raw read per second at most
         svc.internal_stamp()
     assert (_time.perf_counter() - t) * 1000.0 < raw * 3
+
+
+# ====================================================================== Person (people Task 5)
+
+def _people(store):
+    """A project-scope Person column "Engr" listed on INC 3 + Eleanor Siow (ES) and Ana Zhou
+    (AZ, inactive) in the project directory -> (es, az)."""
+    _col(store, "Engr", type_="person", scope="project")
+    _list_on(store, "inc-3", "nya:engr")
+    es = store.add_directory_person(P, "outside_person", name="Eleanor Siow", initials="ES",
+                                    by=BY)["id"]
+    az = store.add_directory_person(P, "outside_person", name="Ana Zhou", initials="AZ",
+                                    by=BY)["id"]
+    store.set_directory_active(P, az, False, expected_version=None, by=BY)
+    return es, az
+
+
+def _team(store, col_id, rfi_id, value, expected=None):
+    return store.set_internal_value(P, column_id=col_id, rfi_id=rfi_id, value=value,
+                                    expected_version=expected, by=WHO, by_name="Pat", audit={},
+                                    allow_inactive=True)
+
+
+def test_overlay_person_label_and_status(store):
+    es, az = _people(store)
+    svc = ViewService(store, P)
+    ids = [r["id"] for r in _rows_of(svc.get_view_rows("inc-3", ALICE, fields="title",
+                                                       group="all"))]
+    _team(store, "engr", ids[0], [es])
+    _team(store, "engr", ids[1], [az, es])
+    res = svc.get_view_rows("inc-3", ALICE, fields="title,nya:engr", group="all")
+    assert res["internalPeople"] == {
+        es: {"label": "Eleanor Siow (ES)", "initials": "ES", "status": "active"},
+        az: {"label": "Ana Zhou (AZ)", "initials": "AZ", "status": "inactive"}}
+    _team(store, "engr", ids[1], None, expected=1)  # now only ES is on the page
+    res = svc.get_view_rows("inc-3", ALICE, fields="title,nya:engr", group="all")
+    assert set(res["internalPeople"]) == {es}
+
+
+def test_overlay_unknown_person_warns_no_id(store, caplog):
+    es, _ = _people(store)
+    svc = ViewService(store, P)
+    rid = _rows_of(svc.get_view_rows("inc-3", ALICE, fields="title", group="all"))[0]["id"]
+    ghost = "ffffffffffff"
+    # a value the store would refuse today (a person of no directory, a malformed entry)
+    store._internal_vals[(P, "engr", rid)] = {"value": [es, ghost, "Eleanor"], "version": 1,
+                                              "updatedAt": store.now(), "updatedBy": WHO,
+                                              "updatedByName": "Pat"}
+    store._ibump(P, "rfi")
+    with caplog.at_level(logging.WARNING, logger="backend.internal_overlay"):
+        res = svc.get_view_rows("inc-3", ALICE, fields="title,nya:engr", group="all")
+    unknown = {"label": "Unknown person", "initials": "", "status": "unknown"}
+    assert res["internalPeople"][ghost] == unknown
+    assert res["internalPeople"]["Eleanor"] == unknown
+    assert res["internalPeople"][es]["label"] == "Eleanor Siow (ES)"
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert P in text and "engr" in text
+    assert ghost not in text and "Eleanor" not in text and es not in text
+
+
+def test_overlay_person_labels_one_query_per_request(store):
+    es, az = _people(store)
+    _col(store, "Also", type_="person", scope="project")
+    _list_on(store, "inc-3", "nya:also")
+    svc = ViewService(store, P)
+    ids = [r["id"] for r in _rows_of(svc.get_view_rows("inc-3", ALICE, fields="title",
+                                                       group="all"))]
+    _team(store, "engr", ids[0], [es])
+    _team(store, "also", ids[1], [az])
+    _team(store, "engr", ids[2], [az, es])
+    spy = Counting(store)
+    res = ViewService(spy, P).get_view_rows("inc-3", ALICE, fields="title,nya:engr,nya:also",
+                                            group="all")
+    assert spy.calls["directory_labels"] == 1
+    assert spy.calls["list_internal_columns"] == 0 and spy.calls["get_internal_values"] == 1
+    assert set(res["internalPeople"]) == {es, az}
+    spy.calls.clear()
+    res = ViewService(spy, P).get_view_rows("inc-3", ALICE, fields="title,nya:hot",
+                                            group="all")  # no Person column: no read
+    assert spy.calls["directory_labels"] == 0 and res["internalPeople"] == {}
+
+
+def test_overlay_parses_person_values_only(store, monkeypatch):
+    from backend import internal_overlay as io
+
+    _people(store)
+    _col(store, "Notes", type_="notes", scope="project")
+    svc = ViewService(store, P)
+    rid = _rows_of(svc.get_view_rows("inc-3", ALICE, fields="title", group="all"))[0]["id"]
+    _set(store, "notes", rid, "see a1b2c3d4e5f6 for details")
+    parsed = []
+    real = io.team_entries
+    monkeypatch.setattr(io, "team_entries", lambda v: parsed.append(v) or real(v))
+    spy = Counting(store)
+    res = ViewService(spy, P).get_view_rows("inc-3", ALICE, fields="title,nya:notes,nya:engr",
+                                            group="all")
+    assert parsed == [] and spy.calls["directory_labels"] == 0
+    assert res["internalPeople"] == {}
+    row = _row(res, rid)
+    assert isinstance(row["nya:notes"], orjson.Fragment)  # embedded untouched, never parsed
+    assert _plain(row["nya:notes"]) == "see a1b2c3d4e5f6 for details"
+
+
+def test_overlay_person_row_value_is_id_internal_is_version(store):
+    es, _ = _people(store)
+    svc = ViewService(store, P)
+    rid = _rows_of(svc.get_view_rows("inc-3", ALICE, fields="title", group="all"))[0]["id"]
+    _team(store, "engr", rid, es)  # a bare id is stored as [id]
+    row = _row(svc.get_view_rows("inc-3", ALICE, fields="title,nya:engr", group="all"), rid)
+    assert _plain(row["nya:engr"]) == [es]
+    assert row["_internal"] == {"nya:engr": 1} and type(row["_internal"]["nya:engr"]) is int
+    assert "Eleanor" not in orjson.dumps(row).decode()  # labels ride in internalPeople only
+
+
+def test_decision_carries_person_labels(store):
+    es, _ = _people(store)
+    svc = ViewService(store, P)
+    res = svc.get_view_rows("inc-3", ALICE, fields="title", group="all")
+    row = (res["review"] or res["items"])[0]
+    _team(store, "engr", row["id"], [es])
+    out = svc.decide_view("inc-3", row["id"], "accepted", row["decisionVersion"],
+                          row["signature"], ALICE)
+    assert out["row"]["nya:engr"] == [es]
+    assert out["internalPeople"] == {es: {"label": "Eleanor Siow (ES)", "initials": "ES",
+                                          "status": "active"}}
+
+
+@pytest.mark.timing
+@pytest.mark.db
+@pytest.mark.timeout(900)
+def test_overlay_person_6500_rows_under_25ms(pg_store):
+    """The Person part of the overlay on the All group of 6,500 real-size RFIs: one Person
+    column (a team of 1-2 of 30 people on REALISTIC_FILL of the RFIs) next to the 5 other
+    filled columns; the overlay of the Person column alone (its column read, the parse of its
+    texts, one `directory_labels` read) stays under 25 ms; the cost it adds to the overlay of
+    all six columns is printed."""
+    store = _fill_pg(pg_store, 0, REALISTIC_FILL)
+    store.now.advance(seconds=1)
+    store.create_internal_column(P, ic.check_new_column(
+        {"name": "Engr", "type": "person", "scope": "project"}), by=WHO, by_name="Pat")
+    people = [store.add_directory_person(P, "outside_person", name=f"Person {i:02d}",
+                                         initials=f"P{chr(65 + i % 26)}{chr(65 + i // 26)}",
+                                         by=BY)["id"] for i in range(30)]
+    svc = ViewService(store, P)
+    res = svc.get_view_rows("every", ALICE, fields="title", group="all")
+    ids = [r["id"] for b in ("items", "review", "rejected") for r in res[b]]
+    assert len(ids) > 6000
+    now = store.now()
+    with store._pool.connection() as conn, conn.cursor() as cur:
+        with cur.copy("COPY internal_values (project_id, column_id, item_id, value, version,"
+                      " updated_at, updated_by, updated_by_name) FROM STDIN") as cp_:
+            for i, rid in enumerate(ids):
+                if (i * 7) % 100 >= REALISTIC_FILL * 100:
+                    continue
+                team = [people[i % 30]] + ([people[(i + 7) % 30]] if i % 3 == 0 else [])
+                cp_.write_row((P, "engr", rid, orjson.dumps(team).decode(), 1, now, WHO,
+                               "Pat"))
+        conn.execute("ANALYZE internal_values")
+        conn.execute("ANALYZE directory_people")
+    import time as _time
+
+    from backend.internal_overlay import overlay
+
+    view = store.get_view_def(P, "every")
+    buckets = {b: res[b] for b in ("items", "review", "rejected")}
+
+    def case(keys):
+        def run():
+            fresh = {b: [dict(r) for r in rs] for b, rs in buckets.items()}
+            t = _time.perf_counter()
+            got = overlay(store, P, view, fresh, keys)
+            assert len(got) == (30 if "nya:engr" in keys else 0)
+            return (_time.perf_counter() - t) * 1000.0
+        return run
+
+    five = [k for k in TIMING_KEYS if k != "nya:nt"]
+    others = _median_ms(case(five))
+    both = _median_ms(case(five + ["nya:engr"]))
+    print(f"\noverlay All, 5 columns {others:.1f} ms -> + Person {both:.1f} ms")
+    _within(case(["nya:engr"]), 25.0, f"overlay All ({len(ids)} rows), Person column alone")

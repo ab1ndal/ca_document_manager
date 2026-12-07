@@ -80,7 +80,7 @@ describe("admin page shell", () => {
   it("admin page shows tabs for admins", async () => {
     render(<AdminPage api={makeApi(baseRoutes())} me={ADMIN} onBack={() => {}} />);
     const tabs = screen.getAllByRole("tab").map((t) => t.textContent);
-    expect(tabs).toEqual(["Projects", "Activity log", "Settings", "Server"]);
+    expect(tabs).toEqual(["Projects", "People", "Activity log", "Settings", "Server"]);
     expect(screen.getByRole("heading", { name: "Admin" })).toBeTruthy();
     await screen.findByText("Alpha Lab");
   });

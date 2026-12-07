@@ -36,6 +36,12 @@ def inc_tag(n, match="clean", field="title") -> dict:
     return {"field": field, "op": "has_tag", "tag": "inc", "match": match, "values": [n]}
 
 
+def _route_audits(store) -> int:
+    """Project audit rows, without the sign-in's own name fill (`member_name_filled`, written
+    the first time a nameless invited member signs in, whatever the route)."""
+    return sum(1 for a in store.list_audit(P, limit=10_000) if a["action"] != "member_name_filled")
+
+
 def conditions(env, mode="conditions"):
     """The INC 1-6 views; `mode` other than `conditions`: a row still on a retired mode."""
     migrate(env.store)
@@ -231,7 +237,7 @@ def test_views_list_shape(cenv):
     assert out["notices"] == []
     v = out["views"][2]
     assert set(v) == {"id", "name", "visibility", "mine", "hasReview", "position", "version",
-                      "canEdit", "canEditBase", "filter", "baseFilter", "filterSummary",
+                      "canEdit", "canEditBase", "createdAt", "filter", "baseFilter", "filterSummary",
                       "query", "columns", "rulesWithoutIncrementField",
                       "decisionsToRecheck", "incrementFieldTooMany"}
     assert v["rulesWithoutIncrementField"] is False and v["decisionsToRecheck"] == 0
@@ -436,7 +442,8 @@ def test_decision_errors_are_409(cenv):
 
 class WriteGuard:
     """Forwards to the store; once armed, any call that is not a read raises."""
-    READS = ("get_", "list_", "scope_", "member_role", "memberships", "received_backlog",
+    READS = ("get_", "list_", "scope_", "member_role", "member_access", "firm_left",
+             "memberships", "received_backlog",
              "sync_health", "all_ids", "candidate_ids", "open_", "rfi_versions",
              "rfi_rows_versioned")
 
@@ -466,7 +473,7 @@ def test_try_targets_no_writes_no_acc(clock):
     env = make(clock, store=guard, rfis=fx.real_rfis() + many_rfis())
     conditions(env)
     assert set(TRY_TARGETS) == {"scope", "base", "filter", "received", "highlight"}
-    audit_before = len(base_store.list_audit(P))
+    audit_before = _route_audits(base_store)
     env.acc.calls.clear()
     guard.armed = True
     bodies = [
@@ -486,7 +493,7 @@ def test_try_targets_no_writes_no_acc(clock):
         assert out["errors"] == [] and isinstance(out["durationMs"], (int, float)), out
         assert len(out["examples"]) <= 10
     assert guard.refused == [] and env.acc.calls == []
-    assert len(base_store.list_audit(P)) == audit_before
+    assert _route_audits(base_store) == audit_before
 
 
 def test_try_results(cenv):
@@ -850,7 +857,7 @@ def test_settings_put_on_legacy_row_after_c2(env):
     conditions(env, "legacy")
     _synced(env)
     _name_increment_field(env)
-    audit = len(env.store.list_audit(P, limit=10_000))
+    audit = _route_audits(env.store)
     project = env.store.get_project(P)
     for kind in ("scope", "received"):
         cur = env.http.get(f"{BASE}/settings/{kind}", headers=PM_AUTH).json()
@@ -861,7 +868,7 @@ def test_settings_put_on_legacy_row_after_c2(env):
         r = _starter(env, body)
         assert (r.status_code, r.json()) == (409, {"error": "conditions_not_enabled"})
     assert _shared_names(env) == names
-    assert len(env.store.list_audit(P, limit=10_000)) == audit
+    assert _route_audits(env.store) == audit
     assert env.store.get_project(P)["scope"] == project["scope"]
     assert listed(env)["mode"] == "legacy"
     r = env.http.get(f"{BASE}/views/inc-3/rows?group=all", headers=AUTH)
@@ -1422,7 +1429,7 @@ def test_starter_access(clock, preset, role, headers, status):
     from tests.test_app import PRINCIPAL
     env = _synced_project_with_increment_field(make(clock, views=False))
     if role == "assigned principal":
-        env.store.upsert_member(P, PRINCIPAL.upn, "staff", "admin@nya.com")
+        env.store.upsert_member(P, PRINCIPAL.upn, "staff", "admin@nya.com", create_firm_person=True)
     if role != "admin":
         access = {"staff": ("staff", True), "unassigned principal": ("principal", False),
                   "pm": ("pm", True), "assigned principal": ("principal", True)}[role]
@@ -1483,21 +1490,21 @@ def test_failed_starter_writes_no_tag_set(env, monkeypatch, failure):
         monkeypatch.setattr(AC.presets, "increment_views", lambda *a, **k: [
             {**v, "name": "INC 1"} for v in real(*a, **k)])
         want = 409
-    n_audit = len(env.store.list_audit(P))
+    n_audit = _route_audits(env.store)
     r = _starter(env, INC_BODY)
     assert r.status_code == want, r.text
     assert env.store.get_settings_doc(P, "tag_sets:rfi")["value"] is None
-    assert _shared_names(env) == [] and len(env.store.list_audit(P)) == n_audit
+    assert _shared_names(env) == [] and _route_audits(env.store) == n_audit
 
 
 def test_starter_increments_refused_before_first_sync(env):
     _fresh_conditions(env)
     _name_increment_field(env)
-    n_audit = len(env.store.list_audit(P))
+    n_audit = _route_audits(env.store)
     r = _starter(env, INC_BODY)
     assert (r.status_code, r.json()) == (409, {"error": "not_synced"})
     assert env.store.get_settings_doc(P, "tag_sets:rfi")["value"] is None
-    assert _shared_names(env) == [] and len(env.store.list_audit(P)) == n_audit
+    assert _shared_names(env) == [] and _route_audits(env.store) == n_audit
     _synced(env)
     assert _starter(env, INC_BODY).status_code == 201
 

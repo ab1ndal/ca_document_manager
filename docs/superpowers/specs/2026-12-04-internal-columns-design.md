@@ -1,6 +1,6 @@
 # NYA internal columns per view — design
 
-Date: 2026-12-04 (refined 2026-12-05, see "Refinements 2026-12-05"). Status: draft for the user's review; builder check done (5 open points settled as calls below). Written unattended (user: "plan how to add
+Date: 2026-12-04 (refined 2026-12-05, see "Refinements 2026-12-05"). Status: draft for the user's review; builder check done (5 open points settled as calls below). Phase 1 built; phase 2 (Person columns, people directory, Text -> Person convert) built 2026-12-06 on `feat/people-directory` (plan `docs/superpowers/plans/2026-12-05-people-directory.md`, migration 25), not merged yet. Written unattended (user: "plan how to add
 internal columns to each view. Work on this unattended"): every call not traced to a user statement is
 marked **(call)** with its reason.
 

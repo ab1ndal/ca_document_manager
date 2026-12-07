@@ -129,7 +129,7 @@ def test_lock_classes_distinct():
 @pytest.mark.db
 def test_submittal_lock_does_not_block_initials(pg_store):
     _syncable(pg_store)
-    pg_store.upsert_member(P, "staff@nya.com", "staff", BY, name="Sam Staff")
+    pg_store.upsert_member(P, "staff@nya.com", "staff", BY, name="Sam Staff", create_firm_person=True)
     done = threading.Event()
     errors: list[BaseException] = []
 

@@ -1,4 +1,5 @@
 // Inline editing of NYA cells: the words and the pure pieces the table, the hook and the page share.
+import { personRefusal } from "./personPicker.js";
 import { displayInternal, sameInternalValue } from "@/lib/internalColumns";
 import { DEFAULT_KIND, kindUi } from "@/lib/itemKinds";
 import { finishedLine, refusedToast } from "@/lib/cellLocks";
@@ -132,6 +133,9 @@ export function classifySaveError(err, column, row, kind = DEFAULT_KIND) {
   }
   if (code === "column_archived") return { kind: "archived", toast: `This column was archived; your value for ${ident(row, kind)} is kept.` };
   if (code === "not_in_view") return { kind: "not_in_view", toast: `This ${kindUi(kind).countOne} is no longer in this view.` };
+  // a Person save naming someone marked inactive / gone meanwhile: say who; the caller reloads people
+  const refused = personRefusal(err);
+  if (refused) return { kind: "person", toast: refused };
   if (err?.status === 400) {
     return { kind: "invalid", toast: `Couldn't save ${name} for ${ident(row, kind)}: ${err.body?.message || "the value isn't accepted"}.` };
   }
@@ -141,8 +145,8 @@ export function classifySaveError(err, column, row, kind = DEFAULT_KIND) {
 /** The server's current value already equals mine (a retry after a commit that looked failed). */
 export const alreadySaved = (current, mine) => !!current && sameInternalValue(current.value, mine);
 
-/** A cell's text for a stored value (blank -> "—"). */
-export const cellText = (column, value) => displayInternal(column, value) ?? "—";
+/** A cell's text for a stored value (blank -> "—"); `people` = the view's Person labels. */
+export const cellText = (column, value, people = undefined) => displayInternal(column, value, people) ?? "—";
 
 /** A teammate's value marks its cell this long, then the mark fades over FLASH_FADE_MS. */
 export const FLASH_MS = 1500;

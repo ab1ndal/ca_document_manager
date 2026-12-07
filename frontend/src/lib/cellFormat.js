@@ -29,12 +29,13 @@ export function formatPartyListForExport(value) {
 
 /**
  * Display text for a cell; also used for column filters so they match what is shown.
- * lookups: {people, locations} from GET /api/lookups.
+ * lookups: {people, locations} from GET /api/lookups, plus `internalPeople` (the view's Person
+ * labels: a team shows "Eleanor Siow (ES); Jay Bell (JB) (inactive)", never an id).
  */
 export function formatCell(value, field, lookups) {
   if (isEmpty(value)) return '-';
   const nya = baseType(field?.type);
-  if (nya) return displayInternal(field.internal ?? { type: nya }, value) ?? '-';
+  if (nya) return displayInternal(field.internal ?? { type: nya }, value, lookups?.internalPeople) ?? '-';
   const t = fieldType(field);
   if (t === "partylist") return formatPartyListForExport(value) || '-';
   if (t === "date") return formatCalendarDate(value);

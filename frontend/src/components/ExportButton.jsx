@@ -164,7 +164,7 @@ const ExportButton = ({
       const data = dataRef.current;
       if (!isRfi) {
         const n = await exportSubmittalLog({
-          api, data, meta, group, layout, columns: nyaColumns, loadExcel: () => import("exceljs"), save: download,
+          api, data, meta, group, layout, columns: nyaColumns, people: lookups?.internalPeople, loadExcel: () => import("exceljs"), save: download,
           warn: (message) => onToast?.(message, "warning"),
         });
         if (n) auditExport(api, { kind: "submittal_log", view: meta?.view, group, rows: n, itemKind: ui.kind });
@@ -172,7 +172,7 @@ const ExportButton = ({
         return;
       }
       const n = await runInc3LogExport({
-        api, data, meta, group, layout, columns: nyaColumns, loadExcel: () => import("exceljs"), save: download,
+        api, data, meta, group, layout, columns: nyaColumns, people: lookups?.internalPeople, loadExcel: () => import("exceljs"), save: download,
         // a field the log reads is missing in this project: say which columns are blank
         warn: (message) => onToast?.(message, "warning"),
         // RFIs answered in several rounds (one row each) are named in the workbook and here

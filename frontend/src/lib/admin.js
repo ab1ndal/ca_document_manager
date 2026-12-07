@@ -129,10 +129,14 @@ export const hasFilters = (f = {}) => !!(f.project || f.actions?.length || f.by 
 
 // ------------------------------------------------------------------ URL state
 
-export const ADMIN_TABS = ["projects", "activity", "settings", "server"];
-const FILTER_KEYS = ["tab", "logProject", "action", "by", "from", "to"];
+export const ADMIN_TABS = ["projects", "people", "activity", "settings", "server"];
+// `who`: a one-shot search on the People tab ("Open in the NYA list" from project setup)
+const FILTER_KEYS = ["tab", "logProject", "action", "by", "from", "to", "who"];
 
-/** `{tab, filters}` from the URL (`?page=admin&tab=activity&logProject=...&action=...`). */
+/**
+ * `{tab, filters, who}` from the URL (`?page=admin&tab=activity&logProject=...&action=...`;
+ * `?tab=people&who=<name>` opens the NYA list searching for that person).
+ */
 export function readAdminLocation(search = window.location.search) {
   const q = new URLSearchParams(search);
   const tab = ADMIN_TABS.includes(q.get("tab")) ? q.get("tab") : "projects";
@@ -145,7 +149,17 @@ export function readAdminLocation(search = window.location.search) {
       from: q.get("from") || "",
       to: q.get("to") || "",
     },
+    who: tab === "people" ? (q.get("who") || "").slice(0, 100) : "",
   };
+}
+
+/** Write the URL that opens the People tab searching for `who` (read once when the page opens). */
+export function writePeopleLink(who = "") {
+  const url = new URL(window.location.href);
+  for (const k of FILTER_KEYS) url.searchParams.delete(k);
+  url.searchParams.set("tab", "people");
+  if (who) url.searchParams.set("who", who);
+  window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
 }
 
 /** Write the tab and (Activity log) filters into the URL, no history entry. */

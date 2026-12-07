@@ -19,6 +19,11 @@ plan Task 5). All routes under `/api/projects/{pid}`, `view` first (`project_acc
 - `GET|PUT /log-layouts?kind=`, `GET /views/{view}/log-layouts`: the project's log formats, per
   document kind (default rfi; the RFI answer is the one from before kinds). The PUT replaces
   only that kind's ids in the stored plain list (`log_layouts`); a view lists its kind's only.
+- `POST /internal-columns/convert-to-person` (`edit_settings` and `manage_members`): every
+  same-name Text column into one project-wide Person column (people-directory Task 5b): a
+  preview (writes nothing), then `confirm` with the preview's `valuesHash`
+  (`backend.person_convert`). The column lists answer `convertedFrom` on a converted Person
+  column.
 - `GET|PUT /log-review-days?kind=`: the "Due (+N days)" days of the kind's layouts
   (`log_review_days`, `{layout id: 1..90}`; default 21), `edit_settings`, audited
   `log_review_days_set`.
@@ -43,6 +48,8 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+import orjson
+
 from fastapi import Body, Depends, FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
@@ -51,14 +58,18 @@ from backend import cell_locks as cl
 from backend import internal_columns as ic
 from backend import item_kinds
 from backend import log_layouts as LL
+from backend import people_tally
+from backend import person_convert as pconv
 from backend.access import allowed
 from backend.api_deps import ProjectCtx, check_kind, json_response, project_access
 from backend.app_conditions import _can_edit, _stale_view, _view_json, stored_view
+from backend.conditions.fields import PT
 from backend.conditions.presets import view_columns
 from backend.errors import (BadSession, CellLocked, DuplicateName, Forbidden,
                             InternalValueConflict, NotFound, StaleInternalColumn, StaleView)
 from backend.internal_columns import TEAMMATE, who  # noqa: F401  (re-exported)
-from backend.store import view_columns_ok
+from backend.internal_overlay import RFI_IDS_MAX, people_map
+from backend.store import PersonNotAssignable, UnknownPerson, view_columns_ok
 from backend.views import _owner_key, forget_internal_stamp
 
 __all__ = ["add_internal_routes", "who", "TEAMMATE", "MAX_BODY_BYTES",
@@ -134,6 +145,8 @@ class ValueBody(_Body):
     # optional (old tabs send neither and save while nobody holds the cell)
     lease: str | None = Field(None, min_length=1, max_length=64)
     session: str | None = Field(None, max_length=64)
+    # Person columns: adding someone inactive / left NYA (needs manage_members; audited)
+    allowInactive: bool = False
 
 
 class CopyBody(_Body):
@@ -148,11 +161,27 @@ class PresetBody(_Body):
     columns: list | None = Field(None, max_length=500)
 
 
+class ConvertBody(_Body):
+    columnIds: list[str] = Field(min_length=1, max_length=20)
+    versions: dict[str, StrictInt] = Field(default_factory=dict, max_length=20)
+    valuesHash: str | None = Field(None, max_length=64)
+    confirm: bool = False
+
+
 class LayoutsBody(_Body):
     layouts: list[str] = Field(max_length=50)
 
 
 # ====================================================================== helpers
+
+# the tally strip's loud lines (people-directory Task 9b)
+TALLY_NO_ACCOUNT = ("No ACC account connected: answers can't be matched, so every RFI counts "
+                    "as waiting.")
+TALLY_UNKNOWN_PERSON = ("Some Person values name no one on this project's people list; they "
+                        "are counted under Unknown person.")
+TALLY_UNKNOWN_OPTION = ("Some status values match none of the column's options; they are "
+                        "counted under Unknown option.")
+
 
 def _err(code: str, status: int, **extra) -> JSONResponse:
     return json_response({"error": code, **extra}, status)
@@ -178,6 +207,25 @@ def _cell_json(cell: dict) -> dict:
     return {"value": cell.get("value"), "version": cell.get("version"),
             "updatedAt": cell.get("updatedAt"),
             "updatedBy": who(cell.get("updatedByName")) if cell.get("version") else None}
+
+
+def _people(store, pid: str, cells: list[tuple[dict, Any]]) -> dict[str, dict]:
+    """`internalPeople` of a response carrying (column, value) pairs: the labels of the ids
+    held by its Person values (one `directory_labels` read when any), `{}` when none."""
+    ids = [i for column, value in cells if column.get("type") == "person"
+           for i in ic.stored_person_ids(value)]
+    names = ", ".join(sorted({c["id"] for c, _ in cells if c.get("type") == "person"}))
+    return people_map(store, pid, ids, column=names or None)
+
+
+def _person_refused(e: PersonNotAssignable, *, manage: bool) -> JSONResponse:
+    """400 person_unnamed; 403 person_inactive (`scope: "firm"` when inactive at NYA, only for
+    a `manage_members` caller: R2.7 S1) / person_former, naming the person by label only."""
+    if e.code == "person_unnamed":
+        return _err(e.code, 400)
+    extra = ({"scope": "firm"} if manage and e.person.get("status") == "firm_inactive"
+             else {})
+    return _err(e.code, 403, person={"label": e.person.get("label")}, **extra)
 
 
 def _kinds(ctx: ProjectCtx) -> tuple[str, ...]:
@@ -399,6 +447,70 @@ def _added(store, ctx: ProjectCtx, view: dict, definitions: list[dict], version:
                           "view": _view_json(updated, ctx, _cctx(ctx, updated))}, 201)
 
 
+def _converted_from(store, pid: str, columns: list[dict]) -> dict[str, list[dict]]:
+    """{Person column id: [{columnId, viewName}]} of the converted Person columns among
+    `columns` (one audit read, only when a Person column is listed; view names only)."""
+    if not any(c.get("type") == "person" for c in columns):
+        return {}
+    converted = store.internal_columns_converted(pid)
+    wanted = {c["id"] for c in columns} & set(converted)
+    if not wanted:
+        return {}
+    views = _views_by_id(store, pid)
+    return {cid: [{"columnId": s["column"],
+                   "viewName": (views.get(s["view"]) or {}).get("name") if s["view"] else None}
+                  for s in converted[cid]] for cid in wanted}
+
+
+def _with_converted(out: dict, converted: dict[str, list[dict]]) -> dict:
+    if out["id"] in converted:
+        out["convertedFrom"] = converted[out["id"]]
+    return out
+
+
+def _refused(e: pconv.ConversionRefused) -> JSONResponse:
+    status = 409 if e.code == "same_name_column_left_out" else 400
+    return _err(e.code, status, **e.detail)
+
+
+def _numbers(store, pid: str, ids) -> dict[str, str]:
+    rfis = store.get_rfis(pid, list(ids))
+    return {i: ((r.data or {}).get("customIdentifier") or "") for i, r in rfis.items()}
+
+
+def _conversion_json(store, pid: str, sources: list[dict], views: dict[str, dict],
+                     plan: dict, numbers: dict, values_hash: str | None) -> dict:
+    """The preview / result body: names, counts and the RFIs that get no value, by RFI
+    number and view name (no person, column or RFI id outside `internalPeople` keys)."""
+    per_source: dict[str, int] = {}
+    for row in plan["items"].values():
+        for t in row["texts"]:
+            per_source[t["columnId"]] = per_source.get(t["columnId"], 0) + 1
+    rows = []
+    for item_id, row in plan["items"].items():
+        if row["result"] in ("matched", "empty"):
+            continue
+        out = {"rfiNumber": numbers.get(item_id) or "",
+               "texts": [{"viewName": t["viewName"], "text": t["text"]} for t in row["texts"]
+                         if t["text"]],
+               "result": row["result"]}
+        if row.get("failedParts"):
+            out["failedParts"] = row["failedParts"]
+        rows.append(out)
+    rows.sort(key=lambda r: r["rfiNumber"])
+    ids = {i for row in plan["items"].values() for i in row.get("ids") or ()}
+    body = {"name": pconv.target_name(sources),
+            "sources": [{"viewName": pconv.view_name(c, views),
+                         "values": per_source.get(c["id"], 0)} for c in sources],
+            "counts": plan["counts"], "rows": rows[:pconv.ROWS_MAX],
+            "rowsMore": max(0, len(rows) - pconv.ROWS_MAX),
+            "unmatchedTexts": plan["unmatchedTexts"],
+            "internalPeople": people_map(store, pid, sorted(ids), column="convert")}
+    if values_hash is not None:
+        body["valuesHash"] = values_hash
+    return body
+
+
 def _layouts_setting(store, pid: str) -> list[str]:
     return [lay.id for lay in LL.project_layouts(store.get_config(pid, LL.CONFIG_KEY))]
 
@@ -444,18 +556,23 @@ def add_internal_routes(app: FastAPI) -> None:
         kind = check_kind(kind, ctx.project)
         store = store_of(request)
         if not all_:
-            return json_response({"columns": [column_json(c)
-                                              for c in _readable(store, ctx, kind)]})
+            cols = _readable(store, ctx, kind)
+            converted = _converted_from(store, ctx.pid, cols)
+            return json_response({"columns": [_with_converted(column_json(c), converted)
+                                              for c in cols]})
         if not allowed(ctx.access, "edit_settings"):
             raise Forbidden()
         views = _views_by_id(store, ctx.pid, _kinds(ctx))
         counts = store.count_internal_values(ctx.pid)
         out = []
-        for c in store.list_internal_columns(ctx.pid, include_archived=True, kind=kind):
+        cols = store.list_internal_columns(ctx.pid, include_archived=True, kind=kind)
+        converted = _converted_from(store, ctx.pid, cols)
+        for c in cols:
             view = _owning_view(c, views) if c["scope"] == "view" else None
             if view is not None and not _visible_to(view, ctx):
                 continue  # another user's private view (cannot own columns; defensive)
-            out.append({**column_json(c), "valueCount": counts.get(c["id"], 0),
+            out.append({**_with_converted(column_json(c), converted),
+                        "valueCount": counts.get(c["id"], 0),
                         "viewName": view["name"] if view is not None else None})
         return json_response({"columns": out})
 
@@ -555,6 +672,7 @@ def add_internal_routes(app: FastAPI) -> None:
         view = (_owning_view(column, _views_by_id(store, ctx.pid, _kinds(ctx)))
                 if column["scope"] == "view" else None)
         cells = store.internal_column_values(ctx.pid, col_id)
+        people = _people(store, ctx.pid, [(column, c["value"]) for c in cells])
         values = []
         if ic.kind_of(column) == "rfi":
             rfis = store.get_rfis(ctx.pid, [c["rfiId"] for c in cells])
@@ -565,7 +683,8 @@ def add_internal_routes(app: FastAPI) -> None:
                                "title": data.get("title") or "",
                                "viewName": view["name"] if view is not None else None,
                                "value": cell["value"],
-                               "display": ic.display_value(column, cell["value"]),
+                               "display": ic.display_value(column, cell["value"], people,
+                                                           with_status=True),
                                "updatedAt": cell["updatedAt"],
                                "updatedBy": who(cell.get("updatedByName"))})
         else:  # another kind: its own number and title (`itemNumber`), one read
@@ -576,13 +695,125 @@ def add_internal_routes(app: FastAPI) -> None:
                                "title": title or "",
                                "viewName": view["name"] if view is not None else None,
                                "value": cell["value"],
-                               "display": ic.display_value(column, cell["value"]),
+                               "display": ic.display_value(column, cell["value"], people,
+                                                           with_status=True),
                                "updatedAt": cell["updatedAt"],
                                "updatedBy": who(cell.get("updatedByName"))})
         store.add_audit(ctx.pid, ctx.user.upn, "internal_values_read",
                         {"column": col_id, "columnName": column["name"],
                          "count": len(values)})
-        return json_response({"column": column_json(column), "values": values})
+        return json_response({"column": column_json(column), "values": values,
+                              "internalPeople": people})
+
+    @app.get(f"{base}/internal-columns/{{col_id}}/converted-texts")
+    def converted_texts(request: Request, col_id: str,
+                        view: str | None = Query(None, max_length=64),
+                        ctx: ProjectCtx = Depends(project_access("export"))):
+        """The old Text values of a converted Person column for the RFIs it has no team for
+        (the INC 3 log's "Engr" until a PM assigns one): `{texts: {rfi id: [{viewName, text,
+        thisView}]}}`, the source of `view` (and a project-scope source) first. RFI ids are
+        keys only; no person, column or email is answered."""
+        if not view:
+            return _err("view_required", 400)
+        store = store_of(request)
+        saved = _visible_view(store, ctx, view)
+        column = _column(store, ctx.pid, col_id)
+        sources = (store.internal_columns_converted(ctx.pid).get(col_id)
+                   if column.get("type") == "person" else None)
+        if not sources:
+            return _err("not_converted_column", 400)
+        assigned = {c["rfiId"] for c in store.internal_column_values(ctx.pid, col_id)
+                    if ic.stored_person_ids(c.get("value"))}
+        views = _views_by_id(store, ctx.pid)
+        ordered = sorted(sources, key=lambda s: 0 if (not s["view"] or s["view"] == saved["id"])
+                         else 1)
+        texts: dict[str, list[dict]] = {}
+        for s in ordered:
+            this_view = not s["view"] or s["view"] == saved["id"]
+            name = (views.get(s["view"]) or {}).get("name") if s["view"] else None
+            for cell in store.internal_column_values(ctx.pid, s["column"]):
+                text = cell.get("value")
+                if cell["rfiId"] in assigned or not isinstance(text, str) or not text.strip():
+                    continue
+                texts.setdefault(cell["rfiId"], []).append(
+                    {"viewName": name, "text": text.strip(), "thisView": this_view})
+        return json_response({"texts": texts})
+
+    # ------------------------------------------------------------ tally strip
+
+    @app.get(f"{base}/views/{{view}}/column-tally")
+    def column_tally(request: Request, view: str,
+                     person: str | None = Query(None, max_length=64),
+                     status: str | None = Query(None, max_length=64),
+                     ctx: ProjectCtx = Depends(project_access("view"))):
+        """The "Engr" tally strip over the view's "With NYA now" group (the RFIs the table
+        lists there: included + needs review): per person of the Person column `person`
+        (awaiting / overdue / answered-waiting / lead) and per option of the Choice column
+        `status`. 400 `column_required` (neither given), `not_person_column` /
+        `not_choice_column` (archived, not listable on the view, or another type),
+        `not_rfi_view`; 202 `{preparing: true}` while the group is still being built. RFI
+        ids only as filter lists; never a person id or an option id (entries carry
+        response-local keys). Not cached; not a view input."""
+        if not person and not status:
+            return _err("column_required", 400)
+        store = store_of(request)
+        saved = _visible_view(store, ctx, view)
+        if _view_kind(saved) != "rfi":
+            return _err("not_rfi_view", 400)
+        live = {c["id"]: c for c in store.list_internal_columns(ctx.pid, kind="rfi")}
+
+        def pick(col_id: str | None, type_: str, code: str):
+            if not col_id:
+                return None, None
+            c = live.get(col_id)
+            if c is None or c.get("type") != type_ or not ic.may_list(c, saved):
+                return None, _err(code, 400)
+            return c, None
+
+        pcol, bad = pick(person, "person", "not_person_column")
+        if bad is not None:
+            return bad
+        scol, bad = pick(status, "choice", "not_choice_column")
+        if bad is not None:
+            return bad
+        got = ctx.runtime.views.group_items(saved, ctx.user)
+        if got is None:
+            return json_response({"preparing": True}, 202)
+        ids = [i.rfi.data["id"] for i in got.items]
+        cols = [c["id"] for c in (pcol, scol) if c is not None]
+        read = (store.get_internal_values(ctx.pid, cols, saved["id"], saved.get("created_at"),
+                                          ids if len(ids) <= RFI_IDS_MAX else None)
+                if ids else {})
+        wanted = set(ids)
+
+        def values_of(col: dict) -> dict[str, Any]:
+            got_col = read.get(col["id"])
+            if got_col is None:
+                return {}
+            return {rid: orjson.loads(text) for rid, (text, _) in got_col.cells.items()
+                    if rid in wanted and text != "null"}
+
+        today = ctx.runtime.views.now().astimezone(PT).date()
+        warnings = list(got.warnings)
+        if not got.ball.user_id:
+            warnings.append(TALLY_NO_ACCOUNT)
+        out: dict[str, Any] = {"groupTotal": len(ids), "today": today.isoformat(),
+                               "built": got.built}
+        if pcol is not None:
+            values = values_of(pcol)
+            team_ids = [i for v in values.values() for i in ic.stored_person_ids(v)]
+            people = people_map(store, ctx.pid, team_ids, column=pcol["id"])
+            part = people_tally.counts(got.items, values, people, today=today, ball=got.ball)
+            if "unknown" in part:
+                warnings.append(TALLY_UNKNOWN_PERSON)
+            out["person"] = {"column": {"name": pcol["name"]}, **part}
+        if scol is not None:
+            part = people_tally.choice_counts(got.items, values_of(scol), scol)
+            if "unknown" in part:
+                warnings.append(TALLY_UNKNOWN_OPTION)
+            out["status"] = {"column": {"name": scol["name"]}, **part}
+        out["warnings"] = warnings
+        return json_response(out)
 
     # ------------------------------------------------------------ values
 
@@ -601,7 +832,8 @@ def add_internal_routes(app: FastAPI) -> None:
             cell = _cell_json(cells.get(c["id"]) or {})
             fields.append({"key": c["key"], "name": c["name"], "type": c["type"],
                            "options": c["options"], **cell})
-        return json_response({"fields": fields})
+        people = _people(store, ctx.pid, [(c, f["value"]) for c, f in zip(columns, fields)])
+        return json_response({"fields": fields, "internalPeople": people})
 
     @app.put(f"{base}/views/{{view}}/internal-values", dependencies=[Depends(_capped)])
     def put_value(request: Request, view: str, body: ValueBody,
@@ -618,17 +850,26 @@ def add_internal_routes(app: FastAPI) -> None:
             if kept is None or not ic.same_value(body.value, kept):  # a retired choice kept
                 return _err(e.code, 400)
         audit = _audit_target(saved, column, _view_kind(saved), body.rfiId, number)
+        # Person: adding someone inactive / left NYA needs manage_members AND the flag (the
+        # store judges only the people added to the stored team, under the people locks)
+        allow_inactive = body.allowInactive and allowed(ctx.access, "manage_members")
         try:
             cell = store.set_internal_value(
                 ctx.pid, column_id=column["id"], rfi_id=body.rfiId, value=body.value,
                 expected_version=body.expectedVersion, by=_by(ctx), by_name=ctx.user.name,
                 audit=audit, lease_id=body.lease, session_id=session,
-                ignore_locks=not live_on(request))
+                ignore_locks=not live_on(request), allow_inactive=allow_inactive)
         except CellLocked as e:  # someone else edits this cell: nothing written
             return json_response(cl.locked_json(e.current, viewer_session=session,
                                                 viewer_key=_by(ctx)), 423)
         except InternalValueConflict as e:
-            return _err("conflict", 409, **_cell_json(e.current))
+            current = _cell_json(e.current)
+            return _err("conflict", 409, **current,
+                        internalPeople=_people(store, ctx.pid, [(column, current["value"])]))
+        except UnknownPerson:
+            return _err("unknown_person", 400)
+        except PersonNotAssignable as e:
+            return _person_refused(e, manage=allowed(ctx.access, "manage_members"))
         except ic.InvalidValue as e:
             return _err(e.code, 400)
         except KeyError:
@@ -638,7 +879,84 @@ def add_internal_routes(app: FastAPI) -> None:
                 return _err("column_archived", 409)
             raise
         forget_internal_stamp(ctx.pid)
-        return json_response(_cell_json(cell))
+        out = _cell_json(cell)
+        return json_response({**out, "internalPeople": _people(store, ctx.pid,
+                                                                [(column, out["value"])])})
+
+    # ------------------------------------------------------------ Text -> Person
+
+    @app.post(f"{base}/internal-columns/convert-to-person", dependencies=[Depends(_capped)])
+    def convert_to_person(request: Request, body: ConvertBody,
+                          ctx: ProjectCtx = Depends(project_access("edit_settings"))):
+        """Preview (`confirm` false: writes and audits nothing) or convert (`confirm` with
+        the preview's `valuesHash`). Inactive matches are assignments of inactive people,
+        so `manage_members` too."""
+        if not allowed(ctx.access, "manage_members"):
+            raise Forbidden()
+        store = store_of(request)
+        people = store.list_directory(ctx.pid)
+        if not people:
+            return _err("no_people", 400)
+        views = _views_by_id(store, ctx.pid)
+        try:
+            sources = pconv.check_sources(
+                store.list_internal_columns(ctx.pid, include_archived=True),
+                body.columnIds, views)
+        except pconv.ConversionRefused as e:
+            return _refused(e)
+        except KeyError:
+            raise NotFound() from None
+        for c in sources:
+            if c["version"] != body.versions.get(c["id"]):
+                return _err("stale_internal_column", 409, column=column_json(c),
+                            viewName=pconv.view_name(c, views))
+        if not body.confirm:
+            values = [{"columnId": c["id"], "itemId": v["rfiId"], "value": v["value"],
+                       "version": v["version"]}
+                      for c in sources for v in store.internal_column_values(ctx.pid, c["id"])]
+            if len(values) > pconv.MAX_VALUES:
+                return _err("too_many_values", 413)
+            plan = pconv.plan_person_conversion(sources, values, people, views)
+            return json_response(_conversion_json(
+                store, ctx.pid, sources, views, plan, _numbers(store, ctx.pid, plan["items"]),
+                pconv.values_hash(values)))
+        if not body.valuesHash:
+            return _err("bad_request", 400, detail="valuesHash is required to convert")
+        try:
+            result = store.convert_internal_columns_to_person(
+                ctx.pid, body.columnIds, expected_versions=body.versions,
+                expected_values_hash=body.valuesHash, by=_by(ctx), by_name=ctx.user.name)
+        except StaleInternalColumn as e:
+            return _err("stale_internal_column", 409, column=column_json(e.current),
+                        viewName=pconv.view_name(e.current, views))
+        except pconv.ConversionRefused as e:
+            return _refused(e)
+        except pconv.StalePreview:
+            return _err("stale_preview", 409)
+        except pconv.TooManyValues:
+            return _err("too_many_values", 413)
+        except DuplicateName:  # a same-name column the checks did not see: never a 500
+            try:
+                pconv.check_sources(store.list_internal_columns(ctx.pid, include_archived=True),
+                                    body.columnIds, _views_by_id(store, ctx.pid))
+            except pconv.ConversionRefused as e:
+                return _refused(e)
+            except KeyError:
+                pass
+            return _err("same_name_column_left_out", 409, columns=[])
+        except KeyError:
+            raise NotFound() from None
+        forget_internal_stamp(ctx.pid)
+        views = _views_by_id(store, ctx.pid)
+        sources = result["sources"]
+        out = _conversion_json(store, ctx.pid, sources, views, result["plan"],
+                               {k: v or "" for k, v in result["numbers"].items()}, None)
+        column = column_json(result["column"])
+        column["convertedFrom"] = [{"columnId": c["id"],
+                                    "viewName": pconv.view_name(c, views)} for c in sources]
+        logger.info("internal columns: %d Text column(s) converted to one Person column,"
+                    " %d values written", len(sources), result["plan"]["counts"]["matched"])
+        return json_response({**out, "column": column}, 201)
 
     # ------------------------------------------------------------ copy / preset
 

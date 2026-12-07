@@ -136,6 +136,24 @@ describe("RFITable on a mounted grid", () => {
     await waitFor(() => expect(shownIds(grid())).toEqual(["b"]));
   });
 
+  it("the tally strip's id filter keeps only its rows, with the Back filter on top", async () => {
+    const { grid, rerender } = mount({ idFilter: ["a", "b"] });
+    await screen.findByText("001");
+    await waitFor(() => expect(shownIds(grid())).toEqual(["a", "b"]));
+    rerender(
+      <div style={{ height: 600, width: 1200 }}>
+        <RFITable data={ROWS} fields={FIELDS} lookups={{}} idFilter={["a", "b"]} backOnly />
+      </div>
+    );
+    await waitFor(() => expect(shownIds(grid())).toEqual(["b"]));
+    rerender(
+      <div style={{ height: 600, width: 1200 }}>
+        <RFITable data={ROWS} fields={FIELDS} lookups={{}} idFilter={null} />
+      </div>
+    );
+    await waitFor(() => expect(shownIds(grid())).toEqual(["a", "b", "c"]));
+  });
+
   it("double-click on a cut note asks for the whole text instead of editing the preview", async () => {
     const onEditCut = vi.fn();
     // jsdom has no layout: the grid renders only the first rows and columns

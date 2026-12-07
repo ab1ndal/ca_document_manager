@@ -151,7 +151,9 @@ def _recheck(app, store, user: User, pid: str, view_id: str, kind: str):
     project = store.get_project(pid)
     if project is None:
         return ("access",)
-    role = store.member_role(pid, user.oid, user.emails, user.name)
+    role, left = store.member_access(pid, user.oid, user.emails, user.name)
+    if left:  # marked "Left NYA" since the stream opened (R2.7): closed like a lost role
+        return ("access",)
     access = resolve_access(user, role, project["status"])
     if access is None or not allowed(access, "view"):
         return ("access",)

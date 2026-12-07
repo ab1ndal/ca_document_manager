@@ -1,0 +1,52 @@
+{
+  "_comment": "Shared by tests/test_people_directory.py (backend/people_directory.py) and frontend/src/lib/__tests__/people.test.js (lib/people.js): the same person -> the same label, suffix, search key, sort order and assignability on both sides.",
+  "labels": [
+    {"person": {"id": "a", "kind": "staff", "name": "Eleanor Siow", "initials": "ES"}, "label": "Eleanor Siow (ES)"},
+    {"person": {"id": "b", "kind": "company", "name": "HDR", "initials": "HDR"}, "label": "HDR"},
+    {"person": {"id": "b2", "kind": "company", "name": "hdr.", "initials": "HDR"}, "label": "hdr."},
+    {"person": {"id": "c", "kind": "company", "name": "Hennebery Eddy", "initials": "HBW"}, "label": "Hennebery Eddy (HBW)"},
+    {"person": {"id": "d", "kind": "staff", "name": "", "initials": "", "email": "x@nya.com"}, "label": "Invited member"},
+    {"person": {"id": "e", "kind": "staff", "displayName": "Ana Zhou", "initials": "AZ"}, "label": "Ana Zhou (AZ)"},
+    {"person": {"id": "e2", "kind": "staff", "givenName": "Jay", "surname": "Bell", "initials": "jb"}, "label": "Jay Bell (JB)"},
+    {"person": {"id": "f", "kind": "outside_person", "name": "Jay Bell", "initials": null}, "label": "Jay Bell"},
+    {"person": {"id": "g", "kind": "outside_person", "name": "", "email": "a@b.com"}, "label": "Unnamed person"},
+    {"person": {"id": "h", "kind": "outside_person", "name": "  Eric Snow ", "initials": " es "}, "label": "Eric Snow (ES)"},
+    {"person": {"id": "i", "kind": "staff", "name": "HDR", "initials": "HDR"}, "label": "HDR (HDR)"}
+  ],
+  "suffixes": [
+    {"status": "active", "suffix": ""},
+    {"status": "inactive", "suffix": " (inactive)"},
+    {"status": "firm_inactive", "suffix": " (inactive)"},
+    {"status": "former", "suffix": " (left NYA)"},
+    {"status": "unknown", "suffix": ""}
+  ],
+  "searchKeys": [
+    {"person": {"name": "José  Núñez", "initials": "JN", "company": "Ébano Co"}, "key": "jose nunez jn ebano co"},
+    {"person": {"name": "STRASSE", "initials": null}, "key": "strasse"},
+    {"person": {"name": "straße", "initials": null}, "key": "strasse"},
+    {"person": {"kind": "staff", "name": "", "displayName": "Zoë Ågren", "initials": "ZA"}, "key": "zoe agren za"},
+    {"person": {"name": "", "initials": "", "company": ""}, "key": ""}
+  ],
+  "sortOrder": {
+    "people": [
+      {"id": "1", "kind": "company", "name": "zed", "initials": "Z", "status": "active"},
+      {"id": "2", "kind": "staff", "name": "Bob", "initials": "B", "status": "former"},
+      {"id": "3", "kind": "outside_person", "name": "amy", "initials": "A", "status": "active"},
+      {"id": "4", "kind": "staff", "name": "Cat", "initials": "C", "status": "active"},
+      {"id": "5", "kind": "staff", "name": "abe", "initials": "AB", "status": "inactive"},
+      {"id": "6", "kind": "staff", "name": "Ann", "initials": "AN", "status": "active"},
+      {"id": "7", "kind": "staff", "name": "Dee", "initials": "D", "status": "firm_inactive"}
+    ],
+    "ids": ["6", "4", "3", "1", "5", "7", "2"]
+  },
+  "assignable": [
+    {"person": {"kind": "staff", "name": "Ana Zhou", "status": "active"}, "allowInactive": false, "code": null},
+    {"person": {"kind": "staff", "name": "Ana Zhou", "status": "inactive"}, "allowInactive": false, "code": "person_inactive"},
+    {"person": {"kind": "staff", "name": "Ana Zhou", "status": "inactive"}, "allowInactive": true, "code": null},
+    {"person": {"kind": "staff", "name": "Ana Zhou", "status": "firm_inactive"}, "allowInactive": false, "code": "person_inactive"},
+    {"person": {"kind": "staff", "name": "Ana Zhou", "status": "former"}, "allowInactive": false, "code": "person_former"},
+    {"person": {"kind": "staff", "name": "Ana Zhou", "status": "former"}, "allowInactive": true, "code": null},
+    {"person": {"kind": "staff", "name": "", "status": "active"}, "allowInactive": true, "code": "person_unnamed"},
+    {"person": {"kind": "company", "name": "  ", "status": "active"}, "allowInactive": false, "code": "person_unnamed"}
+  ]
+}

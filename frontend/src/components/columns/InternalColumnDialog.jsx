@@ -1,5 +1,5 @@
 import React, { useId, useState } from "react";
-import { AlertTriangle, Archive, Globe2, LayoutList } from "lucide-react";
+import { AlertTriangle, Archive, Globe2, LayoutList, UserRound } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -9,7 +9,7 @@ import ProblemNote from "@/components/columns/ProblemNote";
 import { useReturnFocus } from "@/hooks/useReturnFocus";
 import { LIMITS, TYPE_WORDS } from "@/lib/internalColumns";
 import {
-  PERSON_COMING, PROJECT_HELP, SCOPE_FIXED, accNameWarning, nameError, optionsDraft, optionsError, optionsPayload, scopeHelp,
+  PERSON_COMING, PERSON_SCOPE, PROJECT_HELP, SCOPE_FIXED, accNameWarning, nameError, optionsDraft, optionsError, optionsPayload, scopeHelp,
 } from "@/lib/internalColumnsPanel";
 import { cn } from "@/lib/utils";
 
@@ -20,6 +20,7 @@ const TYPE_HINTS = {
   choice: "One of a list you set",
   yesno: "Yes, No or blank",
   number: "Any number",
+  person: "People from this project's list, lead first",
 };
 
 /*
@@ -30,9 +31,12 @@ const TYPE_HINTS = {
  * values; `stale` offers "Reload view", which calls `onReload`).
  *
  *   view        {name, visibility} the column goes on
+ *   initialType create only: the type picked first (default Text; the dashboard asks Person)
  *   rights      nyaRights(...) (create only: which scopes are allowed, with the reasons)
  *   fieldSource for the "also an ACC field" warning
  *   onArchive   edit only: "Archive column" (closes this dialog; the caller confirms)
+ *   onConvert   edit only, Text columns: "Convert to Person column…" (closes this dialog; the
+ *               caller opens the conversion; null when the user may not)
  */
 export default function InternalColumnDialog({ open, onOpenChange, ...props }) {
   const returnFocus = useReturnFocus(props.focusFallbacks);
@@ -43,13 +47,13 @@ export default function InternalColumnDialog({ open, onOpenChange, ...props }) {
   );
 }
 
-function ColumnForm({ mode = "create", column = null, view, rights, fieldSource, onSubmit, onReload, onArchive, onCancel, returnFocus }) {
+function ColumnForm({ mode = "create", column = null, initialType = "text", view, rights, fieldSource, onSubmit, onReload, onArchive, onConvert, onCancel, returnFocus }) {
   const ids = {
     name: useId(), nameMsg: useId(), type: useId(), scope: useId(), options: useId(), optMsg: useId(), fixed: useId(),
   };
   const editing = mode === "edit";
   const [name, setName] = useState(editing ? column?.name ?? "" : "");
-  const [type, setType] = useState(editing ? column?.type : "text");
+  const [type, setType] = useState(editing ? column?.type : initialType);
   const defaultScope = rights?.view?.allowed ? "view" : "project";
   const [scope, setScope] = useState(editing ? column?.scope : defaultScope);
   const [options, setOptions] = useState(() => (editing ? optionsDraft(column) : []));
@@ -60,7 +64,9 @@ function ColumnForm({ mode = "create", column = null, view, rights, fieldSource,
   const nameProblem = nameError(name);
   const optProblem = type === "choice" ? optionsError(options) : null;
   const warning = nameProblem ? null : accNameWarning(name, fieldSource);
-  const blocked = !!nameProblem || !!optProblem || (!editing && !(scope === "view" ? rights?.view?.allowed : rights?.project?.allowed));
+  // a Person column is always project-wide (needs edit_settings); the view choice says why
+  const shownScope = !editing && type === "person" ? "project" : scope;
+  const blocked = !!nameProblem || !!optProblem || (!editing && !(shownScope === "view" ? rights?.view?.allowed : rights?.project?.allowed));
 
   const submit = async (e) => {
     e.preventDefault();
@@ -79,7 +85,7 @@ function ColumnForm({ mode = "create", column = null, view, rights, fieldSource,
         return;
       }
     } else {
-      payload = { name: name.trim(), type, scope, ...(type === "choice" ? { options: optionsPayload(options) } : {}) };
+      payload = { name: name.trim(), type, scope: shownScope, ...(type === "choice" ? { options: optionsPayload(options) } : {}) };
     }
     setBusy(true);
     setProblem(null);
@@ -192,8 +198,8 @@ function ColumnForm({ mode = "create", column = null, view, rights, fieldSource,
                     label="This view"
                     hint={scopeHelp(view?.name ?? "this view")}
                     icon={LayoutList}
-                    checked={scope === "view"}
-                    state={rights?.view}
+                    checked={shownScope === "view"}
+                    state={type === "person" ? { allowed: false, reason: PERSON_SCOPE } : rights?.view}
                     onPick={() => setScope("view")}
                     group={ids.scope}
                   />
@@ -202,7 +208,7 @@ function ColumnForm({ mode = "create", column = null, view, rights, fieldSource,
                     label="Whole project"
                     hint={PROJECT_HELP}
                     icon={Globe2}
-                    checked={scope === "project"}
+                    checked={shownScope === "project"}
                     state={rights?.project}
                     onPick={() => setScope("project")}
                     group={ids.scope}
@@ -234,11 +240,21 @@ function ColumnForm({ mode = "create", column = null, view, rights, fieldSource,
         </div>
 
         <DialogFooter className="gap-2 border-t border-slate-100 px-6 py-4 sm:justify-between">
-          {editing && onArchive ? (
-            <Button type="button" variant="ghost" className="text-rose-700 hover:bg-rose-50 hover:text-rose-800" onClick={onArchive} disabled={busy}>
-              <Archive aria-hidden="true" />
-              Archive column
-            </Button>
+          {editing && (onArchive || (onConvert && column?.type === "text")) ? (
+            <div className="flex flex-wrap gap-1">
+              {onArchive ? (
+                <Button type="button" variant="ghost" className="text-rose-700 hover:bg-rose-50 hover:text-rose-800" onClick={onArchive} disabled={busy}>
+                  <Archive aria-hidden="true" />
+                  Archive column
+                </Button>
+              ) : null}
+              {onConvert && column?.type === "text" ? (
+                <Button type="button" variant="ghost" onClick={onConvert} disabled={busy}>
+                  <UserRound aria-hidden="true" />
+                  Convert to Person column…
+                </Button>
+              ) : null}
+            </div>
           ) : (
             <span />
           )}

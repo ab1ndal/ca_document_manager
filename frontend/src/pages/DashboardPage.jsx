@@ -10,15 +10,18 @@ import SeriesLines from "@/components/dashboard/SeriesLines";
 import AgingBars from "@/components/dashboard/AgingBars";
 import AssigneeTable from "@/components/dashboard/AssigneeTable";
 import DataQuality from "@/components/dashboard/DataQuality";
+import EngineerTable from "@/components/dashboard/EngineerTable";
+import InternalColumnDialog from "@/components/columns/InternalColumnDialog";
 import RfiListSheet from "@/components/dashboard/RfiListSheet";
-import { NotFoundError, auditExport, unavailableText } from "@/lib/api";
+import { ApiError, NotFoundError, auditExport, createInternalColumn, unavailableText } from "@/lib/api";
 import { formatFileStamp } from "@/lib/dates";
 import { downloadXlsx } from "@/lib/download";
 import { isDisconnectedWarning } from "@/lib/notices";
 import { can } from "@/lib/projects";
 import {
   CAVEAT,
-  NO_ENGINEER_TEXT,
+  ENGINEER_NONE,
+  ENGINEER_PROMPT,
   PROJECT_SCOPE_NAME,
   SCOPE_GONE_NOTICE,
   WAITING_CAVEAT,
@@ -32,6 +35,7 @@ import {
   weeksWords,
   writeDashboardParams,
   dataQualityRows,
+  personGoneNotice,
 } from "@/lib/dashboard";
 
 const PREPARING_AFTER_MS = 2000;
@@ -80,6 +84,8 @@ export default function DashboardPage({
   const [error, setError] = useState("");
   const [preparing, setPreparing] = useState(false);
   const [scopeNotice, setScopeNotice] = useState("");
+  const [personGone, setPersonGone] = useState(false);
+  const [addingColumn, setAddingColumn] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [sheet, setSheet] = useState(null);
   const [exporting, setExporting] = useState(false);
@@ -105,7 +111,7 @@ export default function DashboardPage({
     setState("loading");
     setPreparing(false);
     const timer = setTimeout(() => on && setPreparing(true), PREPARING_AFTER_MS);
-    api.get(dashboardUrl(params.scope, params.weeks)).then(
+    api.get(dashboardUrl(params.scope, params.weeks, false, params.person)).then(
       (got) => {
         if (!on) return;
         setData(got);
@@ -118,6 +124,12 @@ export default function DashboardPage({
           setParams((p) => ({ ...p, scope: null }));
           return;
         }
+        if (err instanceof ApiError && err.status === 400 && err.body?.error === "invalid_person_column" && params.person) {
+          // archived or gone meanwhile: the default column, with a notice (never a blank page)
+          setPersonGone(true);
+          setParams((p) => ({ ...p, person: null }));
+          return;
+        }
         setError(errorText(err));
         setState("error");
       }
@@ -126,7 +138,7 @@ export default function DashboardPage({
       on = false;
       clearTimeout(timer);
     };
-  }, [api, params.scope, params.weeks, attempt]);
+  }, [api, params.scope, params.weeks, params.person, attempt]);
 
   const scopeName = data?.scope?.view ? data.scope.name || "this view" : PROJECT_SCOPE_NAME;
   const open = useMemo(() => data?.open || [], [data]);
@@ -146,7 +158,7 @@ export default function DashboardPage({
   const showAll = useCallback(
     async (line) => {
       try {
-        const full = await api.get(dashboardUrl(params.scope, params.weeks, true));
+        const full = await api.get(dashboardUrl(params.scope, params.weeks, true, params.person));
         const fresh = full?.dataQuality?.[line.key];
         const { rows, note } = dataQualityRows(fresh ? { ...fresh, key: line.key } : line, full?.rfis);
         setSheet({ title: line.text, rows, note });
@@ -162,7 +174,7 @@ export default function DashboardPage({
     setExporting(true);
     setExportError("");
     try {
-      const full = await api.get(dashboardUrl(params.scope, params.weeks, true));
+      const full = await api.get(dashboardUrl(params.scope, params.weeks, true, params.person));
       const { default: ExcelJS } = await import("exceljs");
       const at = new Date();
       const sheets = buildDashboardSheets(full, { project: project.name, scopeName, dataAsOf: full.dataAsOf, warnings: full.warnings || [] });
@@ -182,10 +194,28 @@ export default function DashboardPage({
   const notices = useMemo(() => {
     const out = [];
     if (scopeNotice) out.push({ key: "scope", text: scopeNotice, attention: true });
+    if (personGone) out.push({ key: "person", text: personGoneNotice(data?.personColumns?.[0]?.name), attention: true });
     if (noIdentity) out.push({ key: "disc", text: DISCONNECTED_TEXT, attention: true });
     warnings.forEach((w, i) => out.push({ key: `w${i}`, text: w, attention: true }));
     return out;
-  }, [scopeNotice, noIdentity, warnings]);
+  }, [scopeNotice, personGone, data, noIdentity, warnings]);
+  const canManage = can(project, "manage_members") || can(project, "edit_settings");
+  const canAddColumn = can(project, "edit_settings");
+  const addPersonColumn = async (payload) => {
+    try {
+      await createInternalColumn(api, payload, { timeoutMs: 15000 });
+      setAddingColumn(false);
+      setAttempt((n) => n + 1);
+      return null;
+    } catch (err) {
+      return {
+        text:
+          err?.body?.error === "duplicate_name"
+            ? "A column with that name already exists. Pick another name."
+            : "Couldn't add the column — please try again.",
+      };
+    }
+  };
   const empty =
     !!data && !data.now?.withNyaNow && !data.window?.received && !(data.series?.points || []).some((p) => p.answered);
 
@@ -302,8 +332,30 @@ export default function DashboardPage({
           ) : (
             <div aria-busy={state === "loading" || undefined} className={`flex flex-col gap-4 transition-opacity ${state === "loading" ? "opacity-60" : ""}`}>
               <KpiTiles data={data} scopeName={scopeName} open={openSheet} />
-              {data.byEngineer?.reason === "no_person_column" ? (
-                <p className="text-sm text-slate-600">{NO_ENGINEER_TEXT}</p>
+              {data.byEngineer?.column ? (
+                <EngineerTable
+                  block={data.byEngineer}
+                  columns={data.personColumns || []}
+                  value={params.person}
+                  onPick={(id) => {
+                    setPersonGone(false);
+                    const first = data.personColumns?.[0]?.id;
+                    setParams((p) => ({ ...p, person: id === first ? null : id }));
+                  }}
+                />
+              ) : data.byEngineer ? (
+                <p className="flex flex-wrap items-center gap-x-2 text-sm text-slate-600">
+                  {canManage ? ENGINEER_PROMPT : ENGINEER_NONE}
+                  {canAddColumn ? (
+                    <button
+                      type="button"
+                      onClick={() => setAddingColumn(true)}
+                      className="rounded-sm font-medium text-sky-700 underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-sky-600"
+                    >
+                      New Person column…
+                    </button>
+                  ) : null}
+                </p>
               ) : null}
               <div className="grid gap-4 lg:grid-cols-2">
                 <SeriesLines series={data.series} weeks={data.weeks} />
@@ -320,6 +372,17 @@ export default function DashboardPage({
         </main>
       </div>
       <RfiListSheet list={sheet} projectId={project.id} onClose={() => setSheet(null)} />
+      {canAddColumn ? (
+        <InternalColumnDialog
+          open={addingColumn}
+          onOpenChange={setAddingColumn}
+          mode="create"
+          initialType="person"
+          view={{ name: "every view that lists it" }}
+          rights={{ project: { allowed: true }, view: { allowed: false }, any: true }}
+          onSubmit={addPersonColumn}
+        />
+      ) : null}
     </div>
   );
 }

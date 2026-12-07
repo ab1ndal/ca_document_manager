@@ -47,7 +47,7 @@ describe("dialog words", () => {
     expect(scopeHelp("INC 3")).toBe("Values belong to INC 3 only; other views keep their own.");
     expect(PROJECT_HELP).toBe("One value per RFI, shared by every view that shows it (e.g. Engr).");
     expect(SCOPE_FIXED).toBe("Type and scope can't be changed later.");
-    expect(PERSON_COMING).toBe("Need to assign people? A Person type is coming; Text values can be converted to it.");
+    expect(PERSON_COMING).toBe("Need to assign people? Use the Person type; a Text column's values can be converted to it.");
     expect(NONE_OPTION).toBe("— None —");
   });
   it("names: 1-80 characters", () => {

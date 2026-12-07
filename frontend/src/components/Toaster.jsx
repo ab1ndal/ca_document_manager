@@ -9,15 +9,27 @@ const KIND = {
   error: "border-rose-200 bg-rose-50 text-rose-900",
 };
 
+// A toast is held while the pointer is over it or focus is inside it; let go once both left.
+function holdOn(e, id, onHold, why) {
+  e.currentTarget.dataset[why] = "1";
+  onHold(id, true);
+}
+function holdOff(e, id, onHold, why) {
+  const el = e.currentTarget;
+  delete el.dataset[why];
+  if (!el.dataset.hover && !el.dataset.focus) onHold(id, false);
+}
+
 /**
  * Bottom-right stack of short, self-dismissing messages (state lives in MainPage).
  * `inline`: rendered in flow inside a modal sheet instead (outside it, a modal hides the
  * messages from screen readers). The live region stays mounted while empty: screen readers only
  * announce changes to a region that already exists, so the first message would be lost.
  * A toast with `action` ({label, onClick, ariaLabel?}) shows it as a button (e.g. Undo); using
- * it also dismisses the toast.
+ * it also dismisses the toast. `onHold(id, held)` (useToast's `holdToast`): the toast's timer
+ * stops while the pointer is over it or focus is inside it.
  */
-export default function Toaster({ toasts, onDismiss, inline = false }) {
+export default function Toaster({ toasts, onDismiss, inline = false, onHold }) {
   return (
     <div
       className={cn(
@@ -31,6 +43,10 @@ export default function Toaster({ toasts, onDismiss, inline = false }) {
       {toasts.map((t) => (
         <div
           key={t.id}
+          onMouseEnter={onHold ? (e) => holdOn(e, t.id, onHold, "hover") : undefined}
+          onMouseLeave={onHold ? (e) => holdOff(e, t.id, onHold, "hover") : undefined}
+          onFocus={onHold ? (e) => holdOn(e, t.id, onHold, "focus") : undefined}
+          onBlur={onHold ? (e) => !e.currentTarget.contains(e.relatedTarget) && holdOff(e, t.id, onHold, "focus") : undefined}
           role={t.kind === "error" ? "alert" : "status"}
           className={cn("pointer-events-auto flex items-start gap-3 rounded-xl border px-4 py-3 text-sm", inline ? "shadow-sm" : "shadow-lg", KIND[t.kind] || KIND.info)}
         >

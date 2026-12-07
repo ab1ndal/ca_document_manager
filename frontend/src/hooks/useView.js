@@ -359,7 +359,7 @@ export function useView(api, { projectId, onToast, kind = DEFAULT_KIND } = {}) {
           },
           { timeoutMs: DECISION_TIMEOUT_MS }
         );
-        dispatch({ type: "decide/settled", rfiId: row.id, row: res?.row ?? null, bucket: res?.row ? res.bucket : null, viewGen });
+        dispatch({ type: "decide/settled", rfiId: row.id, row: res?.row ?? null, bucket: res?.row ? res.bucket : null, viewGen, people: res?.internalPeople });
         if (!res?.row) {
           toast(`This ${ui.countOne} no longer belongs in this view — removed from the list.`, "info");
           return;
@@ -383,7 +383,7 @@ export function useView(api, { projectId, onToast, kind = DEFAULT_KIND } = {}) {
           // The 409 carries the current row and its bucket: settle it directly. Older servers
           // without a bucket: replace in place, then reload quietly.
           const bucket = e.row ? (e.bucket ?? undefined) : null;
-          dispatch({ type: "decide/settled", rfiId: row.id, row: e.row, bucket, viewGen });
+          dispatch({ type: "decide/settled", rfiId: row.id, row: e.row, bucket, viewGen, people: e.body?.internalPeople });
           toast(`This ${ui.countOne} changed — please re-check`, "warning");
           if (bucket === undefined && argsRef.current && stateRef.current.view === view) {
             fetchView(argsRef.current, { silent: true });
@@ -440,7 +440,7 @@ export function useView(api, { projectId, onToast, kind = DEFAULT_KIND } = {}) {
    */
   const setInternal = useCallback(
     async (row, column, raw, opts = {}) => {
-      const { onArchived, lease, session, onSettled } = opts;
+      const { onArchived, lease, session, onSettled, allowInactive, onPersonRefused } = opts;
       const s = stateRef.current;
       if (!s.view || !row?.id || !column?.key) {
         onSettled?.(false);
@@ -484,7 +484,7 @@ export function useView(api, { projectId, onToast, kind = DEFAULT_KIND } = {}) {
         const res = await setInternalValue(
           api,
           view,
-          { rfiId: row.id, columnId: column.id ?? key.slice(4), value: checked.value, expectedVersion: expected, lease, session },
+          { rfiId: row.id, columnId: column.id ?? key.slice(4), value: checked.value, expectedVersion: expected, lease, session, allowInactive },
           { timeoutMs: DECISION_TIMEOUT_MS }
         );
         ownWriteRef.current = true;
@@ -505,6 +505,7 @@ export function useView(api, { projectId, onToast, kind = DEFAULT_KIND } = {}) {
           dispatch({
             type: "internal/conflict", rfiId: row.id, key, viewGen, attempt,
             current: { value: b.value ?? null, version: b.version ?? null, updatedAt: b.updatedAt ?? null, updatedBy: b.updatedBy ?? null },
+            people: b.internalPeople,
           });
           toast(said, "warning");
           writeThrough(view);
@@ -525,6 +526,7 @@ export function useView(api, { projectId, onToast, kind = DEFAULT_KIND } = {}) {
             ? { label: "Retry", ariaLabel: `Retry: ${said}`, onClick: () => retryRef.current?.(row.id, column) }
             : undefined;
           toast(said, "error", action ? { action } : undefined);
+          if (kind === "person") onPersonRefused?.(); // someone was marked inactive meanwhile: read the people again
           if (kind === "not_in_view" && argsRef.current && stateRef.current.view === view) {
             fetchView(argsRef.current, { silent: true });
           }
@@ -577,7 +579,7 @@ export function useView(api, { projectId, onToast, kind = DEFAULT_KIND } = {}) {
         const res = await internalValuesFor(api, s.view, rfiId, { timeoutMs: DECISION_TIMEOUT_MS });
         const f = (res?.fields || []).find((x) => x?.key === key);
         if (!f) return false;
-        dispatch({ type: "internal/full", rfiId, key, value: f.value ?? null, version: f.version ?? null, viewGen });
+        dispatch({ type: "internal/full", rfiId, key, value: f.value ?? null, version: f.version ?? null, viewGen, people: res?.internalPeople });
         return stateRef.current.viewGen === viewGen;
       } catch {
         return false;
@@ -587,6 +589,10 @@ export function useView(api, { projectId, onToast, kind = DEFAULT_KIND } = {}) {
   );
   const expireFlash = useCallback((k) => dispatch({ type: "flash/expire", k }), []);
   const discardInternal = useCallback((rfiId, key) => dispatch({ type: "internal/discard", rfiId, key }), []);
+  /** Person labels read elsewhere (a detail read, the people list): merged into the open view's map. */
+  const mergePeople = useCallback((people) => {
+    if (people && typeof people === "object") dispatch({ type: "people/merge", people, view: stateRef.current.view });
+  }, []);
   /**
    * Keep an editor's typed text that couldn't be saved (someone else edits the cell, took it
    * over, or it left the view): an unsaved edit with Retry / Review (`reason` locked |
@@ -699,6 +705,10 @@ export function useView(api, { projectId, onToast, kind = DEFAULT_KIND } = {}) {
     discardInternal,
     holdInternal,
     loadFullInternal,
+    mergePeople,
+    // the project's people stamp of the last refresh answer (null: older server); a change means
+    // a name, initials or status moved: reload the people list and re-resolve labels
+    peopleStamp: refreshInfo.result?.peopleStamp ?? null,
     markSeen,
     syncNow,
     // live updates (useLiveView): the reducer's dispatch, the rows' read time and coverage
