@@ -1,7 +1,7 @@
 // Task 8b: the log export fills the team's columns from the view's NYA columns through the
 // server's layout answer (headers, team / overridable, mapping, notInLayout).
 import { describe, it, expect, vi } from "vitest";
-import ExcelJS from "exceljs";
+import * as Excel from "../excel.js";
 import {
   INC3_LOG_COLUMNS,
   buildInc3LogRows,
@@ -104,13 +104,13 @@ describe("exportInc3Log with a layout", () => {
     const warn = vi.fn();
     const n = await exportInc3Log({
       api: { get }, meta: { viewId: "v1", view: "INC 3" }, layout: LAYOUT, columns: COLUMNS,
-      loadExcel: async () => ({ default: ExcelJS }), save, warn,
+      loadExcel: async () => (Excel), save, warn,
     });
     expect(n).toBe(1);
     const url = get.mock.calls[0][0];
     expect(mappedKeys(LAYOUT).every((k) => url.includes(encodeURIComponent(k)) || url.includes(k))).toBe(true);
     expect(url).toContain("nyaFull=true");
-    const wb = new ExcelJS.Workbook();
+    const wb = new Excel.Workbook();
     await wb.xlsx.load(save.mock.calls[0][0]);
     const ws = wb.getWorksheet("RFIs");
     expect(ws.getRow(2).getCell(1).value).toBe("Glen");

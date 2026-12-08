@@ -85,8 +85,8 @@ export function exportRows(column, values) {
 }
 
 /** One-sheet workbook of a column's values. */
-export function buildValuesWorkbook(ExcelJS, column, values) {
-  const wb = new ExcelJS.Workbook();
+export function buildValuesWorkbook(Excel, column, values) {
+  const wb = new Excel.Workbook();
   const ws = wb.addWorksheet("Values");
   ws.addRow(EXPORT_HEADERS).font = { bold: true };
   for (const row of exportRows(column, values)) ws.addRow(row);

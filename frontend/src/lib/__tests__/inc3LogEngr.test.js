@@ -137,7 +137,7 @@ describe("INC 3 log Engr after a Text -> Person convert", () => {
     expect(row.oldText).toBe(false);
   });
 
-  const loadExcel = () => import("exceljs");
+  const loadExcel = () => import("../excel.js");
   const apiWith = (fails) => ({
     get: vi.fn(async (url) => {
       if (url.includes("/converted-texts")) {

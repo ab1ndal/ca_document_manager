@@ -48,7 +48,7 @@ describe("fetchInc3LogRows", () => {
 });
 
 describe("ExportButton INC 3 log export", () => {
-  const loadExcel = () => import("exceljs");
+  const loadExcel = () => import("@/lib/excel");
   const now = () => new Date(2026, 11, 3, 9, 30);
 
   it("a saved view shown as Closed: asks by id with group=closed, file named Closed", async () => {
@@ -98,7 +98,7 @@ describe("INC 3 log export warns about blank columns", () => {
     const why = 'no field named "Trade Partner" in this project';
     const api = { get: vi.fn(async () => ({ items: [{ id: "a", inc3Log: { "RFI Number": "1", _blank: { "Trade Partner": why } } }] })) };
     const warn = vi.fn();
-    const loadExcel = () => import("exceljs");
+    const loadExcel = () => import("@/lib/excel");
     expect(await exportInc3Log({ api, data: { view: "INC 3" }, meta: { view: "INC 3" }, loadExcel, save: vi.fn(), warn })).toBe(1);
     expect(warn).toHaveBeenCalledTimes(1);
     expect(warn.mock.calls[0][0]).toBe(`Left blank in the INC 3 log: Trade Partner (${why}).`);

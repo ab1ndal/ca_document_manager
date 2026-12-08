@@ -155,13 +155,13 @@ function blankColumns(built, headers) {
 const isDateHeader = (h) => h === "Rec'd" || h === "Due (ACC)" || h === "Returned" || DUE_HEADER.test(h);
 
 /**
- * The Submittals sheet workbook of `rows` (submittal view rows). `meta`: {ExcelJS, columns (the
+ * The Submittals sheet workbook of `rows` (submittal view rows). `meta`: {Excel, columns (the
  * view's NYA columns), exportedAt, today ("YYYY-MM-DD", Pacific; default: exportedAt's), group,
  * reviewDays (the rows' `meta.reviewBusinessDays`)}. Header notes say each blank column and
  * why, the NYA review time used and that a version is a revision.
  */
 export function buildSubmittalLog(rows, layout, meta = {}) {
-  const { ExcelJS, columns = null, exportedAt = new Date(), group = null, reviewDays = null } = meta;
+  const { Excel, columns = null, exportedAt = new Date(), group = null, reviewDays = null } = meta;
   const today = meta.today ?? pacificDay(exportedAt);
   const built = Array.isArray(meta.built) ? meta.built : buildSubmittalLogRows(rows, { layout, columns, today });
   const sourceHeaders = layout?.headers?.length ? layout.headers : SUBMITTAL_LOG_HEADERS;
@@ -171,7 +171,7 @@ export function buildSubmittalLog(rows, layout, meta = {}) {
   const fromLayout = layoutNotes(layout);
   for (const [h, why] of fromLayout.blank) if (!blank.has(h)) blank.set(h, why);
 
-  const wb = new ExcelJS.Workbook();
+  const wb = new Excel.Workbook();
   wb.creator = "CA Document Manager";
   wb.created = exportedAt;
   if (group) wb.subject = `Show: ${exportGroupLabel(group)}`;
@@ -231,7 +231,7 @@ function blankMessage(blank, name) {
 export async function exportSubmittalLog({ api, data, meta, group = null, layout, columns = null, people = undefined, loadExcel, save, now = () => new Date(), warn }) {
   const view = meta?.view || data?.view || "";
   const name = layout?.name || "Submittals log";
-  const [{ items, reviewDays }, { default: ExcelJS }] = await Promise.all([
+  const [{ items, reviewDays }, Excel] = await Promise.all([
     fetchSubmittalLogRows(api, { viewId: meta?.viewId, q: meta?.q || "", group, nyaKeys: mappedKeys(layout) }),
     loadExcel(),
   ]);
@@ -239,7 +239,7 @@ export async function exportSubmittalLog({ api, data, meta, group = null, layout
   const exportedAt = now();
   const today = pacificDay(exportedAt);
   const built = buildSubmittalLogRows(items, { layout, columns, today, people });
-  const wb = buildSubmittalLog(items, layout, { ExcelJS, columns, exportedAt, today, group, built, reviewDays });
+  const wb = buildSubmittalLog(items, layout, { Excel, columns, exportedAt, today, group, built, reviewDays });
   save(await wb.xlsx.writeBuffer(), exportFileName("Submittals_Log", view, group, formatFileStamp(exportedAt)));
   const sourceHeaders = layout?.headers?.length ? layout.headers : SUBMITTAL_LOG_HEADERS;
   const blank = blankColumns(built, sourceHeaders);

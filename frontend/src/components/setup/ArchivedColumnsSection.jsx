@@ -25,6 +25,7 @@ import {
   splitColumns,
 } from "@/lib/archivedColumns";
 import { downloadXlsx } from "@/lib/download";
+import { loadExcel as defaultLoadExcel } from "@/lib/loadExcel";
 import { loadFieldSource } from "@/lib/fieldCatalog";
 import { nameError } from "@/lib/internalColumnsPanel";
 
@@ -42,7 +43,7 @@ export default function ArchivedColumnsSection({
   projectId,
   kind = DEFAULT_KIND,
   onToast,
-  loadExcel = () => import("exceljs"),
+  loadExcel = defaultLoadExcel,
   save = downloadXlsx,
 }) {
   const [state, setState] = useState({ status: "loading", columns: [] });
@@ -114,8 +115,8 @@ export default function ArchivedColumnsSection({
   const exportValues = (column) =>
     run("export", column, async () => {
       const out = await internalColumnValues(api, column.id, { timeoutMs: VALUES_TIMEOUT_MS });
-      const { default: ExcelJS } = await loadExcel();
-      const wb = buildValuesWorkbook(ExcelJS, out?.column ?? column, out?.values);
+      const Excel = await loadExcel();
+      const wb = buildValuesWorkbook(Excel, out?.column ?? column, out?.values);
       save(await wb.xlsx.writeBuffer(), exportFileName(column.name));
     });
 

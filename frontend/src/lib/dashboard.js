@@ -338,8 +338,8 @@ export function dashboardCell(value, type) {
   return String(value);
 }
 
-export function buildDashboardWorkbook(ExcelJS, sheets, exportedAt = new Date()) {
-  const wb = new ExcelJS.Workbook();
+export function buildDashboardWorkbook(Excel, sheets, exportedAt = new Date()) {
+  const wb = new Excel.Workbook();
   wb.creator = "CA Document Manager";
   wb.created = exportedAt;
   for (const sheet of sheets) {
