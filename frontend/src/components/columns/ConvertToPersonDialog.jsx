@@ -62,26 +62,41 @@ function ConvertBody({ api, name: picked, sources, onConverted, onOpenArchived, 
     [sources]
   );
 
-  const runPreview = useCallback(async () => {
+  // the request and its reply only (state set in the continuation); runPreview shows loading first
+  const fetchPreview = useCallback(() => {
     const mine = ++seq.current;
+    return convertColumnsToPerson(api, body(), { timeoutMs: TIMEOUT_MS })
+      .then(
+        (out) => {
+          if (mine === seq.current) setPreview(out);
+        },
+        (err) => {
+          if (mine === seq.current) {
+            setPreview(null);
+            setProblem({ text: convertErrorText(err) });
+          }
+        }
+      )
+      .finally(() => {
+        if (mine === seq.current) setLoading(false);
+      });
+  }, [api, body]);
+  const runPreview = useCallback(() => {
     setLoading(true);
     setProblem(null);
-    try {
-      const out = await convertColumnsToPerson(api, body(), { timeoutMs: TIMEOUT_MS });
-      if (mine === seq.current) setPreview(out);
-    } catch (err) {
-      if (mine === seq.current) {
-        setPreview(null);
-        setProblem({ text: convertErrorText(err) });
-      }
-    } finally {
-      if (mine === seq.current) setLoading(false);
-    }
-  }, [api, body]);
+    return fetchPreview();
+  }, [fetchPreview]);
 
+  // new sources: back to loading during render (state starts there), then the effect fetches
+  const [previewFor, setPreviewFor] = useState({ api, body });
+  if (previewFor.api !== api || previewFor.body !== body) {
+    setPreviewFor({ api, body });
+    setLoading(true);
+    setProblem(null);
+  }
   useEffect(() => {
-    runPreview();
-  }, [runPreview]);
+    fetchPreview();
+  }, [fetchPreview]);
 
   const convert = async () => {
     if (!preview?.valuesHash || converting) return;

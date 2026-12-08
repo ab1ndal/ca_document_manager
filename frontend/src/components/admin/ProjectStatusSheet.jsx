@@ -137,10 +137,15 @@ export default function ProjectStatusSheet({ api, project, onClose, onChanged, t
   const [busy, setBusy] = useState(null);
   const pid = project?.id;
 
+  // a new request resets during render (not in the effect); no project keeps the last state
+  const [stateFor, setStateFor] = useState([api, pid, attempt]);
+  if (stateFor[0] !== api || stateFor[1] !== pid || stateFor[2] !== attempt) {
+    setStateFor([api, pid, attempt]);
+    if (pid) setState({ data: null, error: null });
+  }
   useEffect(() => {
     if (!pid) return undefined;
     const ctrl = new AbortController();
-    setState({ data: null, error: null });
     fetchProjectStatus(api, pid, { signal: ctrl.signal })
       .then((data) => setState({ data, error: null }))
       .catch((e) => { if (!isAbortError(e)) setState({ data: null, error: e }); });

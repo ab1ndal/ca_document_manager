@@ -20,22 +20,35 @@ export default function LogLayoutsSection({ api, onToast, kind = DEFAULT_KIND })
   const [ticked, setTicked] = useState([]);
   const [saving, setSaving] = useState(false);
 
-  const load = useCallback(async () => {
+  // the request and its reply only (state set in the continuation); load shows loading first
+  const fetchLayouts = useCallback(
+    () =>
+      projectLogLayouts(api, { timeoutMs: TIMEOUT_MS }, kind)
+        .then((out) => {
+          const layouts = out?.layouts || [];
+          setState({ status: "ready", layouts });
+          setTicked(onIds(layouts));
+        })
+        .catch((err) => {
+          console.error("Failed to load log formats:", err);
+          setState((s) => ({ ...s, status: "error" }));
+        }),
+    [api, kind]
+  );
+  const load = useCallback(() => {
     setState((s) => ({ ...s, status: "loading" }));
-    try {
-      const out = await projectLogLayouts(api, { timeoutMs: TIMEOUT_MS }, kind);
-      const layouts = out?.layouts || [];
-      setState({ status: "ready", layouts });
-      setTicked(onIds(layouts));
-    } catch (err) {
-      console.error("Failed to load log formats:", err);
-      setState((s) => ({ ...s, status: "error" }));
-    }
-  }, [api, kind]);
+    return fetchLayouts();
+  }, [fetchLayouts]);
 
+  // a new api / kind: back to loading during render, then the effect fetches
+  const [loadFor, setLoadFor] = useState({ api, kind });
+  if (loadFor.api !== api || loadFor.kind !== kind) {
+    setLoadFor({ api, kind });
+    setState((s) => ({ ...s, status: "loading" }));
+  }
   useEffect(() => {
-    load();
-  }, [load]);
+    fetchLayouts();
+  }, [fetchLayouts]);
 
   const saved = onIds(state.layouts);
   const dirty = saved.length !== ticked.length || saved.some((id) => !ticked.includes(id));

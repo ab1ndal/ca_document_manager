@@ -41,9 +41,9 @@ export function NyaPartiesPicker({ api, companyKnown: knownFromEnable = null, on
   const reqRef = useRef(0);
   const legendId = useId();
 
-  const load = useCallback(() => {
+  // the request and its reply only (state set in the continuation); load clears the error first
+  const fetchDoc = useCallback(() => {
     const req = ++reqRef.current;
-    setLoadError("");
     return api.get(PARTIES_PATH, { timeoutMs: LOAD_TIMEOUT_MS }).then(
       (res) => {
         if (req !== reqRef.current) return;
@@ -56,12 +56,22 @@ export function NyaPartiesPicker({ api, companyKnown: knownFromEnable = null, on
       }
     );
   }, [api]);
+  const load = useCallback(() => {
+    setLoadError("");
+    return fetchDoc();
+  }, [fetchDoc]);
+  // a new api clears the error during render, then the effect fetches
+  const [loadFor, setLoadFor] = useState(api);
+  if (loadFor !== api) {
+    setLoadFor(api);
+    setLoadError("");
+  }
   useEffect(() => {
-    load();
+    fetchDoc();
     return () => {
       reqRef.current += 1;
     };
-  }, [load]);
+  }, [fetchDoc]);
 
   const saved = new Set((doc?.parties || []).map((p) => p?.ref).filter(Boolean));
   const dirty = !!doc && (saved.size !== chosen.size || [...chosen].some((r) => !saved.has(r)));
@@ -209,9 +219,9 @@ export function NyaReviewTime({ api, onToast }) {
   const inputId = useId();
   const helpId = useId();
 
-  const load = useCallback(() => {
+  // the request and its reply only (state set in the continuation); load clears the error first
+  const fetchDoc = useCallback(() => {
     const req = ++reqRef.current;
-    setLoadError("");
     return api.get(REVIEW_DAYS_PATH, { timeoutMs: LOAD_TIMEOUT_MS }).then(
       (res) => {
         if (req !== reqRef.current) return;
@@ -228,12 +238,22 @@ export function NyaReviewTime({ api, onToast }) {
       }
     );
   }, [api]);
+  const load = useCallback(() => {
+    setLoadError("");
+    return fetchDoc();
+  }, [fetchDoc]);
+  // a new api clears the error during render, then the effect fetches
+  const [loadFor, setLoadFor] = useState(api);
+  if (loadFor !== api) {
+    setLoadFor(api);
+    setLoadError("");
+  }
   useEffect(() => {
-    load();
+    fetchDoc();
     return () => {
       reqRef.current += 1;
     };
-  }, [load]);
+  }, [fetchDoc]);
 
   const parsed = parseReviewDays(text);
   const dirty = saved !== null && parsed !== saved;

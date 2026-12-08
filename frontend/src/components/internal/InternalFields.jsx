@@ -100,7 +100,12 @@ function FieldRow({
   const [busy, setBusy] = useState(false);
   const [asking, setAsking] = useState(false);
   const type = column.type;
-  useEffect(() => setDraft(toDraft({ type }, shown)), [type, shown]);
+  // a new shown value / type resets the draft (adjusted during render, not in an effect)
+  const [draftFor, setDraftFor] = useState({ type, shown });
+  if (draftFor.type !== type || !Object.is(draftFor.shown, shown)) {
+    setDraftFor({ type, shown });
+    setDraft(toDraft({ type }, shown));
+  }
   const dirty = draft !== toDraft(column, shown);
   const lockedByOther = !!lock && !dirty;
 

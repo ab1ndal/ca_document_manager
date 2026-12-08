@@ -170,22 +170,37 @@ export default function LegacyMembersSection({ api, me, canManage, onChanged, on
   const [shown, setShown] = useState(null);
   if (confirm && confirm !== shown) setShown(confirm);
 
-  const load = useCallback(async () => {
+  // the request and its reply only (state set in the continuation); load shows loading first
+  const fetchMembers = useCallback(
+    () =>
+      api
+        .get("/members", { timeoutMs: TIMEOUT_MS })
+        .then((res) => {
+          setMembers(Array.isArray(res?.members) ? res.members : []);
+          setCheck("ok");
+        })
+        .catch((err) => {
+          setCheck("failed");
+          setLoadError(describeSetupError(err, "Couldn't load the people on this project."));
+        }),
+    [api]
+  );
+  const load = useCallback(() => {
     setLoadError("");
     setCheck("loading");
-    try {
-      const res = await api.get("/members", { timeoutMs: TIMEOUT_MS });
-      setMembers(Array.isArray(res?.members) ? res.members : []);
-      setCheck("ok");
-    } catch (err) {
-      setCheck("failed");
-      setLoadError(describeSetupError(err, "Couldn't load the people on this project."));
-    }
-  }, [api]);
+    return fetchMembers();
+  }, [fetchMembers]);
 
+  // a new api: back to loading during render, then the effect fetches
+  const [loadFor, setLoadFor] = useState(api);
+  if (loadFor !== api) {
+    setLoadFor(api);
+    setLoadError("");
+    setCheck("loading");
+  }
   useEffect(() => {
-    load();
-  }, [load]);
+    fetchMembers();
+  }, [fetchMembers]);
 
   useEffect(() => {
     onMembers?.(check === "ok" ? members : check === "failed" ? false : null);

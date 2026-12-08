@@ -212,14 +212,15 @@ export default function ViewsSection({ api, project, listingState, canEditSettin
   const [rebuild, setRebuild] = useState({ busy: false, error: "" });
 
   const hasViews = rows.length > 0;
+  // state is set in the reply's continuation (the effect calls this)
   const loadTagSets = useCallback(
-    async ({ initial = false } = {}) => {
-      const doc = await api.get("/settings/tags", { timeoutMs: TIMEOUT_MS });
-      const sets = Array.isArray(doc?.value) ? doc.value.filter((t) => t && typeof t.id === "string") : [];
-      setTagSets(sets);
-      setForm((f) => startingTagSet(f, sets, { hasViews, initial }));
-      return sets;
-    },
+    ({ initial = false } = {}) =>
+      api.get("/settings/tags", { timeoutMs: TIMEOUT_MS }).then((doc) => {
+        const sets = Array.isArray(doc?.value) ? doc.value.filter((t) => t && typeof t.id === "string") : [];
+        setTagSets(sets);
+        setForm((f) => startingTagSet(f, sets, { hasViews, initial }));
+        return sets;
+      }),
     [api, hasViews]
   );
 
