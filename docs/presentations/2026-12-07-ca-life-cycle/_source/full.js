@@ -337,8 +337,8 @@ const subApp = [
   ] },
   { label: "Limits of what is built", labelFill: C.pain, kind: "pain", cells: [
     "",
-    "20 read-only checks against live ACC data still to run",
-    "Off on the live site until those checks pass",
+    "Until NYA's company and role are set, only submittals naming NYA's own account are listed",
+    "On for UCSF; each view's columns still to be chosen",
     "",
     "",
     "Business days are Monday to Friday; holidays are not counted",
@@ -439,13 +439,12 @@ const twoWeeks = [
   ["Dec 4", "Received by NYA as a default column; Responded by NYA column; separate test database; releases from main", "2, 6"],
   ["Dec 5", "NYA log columns, admin portal, monitoring, response dashboard", "3-7"],
   ["Dec 6", "Submittals (one row per revision, due in 21 business days), cell editing lock with live updates, firm people directory, engineer tally", "Submittals; 4"],
-  ["Dec 7", "All built work live on the site (eight packages). Submittals checked against live ACC data (2,969 items read, none twice), kept switched off until each view's columns are chosen. Excel export follows the highlight filter; the RFIs-not-in-any-view check prepared ahead", "All; submittals"],
+  ["Dec 7", "All built work live on the site (eight packages). Submittals checked against live ACC data (2,969 items read, none twice), kept switched off until each view's columns are chosen. Excel export follows the highlight filter; the RFIs-not-in-any-view check prepared ahead. Co-reviewer RFIs NYA already answered move to Open, with others. Submittals switched on for UCSF and fully synced (2,970 items)", "All; 4-6; submittals"],
 ];
 
 const next = [
   ["When", "Step", "States affected", "Needs"],
-  ["This week", "Switch submittals on", "Submittals", "The base columns of each view, from the PM"],
-  ["This week", "Co-reviewer RFIs NYA already answered move to Open, with others", "4-6", "A list of the RFIs that move, checked first"],
+  ["This week", "Finish the submittal switch-on: NYA's company and role, the submittal log export, each view's columns", "Submittals", "NYA's company / role in setup and the base columns, from the PM"],
   ["This week", "Answers made through NYA's earlier ACC accounts count as NYA's", "6", "The names of those accounts"],
   ["This week", "Load the people list from Microsoft Entra", "4", "Directory access from IT"],
   ["Next 2-4 weeks", "Import the Excel CA log, one log at a time, then stop using it", "3", "Column mapping with the PM"],
@@ -459,7 +458,7 @@ const next = [
 const roadmapDoc = doc("CA Document Manager roadmap", "Progress from November 23 to December 7, 2026, and the next steps", [
   h1("Where things stand"),
   p("On November 23 the CA log was an Excel file kept by hand. A small web app could search one project's ACC RFIs and export them to Excel, but each RFI was still entered in the log by hand, and each answer was written and checked in the log and then copied into ACC. The work ran from November 25 to December 7. By December 7 the app serves several projects and carries RFIs and submittals from the moment they reach NYA to the moment they close: logging, phase sorting, NYA's own columns, dates and reporting are done in the app. Answers are still written and checked in Excel and copied into ACC."),
-  p("The table shows how much of each state the app handles. Everything built is on the live site; submittals are there but stay switched off until each view's columns are chosen."),
+  p("The table shows how much of each state the app handles. Everything built is on the live site. Submittals are switched on for UCSF; each view's columns are still to be chosen."),
   table([2600, 3800, 3900, 3812], coverage),
   spacer(),
   legend([["pain", "Done by hand"], ["help", "App assists, or next to build"], ["auto", "Done by the app"], ["manual", "Outside NYA"]]),
@@ -470,7 +469,7 @@ const roadmapDoc = doc("CA Document Manager roadmap", "Progress from November 23
   h2("Next steps"),
   table([1700, 6000, 2000, 4412], next),
   h2("Known limits of what is built"),
-  p("The app reads ACC only, and sees only what NYA's ACC account can see, so drafts and RFIs private to others are not listed. Automatic syncs run from 06:00 to 20:00 Pacific; outside those hours a sync runs when someone opens the project or presses Sync now. Phase matching by the Increment field handles up to six phases. A reopened RFI keeps one row, so its rounds share the NYA columns. Answers are still written in Excel and copied into ACC. NYA columns are set per project, so fields such as priority exist only where a project adds them. Submittals have been checked against live ACC data but are switched off until their columns are chosen; business days do not count holidays, and the time savings have not been measured."),
+  p("The app reads ACC only, and sees only what NYA's ACC account can see, so drafts and RFIs private to others are not listed. Automatic syncs run from 06:00 to 20:00 Pacific; outside those hours a sync runs when someone opens the project or presses Sync now. Phase matching by the Increment field handles up to six phases. A reopened RFI keeps one row, so its rounds share the NYA columns. Answers are still written in Excel and copied into ACC. NYA columns are set per project, so fields such as priority exist only where a project adds them. Submittals are on for UCSF, but until NYA's company and role are set in setup only submittals naming NYA's own account are listed; business days do not count holidays, and the time savings have not been measured."),
 ]);
 
 (async () => {
