@@ -723,7 +723,7 @@ exports[`Excel exports, as written > Submittals log: OVERDUE, dates, header note
 
 exports[`Excel exports, as written > archived column values: date column and notes column 1`] = `
 {
-  "created": "2026-12-08T23:35:26.000Z",
+  "created": "(write time)",
   "creator": "Unknown",
   "sheets": [
     {
@@ -878,7 +878,7 @@ exports[`Excel exports, as written > archived column values: date column and not
 
 exports[`Excel exports, as written > archived column values: date column and notes column 2`] = `
 {
-  "created": "2026-12-08T23:35:26.000Z",
+  "created": "(write time)",
   "creator": "Unknown",
   "sheets": [
     {

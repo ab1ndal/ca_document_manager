@@ -226,7 +226,7 @@ describe("DashboardPage", () => {
   });
 
   it("export reads detail rows and audits kind dashboard", async () => {
-    vi.doMock("exceljs", () => ({ default: { Workbook: class { constructor() { this.xlsx = { writeBuffer: async () => new ArrayBuffer(1) }; } addWorksheet() { return { getRow: () => ({}), addRow: () => ({ getCell: () => ({}) }), set columns(v) {} }; } } } }));
+    vi.doMock("@/lib/excel", () => ({ Workbook: class { constructor() { this.xlsx = { writeBuffer: async () => new ArrayBuffer(1) }; } addWorksheet() { return { getRow: () => ({}), addRow: () => ({ getCell: () => ({}) }), set columns(v) {} }; } } }));
     const api = makeApi((path) => Promise.resolve(path.includes("detail=1") ? { ...PAYLOAD, rfis: [{ number: "0101" }] } : PAYLOAD));
     renderPage({ api });
     fireEvent.click(await screen.findByRole("button", { name: /Export/ }));

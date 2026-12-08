@@ -276,8 +276,8 @@ export function blankColumnsMessage(blank, name = "INC 3 log") {
  * `group` (conditions mode) is named in the workbook's subject ("Show: Closed"); the RFIs
  * sheet's header row stays the master sheet's so the rows paste as they are.
  */
-export function buildInc3LogWorkbook(ExcelJS, rows, exportedAt, { group, blank, rounds, headers = INC3_LOG_COLUMNS, headerNotes } = {}) {
-  const wb = new ExcelJS.Workbook();
+export function buildInc3LogWorkbook(Excel, rows, exportedAt, { group, blank, rounds, headers = INC3_LOG_COLUMNS, headerNotes } = {}) {
+  const wb = new Excel.Workbook();
   wb.creator = "CA Document Manager";
   wb.created = exportedAt;
   if (group) wb.subject = `Show: ${exportGroupLabel(group)}`;
@@ -374,13 +374,13 @@ const filePrefix = (layout) =>
  * workbook, then `save(buffer, fileName)`. Returns the rows exported (0 = nothing to export,
  * nothing saved). `layout`: one answer of GET /views/{v}/log-layouts (null = older server: the
  * INC 3 headers, team columns blank); `columns`: the view's NYA columns (types, labels).
- * `loadExcel`: resolves to the ExcelJS module. `warn`: blank columns, Engr disagreements.
+ * `loadExcel`: resolves to the xlsx writer module (`lib/excel.js`). `warn`: blank columns, Engr disagreements.
  */
 export async function exportInc3Log({ api, data, meta, group = null, layout = null, columns = null, people = undefined, loadExcel, save, now = () => new Date(), warn, notice }) {
   const view = meta?.view || data?.view || "";
   const name = layout?.name || "INC 3 log";
   const headers = layout?.headers?.length ? layout.headers : INC3_LOG_COLUMNS;
-  const [answer, { default: ExcelJS }] = await Promise.all([
+  const [answer, Excel] = await Promise.all([
     fetchInc3LogAnswer(api, { viewId: meta?.viewId, q: meta?.q || "", group, nyaKeys: mappedKeys(layout) }),
     loadExcel(),
   ]);
@@ -405,7 +405,7 @@ export async function exportInc3Log({ api, data, meta, group = null, layout = nu
   const blank = blankInc3LogColumns(items, headers);
   for (const [h, why] of fromLayout.blank) if (!blank.has(h)) blank.set(h, why);
   const rounds = roundsSummary(rows);
-  const wb = buildInc3LogWorkbook(ExcelJS, rows, exportedAt, { group, blank, rounds, headers, headerNotes: fromLayout.headerNotes });
+  const wb = buildInc3LogWorkbook(Excel, rows, exportedAt, { group, blank, rounds, headers, headerNotes: fromLayout.headerNotes });
   save(await wb.xlsx.writeBuffer(), exportFileName(filePrefix(layout), view, group, formatFileStamp(exportedAt)));
   if (blank.size) warn?.(blankColumnsMessage(blank, name));
   const differs = disagreementMessage(rows);

@@ -12,6 +12,7 @@ import { DEFAULT_KIND } from "@/lib/itemKinds";
 import { exportGroupLabel } from "@/lib/viewGroups";
 import { auditExport, viewLogLayouts } from "@/lib/api";
 import { downloadXlsx } from "@/lib/download";
+import { loadExcel } from "@/lib/loadExcel";
 
 const FULL_NOTES_TIMEOUT_MS = 30000;
 const LAYOUTS_TIMEOUT_MS = 8000;
@@ -135,15 +136,15 @@ const ExportButton = ({
     try {
       if (!(await ready())) return;
       const data = dataRef.current;
-      // Loaded on demand: keeps ExcelJS out of the initial bundle.
-      const { default: ExcelJS } = await import("exceljs");
+      // Loaded on demand: keeps the xlsx writer out of the initial bundle.
+      const Excel = await loadExcel();
       // NYA Notes come cut to a preview in the table: the file gets the whole text.
       const full = api ? await fullNotesData(api, data, fields, meta, group, { timeoutMs: FULL_NOTES_TIMEOUT_MS }) : data;
       const filtered = filterKeys.length > 0;
       const rows = filtered ? highlightedOnly(full, filterKeys) : full;
       const exportedAt = new Date();
       const sheetMeta = { ...meta, group, kind: ui.kind, ...(filtered ? { highlights: highlightFilter.names || [] } : {}) };
-      const wb = buildViewWorkbook(ExcelJS, rows, fields, lookups, sheetMeta, exportedAt);
+      const wb = buildViewWorkbook(Excel, rows, fields, lookups, sheetMeta, exportedAt);
       const fileName = exportFileName(ui.filePrefix, meta?.view, group, formatFileStamp(exportedAt), { highlighted: filtered });
       download(await wb.xlsx.writeBuffer(), fileName);
       auditExport(api, { kind: "excel", view: meta?.view, group, rows: (rows?.items?.length || 0) + (rows?.review?.length || 0), itemKind: ui.kind });
@@ -168,7 +169,7 @@ const ExportButton = ({
       const data = dataRef.current;
       if (!isRfi) {
         const n = await exportSubmittalLog({
-          api, data, meta, group, layout, columns: nyaColumns, people: lookups?.internalPeople, loadExcel: () => import("exceljs"), save: download,
+          api, data, meta, group, layout, columns: nyaColumns, people: lookups?.internalPeople, loadExcel, save: download,
           warn: (message) => onToast?.(message, "warning"),
         });
         if (n) auditExport(api, { kind: "submittal_log", view: meta?.view, group, rows: n, itemKind: ui.kind });
@@ -176,7 +177,7 @@ const ExportButton = ({
         return;
       }
       const n = await runInc3LogExport({
-        api, data, meta, group, layout, columns: nyaColumns, people: lookups?.internalPeople, loadExcel: () => import("exceljs"), save: download,
+        api, data, meta, group, layout, columns: nyaColumns, people: lookups?.internalPeople, loadExcel, save: download,
         // a field the log reads is missing in this project: say which columns are blank
         warn: (message) => onToast?.(message, "warning"),
         // RFIs answered in several rounds (one row each) are named in the workbook and here

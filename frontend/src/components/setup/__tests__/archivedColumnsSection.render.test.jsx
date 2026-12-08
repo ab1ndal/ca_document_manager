@@ -94,8 +94,8 @@ describe("ArchivedColumnsSection", () => {
     const api = stubApi([col()]);
     const save = vi.fn();
     const sheet = { rows: [], addRow: vi.fn((r) => { sheet.rows.push(r); return {}; }), getColumn: () => ({}) };
-    const ExcelJS = { Workbook: class { addWorksheet() { return sheet; } xlsx = { writeBuffer: async () => "buf" }; } };
-    renderSection(api, { save, loadExcel: async () => ({ default: ExcelJS }) });
+    const Excel = { Workbook: class { addWorksheet() { return sheet; } xlsx = { writeBuffer: async () => "buf" }; } };
+    renderSection(api, { save, loadExcel: async () => Excel });
     fireEvent.click(await screen.findByRole("button", { name: "Export values" }));
     await waitFor(() => expect(save).toHaveBeenCalledWith("buf", "NYA column - Engr.xlsx"));
     expect(sheet.rows[0]).toEqual(["RFI", "Title", "View", "Value", "Changed by", "Changed at"]);

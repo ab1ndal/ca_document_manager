@@ -37,12 +37,12 @@ function cellValue(c, row, formatCellForExport, people) {
 
 const textWidth = (v) => (v instanceof Date ? 10 : String(v).split("\n")[0].length);
 
-export function buildViewWorkbook(ExcelJS, data, fields, lookups, meta, exportedAt) {
+export function buildViewWorkbook(Excel, data, fields, lookups, meta, exportedAt) {
   const formatCellForExport = makeExportFormatter(lookups);
   // Person cells: labels from the view's `internalPeople` (Name (INI), no status marker)
   const people = { ...(lookups?.internalPeople || {}), ...(data?.internalPeople || {}) };
   const sheets = buildSheets(data, fields, { ...meta, exportedAt });
-  const wb = new ExcelJS.Workbook();
+  const wb = new Excel.Workbook();
   wb.creator = "CA Document Manager";
   wb.created = exportedAt;
 

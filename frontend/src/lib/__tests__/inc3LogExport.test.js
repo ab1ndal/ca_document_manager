@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import ExcelJS from "exceljs";
+import * as Excel from "../excel.js";
 import {
   INC3_LOG_COLUMNS,
   blankColumnsMessage,
@@ -75,9 +75,9 @@ describe("INC 3 log export", () => {
 
   it("workbook round-trips: exact headers, real dates as MM/DD/YYYY, suggested cell marked", async () => {
     const rows = buildInc3LogRows([{ inc3Log: log() }]);
-    const wb = buildInc3LogWorkbook(ExcelJS, rows, new Date("2026-03-20T00:00:00Z"));
+    const wb = buildInc3LogWorkbook(Excel, rows, new Date("2026-03-20T00:00:00Z"));
     const buf = await wb.xlsx.writeBuffer();
-    const back = new ExcelJS.Workbook();
+    const back = new Excel.Workbook();
     await back.xlsx.load(buf);
     const ws = back.getWorksheet("RFIs");
     expect(ws.getRow(1).values.slice(1)).toEqual(INC3_LOG_COLUMNS);
@@ -96,12 +96,12 @@ describe("INC 3 log export", () => {
 describe("INC 3 log export names the shown group", () => {
   it("workbook subject says 'Show: <label>'; the RFIs header row stays the master sheet's", async () => {
     const rows = buildInc3LogRows([{ inc3Log: log() }]);
-    const wb = buildInc3LogWorkbook(ExcelJS, rows, new Date("2026-03-20T00:00:00Z"), { group: "closed" });
-    const back = new ExcelJS.Workbook();
+    const wb = buildInc3LogWorkbook(Excel, rows, new Date("2026-03-20T00:00:00Z"), { group: "closed" });
+    const back = new Excel.Workbook();
     await back.xlsx.load(await wb.xlsx.writeBuffer());
     expect(back.subject).toBe("Show: Closed");
     expect(back.getWorksheet("RFIs").getRow(1).values.slice(1)).toEqual(INC3_LOG_COLUMNS);
-    const legacy = buildInc3LogWorkbook(ExcelJS, rows, new Date("2026-03-20T00:00:00Z"));
+    const legacy = buildInc3LogWorkbook(Excel, rows, new Date("2026-03-20T00:00:00Z"));
     expect(legacy.subject || "").toBe("");
   });
 });
@@ -124,8 +124,8 @@ describe("INC 3 log columns left blank (a field the log reads is missing)", () =
   it("the header of a blank column carries a note; header text unchanged", async () => {
     const rows = buildInc3LogRows([blankRow]);
     const blank = blankInc3LogColumns([blankRow]);
-    const wb = buildInc3LogWorkbook(ExcelJS, rows, new Date("2026-03-20T00:00:00Z"), { blank });
-    const back = new ExcelJS.Workbook();
+    const wb = buildInc3LogWorkbook(Excel, rows, new Date("2026-03-20T00:00:00Z"), { blank });
+    const back = new Excel.Workbook();
     await back.xlsx.load(await wb.xlsx.writeBuffer());
     const ws = back.getWorksheet("RFIs");
     expect(ws.getRow(1).values.slice(1)).toEqual(INC3_LOG_COLUMNS);
@@ -148,7 +148,7 @@ describe("INC 3 log rounds (one row per RFI)", () => {
     );
     const rounds = roundsSummary(rows);
     expect(rounds.answered).toEqual(["1392.1"]);
-    const wb = buildInc3LogWorkbook(ExcelJS, rows, new Date("2026-03-20T00:00:00Z"), { rounds });
+    const wb = buildInc3LogWorkbook(Excel, rows, new Date("2026-03-20T00:00:00Z"), { rounds });
     expect(numberCell(wb, 1).note).toContain("RFIs NYA answered more than once: 1392.1");
     const r1392 = [2, 3].map((n) => numberCell(wb, n)).find((c) => c.value === "1392.1");
     const r316 = [2, 3].map((n) => numberCell(wb, n)).find((c) => c.value === "316.1");
@@ -163,7 +163,7 @@ describe("INC 3 log rounds (one row per RFI)", () => {
     const rounds = roundsSummary(rows);
     expect(roundsHeaderNote(rounds)).toBe("");
     expect(roundsToastText(rounds)).toBe("");
-    const wb = buildInc3LogWorkbook(ExcelJS, rows, new Date("2026-03-20T00:00:00Z"), { rounds });
+    const wb = buildInc3LogWorkbook(Excel, rows, new Date("2026-03-20T00:00:00Z"), { rounds });
     expect(numberCell(wb, 1).note).toBeUndefined();
   });
 
@@ -171,7 +171,7 @@ describe("INC 3 log rounds (one row per RFI)", () => {
     const rows = rowsOf({ inc3Log: log({ _rounds: 1 }), _backWithNya: "2026-03-14T18:00:00Z" });
     const rounds = roundsSummary(rows);
     expect(rounds.back).toEqual(["316.1"]);
-    const wb = buildInc3LogWorkbook(ExcelJS, rows, new Date("2026-03-20T00:00:00Z"), { rounds });
+    const wb = buildInc3LogWorkbook(Excel, rows, new Date("2026-03-20T00:00:00Z"), { rounds });
     expect(numberCell(wb, 2).note).toContain("Back with NYA since 03/14/2026; a new round is open.");
     expect(numberCell(wb, 1).note).toContain("Back with NYA (round open): 316.1");
     expect(roundsToastText(rounds)).toBe("1 RFI is back with NYA for a new round.");

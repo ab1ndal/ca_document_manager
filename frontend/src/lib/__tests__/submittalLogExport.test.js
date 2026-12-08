@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import ExcelJS from "exceljs";
+import * as Excel from "../excel.js";
 import {
   SUBMITTAL_LOG_HEADERS,
   buildSubmittalLog,
@@ -98,7 +98,7 @@ describe("Submittals log rows", () => {
 describe("Submittals log workbook", () => {
   it("one Submittals sheet, the header notes for blank columns and the review days used", async () => {
     const rows = [row({ nyaDueDate: null })];
-    const wb = buildSubmittalLog(rows, LAYOUT, { ExcelJS, columns: COLUMNS, exportedAt: new Date("2026-12-06T18:00:00Z") });
+    const wb = buildSubmittalLog(rows, LAYOUT, { Excel, columns: COLUMNS, exportedAt: new Date("2026-12-06T18:00:00Z") });
     const ws = wb.getWorksheet("Submittals");
     expect(ws).toBeTruthy();
     const header = ws.getRow(1);
@@ -116,7 +116,7 @@ describe("Submittals log workbook", () => {
     const warn = vi.fn();
     const n = await exportSubmittalLog({
       api, meta: { view: "INC 3", viewId: "sub-inc-3" }, group: null, layout: { ...LAYOUT, mapping: {} }, columns: COLUMNS,
-      loadExcel: async () => ({ default: ExcelJS }), save, warn, now: () => new Date("2026-12-06T18:00:00Z"),
+      loadExcel: async () => (Excel), save, warn, now: () => new Date("2026-12-06T18:00:00Z"),
     });
     expect(n).toBe(2);
     expect(api.get.mock.calls[0][0]).toContain("sub-inc-3");
@@ -175,10 +175,10 @@ describe("Submittals log per revision", () => {
     const save = vi.fn();
     await exportSubmittalLog({
       api, meta: { view: "All submittals", viewId: "v" }, group: null, layout: LAYOUT, columns: COLUMNS,
-      loadExcel: async () => ({ default: ExcelJS }), save, warn: vi.fn(), now: () => new Date("2026-12-06T18:00:00Z"),
+      loadExcel: async () => (Excel), save, warn: vi.fn(), now: () => new Date("2026-12-06T18:00:00Z"),
     });
     expect(api.get.mock.calls[0][0]).toContain("nyaReviewDue");
-    const wb = new ExcelJS.Workbook();
+    const wb = new Excel.Workbook();
     await wb.xlsx.load(save.mock.calls[0][0]);
     const ws = wb.getWorksheet("Submittals");
     expect(ws.getRow(1).getCell(7).value).toBe("Due (+15 business days)");

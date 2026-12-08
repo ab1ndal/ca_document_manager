@@ -16,6 +16,7 @@ import RfiListSheet from "@/components/dashboard/RfiListSheet";
 import { ApiError, NotFoundError, auditExport, createInternalColumn, unavailableText } from "@/lib/api";
 import { formatFileStamp } from "@/lib/dates";
 import { downloadXlsx } from "@/lib/download";
+import { loadExcel } from "@/lib/loadExcel";
 import { isDisconnectedWarning } from "@/lib/notices";
 import { can } from "@/lib/projects";
 import {
@@ -181,10 +182,10 @@ export default function DashboardPage({
     setExportError("");
     try {
       const full = await api.get(dashboardUrl(params.scope, params.weeks, true, params.person));
-      const { default: ExcelJS } = await import("exceljs");
+      const Excel = await loadExcel();
       const at = new Date();
       const sheets = buildDashboardSheets(full, { project: project.name, scopeName, dataAsOf: full.dataAsOf, warnings: full.warnings || [] });
-      const wb = buildDashboardWorkbook(ExcelJS, sheets, at);
+      const wb = buildDashboardWorkbook(Excel, sheets, at);
       downloadXlsx(await wb.xlsx.writeBuffer(), dashboardFileName(project.name, scopeName, formatFileStamp(at)));
       auditExport(api, { kind: "dashboard", view: params.scope || "", rows: (full.rfis || []).length });
     } catch (err) {

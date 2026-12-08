@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import ExcelJS from "exceljs";
+import * as Excel from "../excel.js";
 import { buildViewWorkbook, cutNotesKeys, fullNotesData } from "../exportWorkbook.js";
 
 const status = {
@@ -23,7 +23,7 @@ const data = {
 
 describe("buildViewWorkbook with NYA columns", () => {
   it("export formats choice label, yes/no, notes; a not-loaded choice never shows its id", () => {
-    const wb = buildViewWorkbook(ExcelJS, data, fields, {}, { view: "INC 3" }, new Date("2026-12-05T12:00:00Z"));
+    const wb = buildViewWorkbook(Excel, data, fields, {}, { view: "INC 3" }, new Date("2026-12-05T12:00:00Z"));
     const ws = wb.getWorksheet("Included");
     const row = ws.getRow(2);
     expect(row.getCell(2).value).toBe("Old (retired)");
@@ -34,7 +34,7 @@ describe("buildViewWorkbook with NYA columns", () => {
   });
 
   it("export writes NYA dates as Excel dates", () => {
-    const wb = buildViewWorkbook(ExcelJS, data, fields, {}, { view: "INC 3" }, new Date());
+    const wb = buildViewWorkbook(Excel, data, fields, {}, { view: "INC 3" }, new Date());
     const cell = wb.getWorksheet("Included").getRow(2).getCell(3);
     expect(cell.value).toBeInstanceOf(Date);
     expect(cell.value.toISOString()).toBe("2026-03-14T00:00:00.000Z");
@@ -88,7 +88,7 @@ describe("buildViewWorkbook for submittal revision rows", () => {
   };
 
   it("two revision rows of one submittal read apart; no ~ in any cell; the blank column says why", () => {
-    const wb = buildViewWorkbook(ExcelJS, sub, subFields, {}, { view: "All submittals", kind: "submittal" }, new Date("2026-12-06T12:00:00Z"));
+    const wb = buildViewWorkbook(Excel, sub, subFields, {}, { view: "All submittals", kind: "submittal" }, new Date("2026-12-06T12:00:00Z"));
     const ws = wb.getWorksheet("Included");
     expect([ws.getRow(2).getCell(1).value, ws.getRow(3).getCell(1).value]).toEqual(["03 30 00-12 rev 1", "03 30 00-12 rev 0"]);
     for (const name of ["Included", "About"]) expect(cellsOf(wb.getWorksheet(name)).some((v) => v.includes("~"))).toBe(false);
@@ -97,9 +97,9 @@ describe("buildViewWorkbook for submittal revision rows", () => {
   });
 
   it("a view with no earlier revision row has no such note; RFIs keep their number", () => {
-    const wb = buildViewWorkbook(ExcelJS, { items: [sub.items[0]] }, subFields, {}, { view: "All submittals", kind: "submittal" }, new Date());
+    const wb = buildViewWorkbook(Excel, { items: [sub.items[0]] }, subFields, {}, { view: "All submittals", kind: "submittal" }, new Date());
     expect(wb.getWorksheet("Included").getRow(1).getCell(3).note).toBeUndefined();
-    const rfi = buildViewWorkbook(ExcelJS, data, fields, {}, { view: "INC 3" }, new Date());
+    const rfi = buildViewWorkbook(Excel, data, fields, {}, { view: "INC 3" }, new Date());
     expect(rfi.getWorksheet("Included").getRow(2).getCell(1).value).toBe("0001");
   });
 });

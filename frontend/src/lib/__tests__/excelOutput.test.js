@@ -2,7 +2,12 @@
 // back from the file: sheet names, frozen rows, column widths, cell values and types (dates as
 // dates), number formats, fonts, fills, borders, alignment, notes, workbook subject. The stored
 // snapshot (`__snapshots__/excelOutput.test.js.snap`) was recorded from the exceljs writer; any
-// writer change must keep it, or list each difference.
+// writer change must keep it, or list each difference. `EXCEL_SAMPLES_DIR=<dir>` also saves each
+// file there, to open in Excel.
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import process from "node:process";
+import { Buffer } from "node:buffer";
 import { describe, it, expect } from "vitest";
 import * as Excel from "../excel.js";
 import { buildViewWorkbook } from "../exportWorkbook.js";
@@ -33,8 +38,14 @@ const defined = (o) => {
 
 /** The written file read back: what a person opening it sees. */
 async function readBack(wb) {
+  const buffer = await wb.xlsx.writeBuffer();
+  const dir = process.env.EXCEL_SAMPLES_DIR;
+  if (dir) {
+    const name = expect.getState().currentTestName.split(">").pop().trim().split(/[:(]/)[0].trim();
+    writeFileSync(join(dir, `${name.replace(/[^A-Za-z0-9]+/g, "_")}_${wb.worksheets.length}sheets_${Date.now() % 100000}.xlsx`), Buffer.from(buffer));
+  }
   const back = new Excel.Workbook();
-  await back.xlsx.load(await wb.xlsx.writeBuffer());
+  await back.xlsx.load(buffer);
   const sheets = [];
   back.eachSheet((ws) => {
     const view = ws.views?.[0] || {};
@@ -63,7 +74,7 @@ async function readBack(wb) {
     });
     sheets.push({ name: ws.name, frozen: view.state === "frozen" ? view.ySplit : null, columns, rows });
   });
-  return { creator: back.creator ?? null, subject: back.subject || null, created: back.created?.toISOString?.() ?? null, sheets };
+  return { creator: back.creator ?? null, subject: back.subject || null, created: back.created?.toISOString?.() === AT.toISOString() ? AT.toISOString() : "(write time)", sheets };
 }
 
 describe("Excel exports, as written", () => {
@@ -175,7 +186,7 @@ describe("Excel exports, as written", () => {
     });
     const rows = [row(), row({ id: "s2", number: "033100-02", respondedByNyaAt: "2026-11-10T18:00:00Z", response: "Approved", nyaDueDate: null })];
     const wb = buildSubmittalLog(rows, layout, {
-      ExcelJS: Excel, columns: [{ key: "nya:notes", name: "Addl Notes", type: "notes" }], exportedAt: AT, group: "closed", reviewDays: 21,
+      Excel, columns: [{ key: "nya:notes", name: "Addl Notes", type: "notes" }], exportedAt: AT, group: "closed", reviewDays: 21,
     });
     expect(await readBack(wb)).toMatchSnapshot();
   });
