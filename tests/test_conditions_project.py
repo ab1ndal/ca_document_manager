@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -349,7 +349,7 @@ def _co_entry(published, who=ME):
 def _hashes(store):
     ctx = cp.context(store, P)
     rh = cp.received_hash(cp.received_definition(store, P), ctx.tag_sets, ctx.catalog.version,
-                          ctx.connection_user_id)
+                          ctx.connection_user_id) + cp.GROUP_RULE_TAG  # involvement hash
     return rh, cp.scope_predicate(store, P, ctx)[1]
 
 
@@ -381,6 +381,22 @@ def test_involvement_predicate_is_the_received_rule(memory_store):
     assert not fn(fx.make_rfi(assignedTo=[{"id": OTHER, "type": "user"}]))
     store.put_settings_doc(P, "received:rfi", _unusable(store), 0, "a@nyase.com")
     assert isinstance(cp.involvement_predicate(store, P), CompileError)
+
+
+def test_group_rule_change_makes_stored_hash_stale(memory_store):
+    """#53 rollout: a hash stored before the group-rule tag (the plain received hash) is stale,
+    so the next rule pass regroups every stored RFI once."""
+    store = project(memory_store)
+    b = fx.make_rfi(status="open", assignedTo=[], coReviewers=[{"id": ME, "type": "user"}],
+                    responses=[{"createdBy": ME, "createdAt": "2026-01-05T00:00:00Z"}])
+    store.upsert_search_rows(P, [b])
+    store.set_received_v2(P, {b["id"]: (datetime(2026, 1, 1, tzinfo=timezone.utc), "h1")})
+    plain = _hashes(store)[0].removesuffix(cp.GROUP_RULE_TAG)
+    store.refresh_involvement(P, cp.involvement_predicate(store, P)[0], plain)  # older release
+    assert cp.involvement_current(store, P) is False
+    assert cp.ensure_involvement(store, P) is not None  # the pass runs
+    assert store.get_rfi(P, b["id"]).view_group == 2
+    assert cp.involvement_current(store, P) is True
 
 
 def test_ensure_involvement_noop_when_hash_current(memory_store, monkeypatch, caplog):

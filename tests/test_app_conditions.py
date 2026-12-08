@@ -934,7 +934,7 @@ def _co_reviewer_rfi(store, status="open"):
 def _rule_hashes(store):
     ctx = cp.context(store, P)
     rh = cp.received_hash(cp.received_definition(store, P), ctx.tag_sets, ctx.catalog.version,
-                          ctx.connection_user_id)
+                          ctx.connection_user_id) + cp.GROUP_RULE_TAG  # involvement hash
     return rh, cp.scope_predicate(store, P, ctx)[1]
 
 

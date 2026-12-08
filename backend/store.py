@@ -32,6 +32,9 @@ from backend.rfi_rules import (  # noqa: F401 - re-exported: backend.store.X kee
     is_terminal,
     is_ignored,
     view_group,
+    round_start,
+    answered_as_reviewer,
+    reopen_stamp,
     enters_with_nya,
     detail_stale_after,
     fallback_involved,
@@ -2697,8 +2700,8 @@ class Store(Protocol):
         "attachmentFiles": [dict]|None, "receivedAtV2": datetime|None,
         "receivedDefHash": str|None, "nyaFirstSeenAt": datetime|None,
         "nyaLastSeenAt": datetime|None, "nyaSeenSource": "current"|"history"|None,
-        "nyaSeenAccount": str|None, "viewGroup": 1|2|3|None, "detailStale": bool} for `ids`
-        that have derived data."""
+        "nyaSeenAccount": str|None, "viewGroup": 1|2|3|None, "detailStale": bool,
+        "openRoundAt": datetime|None} for `ids` that have derived data."""
         ...
 
     def rfi_received(self, project_id: str, ids: Iterable[str]) -> dict[str, dict]:

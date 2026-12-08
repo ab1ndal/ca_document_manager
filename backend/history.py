@@ -21,6 +21,7 @@ from backend.acc.fields import STATUS_OPTIONS
 from backend.fields import (UNLABELLED_OPTION, _option_text, attr_values, date_value_text,
                             is_uuid)
 from backend.rfi_columns import parse_ts
+from backend.rfi_rules import OPEN_STATUSES
 
 logger = logging.getLogger(__name__)
 
@@ -217,6 +218,33 @@ def _when(value) -> str | None:
         return value if isinstance(value, str) and parse_ts(value) is not None else None
     except (TypeError, ValueError):
         return None
+
+
+def _status_code(value):
+    """A status difference value: the code, also when wrapped as {"name": <code>}."""
+    return value.get("name") if isinstance(value, dict) else value
+
+
+def last_open_round_at(entries):
+    """#53: the start of the RFI's current open round in a stored activity log: the `published`
+    time of the latest entry whose `status` difference moves into an open status from a
+    non-open one (a reopen; also the first opening), as `rfi_rules.reopen_stamp`. None when the
+    log has none.
+    Used once per RFI to fill `rfi_derived.open_round_at` for RFIs the sync never saw reopen."""
+    latest = None
+    for e in entries or []:
+        if not isinstance(e, dict):
+            continue
+        at = _when(e.get("published"))
+        if at is None or not isinstance(e.get("differences"), list):
+            continue
+        for d in e["differences"]:
+            if (isinstance(d, dict) and d.get("propertyName") == "status"
+                    and _status_code(d.get("newValue")) in OPEN_STATUSES
+                    and _status_code(d.get("oldValue")) not in OPEN_STATUSES):
+                t = parse_ts(at)
+                latest = t if latest is None or t > latest else latest
+    return latest
 
 
 def _clip(text: str) -> str:

@@ -19,6 +19,7 @@ from psycopg_pool import ConnectionPool, PoolTimeout
 
 from backend import cell_locks as cl
 from backend import db, item_kinds, submittal_revisions
+from backend.history import last_open_round_at
 from backend import firm_rules as fr
 from backend import internal_columns as ic
 from backend import people_directory as pd
@@ -94,6 +95,9 @@ from backend.store import (
     fallback_in_scope,
     fallback_involved,
     view_group,
+    round_start,
+    answered_as_reviewer,
+    reopen_stamp,
     VIEW_GROUPS,
     IGNORED_STATUSES,
     detail_stale_after,
@@ -208,6 +212,9 @@ class _Prev(NamedTuple):
     deleted: bool
     view_group: int | None
     detail_stale: bool
+    written_at: datetime | None  # rfis.row_updated_at: the last write of the stored row
+    received_at: datetime | None  # rfi_derived.received_at_v2
+    open_round_at: datetime | None
 
 
 def _catalog_upsert(table: str, cols: tuple[str, ...], key: tuple[str, ...]) -> str:
@@ -4384,13 +4391,15 @@ class PostgresStore:
             rows = conn.execute(
                 "SELECT rfi_id, received_at, attachment_names, received_at_v2,"
                 "  received_def_hash, attachment_files, nya_first_seen_at, nya_last_seen_at,"
-                "  nya_seen_source, nya_seen_account, view_group, detail_stale FROM rfi_derived"
-                " WHERE project_id = %s AND rfi_id = ANY(%s)", (project_id, ids)).fetchall()
+                "  nya_seen_source, nya_seen_account, view_group, detail_stale, open_round_at"
+                " FROM rfi_derived WHERE project_id = %s AND rfi_id = ANY(%s)",
+                (project_id, ids)).fetchall()
         return {r[0]: {"receivedAt": r[1], "attachmentNames": list(r[2] or []),
                        "attachmentFiles": list(r[5]) if r[5] is not None else None,
                        "receivedAtV2": r[3], "receivedDefHash": r[4],
                        "nyaFirstSeenAt": r[6], "nyaLastSeenAt": r[7], "nyaSeenSource": r[8],
-                       "nyaSeenAccount": r[9], "viewGroup": r[10], "detailStale": bool(r[11])}
+                       "nyaSeenAccount": r[9], "viewGroup": r[10], "detailStale": bool(r[11]),
+                       "openRoundAt": r[12]}
                 for r in rows}
 
     def rfi_received(self, project_id, ids) -> dict[str, dict]:
@@ -4929,17 +4938,20 @@ class PostgresStore:
     _DERIVED_UPSERT = """
         INSERT INTO rfi_derived AS d (project_id, rfi_id, row_updated_at, view_group,
                                       nya_first_seen_at, nya_last_seen_at, nya_seen_source,
-                                      nya_seen_account, detail_stale, nya_observed_at)
+                                      nya_seen_account, detail_stale, nya_observed_at,
+                                      open_round_at)
         SELECT %(pid)s, x.id, %(now)s, x.g,
                CASE WHEN x.inv THEN %(now)s::timestamptz END,
                CASE WHEN x.inv THEN %(now)s::timestamptz END,
                CASE WHEN x.inv THEN 'current' END,
                CASE WHEN x.inv THEN %(user)s::text END, x.ds,
-               CASE WHEN x.inv AND %(observed)s THEN %(now)s::timestamptz END
-        FROM unnest(%(ids)s::text[], %(g)s::smallint[], %(inv)s::boolean[], %(ds)s::boolean[])
-             AS x(id, g, inv, ds)
+               CASE WHEN x.inv AND %(observed)s THEN %(now)s::timestamptz END, x.orr
+        FROM unnest(%(ids)s::text[], %(g)s::smallint[], %(inv)s::boolean[], %(ds)s::boolean[],
+                    %(orr)s::timestamptz[])
+             AS x(id, g, inv, ds, orr)
         ON CONFLICT (project_id, rfi_id) DO UPDATE SET
             view_group = excluded.view_group,
+            open_round_at = excluded.open_round_at,
             nya_observed_at = COALESCE(d.nya_observed_at, excluded.nya_observed_at),
             nya_first_seen_at = COALESCE(d.nya_first_seen_at, excluded.nya_first_seen_at),
             nya_last_seen_at = COALESCE(excluded.nya_last_seen_at, d.nya_last_seen_at),
@@ -5015,7 +5027,8 @@ class PostgresStore:
             with self._tx() as conn:
                 old = {r[0]: _Prev(*r[1:]) for r in conn.execute(
                     "SELECT r.id, r.data, r.status, r.deleted_at IS NOT NULL, d.view_group,"
-                    "  COALESCE(d.detail_stale, false)"
+                    "  COALESCE(d.detail_stale, false), r.row_updated_at, d.received_at_v2,"
+                    "  d.open_round_at"
                     f" FROM {_RFI_FROM} WHERE r.project_id = %s AND r.id = ANY(%s)"
                     " ORDER BY r.id FOR UPDATE OF r", (project_id, batch)).fetchall()}
                 if detail:
@@ -5031,7 +5044,13 @@ class PostgresStore:
                 inv = [bool(involved(merged[rid])) if involved is not None
                        else fallback_involved(merged[rid], user_id) for rid in batch]
                 cols = [extract_columns(merged[rid]) for rid in batch]
-                grp = [view_group(c["status"], i) for c, i in zip(cols, inv)]
+                orr = [None if rid not in old else reopen_stamp(
+                    old[rid].status, c["status"], old[rid].written_at, old[rid].open_round_at)
+                    for rid, c in zip(batch, cols)]
+                grp = [view_group(c["status"], i, i and answered_as_reviewer(
+                    merged[rid], user_id,
+                    round_start(old[rid].received_at if rid in old else None, o)))
+                    for rid, c, i, o in zip(batch, cols, inv, orr)]
                 bn, ds = [], []
                 for rid, s, g, c in zip(batch, sc, grp, cols):
                     prev = old.get(rid)
@@ -5060,7 +5079,8 @@ class PostgresStore:
                     conn.execute(self._DERIVED_UPSERT, {
                         "pid": project_id, "now": now, "user": user_id, "observed": True,
                         "ids": [batch[k] for k in at], "g": [grp[k] for k in at],
-                        "inv": [inv[k] for k in at], "ds": [ds[k] for k in at]})
+                        "inv": [inv[k] for k in at], "ds": [ds[k] for k in at],
+                        "orr": [orr[k] for k in at]})
                 if detail:  # a detail read clears the flag, identical payloads included
                     conn.execute(
                         "UPDATE rfi_derived SET detail_stale = false WHERE project_id = %s"
@@ -5244,26 +5264,33 @@ class PostgresStore:
                             (project_id,)).fetchone() is None:
                 raise KeyError(project_id)
             user_id = self._identity_user(conn, project_id)
+            # the activity log only where it may fill a missing round start (#53): open rows
             rows = conn.execute(
                 "SELECT r.id, r.data, r.status, d.view_group, d.nya_first_seen_at IS NOT NULL,"
-                "  COALESCE(d.detail_stale, false)"
+                "  COALESCE(d.detail_stale, false), d.received_at_v2, d.open_round_at,"
+                "  CASE WHEN r.status = ANY(%s) AND d.open_round_at IS NULL"
+                "    THEN d.activity_entries END"
                 f" FROM {_RFI_FROM} WHERE r.project_id = %s ORDER BY r.id FOR UPDATE OF r",
-                (project_id,)).fetchall()
+                (_OPEN, project_id)).fetchall()
             marked = regrouped = 0
-            todo = []  # (id, group, inv, detail_stale): rows whose derived columns change
-            for rid, data, status, old_group, was_marked, stale in rows:
+            todo = []  # (id, group, inv, detail_stale, round): rows whose derived columns change
+            for rid, data, status, old_group, was_marked, stale, received, orr, log in rows:
                 inv = bool(involved(data))
-                grp = view_group(status, inv)
+                filled = orr is None and log is not None and (
+                    orr := last_open_round_at(log)) is not None
+                grp = view_group(status, inv, inv and answered_as_reviewer(
+                    data, user_id, round_start(received, orr)))
                 marked += inv and not was_marked
                 regrouped += grp != old_group
-                if inv or grp != old_group:
-                    todo.append((rid, grp, inv, stale))
+                if inv or grp != old_group or filled:
+                    todo.append((rid, grp, inv, stale, orr))
             for i in range(0, len(todo), BATCH_SIZE):
                 batch = todo[i:i + BATCH_SIZE]
                 conn.execute(self._DERIVED_UPSERT, {  # detail_stale written back unchanged
                     "pid": project_id, "now": now, "user": user_id, "observed": False,
                     "ids": [b[0] for b in batch], "g": [b[1] for b in batch],
-                    "inv": [b[2] for b in batch], "ds": [b[3] for b in batch]})
+                    "inv": [b[2] for b in batch], "ds": [b[3] for b in batch],
+                    "orr": [b[4] for b in batch]})
             conn.execute("UPDATE projects SET involvement_hash = %s WHERE id = %s",
                          (involvement_hash, project_id))
         return {"marked": int(marked), "regrouped": int(regrouped)}
