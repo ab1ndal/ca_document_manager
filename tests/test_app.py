@@ -3180,14 +3180,39 @@ def test_app_version_carries_build_commit(tmp_path, monkeypatch):
     from backend.app import _app_version
     monkeypatch.delenv("APP_VERSION", raising=False)
     build = tmp_path / "BUILD"
-    assert _app_version(build) == "2.0.0-dev"  # no stamp (local runs)
+    no_release = tmp_path / "VERSION"  # absent
+    assert _app_version(build, no_release) == "2.0.0-dev"  # no stamp (local runs)
     build.write_text("019e028abcdef0123456789abcdef0123456789a\n")
-    assert _app_version(build) == "2.0.0-dev+019e028abcde"
+    assert _app_version(build, no_release) == "2.0.0-dev+019e028abcde"
     build.write_text("not a sha <script>")
-    assert _app_version(build) == "2.0.0-dev"  # junk is ignored, never echoed
+    assert _app_version(build, no_release) == "2.0.0-dev"  # junk is ignored, never echoed
     monkeypatch.setenv("APP_VERSION", "2.1.0")
     build.write_text("019e028abcdef")
-    assert _app_version(build) == "2.1.0+019e028abcde"
+    assert _app_version(build, no_release) == "2.1.0+019e028abcde"
+
+
+def test_app_version_reads_release_file(tmp_path, monkeypatch):
+    """backend/VERSION carries the release (bumped per PR); APP_VERSION still wins; junk ignored."""
+    from backend.version import _app_version
+    monkeypatch.delenv("APP_VERSION", raising=False)
+    build, release = tmp_path / "BUILD", tmp_path / "VERSION"
+    release.write_text("2.1.1\n")
+    assert _app_version(build, release) == "2.1.1"
+    build.write_text("019e028abcdef")
+    assert _app_version(build, release) == "2.1.1+019e028abcde"
+    release.write_text("v2.1.1 <b>")
+    assert _app_version(build, release) == "2.0.0-dev+019e028abcde"
+    release.write_text("2.1.1")
+    monkeypatch.setenv("APP_VERSION", "9.9.9")
+    assert _app_version(build, release) == "9.9.9+019e028abcde"
+
+
+def test_release_file_is_a_version():
+    """The committed backend/VERSION is a plain X.Y.Z (a typo would silently report 2.0.0-dev)."""
+    import re
+    from pathlib import Path
+    text = (Path(__file__).resolve().parents[1] / "backend" / "VERSION").read_text().strip()
+    assert re.fullmatch(r"\d+\.\d+\.\d+", text), text
 
 
 # ====================================================================== highlight rules (piece 4)
