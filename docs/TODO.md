@@ -41,10 +41,16 @@ Next, in order:
 - [ ] Check after the deploy (2026-12-08 AM): first sync's rule pass regrouped UCSF (`sync done` log /
   `involvement_hash` ends `:g2`), no "groups updating" left.
 - [ ] Tomorrow AM (2026-12-08): tonight's full sync (01-05 PT) changed ~0, no ERROR (C3 done criterion).
+- [ ] Tomorrow AM (2026-12-08): production data complete after tonight's submittal full sync. Backlog checked
+  read-only 2026-12-07 ~20:15 PT: RFI history unread 0; submittal details read for every item except the 738
+  drafts (ignored by design; `detail_complete_at` already set, so no uncapped crawl needed); submittal file
+  lists 1,872 of 2,232 read (~360 left, the nightly full sync reads 600). Nothing extra to schedule: the
+  server scheduler runs submittal incrementals 06-20 PT and a full 01-05 PT now that Submittals is enabled.
+  Re-check: `submittal_crawl.files_read_at` count vs crawl rows; `submittal_sync_state` full `last_success_at`.
 - [ ] Submittals next: **(you)** Project setup -> Document types: pick NYA's company/role (fixes
-  `nya_company_unknown`; until then only NYA's user counts as a party); Log formats -> Submittals log on.
-  Then detail crawl (`sync_submittals --backfill-detail`, live, with OK; only 40 of ~2,700 read),
-  base columns per view, `conditions_cli seed-submittal-views`.
+  `nya_company_unknown`; until then only NYA's user counts as a party, so submittals NYA took part in only
+  through its company / role are missing); Log formats -> Submittals log on. Then base columns per view,
+  `conditions_cli seed-submittal-views`.
 - [ ] Windows machine: delete locked leftover folders in `.claude/worktrees/` (`c3-main`, `review-final`,
   `release-next2` and older ones) after a restart.
 - [ ] Mac: `local_db.pg_bin` could also search Homebrew `postgresql@<n>` (refresh picked pg_dump 14).
