@@ -57,7 +57,9 @@ const ExportButton = ({
   const [layouts, setLayouts] = useState({ viewId: null, list: undefined });
   // the latest rows: an export reads them after the outstanding saves settled
   const dataRef = useRef(data);
-  dataRef.current = data;
+  useEffect(() => {
+    dataRef.current = data;
+  });
   // Wait for outstanding NYA saves; a message = unresolved ones (said loudly, nothing exported).
   const ready = async () => {
     const blocked = await onBeforeExport?.();
@@ -72,7 +74,9 @@ const ExportButton = ({
   // of those, never retries by itself.
   const [reload, setReload] = useState(0);
   const layoutsRef = useRef(layouts);
-  layoutsRef.current = layouts;
+  useEffect(() => {
+    layoutsRef.current = layouts;
+  });
   useEffect(() => {
     if (!open || !api || !viewId) return undefined;
     const cur = layoutsRef.current;

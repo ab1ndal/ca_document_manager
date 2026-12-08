@@ -63,7 +63,7 @@ export function writePicks(projectId, viewId, picks, storage = globalThis.localS
  */
 export function resolvePicks(cols, picks) {
   const person = cols.person.some((c) => c.id === picks.person) ? picks.person : cols.person[0]?.id ?? "";
-  let status = "";
+  let status;
   if (picks.status === "none") status = "";
   else if (cols.status.some((c) => c.id === picks.status)) status = picks.status;
   else status = cols.status.find((c) => fold(c.name) === STATUS_DEFAULT_NAME)?.id ?? "";

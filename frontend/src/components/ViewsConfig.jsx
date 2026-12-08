@@ -95,7 +95,9 @@ export default function ViewsConfig({ api, initialListing, initialViewId = null,
   // parent render must not re-run effects, and a reply must see the current draft state.
   const latest = useRef({});
   const dirty = !!(view && draft && isDraftDirty(draft, view, opts));
-  latest.current = { listing, selectedId: view?.id ?? null, dirty, onReloadFields, initialListing };
+  useEffect(() => {
+    latest.current = { listing, selectedId: view?.id ?? null, dirty, onReloadFields, initialListing };
+  });
 
   useEffect(() => {
     latest.current.onReloadFields?.();

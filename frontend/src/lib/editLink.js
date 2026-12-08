@@ -8,7 +8,7 @@ export const EDIT_VIEWS = "views";
 /** "views" when the link (URL or `initialEdit`) asks for the views editor and may open it, else null. */
 export function initialEditSheet({ search = "", initialEdit = null, canEditRules = false }) {
   if (!canEditRules) return null;
-  let fromUrl = null;
+  let fromUrl;
   try {
     fromUrl = new URLSearchParams(search).get(EDIT_PARAM);
   } catch {

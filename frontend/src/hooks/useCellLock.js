@@ -398,7 +398,7 @@ export function useCellLock({
   // One reservation attempt -> the answer kind. `quiet`: a re-reservation after the lease ran out
   // (a deploy, a slow tab): only a refusal is shown, as a lost cell.
   const acquire = useCallback(
-    async (cur, { quiet = false, retried = false, session } = {}) => {
+    async function attempt(cur, { quiet = false, retried = false, session } = {}) {
       const L = latest.current;
       let res;
       let kindOf;
@@ -466,7 +466,7 @@ export function useCellLock({
         case "bad_session":
           if (!retried) {
             const fresh = latest.current.renewSession?.();
-            return acquire(cur, { quiet, retried: true, session: fresh || undefined });
+            return attempt(cur, { quiet, retried: true, session: fresh || undefined });
           }
           cur.mode = "unlocked";
           show(cur);

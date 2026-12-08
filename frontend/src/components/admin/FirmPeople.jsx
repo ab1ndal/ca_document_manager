@@ -127,25 +127,28 @@ export default function FirmPeople({ api, me, toast, initialQuery = "", onOpenPr
   // ------------------------------------------------------------------ refresh now
 
   const poll = useCallback((startedAt) => {
-    pollRef.current = setTimeout(async () => {
-      try {
-        const state = await firmRefreshState(api);
-        if (state?.running) {
-          if (Date.now() - startedAt >= POLL_CAP_MS) {
-            setRefreshing({ state: "slow" });
-            setAnnounce(REFRESH_SLOW);
+    const schedule = () => {
+      pollRef.current = setTimeout(async () => {
+        try {
+          const state = await firmRefreshState(api);
+          if (state?.running) {
+            if (Date.now() - startedAt >= POLL_CAP_MS) {
+              setRefreshing({ state: "slow" });
+              setAnnounce(REFRESH_SLOW);
+              return;
+            }
+            schedule();
             return;
           }
-          poll(startedAt);
-          return;
+          setRefreshing({ state: "idle" });
+          const res = await load();
+          if (res) setAnnounce(state?.lastStatus === "error" ? "The refresh didn't finish." : "The NYA list is up to date.");
+        } catch {
+          setRefreshing({ state: "idle" });
         }
-        setRefreshing({ state: "idle" });
-        const res = await load();
-        if (res) setAnnounce(state?.lastStatus === "error" ? "The refresh didn't finish." : "The NYA list is up to date.");
-      } catch {
-        setRefreshing({ state: "idle" });
-      }
-    }, POLL_MS);
+      }, POLL_MS);
+    };
+    schedule();
   }, [api, load]);
 
   const refreshNow = async () => {
