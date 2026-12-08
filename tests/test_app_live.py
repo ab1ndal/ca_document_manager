@@ -795,7 +795,10 @@ def test_stream_same_session_view_replaces(env, fast):
             a.until("hello")
             with open_stream(c) as second:
                 assert second.status_code == 200
-                Live(second).until("hello")
+                # Keep the reader: httpx2 closes a stream whose half-read line
+                # iterator is garbage collected.
+                b = Live(second)
+                b.until("hello")
                 data, retry = a.until("bye")
                 assert data == {"reason": "replaced"} and retry == 2000
                 assert env.app.state.live.stats().subscribers == 1
