@@ -1,0 +1,3695 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`Excel exports, as written > INC 3 log: master headers, dates, suggested italic + note, rounds bold + notes, blank and team notes 1`] = `
+{
+  "created": "2026-12-06T18:00:00.000Z",
+  "creator": "CA Document Manager",
+  "sheets": [
+    {
+      "columns": [
+        16,
+        16,
+        60,
+        16,
+        16,
+        16,
+        13,
+        13,
+        13,
+        13,
+        16,
+        16,
+        60,
+        16,
+        16,
+        16,
+        16,
+        16,
+        16,
+        16,
+        16,
+      ],
+      "frozen": 1,
+      "name": "RFIs",
+      "rows": [
+        {
+          "cells": [
+            {
+              "c": 1,
+              "font": {
+                "bold": true,
+              },
+              "value": "Hot RFIs",
+            },
+            {
+              "c": 2,
+              "font": {
+                "bold": true,
+              },
+              "note": "One row per RFI.
+RFIs NYA answered more than once: 1392.1.
+Back with NYA (round open): 316.1.
+An RFI already back with NYA when the project was first synced is not flagged.",
+              "value": "RFI Number",
+            },
+            {
+              "c": 3,
+              "font": {
+                "bold": true,
+              },
+              "value": "Description",
+            },
+            {
+              "c": 4,
+              "font": {
+                "bold": true,
+              },
+              "value": "Detail Ref",
+            },
+            {
+              "c": 5,
+              "font": {
+                "bold": true,
+              },
+              "value": "SEQ",
+            },
+            {
+              "c": 6,
+              "font": {
+                "bold": true,
+              },
+              "note": "Left blank: no field named Trade Partner.",
+              "value": "Trade Partner",
+            },
+            {
+              "c": 7,
+              "font": {
+                "bold": true,
+              },
+              "value": "RFI Rec'd",
+            },
+            {
+              "c": 8,
+              "font": {
+                "bold": true,
+              },
+              "value": "Due (+7 days)",
+            },
+            {
+              "c": 9,
+              "font": {
+                "bold": true,
+              },
+              "value": "Due (ACC)",
+            },
+            {
+              "c": 10,
+              "font": {
+                "bold": true,
+              },
+              "value": "Returned",
+            },
+            {
+              "c": 11,
+              "font": {
+                "bold": true,
+              },
+              "value": "Days Held",
+            },
+            {
+              "c": 12,
+              "font": {
+                "bold": true,
+              },
+              "value": "Critical enough to merit R&R request or Review in Schuff Record shops? (Y/N)",
+            },
+            {
+              "c": 13,
+              "font": {
+                "bold": true,
+              },
+              "value": "Response",
+            },
+            {
+              "c": 14,
+              "font": {
+                "bold": true,
+              },
+              "note": "From the NYA column Engr.",
+              "value": "Engr",
+            },
+            {
+              "c": 15,
+              "font": {
+                "bold": true,
+              },
+              "value": "SSK#",
+            },
+            {
+              "c": 16,
+              "font": {
+                "bold": true,
+              },
+              "value": "version",
+            },
+            {
+              "c": 17,
+              "font": {
+                "bold": true,
+              },
+              "value": "Addl Notes",
+            },
+            {
+              "c": 18,
+              "font": {
+                "bold": true,
+              },
+              "value": "Drawing / Spec Impact",
+            },
+            {
+              "c": 19,
+              "font": {
+                "bold": true,
+              },
+              "value": "INFO/NMA/ACD/RFI",
+            },
+            {
+              "c": 20,
+              "font": {
+                "bold": true,
+              },
+              "value": "CCD #",
+            },
+            {
+              "c": 21,
+              "font": {
+                "bold": true,
+              },
+              "value": "NMA/ACD #",
+            },
+          ],
+          "height": null,
+          "n": 1,
+        },
+        {
+          "cells": [
+            {
+              "c": 2,
+              "font": {
+                "bold": true,
+              },
+              "note": "Back with NYA since 03/14/2026; a new round is open. Team columns may still describe the earlier round.",
+              "value": "316.1",
+            },
+            {
+              "c": 3,
+              "value": "INC 3 - Seq 15 - Beam",
+            },
+            {
+              "c": 5,
+              "value": "15",
+            },
+            {
+              "c": 6,
+              "value": "Schuff",
+            },
+            {
+              "c": 7,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "numFmt": "mm/dd/yyyy",
+              "value": {
+                "date": "2026-03-02T00:00:00.000Z",
+              },
+            },
+            {
+              "c": 8,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "numFmt": "mm/dd/yyyy",
+              "value": {
+                "date": "2026-03-09T00:00:00.000Z",
+              },
+            },
+            {
+              "c": 9,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "numFmt": "mm/dd/yyyy",
+              "value": {
+                "date": "2026-03-13T00:00:00.000Z",
+              },
+            },
+            {
+              "c": 11,
+              "value": 8,
+            },
+            {
+              "c": 13,
+              "value": "[JB] ACD required.",
+            },
+            {
+              "c": 14,
+              "note": "Team: Jo Bloggs (JB); Ana Zhou (AZ)",
+              "value": "JB",
+            },
+            {
+              "c": 15,
+              "value": "SSK-316-01",
+            },
+            {
+              "c": 19,
+              "font": {
+                "color": {
+                  "argb": "FF9A3412",
+                },
+                "italic": true,
+              },
+              "note": "Suggested from the response text — please check.",
+              "value": "ACD",
+            },
+            {
+              "c": 21,
+              "value": "NMA 12",
+            },
+          ],
+          "height": null,
+          "n": 2,
+        },
+        {
+          "cells": [
+            {
+              "c": 2,
+              "font": {
+                "bold": true,
+              },
+              "note": "NYA answered this RFI 2 times.",
+              "value": "1392.1",
+            },
+            {
+              "c": 3,
+              "value": "INC 3 - Seq 15 - Beam",
+            },
+            {
+              "c": 5,
+              "value": "15",
+            },
+            {
+              "c": 6,
+              "value": "Schuff",
+            },
+            {
+              "c": 7,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "numFmt": "mm/dd/yyyy",
+              "value": {
+                "date": "2026-03-02T00:00:00.000Z",
+              },
+            },
+            {
+              "c": 8,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "numFmt": "mm/dd/yyyy",
+              "value": {
+                "date": "2026-03-09T00:00:00.000Z",
+              },
+            },
+            {
+              "c": 9,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "numFmt": "mm/dd/yyyy",
+              "value": {
+                "date": "2026-03-13T00:00:00.000Z",
+              },
+            },
+            {
+              "c": 11,
+              "value": 8,
+            },
+            {
+              "c": 13,
+              "value": "[JB] ACD required.",
+            },
+            {
+              "c": 14,
+              "value": "JB",
+            },
+            {
+              "c": 15,
+              "value": "SSK-316-01",
+            },
+            {
+              "c": 19,
+              "font": {
+                "color": {
+                  "argb": "FF9A3412",
+                },
+                "italic": true,
+              },
+              "note": "Suggested from the response text — please check.",
+              "value": "ACD",
+            },
+            {
+              "c": 21,
+              "value": "NMA 12",
+            },
+          ],
+          "height": null,
+          "n": 3,
+        },
+      ],
+    },
+  ],
+  "subject": "Show: Closed",
+}
+`;
+
+exports[`Excel exports, as written > Submittals log: OVERDUE, dates, header notes, subject 1`] = `
+{
+  "created": "2026-12-06T18:00:00.000Z",
+  "creator": "CA Document Manager",
+  "sheets": [
+    {
+      "columns": [
+        16,
+        16,
+        16,
+        16,
+        48,
+        13,
+        13,
+        13,
+        13,
+        16,
+        48,
+        48,
+        16,
+        16,
+        16,
+        16,
+      ],
+      "frozen": 1,
+      "name": "Submittals",
+      "rows": [
+        {
+          "cells": [
+            {
+              "c": 1,
+              "font": {
+                "bold": true,
+              },
+              "value": "Submittal No.",
+            },
+            {
+              "c": 2,
+              "font": {
+                "bold": true,
+              },
+              "value": "Spec No.",
+            },
+            {
+              "c": 3,
+              "font": {
+                "bold": true,
+              },
+              "note": "One row per revision, as ACC numbers them (rev 0 = first).",
+              "value": "version",
+            },
+            {
+              "c": 4,
+              "font": {
+                "bold": true,
+              },
+              "value": "Priority",
+            },
+            {
+              "c": 5,
+              "font": {
+                "bold": true,
+              },
+              "value": "Description",
+            },
+            {
+              "c": 6,
+              "font": {
+                "bold": true,
+              },
+              "value": "Rec'd",
+            },
+            {
+              "c": 7,
+              "font": {
+                "bold": true,
+              },
+              "note": "Rec'd + 21 business days (Mon-Fri, no holidays; this project's NYA review time); OVERDUE when not returned by then. Earlier revisions are never OVERDUE.",
+              "value": "Due (+21 business days)",
+            },
+            {
+              "c": 8,
+              "font": {
+                "bold": true,
+              },
+              "note": "Left blank: no open NYA review task in ACC.",
+              "value": "Due (ACC)",
+            },
+            {
+              "c": 9,
+              "font": {
+                "bold": true,
+              },
+              "value": "Returned",
+            },
+            {
+              "c": 10,
+              "font": {
+                "bold": true,
+              },
+              "value": "Days Held",
+            },
+            {
+              "c": 11,
+              "font": {
+                "bold": true,
+              },
+              "value": "Approval Response",
+            },
+            {
+              "c": 12,
+              "font": {
+                "bold": true,
+              },
+              "value": "Addl Notes",
+            },
+            {
+              "c": 13,
+              "font": {
+                "bold": true,
+              },
+              "value": "Bluebeam Studio",
+            },
+            {
+              "c": 14,
+              "font": {
+                "bold": true,
+              },
+              "note": "No NYA column named Engr in this view.",
+              "value": "Engr",
+            },
+            {
+              "c": 15,
+              "font": {
+                "bold": true,
+              },
+              "value": "Drawing/ Spec Impact",
+            },
+            {
+              "c": 16,
+              "font": {
+                "bold": true,
+              },
+              "value": "INFO/NMA/ ACD",
+            },
+          ],
+          "height": null,
+          "n": 1,
+        },
+        {
+          "cells": [
+            {
+              "c": 1,
+              "value": "033100-01",
+            },
+            {
+              "c": 2,
+              "value": "033100",
+            },
+            {
+              "c": 3,
+              "value": 1,
+            },
+            {
+              "c": 4,
+              "value": "High",
+            },
+            {
+              "c": 5,
+              "value": "Concrete mix design",
+            },
+            {
+              "c": 6,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "numFmt": "mm/dd/yyyy",
+              "value": {
+                "date": "2026-11-02T00:00:00.000Z",
+              },
+            },
+            {
+              "c": 7,
+              "value": "OVERDUE",
+            },
+            {
+              "c": 8,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "numFmt": "mm/dd/yyyy",
+              "value": {
+                "date": "2026-11-20T00:00:00.000Z",
+              },
+            },
+            {
+              "c": 10,
+              "value": 34,
+            },
+            {
+              "c": 12,
+              "value": "Check w/c ratio",
+            },
+          ],
+          "height": null,
+          "n": 2,
+        },
+        {
+          "cells": [
+            {
+              "c": 1,
+              "value": "033100-02",
+            },
+            {
+              "c": 2,
+              "value": "033100",
+            },
+            {
+              "c": 3,
+              "value": 1,
+            },
+            {
+              "c": 4,
+              "value": "High",
+            },
+            {
+              "c": 5,
+              "value": "Concrete mix design",
+            },
+            {
+              "c": 6,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "numFmt": "mm/dd/yyyy",
+              "value": {
+                "date": "2026-11-02T00:00:00.000Z",
+              },
+            },
+            {
+              "c": 7,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "numFmt": "mm/dd/yyyy",
+              "value": {
+                "date": "2026-12-01T00:00:00.000Z",
+              },
+            },
+            {
+              "c": 9,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "numFmt": "mm/dd/yyyy",
+              "value": {
+                "date": "2026-11-10T00:00:00.000Z",
+              },
+            },
+            {
+              "c": 10,
+              "value": 34,
+            },
+            {
+              "c": 11,
+              "value": "Approved",
+            },
+            {
+              "c": 12,
+              "value": "Check w/c ratio",
+            },
+          ],
+          "height": null,
+          "n": 3,
+        },
+      ],
+    },
+  ],
+  "subject": "Show: Closed",
+}
+`;
+
+exports[`Excel exports, as written > archived column values: date column and notes column 1`] = `
+{
+  "created": "2026-12-08T23:35:26.000Z",
+  "creator": "Unknown",
+  "sheets": [
+    {
+      "columns": [
+        12,
+        48,
+        22,
+        40,
+        22,
+        22,
+      ],
+      "frozen": 1,
+      "name": "Values",
+      "rows": [
+        {
+          "cells": [
+            {
+              "c": 1,
+              "font": {
+                "bold": true,
+              },
+              "value": "RFI",
+            },
+            {
+              "c": 2,
+              "font": {
+                "bold": true,
+              },
+              "value": "Title",
+            },
+            {
+              "c": 3,
+              "font": {
+                "bold": true,
+              },
+              "value": "View",
+            },
+            {
+              "c": 4,
+              "font": {
+                "bold": true,
+              },
+              "numFmt": "mm/dd/yyyy",
+              "value": "Value",
+            },
+            {
+              "c": 5,
+              "font": {
+                "bold": true,
+              },
+              "value": "Changed by",
+            },
+            {
+              "c": 6,
+              "font": {
+                "bold": true,
+              },
+              "value": "Changed at",
+            },
+          ],
+          "height": null,
+          "n": 1,
+        },
+        {
+          "cells": [
+            {
+              "c": 1,
+              "value": "0001",
+            },
+            {
+              "c": 2,
+              "value": "Beam",
+            },
+            {
+              "c": 3,
+              "value": "INC 3",
+            },
+            {
+              "c": 4,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "numFmt": "mm/dd/yyyy",
+              "value": {
+                "date": "2026-03-14T00:00:00.000Z",
+              },
+            },
+            {
+              "c": 5,
+              "value": "Ana Zhou",
+            },
+            {
+              "c": 6,
+              "value": "03/15/2026 11:00 AM PT",
+            },
+          ],
+          "height": null,
+          "n": 2,
+        },
+        {
+          "cells": [
+            {
+              "c": 1,
+              "value": "-",
+            },
+            {
+              "c": 2,
+              "value": "-",
+            },
+            {
+              "c": 3,
+              "value": "View deleted",
+            },
+            {
+              "c": 4,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "numFmt": "mm/dd/yyyy",
+              "value": "-",
+            },
+            {
+              "c": 5,
+              "value": "-",
+            },
+            {
+              "c": 6,
+              "value": "-",
+            },
+          ],
+          "height": null,
+          "n": 3,
+        },
+      ],
+    },
+  ],
+  "subject": null,
+}
+`;
+
+exports[`Excel exports, as written > archived column values: date column and notes column 2`] = `
+{
+  "created": "2026-12-08T23:35:26.000Z",
+  "creator": "Unknown",
+  "sheets": [
+    {
+      "columns": [
+        12,
+        48,
+        22,
+        40,
+        22,
+        22,
+      ],
+      "frozen": 1,
+      "name": "Values",
+      "rows": [
+        {
+          "cells": [
+            {
+              "c": 1,
+              "font": {
+                "bold": true,
+              },
+              "value": "RFI",
+            },
+            {
+              "c": 2,
+              "font": {
+                "bold": true,
+              },
+              "value": "Title",
+            },
+            {
+              "c": 3,
+              "font": {
+                "bold": true,
+              },
+              "value": "View",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 4,
+              "font": {
+                "bold": true,
+              },
+              "value": "Value",
+            },
+            {
+              "c": 5,
+              "font": {
+                "bold": true,
+              },
+              "value": "Changed by",
+            },
+            {
+              "c": 6,
+              "font": {
+                "bold": true,
+              },
+              "value": "Changed at",
+            },
+          ],
+          "height": null,
+          "n": 1,
+        },
+        {
+          "cells": [
+            {
+              "c": 1,
+              "value": "0002",
+            },
+            {
+              "c": 2,
+              "value": "-",
+            },
+            {
+              "c": 3,
+              "value": "Whole project",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 4,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "a
+b",
+            },
+            {
+              "c": 5,
+              "value": "-",
+            },
+            {
+              "c": 6,
+              "value": "-",
+            },
+          ],
+          "height": null,
+          "n": 2,
+        },
+      ],
+    },
+  ],
+  "subject": null,
+}
+`;
+
+exports[`Excel exports, as written > dashboard: numbers as numbers, dates as dates, wide title / value columns 1`] = `
+{
+  "created": "2026-12-06T18:00:00.000Z",
+  "creator": "CA Document Manager",
+  "sheets": [
+    {
+      "columns": [
+        12,
+        40,
+      ],
+      "frozen": 1,
+      "name": "Summary",
+      "rows": [
+        {
+          "cells": [
+            {
+              "c": 1,
+              "font": {
+                "bold": true,
+              },
+              "value": "Measure",
+            },
+            {
+              "c": 2,
+              "font": {
+                "bold": true,
+              },
+              "value": "Value",
+            },
+          ],
+          "height": null,
+          "n": 1,
+        },
+        {
+          "cells": [
+            {
+              "c": 1,
+              "value": "Answered",
+            },
+            {
+              "c": 2,
+              "value": "12",
+            },
+          ],
+          "height": null,
+          "n": 2,
+        },
+        {
+          "cells": [
+            {
+              "c": 1,
+              "value": "Empty",
+            },
+          ],
+          "height": null,
+          "n": 3,
+        },
+      ],
+    },
+    {
+      "columns": [
+        12,
+        40,
+        12,
+        12,
+        12,
+      ],
+      "frozen": 1,
+      "name": "RFIs",
+      "rows": [
+        {
+          "cells": [
+            {
+              "c": 1,
+              "font": {
+                "bold": true,
+              },
+              "value": "RFI",
+            },
+            {
+              "c": 2,
+              "font": {
+                "bold": true,
+              },
+              "value": "Title",
+            },
+            {
+              "c": 3,
+              "font": {
+                "bold": true,
+              },
+              "value": "Received",
+            },
+            {
+              "c": 4,
+              "font": {
+                "bold": true,
+              },
+              "value": "Days",
+            },
+            {
+              "c": 5,
+              "font": {
+                "bold": true,
+              },
+              "value": "Updated",
+            },
+          ],
+          "height": null,
+          "n": 1,
+        },
+        {
+          "cells": [
+            {
+              "c": 1,
+              "value": "0001",
+            },
+            {
+              "c": 2,
+              "value": "Beam",
+            },
+            {
+              "c": 3,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "numFmt": "mm/dd/yyyy",
+              "value": {
+                "date": "2026-03-02T00:00:00.000Z",
+              },
+            },
+            {
+              "c": 4,
+              "value": 4,
+            },
+            {
+              "c": 5,
+              "value": "03/05/2026 10:00 AM PT",
+            },
+          ],
+          "height": null,
+          "n": 2,
+        },
+        {
+          "cells": [
+            {
+              "c": 1,
+              "value": "0002",
+            },
+          ],
+          "height": null,
+          "n": 3,
+        },
+      ],
+    },
+  ],
+  "subject": null,
+}
+`;
+
+exports[`Excel exports, as written > view export (Included, Needs review, About): labels, dates, highlight fill, header note 1`] = `
+{
+  "created": "2026-12-06T18:00:00.000Z",
+  "creator": "CA Document Manager",
+  "sheets": [
+    {
+      "columns": [
+        12,
+        60,
+        12,
+        12,
+        12,
+        12,
+        12,
+        12,
+        13,
+      ],
+      "frozen": 1,
+      "name": "Included",
+      "rows": [
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "border": {
+                "bottom": {
+                  "color": {
+                    "argb": "FFE2E8F0",
+                  },
+                  "style": "thin",
+                },
+              },
+              "c": 1,
+              "fill": {
+                "fgColor": {
+                  "argb": "FFF8FAFC",
+                },
+                "pattern": "solid",
+                "type": "pattern",
+              },
+              "font": {
+                "bold": true,
+              },
+              "value": "RFI #",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "border": {
+                "bottom": {
+                  "color": {
+                    "argb": "FFE2E8F0",
+                  },
+                  "style": "thin",
+                },
+              },
+              "c": 2,
+              "fill": {
+                "fgColor": {
+                  "argb": "FFF8FAFC",
+                },
+                "pattern": "solid",
+                "type": "pattern",
+              },
+              "font": {
+                "bold": true,
+              },
+              "value": "Title",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "border": {
+                "bottom": {
+                  "color": {
+                    "argb": "FFE2E8F0",
+                  },
+                  "style": "thin",
+                },
+              },
+              "c": 3,
+              "fill": {
+                "fgColor": {
+                  "argb": "FFF8FAFC",
+                },
+                "pattern": "solid",
+                "type": "pattern",
+              },
+              "font": {
+                "bold": true,
+              },
+              "value": "Created",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "border": {
+                "bottom": {
+                  "color": {
+                    "argb": "FFE2E8F0",
+                  },
+                  "style": "thin",
+                },
+              },
+              "c": 4,
+              "fill": {
+                "fgColor": {
+                  "argb": "FFF8FAFC",
+                },
+                "pattern": "solid",
+                "type": "pattern",
+              },
+              "font": {
+                "bold": true,
+              },
+              "value": "NYA status",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "border": {
+                "bottom": {
+                  "color": {
+                    "argb": "FFE2E8F0",
+                  },
+                  "style": "thin",
+                },
+              },
+              "c": 5,
+              "fill": {
+                "fgColor": {
+                  "argb": "FFF8FAFC",
+                },
+                "pattern": "solid",
+                "type": "pattern",
+              },
+              "font": {
+                "bold": true,
+              },
+              "value": "Due to PM",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "border": {
+                "bottom": {
+                  "color": {
+                    "argb": "FFE2E8F0",
+                  },
+                  "style": "thin",
+                },
+              },
+              "c": 6,
+              "fill": {
+                "fgColor": {
+                  "argb": "FFF8FAFC",
+                },
+                "pattern": "solid",
+                "type": "pattern",
+              },
+              "font": {
+                "bold": true,
+              },
+              "value": "Hot",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "border": {
+                "bottom": {
+                  "color": {
+                    "argb": "FFE2E8F0",
+                  },
+                  "style": "thin",
+                },
+              },
+              "c": 7,
+              "fill": {
+                "fgColor": {
+                  "argb": "FFF8FAFC",
+                },
+                "pattern": "solid",
+                "type": "pattern",
+              },
+              "font": {
+                "bold": true,
+              },
+              "value": "Notes",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "border": {
+                "bottom": {
+                  "color": {
+                    "argb": "FFE2E8F0",
+                  },
+                  "style": "thin",
+                },
+              },
+              "c": 8,
+              "fill": {
+                "fgColor": {
+                  "argb": "FFF8FAFC",
+                },
+                "pattern": "solid",
+                "type": "pattern",
+              },
+              "font": {
+                "bold": true,
+              },
+              "value": "Highlights",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "border": {
+                "bottom": {
+                  "color": {
+                    "argb": "FFE2E8F0",
+                  },
+                  "style": "thin",
+                },
+              },
+              "c": 9,
+              "fill": {
+                "fgColor": {
+                  "argb": "FFF8FAFC",
+                },
+                "pattern": "solid",
+                "type": "pattern",
+              },
+              "font": {
+                "bold": true,
+              },
+              "value": "New/Updated",
+            },
+          ],
+          "height": 20,
+          "n": 1,
+        },
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 1,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "0001",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 2,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "Beam at grid 4",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 3,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "03/01/2026",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 4,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "In review",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 5,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "numFmt": "mm/dd/yyyy",
+              "value": {
+                "date": "2026-03-14T00:00:00.000Z",
+              },
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 6,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "Yes",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 7,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "line one
+line two",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 8,
+              "fill": {
+                "fgColor": {
+                  "argb": "FFFFE2E2",
+                },
+                "pattern": "solid",
+                "type": "pattern",
+              },
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "Hot item",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 9,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "New",
+            },
+          ],
+          "height": 18,
+          "n": 2,
+        },
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 1,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "0002",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 2,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "A much longer title that runs past the sixty character width cap",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 3,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "-",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 4,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "-",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 5,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "-",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 6,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "-",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 7,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "-",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 8,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "-",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 9,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "Updated",
+            },
+          ],
+          "height": 18,
+          "n": 3,
+        },
+      ],
+    },
+    {
+      "columns": [
+        12,
+        12,
+        12,
+        12,
+        12,
+        12,
+        12,
+        12,
+        12,
+        13,
+      ],
+      "frozen": 1,
+      "name": "Needs review",
+      "rows": [
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "border": {
+                "bottom": {
+                  "color": {
+                    "argb": "FFE2E8F0",
+                  },
+                  "style": "thin",
+                },
+              },
+              "c": 1,
+              "fill": {
+                "fgColor": {
+                  "argb": "FFF8FAFC",
+                },
+                "pattern": "solid",
+                "type": "pattern",
+              },
+              "font": {
+                "bold": true,
+              },
+              "value": "RFI #",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "border": {
+                "bottom": {
+                  "color": {
+                    "argb": "FFE2E8F0",
+                  },
+                  "style": "thin",
+                },
+              },
+              "c": 2,
+              "fill": {
+                "fgColor": {
+                  "argb": "FFF8FAFC",
+                },
+                "pattern": "solid",
+                "type": "pattern",
+              },
+              "font": {
+                "bold": true,
+              },
+              "value": "Title",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "border": {
+                "bottom": {
+                  "color": {
+                    "argb": "FFE2E8F0",
+                  },
+                  "style": "thin",
+                },
+              },
+              "c": 3,
+              "fill": {
+                "fgColor": {
+                  "argb": "FFF8FAFC",
+                },
+                "pattern": "solid",
+                "type": "pattern",
+              },
+              "font": {
+                "bold": true,
+              },
+              "value": "Created",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "border": {
+                "bottom": {
+                  "color": {
+                    "argb": "FFE2E8F0",
+                  },
+                  "style": "thin",
+                },
+              },
+              "c": 4,
+              "fill": {
+                "fgColor": {
+                  "argb": "FFF8FAFC",
+                },
+                "pattern": "solid",
+                "type": "pattern",
+              },
+              "font": {
+                "bold": true,
+              },
+              "value": "NYA status",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "border": {
+                "bottom": {
+                  "color": {
+                    "argb": "FFE2E8F0",
+                  },
+                  "style": "thin",
+                },
+              },
+              "c": 5,
+              "fill": {
+                "fgColor": {
+                  "argb": "FFF8FAFC",
+                },
+                "pattern": "solid",
+                "type": "pattern",
+              },
+              "font": {
+                "bold": true,
+              },
+              "value": "Due to PM",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "border": {
+                "bottom": {
+                  "color": {
+                    "argb": "FFE2E8F0",
+                  },
+                  "style": "thin",
+                },
+              },
+              "c": 6,
+              "fill": {
+                "fgColor": {
+                  "argb": "FFF8FAFC",
+                },
+                "pattern": "solid",
+                "type": "pattern",
+              },
+              "font": {
+                "bold": true,
+              },
+              "value": "Hot",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "border": {
+                "bottom": {
+                  "color": {
+                    "argb": "FFE2E8F0",
+                  },
+                  "style": "thin",
+                },
+              },
+              "c": 7,
+              "fill": {
+                "fgColor": {
+                  "argb": "FFF8FAFC",
+                },
+                "pattern": "solid",
+                "type": "pattern",
+              },
+              "font": {
+                "bold": true,
+              },
+              "value": "Notes",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "border": {
+                "bottom": {
+                  "color": {
+                    "argb": "FFE2E8F0",
+                  },
+                  "style": "thin",
+                },
+              },
+              "c": 8,
+              "fill": {
+                "fgColor": {
+                  "argb": "FFF8FAFC",
+                },
+                "pattern": "solid",
+                "type": "pattern",
+              },
+              "font": {
+                "bold": true,
+              },
+              "value": "Highlights",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "border": {
+                "bottom": {
+                  "color": {
+                    "argb": "FFE2E8F0",
+                  },
+                  "style": "thin",
+                },
+              },
+              "c": 9,
+              "fill": {
+                "fgColor": {
+                  "argb": "FFF8FAFC",
+                },
+                "pattern": "solid",
+                "type": "pattern",
+              },
+              "font": {
+                "bold": true,
+              },
+              "value": "Reason",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "border": {
+                "bottom": {
+                  "color": {
+                    "argb": "FFE2E8F0",
+                  },
+                  "style": "thin",
+                },
+              },
+              "c": 10,
+              "fill": {
+                "fgColor": {
+                  "argb": "FFF8FAFC",
+                },
+                "pattern": "solid",
+                "type": "pattern",
+              },
+              "font": {
+                "bold": true,
+              },
+              "value": "New/Updated",
+            },
+          ],
+          "height": 20,
+          "n": 1,
+        },
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 1,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "0003",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 2,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "Doubt",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 3,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "-",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 4,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "-",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 5,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "-",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 6,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "-",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 7,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "-",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 8,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "-",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 9,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "Mismatch",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 10,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "-",
+            },
+          ],
+          "height": 18,
+          "n": 2,
+        },
+      ],
+    },
+    {
+      "columns": [
+        23,
+        24,
+      ],
+      "frozen": 1,
+      "name": "About",
+      "rows": [
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "border": {
+                "bottom": {
+                  "color": {
+                    "argb": "FFE2E8F0",
+                  },
+                  "style": "thin",
+                },
+              },
+              "c": 1,
+              "fill": {
+                "fgColor": {
+                  "argb": "FFF8FAFC",
+                },
+                "pattern": "solid",
+                "type": "pattern",
+              },
+              "font": {
+                "bold": true,
+              },
+              "value": "Item",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "border": {
+                "bottom": {
+                  "color": {
+                    "argb": "FFE2E8F0",
+                  },
+                  "style": "thin",
+                },
+              },
+              "c": 2,
+              "fill": {
+                "fgColor": {
+                  "argb": "FFF8FAFC",
+                },
+                "pattern": "solid",
+                "type": "pattern",
+              },
+              "font": {
+                "bold": true,
+              },
+              "value": "Value",
+            },
+          ],
+          "height": 20,
+          "n": 1,
+        },
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 1,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "View",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 2,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "INC 3",
+            },
+          ],
+          "height": 18,
+          "n": 2,
+        },
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 1,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "Show",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 2,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "With NYA now",
+            },
+          ],
+          "height": 18,
+          "n": 3,
+        },
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 1,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "Search",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 2,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "-",
+            },
+          ],
+          "height": 18,
+          "n": 4,
+        },
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 1,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "Exported at",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 2,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "12/06/2026 10:00 AM PT",
+            },
+          ],
+          "height": 18,
+          "n": 5,
+        },
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 1,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "Data generated at",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 2,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "-",
+            },
+          ],
+          "height": 18,
+          "n": 6,
+        },
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 1,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "Sync running",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 2,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "No",
+            },
+          ],
+          "height": 18,
+          "n": 7,
+        },
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 1,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "Last incremental sync",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 2,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "-",
+            },
+          ],
+          "height": 18,
+          "n": 8,
+        },
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 1,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "Last full sync",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 2,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "-",
+            },
+          ],
+          "height": 18,
+          "n": 9,
+        },
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 1,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "Sync stale",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 2,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "No",
+            },
+          ],
+          "height": 18,
+          "n": 10,
+        },
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 1,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "Sync last error",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 2,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "-",
+            },
+          ],
+          "height": 18,
+          "n": 11,
+        },
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 1,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "Included",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 2,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "2",
+            },
+          ],
+          "height": 18,
+          "n": 12,
+        },
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 1,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "Needs review",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 2,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "1",
+            },
+          ],
+          "height": 18,
+          "n": 13,
+        },
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 1,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "New",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 2,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "0",
+            },
+          ],
+          "height": 18,
+          "n": 14,
+        },
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 1,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "Updated",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 2,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "0",
+            },
+          ],
+          "height": 18,
+          "n": 15,
+        },
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 1,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "Warning",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 2,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "One warning",
+            },
+          ],
+          "height": 18,
+          "n": 16,
+        },
+      ],
+    },
+  ],
+  "subject": null,
+}
+`;
+
+exports[`Excel exports, as written > view export of submittal revision rows: the earlier revision's blank column has a header note 1`] = `
+{
+  "created": "2026-12-06T18:00:00.000Z",
+  "creator": "CA Document Manager",
+  "sheets": [
+    {
+      "columns": [
+        19,
+        15,
+        13,
+      ],
+      "frozen": 1,
+      "name": "Included",
+      "rows": [
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "border": {
+                "bottom": {
+                  "color": {
+                    "argb": "FFE2E8F0",
+                  },
+                  "style": "thin",
+                },
+              },
+              "c": 1,
+              "fill": {
+                "fgColor": {
+                  "argb": "FFF8FAFC",
+                },
+                "pattern": "solid",
+                "type": "pattern",
+              },
+              "font": {
+                "bold": true,
+              },
+              "value": "Number",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "border": {
+                "bottom": {
+                  "color": {
+                    "argb": "FFE2E8F0",
+                  },
+                  "style": "thin",
+                },
+              },
+              "c": 2,
+              "fill": {
+                "fgColor": {
+                  "argb": "FFF8FAFC",
+                },
+                "pattern": "solid",
+                "type": "pattern",
+              },
+              "font": {
+                "bold": true,
+              },
+              "note": "Blank on earlier revisions: ACC keeps this only for the current review round.",
+              "value": "Source status",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "border": {
+                "bottom": {
+                  "color": {
+                    "argb": "FFE2E8F0",
+                  },
+                  "style": "thin",
+                },
+              },
+              "c": 3,
+              "fill": {
+                "fgColor": {
+                  "argb": "FFF8FAFC",
+                },
+                "pattern": "solid",
+                "type": "pattern",
+              },
+              "font": {
+                "bold": true,
+              },
+              "value": "New/Updated",
+            },
+          ],
+          "height": 20,
+          "n": 1,
+        },
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 1,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "03 30 00-12 rev 1",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 2,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "Open",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 3,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "-",
+            },
+          ],
+          "height": 18,
+          "n": 2,
+        },
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 1,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "03 30 00-12 rev 0",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 2,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "-",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 3,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "-",
+            },
+          ],
+          "height": 18,
+          "n": 3,
+        },
+      ],
+    },
+    {
+      "columns": [
+        23,
+        24,
+      ],
+      "frozen": 1,
+      "name": "About",
+      "rows": [
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "border": {
+                "bottom": {
+                  "color": {
+                    "argb": "FFE2E8F0",
+                  },
+                  "style": "thin",
+                },
+              },
+              "c": 1,
+              "fill": {
+                "fgColor": {
+                  "argb": "FFF8FAFC",
+                },
+                "pattern": "solid",
+                "type": "pattern",
+              },
+              "font": {
+                "bold": true,
+              },
+              "value": "Item",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "border": {
+                "bottom": {
+                  "color": {
+                    "argb": "FFE2E8F0",
+                  },
+                  "style": "thin",
+                },
+              },
+              "c": 2,
+              "fill": {
+                "fgColor": {
+                  "argb": "FFF8FAFC",
+                },
+                "pattern": "solid",
+                "type": "pattern",
+              },
+              "font": {
+                "bold": true,
+              },
+              "value": "Value",
+            },
+          ],
+          "height": 20,
+          "n": 1,
+        },
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 1,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "View",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 2,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "All submittals",
+            },
+          ],
+          "height": 18,
+          "n": 2,
+        },
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 1,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "Search",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 2,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "-",
+            },
+          ],
+          "height": 18,
+          "n": 3,
+        },
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 1,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "Exported at",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 2,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "12/06/2026 10:00 AM PT",
+            },
+          ],
+          "height": 18,
+          "n": 4,
+        },
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 1,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "Data generated at",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 2,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "-",
+            },
+          ],
+          "height": 18,
+          "n": 5,
+        },
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 1,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "Sync running",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 2,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "No",
+            },
+          ],
+          "height": 18,
+          "n": 6,
+        },
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 1,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "Last incremental sync",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 2,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "-",
+            },
+          ],
+          "height": 18,
+          "n": 7,
+        },
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 1,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "Last full sync",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 2,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "-",
+            },
+          ],
+          "height": 18,
+          "n": 8,
+        },
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 1,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "Sync stale",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 2,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "No",
+            },
+          ],
+          "height": 18,
+          "n": 9,
+        },
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 1,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "Sync last error",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 2,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "-",
+            },
+          ],
+          "height": 18,
+          "n": 10,
+        },
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 1,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "Included",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 2,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "2",
+            },
+          ],
+          "height": 18,
+          "n": 11,
+        },
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 1,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "Needs review",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 2,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "0",
+            },
+          ],
+          "height": 18,
+          "n": 12,
+        },
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 1,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "New",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 2,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "0",
+            },
+          ],
+          "height": 18,
+          "n": 13,
+        },
+        {
+          "cells": [
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 1,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "Updated",
+            },
+            {
+              "alignment": {
+                "vertical": "top",
+                "wrapText": true,
+              },
+              "c": 2,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "value": "0",
+            },
+          ],
+          "height": 18,
+          "n": 14,
+        },
+      ],
+    },
+  ],
+  "subject": null,
+}
+`;
