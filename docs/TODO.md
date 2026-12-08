@@ -18,14 +18,27 @@ Next, in order:
   tests. #26 INC 3 log Engr fills from "Engineer assigned". Both live.
 - [x] Live: "Engineer assigned" shown on INC 1-6 (audited `view_updated`); private "INC 5 copy" deleted.
 - [x] Local ACC disconnected on `cadocmgr_dev` (tokens gone, identity marked disconnected).
-- [ ] Build **#53**: co-reviewer RFI NYA already answered, still open -> "Open, with others" (out of
-  "With NYA now"). Prove which RFIs move (snapshot `moves`) before switching.
+- [~] **#53** (branch `feat/53-coreviewer-answered`, migration 27 `rfi_derived.open_round_at`): co-reviewer
+  RFI NYA already answered this round, still open -> "Open, with others". Round = since "Received by NYA"
+  or the last reopen (non-open -> open; openRev1 -> openRev2 is the next workflow step, same round).
+  Deploy regroups once at the next sync (`GROUP_RULE_TAG` ":g2"). Proof on the live copy (2026-12-07):
+  snapshots before/after **identical**, 0 RFIs move today (the 2 co-reviewer-only RFIs in "With NYA now",
+  05323.2 / 05835, have no NYA response yet). Reviews: Codex clean; Claude 1 major fixed (unknown round
+  start = not answered, stays with NYA). Merged + deployed 2026-12-07 evening. Known limits (minor, not
+  fixed): a reopen that opens and closes between two syncs is missed; the history crawl never regroups
+  (the round start / received date only count at the next data change or rule pass); `snapshot_cli gate`
+  (closed-RFIs rollout, done) would flag answered co-reviewer RFIs; dashboard `ball_state` also counts
+  earlier accounts (align with #55).
+- [ ] Check after the deploy (2026-12-08 AM): first sync's rule pass regrouped UCSF (`sync done` log /
+  `involvement_hash` ends `:g2`), no "groups updating" left.
 - [ ] Tomorrow AM (2026-12-08): tonight's full sync (01-05 PT) changed ~0, no ERROR (C3 done criterion).
 - [ ] Delete locked leftover folders in `.claude/worktrees/` (`c3-main`, `review-final`, `release-next2`
   and older ones) after a restart.
 - [ ] Later: ag-grid 36, lucide 1.x, eslint 10 (+22 react-hooks 7.1 refactors), httpx2 (breaks one SSE
   test); npm audit 7 moderate (glob, uuid via existing deps); flaky timing
-  `test_member_access_under_3ms_p95` (3.1-3.4 ms solo).
+  `test_member_access_under_3ms_p95` (3.1-3.4 ms solo); flaky `test_activity.py::
+  test_activity_crawl_capped_nya_first_then_newest` (fails on `main` too, ~half the runs at 19:00 PT;
+  likely time-of-day dependent).
 
 ## Needs you
 - [ ] **(you)** Submittals switch-on: Project setup -> Document types -> Submittals on; Log formats ->

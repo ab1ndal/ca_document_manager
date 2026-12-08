@@ -639,3 +639,24 @@ def test_trim_activity_checked_warns_when_nothing_parses(caplog):
         assert trim_activity_checked(None) == ([], 0)
     assert len(caplog.records) == 1
     stats.reset()
+
+
+def test_last_open_round_at_latest_reopen_only():
+    from datetime import datetime, timezone
+
+    from backend.history import last_open_round_at
+    log = [
+        {"published": "2026-01-01T00:00:00Z", "differences": [
+            {"propertyName": "status", "oldValue": "submitted", "newValue": "openRev1"}]},
+        {"published": "2026-01-02T00:00:00Z", "differences": [  # next workflow step
+            {"propertyName": "status", "oldValue": "openRev1", "newValue": "openRev2"}]},
+        {"published": "2026-01-05T00:00:00Z", "differences": [  # wrapped values
+            {"propertyName": "status", "oldValue": {"name": "answeredRev1"},
+             "newValue": {"name": "openRev2"}}]},
+        {"published": "2026-01-06T00:00:00Z", "differences": [
+            {"propertyName": "status", "oldValue": "openRev2", "newValue": "answeredRev1"}]},
+        "junk", {"published": "bad", "differences": []},
+    ]
+    assert last_open_round_at(log) == datetime(2026, 1, 5, tzinfo=timezone.utc)
+    assert last_open_round_at(log[1:2]) is None
+    assert last_open_round_at(None) is None

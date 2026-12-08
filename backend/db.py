@@ -1234,6 +1234,15 @@ CREATE INDEX submittal_revisions_group ON submittal_revisions (project_id, view_
 """
 
 
+# Migration 27 (#53): `rfi_derived.open_round_at`, the start of NYA's current answer round when
+# the sync saw a status change into an open status (`rfi_rules.reopen_stamp`), or the last
+# reopen in the stored activity log (filled by the regroup pass). A co-reviewer RFI NYA answered
+# since the round started leaves "With NYA now". Expand only: one nullable column.
+_MIGRATION_OPEN_ROUND = """SET LOCAL lock_timeout = '5s';
+ALTER TABLE rfi_derived ADD COLUMN open_round_at timestamptz;
+"""
+
+
 # (version, sql). Append only; never edit an applied migration.
 MIGRATIONS: list[tuple[int, str]] = [
     (1, _MIGRATION_1),
@@ -1262,6 +1271,7 @@ MIGRATIONS: list[tuple[int, str]] = [
     (24, _MIGRATION_CELL_LOCKS),
     (25, _MIGRATION_PEOPLE_DIRECTORY),
     (26, _MIGRATION_SUBMITTAL_REVISIONS),
+    (27, _MIGRATION_OPEN_ROUND),
 ]
 
 DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",

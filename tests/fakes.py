@@ -31,7 +31,7 @@ from backend.errors import (AccAuthExpired, AccError, CellLocked, Conflict, Forb
                             StaleCatalog, StaleInternalColumn, StaleRule, StaleSettings,
                             StaleView, TooManyLocks, ViewHasInternalColumns)
 from backend.initials import check_initials, unique_initials
-from backend.history import log_is_current
+from backend.history import last_open_round_at, log_is_current
 from backend.rfi_columns import extract_columns, parse_ts
 from backend.secrets_box import SecretBox, TokenCryptoError, generate_key
 from backend.store import (
@@ -98,6 +98,9 @@ from backend.store import (
     fallback_involved,
     is_terminal,
     view_group,
+    round_start,
+    answered_as_reviewer,
+    reopen_stamp,
     GROUP_CLOSED,
     VIEW_GROUPS,
     detail_stale_after,
@@ -3093,12 +3096,18 @@ class InMemoryStore:
             cols = extract_columns(data)
             sc = bool(scope(data)) if scope is not None else fallback_in_scope(data, user)
             inv = bool(involved(data)) if involved is not None else fallback_involved(data, user)
-            grp = view_group(cols["status"], inv)
+            stored = derived.get(rid) or {}
+            orr = None if old is None else reopen_stamp(
+                old.columns["status"], cols["status"], old.row_updated_at,
+                stored.get("open_round_at"))
+            grp = view_group(cols["status"], inv, inv and answered_as_reviewer(
+                data, user, round_start(None if old is None else stored.get("received_v2"), orr)))
             if old is None:
                 became = now if (sc if scope is None else enters_with_nya(
                     grp, is_new=True, prev_group=None, prev_deleted=False)) else None
                 self._rfis[key] = _Row(data, cols, now, became, detail, None, sc, now)
-                self._write_involvement(derived, rid, inv, grp, user, now, stale=False)
+                self._write_involvement(derived, rid, inv, grp, user, now, stale=False,
+                                        open_round_at=None)
                 written += 1
                 continue
             was = old.deleted_at is None and old.in_scope
@@ -3124,17 +3133,20 @@ class InMemoryStore:
             elif enters_with_nya(grp, is_new=False, prev_group=prev.get("view_group"),
                                  prev_deleted=was_deleted):
                 old.became_candidate_at = now
-            self._write_involvement(derived, rid, inv, grp, user, now, stale=stale)
+            self._write_involvement(derived, rid, inv, grp, user, now, stale=stale,
+                                    open_round_at=orr)
             written += 1
         if written:
             self._moved(rows=True)  # unchanged rows write nothing (Postgres: IS DISTINCT FROM)
         return written
 
     def _write_involvement(self, derived, rid, inv, grp, user, now, *, stale,
-                           observed=True) -> None:
-        """The current-data half of a written row (sticky mark, group, detail_stale;
-        `stale` None = unchanged)."""
+                           observed=True, open_round_at=...) -> None:
+        """The current-data half of a written row (sticky mark, group, detail_stale,
+        open_round_at; `stale` None = unchanged, `open_round_at` ... = unchanged)."""
         e = self._derived_row(derived, rid)
+        if open_round_at is not ...:
+            e["open_round_at"] = open_round_at
         if inv:
             if observed:
                 e["nya_observed_at"] = e.get("nya_observed_at") or now
@@ -3365,14 +3377,18 @@ class InMemoryStore:
                 if p != project_id:
                     continue
                 inv = bool(involved(copy.deepcopy(r.data)))
-                grp = view_group(r.columns["status"], inv)
                 e = self._derived_row(derived, rid)
+                orr = e.get("open_round_at")
+                if orr is None and r.columns["status"] in OPEN_STATUSES:
+                    orr = last_open_round_at(e.get("acts"))  # #53: as Postgres
+                grp = view_group(r.columns["status"], inv, inv and answered_as_reviewer(
+                    r.data, user, round_start(e.get("received_v2"), orr)))
                 if inv and e.get("nya_first_seen_at") is None:
                     marked += 1
                 if e.get("view_group") != grp:
                     regrouped += 1
                 self._write_involvement(derived, rid, inv, grp, user, now, stale=None,
-                                        observed=False)
+                                        observed=False, open_round_at=orr)
             self._projects[project_id]["involvement_hash"] = involvement_hash
             return {"marked": marked, "regrouped": regrouped}
 
@@ -4506,7 +4522,8 @@ class InMemoryStore:
                         "nyaSeenSource": d[i].get("nya_seen_source"),
                         "nyaSeenAccount": d[i].get("nya_seen_account"),
                         "viewGroup": d[i].get("view_group"),
-                        "detailStale": bool(d[i].get("detail_stale"))}
+                        "detailStale": bool(d[i].get("detail_stale")),
+                        "openRoundAt": d[i].get("open_round_at")}
                     for i in ids if i in d}
 
     def rfi_received(self, project_id, ids) -> dict[str, dict]:

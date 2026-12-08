@@ -26,7 +26,7 @@ ME = fx.NYA_USER_ID
 OTHER = fx.OTHER_USER_ID
 # get_rfi_derived's involvement keys before anything marks or groups the RFI (migration 12)
 INV0 = {"nyaFirstSeenAt": None, "nyaLastSeenAt": None, "nyaSeenSource": None,
-        "nyaSeenAccount": None, "viewGroup": None, "detailStale": False}
+        "nyaSeenAccount": None, "viewGroup": None, "detailStale": False, "openRoundAt": None}
 
 
 @pytest.fixture(params=["memory_store", pytest.param("pg_store", marks=pytest.mark.db)])
@@ -3962,7 +3962,7 @@ def test_migration_11_attachment_files_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[10] == (11, db._MIGRATION_ATTACHMENT_FILES)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27]
     sql = db._MIGRATION_ATTACHMENT_FILES
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "NOT NULL"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -3990,7 +3990,7 @@ def test_migration_14_history_inaccessible_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[13] == (14, db._MIGRATION_HISTORY_INACCESSIBLE)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27]
     sql = db._MIGRATION_HISTORY_INACCESSIBLE
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -4003,7 +4003,7 @@ def test_migration_16_history_attempts_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[15] == (16, db._MIGRATION_HISTORY_ATTEMPTS)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27]
     sql = db._MIGRATION_HISTORY_ATTEMPTS
     # older code still running during a deploy keeps writing rfi_derived.history_attempted_at
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER"):
@@ -4022,7 +4022,7 @@ def test_migration_17_audit_append_only_shape():
 
     sql = db._MIGRATION_AUDIT_APPEND_ONLY
     assert db.MIGRATIONS[16] == (17, sql)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27]
     assert problems(sql) == []
     for part in ("BEFORE UPDATE OR DELETE ON audit_log", "FOR EACH ROW",
                  "BEFORE TRUNCATE ON audit_log", "FOR EACH STATEMENT",
@@ -4046,7 +4046,7 @@ def test_migration_12_closed_rfis_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[11] == (12, db._MIGRATION_CLOSED_RFIS)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27]
     sql = db._MIGRATION_CLOSED_RFIS
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -4889,6 +4889,113 @@ def test_refresh_involvement_marks_regroups_sets_hash(store, clock, rfi_factory)
     assert store.refresh_involvement(P, _widened, "inv-1") == {"marked": 0, "regrouped": 0}
     with pytest.raises(KeyError):
         store.refresh_involvement("nope-1", _widened, "h")
+
+
+def _resp(user, at):
+    return {"id": f"resp-{user}-{at.timestamp()}", "createdBy": user,
+            "createdAt": at.isoformat().replace("+00:00", "Z")}
+
+
+def test_coreviewer_answered_leaves_with_nya_now(store, clock, rfi_factory):
+    """#53: co-reviewer (not assignee) RFI NYA answered, still open -> group 2; an assignee
+    one stays in group 1; a response by someone else changes nothing."""
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    t0 = clock()
+    co = rfi_factory(status="open", assignedTo=[{"id": OTHER}], coReviewers=[{"id": ME}],
+                     responses=[_resp(ME, t0)])
+    asg = rfi_factory(status="open", coReviewers=[{"id": ME}], responses=[_resp(ME, t0)])
+    other = rfi_factory(status="open", assignedTo=[{"id": OTHER}], coReviewers=[{"id": ME}],
+                        responses=[_resp(OTHER, t0)])
+    store.upsert_detail_rows(P, [co, asg, other], involved=_widened)
+    # "Received by NYA" unknown (history not read): the round start is unknown, NYA keeps it
+    assert [_d(store, r["id"])["viewGroup"] for r in (co, asg, other)] == [1, 1, 1]
+    store.set_received_v2(P, {r["id"]: (t0, "h1") for r in (co, asg, other)})
+    clock.advance(minutes=1)
+    store.upsert_detail_rows(P, [{**r, "title": "seen again"} for r in (co, asg, other)],
+                             involved=_widened)
+    assert [_d(store, r["id"])["viewGroup"] for r in (co, asg, other)] == [2, 1, 1]
+    assert _d(store, co["id"])["nyaFirstSeenAt"] == t0  # still marked: listed under group 2
+
+
+def test_coreviewer_answer_before_received_does_not_count(store, clock, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    t0 = clock()
+    r = rfi_factory(status="open", assignedTo=[{"id": OTHER}], coReviewers=[{"id": ME}])
+    store.upsert_detail_rows(P, [r], involved=_widened)
+    store.set_received_v2(P, {r["id"]: (t0 + timedelta(hours=2), "h1")})
+    store.upsert_detail_rows(P, [{**r, "responses": [_resp(ME, t0 + timedelta(hours=1))]}],
+                             involved=_widened)
+    assert _d(store, r["id"])["viewGroup"] == 1
+    store.upsert_detail_rows(P, [{**r, "responses": [_resp(ME, t0 + timedelta(hours=2))]}],
+                             involved=_widened)
+    assert _d(store, r["id"])["viewGroup"] == 2
+
+
+def _all(data):
+    return True
+
+
+def test_reopen_starts_a_new_round(store, clock, rfi_factory):
+    """#53: a status change into open stamps `open_round_at` at the previous write; NYA's
+    earlier answer no longer counts until NYA answers again."""
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    t0 = clock()
+    first = _resp(ME, t0)
+    r = rfi_factory(status="open", assignedTo=[{"id": OTHER}], coReviewers=[{"id": ME}])
+    store.upsert_detail_rows(P, [r], involved=_widened, scope=_all)
+    store.set_received_v2(P, {r["id"]: (t0, "h1")})
+    r = {**r, "responses": [first]}
+    store.upsert_detail_rows(P, [r], involved=_widened, scope=_all)
+    assert _d(store, r["id"])["viewGroup"] == 2
+    t1 = clock.advance(hours=1)
+    store.upsert_detail_rows(P, [{**r, "status": "answered"}], involved=_widened, scope=_all)
+    assert (_d(store, r["id"])["viewGroup"], _d(store, r["id"])["openRoundAt"]) == (2, None)
+    t2 = clock.advance(hours=1)
+    store.upsert_detail_rows(P, [{**r, "status": "openRev1"}], involved=_widened, scope=_all)
+    d = _d(store, r["id"])
+    assert (d["viewGroup"], d["openRoundAt"]) == (1, t1)  # stamped at the "answered" write
+    assert store.get_rfi(P, r["id"]).became_candidate_at == t2  # an entry into group 1
+    clock.advance(hours=1)
+    store.upsert_detail_rows(P, [{**r, "status": "openRev1", "title": "edited"}],
+                             involved=_widened, scope=_all)
+    assert (_d(store, r["id"])["viewGroup"], _d(store, r["id"])["openRoundAt"]) == (1, t1)
+    again = _resp(ME, clock.advance(hours=1))
+    store.upsert_detail_rows(P, [{**r, "status": "openRev1", "title": "edited",
+                                  "responses": [first, again]}], involved=_widened, scope=_all)
+    assert (_d(store, r["id"])["viewGroup"], _d(store, r["id"])["openRoundAt"]) == (2, t1)
+
+
+def test_refresh_involvement_regroups_answered_coreviewer_and_fills_round(store, clock,
+                                                                          rfi_factory):
+    """#53 rollout: the rule pass (stale involvement hash) moves answered co-reviewer RFIs to
+    group 2 and takes the round start of an RFI reopened before the stamp from its log."""
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    t0 = clock()
+    old = _resp(ME, t0)
+    plain = rfi_factory(status="open", assignedTo=[{"id": OTHER}], coReviewers=[{"id": ME}],
+                        responses=[old])
+    reopened = rfi_factory(status="openRev1", assignedTo=[{"id": OTHER}],
+                           coReviewers=[{"id": ME}], responses=[old])
+    store.upsert_detail_rows(P, [plain, reopened], involved=lambda d: True)
+    store.set_received_v2(P, {plain["id"]: (t0, "h1"), reopened["id"]: (t0, "h1")})
+    reopen_at = t0 + timedelta(days=1)
+    store.set_activity_log(P, {reopened["id"]: ("sig", None, [
+        {"id": "a1", "published": "2026-01-01T00:00:00Z", "model": "rfi",
+         "differences": [{"propertyName": "status", "oldValue": "draft", "newValue": "open"}]},
+        {"id": "a2", "published": reopen_at.isoformat().replace("+00:00", "Z"), "model": "rfi",
+         "differences": [{"propertyName": "status", "oldValue": "answered",
+                          "newValue": "openRev1"}]},
+        {"id": "a3", "published": (reopen_at + timedelta(hours=1)).isoformat().replace(
+            "+00:00", "Z"), "model": "rfi",  # the next workflow step: same round
+         "differences": [{"propertyName": "status", "oldValue": "openRev1",
+                          "newValue": "openRev2"}]}])})
+    clock.advance(days=2)
+    store.refresh_involvement(P, _widened, "inv-new")
+    assert _d(store, plain["id"])["viewGroup"] == 2
+    d = _d(store, reopened["id"])
+    assert (d["viewGroup"], d["openRoundAt"]) == (1, reopen_at)
+    assert _d(store, plain["id"])["openRoundAt"] is None
 
 
 def test_refresh_involvement_narrower_rule_keeps_marks(store, clock, rfi_factory):
@@ -6356,7 +6463,7 @@ def test_migrations_list_includes_sync_runs():
     from backend import db
     from tests.test_migrations_lint import problems
     assert db.MIGRATIONS[18] == (19, db._MIGRATION_SYNC_RUNS)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27]
     assert problems(db._MIGRATION_SYNC_RUNS) == []
     from backend.pg_store import _VIEW_GENERATION_SQL
     assert "sync_runs" not in _VIEW_GENERATION_SQL
@@ -6622,7 +6729,7 @@ def test_migration_20_audit_search_shape():
 
     sql = db._MIGRATION_AUDIT_SEARCH
     assert dict(db.MIGRATIONS)[20] == sql
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27]
     assert problems(sql) == []
     for name in AUDIT_SEARCH_INDEXES:
         assert f"CREATE INDEX {name} ON audit_log" in sql
@@ -6658,7 +6765,7 @@ def test_migration_20_lock_timeout_fails_fast_and_retries():
             assert holder.execute(
                 "SELECT max(version) FROM schema_migrations").fetchone()[0] == 19
             holder.rollback()
-        assert db.migrate(pool) == [20, 22, 23, 24, 25, 26]
+        assert db.migrate(pool) == [20, 22, 23, 24, 25, 26, 27]
         with pool.connection() as conn:
             assert _audit_indexes(conn) == set(AUDIT_SEARCH_INDEXES)
 
@@ -6843,7 +6950,7 @@ def test_migration_22_shape():
     sql = dict(db.MIGRATIONS)[22]
     assert sql is db._MIGRATION_SUBMITTALS
     assert sql.startswith("SET LOCAL lock_timeout")
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27]
     assert problems(sql) == []
     assert "REFERENCES" not in sql  # no foreign keys on the new tables
     for t in ("submittals", "submittal_derived", "submittal_crawl", "submittal_lookups",
@@ -8769,7 +8876,7 @@ def test_migration_25_is_additive():
 
     sql = db._MIGRATION_PEOPLE_DIRECTORY
     assert dict(db.MIGRATIONS)[25] is sql
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27]
     assert problems(sql) == []
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE FROM", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"\b{word}\b", sql, re.I) is None, word
@@ -11515,7 +11622,7 @@ ACCOUNT_KEY = f"account:user:{ME}"
 def test_migration_26_listed():
     from backend import db
 
-    assert [v for v, _ in db.MIGRATIONS][-1] == 26
+    assert 26 in [v for v, _ in db.MIGRATIONS]
 
 
 def test_migration_26_shape():

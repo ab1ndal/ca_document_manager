@@ -4,9 +4,10 @@ received/scope rules (an unusable rule) and RFI-number matching. No I/O; `backen
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from typing import TYPE_CHECKING, Iterable
 
-from backend.rfi_columns import extract_columns
+from backend.rfi_columns import extract_columns, parse_ts
 
 if TYPE_CHECKING:
     from backend.store import StoredRfi
@@ -61,12 +62,55 @@ def is_ignored(status, history_inaccessible_at=None) -> bool:
     return status in IGNORED_STATUSES or history_inaccessible_at is not None
 
 
-def view_group(status: str | None, involved_now: bool) -> int:
-    """3 = terminal; 1 = open (OPEN_STATUSES) and NYA involved now; 2 = everything else
-    (answered/draft/submitted/unknown codes whatever the assignee, open rows not with NYA)."""
+def view_group(status: str | None, involved_now: bool, answered_as_reviewer: bool = False) -> int:
+    """3 = terminal; 1 = open (OPEN_STATUSES), NYA involved now and not `answered_as_reviewer`
+    (#53: a co-reviewer RFI NYA already answered this round waits on others); 2 = everything
+    else (answered/draft/submitted/unknown codes whatever the assignee, open rows not with
+    NYA)."""
     if is_terminal(status):
         return GROUP_CLOSED
-    return GROUP_WITH_NYA if status in OPEN_STATUSES and involved_now else GROUP_OPEN_OTHER
+    return (GROUP_WITH_NYA if status in OPEN_STATUSES and involved_now
+            and not answered_as_reviewer else GROUP_OPEN_OTHER)
+
+
+def round_start(received_at: datetime | None, open_round_at: datetime | None) -> datetime | None:
+    """Start of NYA's current answer round: the later of "Received by NYA" and the last
+    observed reopen (`rfi_derived.open_round_at`); None when neither is known."""
+    known = [t for t in (received_at, open_round_at) if t is not None]
+    return max(known) if known else None
+
+
+def answered_as_reviewer(data: dict, user_id: str | None, since: datetime | None) -> bool:
+    """#53: NYA's account (`user_id`) is not an assignee and wrote a response created at/after
+    `since`. Always False without a `user_id` or a `since`: an unknown round start (history not
+    read yet) keeps the RFI with NYA rather than counting an answer of an earlier round (an RFI
+    reopened before it was first stored)."""
+    if (not user_id or since is None
+            or user_id in (extract_columns(data).get("assigned_ids") or [])):
+        return False
+    for r in data.get("responses") or []:
+        if not isinstance(r, dict) or r.get("createdBy") != user_id:
+            continue
+        try:
+            at = parse_ts(r.get("createdAt"))
+        except (TypeError, ValueError):
+            continue
+        if at is not None and at >= since:
+            return True
+    return False
+
+
+def reopen_stamp(prev_status: str | None, new_status: str | None,
+                 prev_written_at: datetime | None, stored: datetime | None) -> datetime | None:
+    """`open_round_at` of a written row: a move from a non-open status into OPEN_STATUSES (a
+    reopen: answered -> open, answeredRev1 -> openRev2, closed -> ...) starts a new round at the
+    previous write of the row (the last time it was stored non-open; ACC reopened it after that,
+    and no response of the earlier round is later). Else `stored`. A step between open statuses
+    (openRev1 -> openRev2, the review workflow's next step, or back) is the same round."""
+    if (prev_status is not None and prev_status not in OPEN_STATUSES
+            and new_status in OPEN_STATUSES and prev_written_at is not None):
+        return prev_written_at
+    return stored
 
 
 def enters_with_nya(group: int, *, is_new: bool, prev_group: int | None,

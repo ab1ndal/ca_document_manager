@@ -389,6 +389,13 @@ def rederive_received(store, project_id: str, limit: int | None = REDERIVE_BATCH
 
 # ---------------------------------------------------------------- NYA involvement (mark, group)
 
+# The stored groups depend on the received rule and on the group rule (`rfi_rules.view_group`);
+# a change of the group rule bumps this tag, so every project's `involvement_hash` goes stale
+# and the next sync's rule pass regroups every stored RFI once. Never part of `received_hash`
+# (that would re-derive every received date for nothing). ":g2" = #53.
+GROUP_RULE_TAG = ":g2"
+
+
 def involvement_predicate(store, project_id: str, ctx: ConditionContext | None = None, *,
                           kind: str = KIND) -> tuple[ScopeFn, str] | CompileError:
     """The received rule on current RFI data (assignee / co-reviewer now; history people
@@ -409,7 +416,7 @@ def involvement_predicate(store, project_id: str, ctx: ConditionContext | None =
     rule = _received_rule(store, project_id, ctx)
     if isinstance(rule, CompileError):
         return rule
-    return rule[0].matches, rule[1]
+    return rule[0].matches, f"{rule[1]}{GROUP_RULE_TAG}"
 
 
 def involvement_current(store, project_id: str, ctx: ConditionContext | None = None, *,
