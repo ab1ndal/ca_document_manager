@@ -1,5 +1,5 @@
 // Every Excel export, written by the app's xlsx writer (`lib/excel.js`) from fixed rows and read
-// back from the file: sheet names, frozen rows, column widths, cell values and types (dates as
+// back from the file: sheet names, frozen rows, column widths and styles, cell values and types (dates as
 // dates), number formats, fonts, fills, borders, alignment, notes, workbook subject. The stored
 // snapshot (`__snapshots__/excelOutput.test.js.snap`) was recorded from the exceljs writer; any
 // writer change must keep it, or list each difference. `EXCEL_SAMPLES_DIR=<dir>` also saves each
@@ -50,7 +50,13 @@ async function readBack(wb) {
   back.eachSheet((ws) => {
     const view = ws.views?.[0] || {};
     const columns = [];
-    for (let i = 1; i <= ws.columnCount; i++) columns.push(ws.getColumn(i).width ?? null);
+    for (let i = 1; i <= ws.columnCount; i++) {
+      // column styles reach cells added later and empty ones (archived values: Value dates, wrap)
+      const col = ws.getColumn(i);
+      columns.push(Object.fromEntries(Object.entries({
+        width: col.width ?? null, numFmt: col.numFmt || undefined, alignment: defined(col.alignment), font: defined(col.font),
+      }).filter(([, v]) => v !== undefined)));
+    }
     const rows = [];
     ws.eachRow({ includeEmpty: false }, (row, n) => {
       const cells = [];

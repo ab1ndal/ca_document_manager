@@ -7,27 +7,69 @@ exports[`Excel exports, as written > INC 3 log: master headers, dates, suggested
   "sheets": [
     {
       "columns": [
-        16,
-        16,
-        60,
-        16,
-        16,
-        16,
-        13,
-        13,
-        13,
-        13,
-        16,
-        16,
-        60,
-        16,
-        16,
-        16,
-        16,
-        16,
-        16,
-        16,
-        16,
+        {
+          "width": 16,
+        },
+        {
+          "width": 16,
+        },
+        {
+          "width": 60,
+        },
+        {
+          "width": 16,
+        },
+        {
+          "width": 16,
+        },
+        {
+          "width": 16,
+        },
+        {
+          "width": 13,
+        },
+        {
+          "width": 13,
+        },
+        {
+          "width": 13,
+        },
+        {
+          "width": 13,
+        },
+        {
+          "width": 16,
+        },
+        {
+          "width": 16,
+        },
+        {
+          "width": 60,
+        },
+        {
+          "width": 16,
+        },
+        {
+          "width": 16,
+        },
+        {
+          "width": 16,
+        },
+        {
+          "width": 16,
+        },
+        {
+          "width": 16,
+        },
+        {
+          "width": 16,
+        },
+        {
+          "width": 16,
+        },
+        {
+          "width": 16,
+        },
       ],
       "frozen": 1,
       "name": "RFIs",
@@ -416,22 +458,54 @@ exports[`Excel exports, as written > Submittals log: OVERDUE, dates, header note
   "sheets": [
     {
       "columns": [
-        16,
-        16,
-        16,
-        16,
-        48,
-        13,
-        13,
-        13,
-        13,
-        16,
-        48,
-        48,
-        16,
-        16,
-        16,
-        16,
+        {
+          "width": 16,
+        },
+        {
+          "width": 16,
+        },
+        {
+          "width": 16,
+        },
+        {
+          "width": 16,
+        },
+        {
+          "width": 48,
+        },
+        {
+          "width": 13,
+        },
+        {
+          "width": 13,
+        },
+        {
+          "width": 13,
+        },
+        {
+          "width": 13,
+        },
+        {
+          "width": 16,
+        },
+        {
+          "width": 48,
+        },
+        {
+          "width": 48,
+        },
+        {
+          "width": 16,
+        },
+        {
+          "width": 16,
+        },
+        {
+          "width": 16,
+        },
+        {
+          "width": 16,
+        },
       ],
       "frozen": 1,
       "name": "Submittals",
@@ -728,12 +802,34 @@ exports[`Excel exports, as written > archived column values: date column and not
   "sheets": [
     {
       "columns": [
-        12,
-        48,
-        22,
-        40,
-        22,
-        22,
+        {
+          "width": 12,
+        },
+        {
+          "width": 48,
+        },
+        {
+          "width": 22,
+        },
+        {
+          "font": {
+            "color": {
+              "theme": 1,
+            },
+            "family": 2,
+            "name": "Calibri",
+            "scheme": "minor",
+            "size": 11,
+          },
+          "numFmt": "mm/dd/yyyy",
+          "width": 40,
+        },
+        {
+          "width": 22,
+        },
+        {
+          "width": 22,
+        },
       ],
       "frozen": 1,
       "name": "Values",
@@ -883,12 +979,37 @@ exports[`Excel exports, as written > archived column values: date column and not
   "sheets": [
     {
       "columns": [
-        12,
-        48,
-        22,
-        40,
-        22,
-        22,
+        {
+          "width": 12,
+        },
+        {
+          "width": 48,
+        },
+        {
+          "width": 22,
+        },
+        {
+          "alignment": {
+            "vertical": "top",
+            "wrapText": true,
+          },
+          "font": {
+            "color": {
+              "theme": 1,
+            },
+            "family": 2,
+            "name": "Calibri",
+            "scheme": "minor",
+            "size": 11,
+          },
+          "width": 40,
+        },
+        {
+          "width": 22,
+        },
+        {
+          "width": 22,
+        },
       ],
       "frozen": 1,
       "name": "Values",
@@ -1003,8 +1124,12 @@ exports[`Excel exports, as written > dashboard: numbers as numbers, dates as dat
   "sheets": [
     {
       "columns": [
-        12,
-        40,
+        {
+          "width": 12,
+        },
+        {
+          "width": 40,
+        },
       ],
       "frozen": 1,
       "name": "Summary",
@@ -1057,11 +1182,21 @@ exports[`Excel exports, as written > dashboard: numbers as numbers, dates as dat
     },
     {
       "columns": [
-        12,
-        40,
-        12,
-        12,
-        12,
+        {
+          "width": 12,
+        },
+        {
+          "width": 40,
+        },
+        {
+          "width": 12,
+        },
+        {
+          "width": 12,
+        },
+        {
+          "width": 12,
+        },
       ],
       "frozen": 1,
       "name": "RFIs",
@@ -1169,15 +1304,150 @@ exports[`Excel exports, as written > view export (Included, Needs review, About)
   "sheets": [
     {
       "columns": [
-        12,
-        60,
-        12,
-        12,
-        12,
-        12,
-        12,
-        12,
-        13,
+        {
+          "alignment": {
+            "vertical": "top",
+            "wrapText": true,
+          },
+          "font": {
+            "color": {
+              "theme": 1,
+            },
+            "family": 2,
+            "name": "Calibri",
+            "scheme": "minor",
+            "size": 11,
+          },
+          "width": 12,
+        },
+        {
+          "alignment": {
+            "vertical": "top",
+            "wrapText": true,
+          },
+          "font": {
+            "color": {
+              "theme": 1,
+            },
+            "family": 2,
+            "name": "Calibri",
+            "scheme": "minor",
+            "size": 11,
+          },
+          "width": 60,
+        },
+        {
+          "alignment": {
+            "vertical": "top",
+            "wrapText": true,
+          },
+          "font": {
+            "color": {
+              "theme": 1,
+            },
+            "family": 2,
+            "name": "Calibri",
+            "scheme": "minor",
+            "size": 11,
+          },
+          "width": 12,
+        },
+        {
+          "alignment": {
+            "vertical": "top",
+            "wrapText": true,
+          },
+          "font": {
+            "color": {
+              "theme": 1,
+            },
+            "family": 2,
+            "name": "Calibri",
+            "scheme": "minor",
+            "size": 11,
+          },
+          "width": 12,
+        },
+        {
+          "alignment": {
+            "vertical": "top",
+            "wrapText": true,
+          },
+          "font": {
+            "color": {
+              "theme": 1,
+            },
+            "family": 2,
+            "name": "Calibri",
+            "scheme": "minor",
+            "size": 11,
+          },
+          "width": 12,
+        },
+        {
+          "alignment": {
+            "vertical": "top",
+            "wrapText": true,
+          },
+          "font": {
+            "color": {
+              "theme": 1,
+            },
+            "family": 2,
+            "name": "Calibri",
+            "scheme": "minor",
+            "size": 11,
+          },
+          "width": 12,
+        },
+        {
+          "alignment": {
+            "vertical": "top",
+            "wrapText": true,
+          },
+          "font": {
+            "color": {
+              "theme": 1,
+            },
+            "family": 2,
+            "name": "Calibri",
+            "scheme": "minor",
+            "size": 11,
+          },
+          "width": 12,
+        },
+        {
+          "alignment": {
+            "vertical": "top",
+            "wrapText": true,
+          },
+          "font": {
+            "color": {
+              "theme": 1,
+            },
+            "family": 2,
+            "name": "Calibri",
+            "scheme": "minor",
+            "size": 11,
+          },
+          "width": 12,
+        },
+        {
+          "alignment": {
+            "vertical": "top",
+            "wrapText": true,
+          },
+          "font": {
+            "color": {
+              "theme": 1,
+            },
+            "family": 2,
+            "name": "Calibri",
+            "scheme": "minor",
+            "size": 11,
+          },
+          "width": 13,
+        },
       ],
       "frozen": 1,
       "name": "Included",
@@ -1755,16 +2025,166 @@ line two",
     },
     {
       "columns": [
-        12,
-        12,
-        12,
-        12,
-        12,
-        12,
-        12,
-        12,
-        12,
-        13,
+        {
+          "alignment": {
+            "vertical": "top",
+            "wrapText": true,
+          },
+          "font": {
+            "color": {
+              "theme": 1,
+            },
+            "family": 2,
+            "name": "Calibri",
+            "scheme": "minor",
+            "size": 11,
+          },
+          "width": 12,
+        },
+        {
+          "alignment": {
+            "vertical": "top",
+            "wrapText": true,
+          },
+          "font": {
+            "color": {
+              "theme": 1,
+            },
+            "family": 2,
+            "name": "Calibri",
+            "scheme": "minor",
+            "size": 11,
+          },
+          "width": 12,
+        },
+        {
+          "alignment": {
+            "vertical": "top",
+            "wrapText": true,
+          },
+          "font": {
+            "color": {
+              "theme": 1,
+            },
+            "family": 2,
+            "name": "Calibri",
+            "scheme": "minor",
+            "size": 11,
+          },
+          "width": 12,
+        },
+        {
+          "alignment": {
+            "vertical": "top",
+            "wrapText": true,
+          },
+          "font": {
+            "color": {
+              "theme": 1,
+            },
+            "family": 2,
+            "name": "Calibri",
+            "scheme": "minor",
+            "size": 11,
+          },
+          "width": 12,
+        },
+        {
+          "alignment": {
+            "vertical": "top",
+            "wrapText": true,
+          },
+          "font": {
+            "color": {
+              "theme": 1,
+            },
+            "family": 2,
+            "name": "Calibri",
+            "scheme": "minor",
+            "size": 11,
+          },
+          "width": 12,
+        },
+        {
+          "alignment": {
+            "vertical": "top",
+            "wrapText": true,
+          },
+          "font": {
+            "color": {
+              "theme": 1,
+            },
+            "family": 2,
+            "name": "Calibri",
+            "scheme": "minor",
+            "size": 11,
+          },
+          "width": 12,
+        },
+        {
+          "alignment": {
+            "vertical": "top",
+            "wrapText": true,
+          },
+          "font": {
+            "color": {
+              "theme": 1,
+            },
+            "family": 2,
+            "name": "Calibri",
+            "scheme": "minor",
+            "size": 11,
+          },
+          "width": 12,
+        },
+        {
+          "alignment": {
+            "vertical": "top",
+            "wrapText": true,
+          },
+          "font": {
+            "color": {
+              "theme": 1,
+            },
+            "family": 2,
+            "name": "Calibri",
+            "scheme": "minor",
+            "size": 11,
+          },
+          "width": 12,
+        },
+        {
+          "alignment": {
+            "vertical": "top",
+            "wrapText": true,
+          },
+          "font": {
+            "color": {
+              "theme": 1,
+            },
+            "family": 2,
+            "name": "Calibri",
+            "scheme": "minor",
+            "size": 11,
+          },
+          "width": 12,
+        },
+        {
+          "alignment": {
+            "vertical": "top",
+            "wrapText": true,
+          },
+          "font": {
+            "color": {
+              "theme": 1,
+            },
+            "family": 2,
+            "name": "Calibri",
+            "scheme": "minor",
+            "size": 11,
+          },
+          "width": 13,
+        },
       ],
       "frozen": 1,
       "name": "Needs review",
@@ -2215,8 +2635,38 @@ line two",
     },
     {
       "columns": [
-        23,
-        24,
+        {
+          "alignment": {
+            "vertical": "top",
+            "wrapText": true,
+          },
+          "font": {
+            "color": {
+              "theme": 1,
+            },
+            "family": 2,
+            "name": "Calibri",
+            "scheme": "minor",
+            "size": 11,
+          },
+          "width": 23,
+        },
+        {
+          "alignment": {
+            "vertical": "top",
+            "wrapText": true,
+          },
+          "font": {
+            "color": {
+              "theme": 1,
+            },
+            "family": 2,
+            "name": "Calibri",
+            "scheme": "minor",
+            "size": 11,
+          },
+          "width": 24,
+        },
       ],
       "frozen": 1,
       "name": "About",
@@ -2893,9 +3343,54 @@ exports[`Excel exports, as written > view export of submittal revision rows: the
   "sheets": [
     {
       "columns": [
-        19,
-        15,
-        13,
+        {
+          "alignment": {
+            "vertical": "top",
+            "wrapText": true,
+          },
+          "font": {
+            "color": {
+              "theme": 1,
+            },
+            "family": 2,
+            "name": "Calibri",
+            "scheme": "minor",
+            "size": 11,
+          },
+          "width": 19,
+        },
+        {
+          "alignment": {
+            "vertical": "top",
+            "wrapText": true,
+          },
+          "font": {
+            "color": {
+              "theme": 1,
+            },
+            "family": 2,
+            "name": "Calibri",
+            "scheme": "minor",
+            "size": 11,
+          },
+          "width": 15,
+        },
+        {
+          "alignment": {
+            "vertical": "top",
+            "wrapText": true,
+          },
+          "font": {
+            "color": {
+              "theme": 1,
+            },
+            "family": 2,
+            "name": "Calibri",
+            "scheme": "minor",
+            "size": 11,
+          },
+          "width": 13,
+        },
       ],
       "frozen": 1,
       "name": "Included",
@@ -3103,8 +3598,38 @@ exports[`Excel exports, as written > view export of submittal revision rows: the
     },
     {
       "columns": [
-        23,
-        24,
+        {
+          "alignment": {
+            "vertical": "top",
+            "wrapText": true,
+          },
+          "font": {
+            "color": {
+              "theme": 1,
+            },
+            "family": 2,
+            "name": "Calibri",
+            "scheme": "minor",
+            "size": 11,
+          },
+          "width": 23,
+        },
+        {
+          "alignment": {
+            "vertical": "top",
+            "wrapText": true,
+          },
+          "font": {
+            "color": {
+              "theme": 1,
+            },
+            "family": 2,
+            "name": "Calibri",
+            "scheme": "minor",
+            "size": 11,
+          },
+          "width": 24,
+        },
       ],
       "frozen": 1,
       "name": "About",
