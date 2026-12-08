@@ -8,17 +8,26 @@ Deploy branch: `main` (PR -> merge = deploy).
 
 Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs the user
 
-## RESUME HERE (2026-12-07 ~16:30 PT)
+## RESUME HERE (2026-12-07 ~19:30 PT)
 
-Live: everything built (PRs #4-#26; migrations up to 26; healthy, build `f771d79`). Submittals live but **switched off**
-(probe #19 done: 2,969 items, 0 duplicates). UCSF project id `b473ef72-b524-429c-bb7e-a657af7433ea`.
+Live: everything built (PRs #4-#28; migrations up to 27; build `cc2542a`). Submittals **enabled for UCSF**
+(user, 2026-12-07 evening); a manual full submittal sync ran from a deployed-`main` worktree (`../cadm-live`,
+`ENV_FILE=.env.production PG_ALLOW_REMOTE=1`): run 83, `warning`, 2,970 listed (239 void), 600 file reads
+(cap), only 40 detail reads, warnings `nya_company_unknown`, `unnamed_companies:30`). UCSF project id
+`b473ef72-b524-429c-bb7e-a657af7433ea`.
+
+Dev machine is now a **Mac**: local DB = Homebrew PostgreSQL 18 on 5432 (`brew services start postgresql@18`),
+`.env.local` -> `cadocmgr_dev` (live copy 2026-12-07). Refresh needs PG 18 tools first on PATH:
+`PATH="/opt/homebrew/opt/postgresql@18/bin:$PATH" poetry run python scripts/local_db_refresh.py --yes`
+(`local_db.pg_bin` only knows Windows paths). Setup prompts for a password with no TTY under `!`:
+`echo x | poetry run python scripts/local_db_setup.py --port 5432` (trust auth).
 
 Next, in order:
 - [x] #24 NYA editor no longer closed by late grid updates (incl. Tab after names arrive) + flaky grid
   tests. #26 INC 3 log Engr fills from "Engineer assigned". Both live.
 - [x] Live: "Engineer assigned" shown on INC 1-6 (audited `view_updated`); private "INC 5 copy" deleted.
 - [x] Local ACC disconnected on `cadocmgr_dev` (tokens gone, identity marked disconnected).
-- [~] **#53** (branch `feat/53-coreviewer-answered`, migration 27 `rfi_derived.open_round_at`): co-reviewer
+- [x] **#53** (PR #28, migration 27 `rfi_derived.open_round_at`): co-reviewer
   RFI NYA already answered this round, still open -> "Open, with others". Round = since "Received by NYA"
   or the last reopen (non-open -> open; openRev1 -> openRev2 is the next workflow step, same round).
   Deploy regroups once at the next sync (`GROUP_RULE_TAG` ":g2"). Proof on the live copy (2026-12-07):
@@ -32,8 +41,13 @@ Next, in order:
 - [ ] Check after the deploy (2026-12-08 AM): first sync's rule pass regrouped UCSF (`sync done` log /
   `involvement_hash` ends `:g2`), no "groups updating" left.
 - [ ] Tomorrow AM (2026-12-08): tonight's full sync (01-05 PT) changed ~0, no ERROR (C3 done criterion).
-- [ ] Delete locked leftover folders in `.claude/worktrees/` (`c3-main`, `review-final`, `release-next2`
-  and older ones) after a restart.
+- [ ] Submittals next: **(you)** Project setup -> Document types: pick NYA's company/role (fixes
+  `nya_company_unknown`; until then only NYA's user counts as a party); Log formats -> Submittals log on.
+  Then detail crawl (`sync_submittals --backfill-detail`, live, with OK; only 40 of ~2,700 read),
+  base columns per view, `conditions_cli seed-submittal-views`.
+- [ ] Windows machine: delete locked leftover folders in `.claude/worktrees/` (`c3-main`, `review-final`,
+  `release-next2` and older ones) after a restart.
+- [ ] Mac: `local_db.pg_bin` could also search Homebrew `postgresql@<n>` (refresh picked pg_dump 14).
 - [ ] Later: ag-grid 36, lucide 1.x, eslint 10 (+22 react-hooks 7.1 refactors), httpx2 (breaks one SSE
   test); npm audit 7 moderate (glob, uuid via existing deps); flaky timing
   `test_member_access_under_3ms_p95` (3.1-3.4 ms solo); flaky `test_activity.py::
