@@ -40,19 +40,34 @@ export default function ConnectionSection({ api, project, canConnect: canConnect
   const [actionError, setActionError] = useState("");
   const [confirm, setConfirm] = useState(null); // "reconnect" | "disconnect" | null
 
-  const load = useCallback(async () => {
+  // the request and its reply only (state set in the continuation); load clears the error first
+  const fetchConn = useCallback(
+    () =>
+      api.get("/connection", { timeoutMs: TIMEOUT_MS }).then(
+        (res) => {
+          setConn(res);
+        },
+        (err) => {
+          setConn(null);
+          setLoadError(describeSetupError(err, "Couldn't load the ACC connection."));
+        }
+      ),
+    [api]
+  );
+  const load = useCallback(() => {
     setLoadError("");
-    try {
-      setConn(await api.get("/connection", { timeoutMs: TIMEOUT_MS }));
-    } catch (err) {
-      setConn(null);
-      setLoadError(describeSetupError(err, "Couldn't load the ACC connection."));
-    }
-  }, [api]);
+    return fetchConn();
+  }, [fetchConn]);
 
+  // a new api / refreshKey clears the error during render, then the effect fetches
+  const [loadFor, setLoadFor] = useState({ api, refreshKey });
+  if (loadFor.api !== api || !Object.is(loadFor.refreshKey, refreshKey)) {
+    setLoadFor({ api, refreshKey });
+    setLoadError("");
+  }
   useEffect(() => {
-    load();
-  }, [load, refreshKey]);
+    fetchConn();
+  }, [fetchConn, refreshKey]);
 
   const startConnect = async () => {
     setBusy(true);

@@ -83,12 +83,15 @@ export default function FirmPersonSheet({
   const ids = { name: useId(), initials: useId(), status: useId(), h: useId() };
   const pid = p?.id;
 
-  useEffect(() => {
+  // reset on another person / a new version only (during render, so no stale first paint)
+  const [formFor, setFormFor] = useState(null);
+  if (!formFor || formFor[0] !== pid || formFor[1] !== p?.version) {
+    setFormFor([pid, p?.version]);
     setName(p?.nameOverride || "");
     setInitials(p?.initials || "");
     setStatus(p?.firmStatus || "active");
     setConfirm(null);
-  }, [pid, p?.version]); // eslint-disable-line react-hooks/exhaustive-deps -- reset on another person / a new version only
+  }
 
   const run = async (key, call, done) => {
     setBusy(key);

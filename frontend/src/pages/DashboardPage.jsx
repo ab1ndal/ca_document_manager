@@ -106,10 +106,16 @@ export default function DashboardPage({
     };
   }, [api]);
 
-  useEffect(() => {
-    let on = true;
+  // a new request resets during render (not in the effect): the same states, no extra pass
+  const request = [api, params.scope, params.weeks, params.person, attempt];
+  const [requestFor, setRequestFor] = useState(request);
+  if (request.some((v, i) => v !== requestFor[i])) {
+    setRequestFor(request);
     setState("loading");
     setPreparing(false);
+  }
+  useEffect(() => {
+    let on = true;
     const timer = setTimeout(() => on && setPreparing(true), PREPARING_AFTER_MS);
     api.get(dashboardUrl(params.scope, params.weeks, false, params.person)).then(
       (got) => {

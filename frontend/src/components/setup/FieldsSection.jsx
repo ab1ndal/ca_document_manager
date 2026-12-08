@@ -298,30 +298,45 @@ export default function FieldsSection({ api, canEdit, onToast, onMissingNames, k
     setCatalog(next);
   }, []);
 
-  const load = useCallback(async () => {
+  // the request and its reply only (state set in the continuation); load shows loading first
+  const fetchCatalog = useCallback(
+    () =>
+      api
+        .get(canEdit ? `/fields?${kindParam(kind)}&all=1` : `/fields?${kindParam(kind)}`, { timeoutMs: TIMEOUT_MS })
+        .then((raw) => {
+          const next = normalizeCatalog(raw);
+          if (!next) throw new Error("bad catalog");
+          adopt(next);
+          setLoadState("ready");
+          setCheck("ok");
+        })
+        .catch((err) => {
+          if (isFieldsUnavailable(err)) {
+            setLoadState("unavailable");
+            return;
+          }
+          setCheck("failed");
+          setLoadState((s) => (s === "ready" ? s : "error"));
+          setLoadError(errorText(err, "Couldn't load this project's fields."));
+        }),
+    [api, canEdit, adopt, kind]
+  );
+  const load = useCallback(() => {
     setLoadError("");
     setCheck("loading");
-    try {
-      const raw = await api.get(canEdit ? `/fields?${kindParam(kind)}&all=1` : `/fields?${kindParam(kind)}`, { timeoutMs: TIMEOUT_MS });
-      const next = normalizeCatalog(raw);
-      if (!next) throw new Error("bad catalog");
-      adopt(next);
-      setLoadState("ready");
-      setCheck("ok");
-    } catch (err) {
-      if (isFieldsUnavailable(err)) {
-        setLoadState("unavailable");
-        return;
-      }
-      setCheck("failed");
-      setLoadState((s) => (s === "ready" ? s : "error"));
-      setLoadError(errorText(err, "Couldn't load this project's fields."));
-    }
-  }, [api, canEdit, adopt, kind]);
+    return fetchCatalog();
+  }, [fetchCatalog]);
 
+  // a new api / kind / edit right: back to loading during render, then the effect fetches
+  const [loadFor, setLoadFor] = useState({ api, canEdit, kind });
+  if (loadFor.api !== api || loadFor.canEdit !== canEdit || loadFor.kind !== kind) {
+    setLoadFor({ api, canEdit, kind });
+    setLoadError("");
+    setCheck("loading");
+  }
   useEffect(() => {
-    load();
-  }, [load]);
+    fetchCatalog();
+  }, [fetchCatalog]);
 
   /** Save one change; null when saved, else `{message, retry}`. */
   const save = async (field, option, change) => {

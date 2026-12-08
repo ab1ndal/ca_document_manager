@@ -132,10 +132,15 @@ export default function HighlightsPage({
   }, [reload]);
 
   // The condition schema (editors only) and the view open on the RFI page, for Try it.
+  // a new request clears the error during render (not in the effect)
+  const [schemaFor, setSchemaFor] = useState([api, canEdit, schemaTick, kindQs]);
+  if (schemaFor[0] !== api || schemaFor[1] !== canEdit || schemaFor[2] !== schemaTick || schemaFor[3] !== kindQs) {
+    setSchemaFor([api, canEdit, schemaTick, kindQs]);
+    if (canEdit) setSchemaError("");
+  }
   useEffect(() => {
     if (!canEdit) return undefined;
     let live = true;
-    setSchemaError("");
     api.get(`/conditions/schema?${kindQs}`, { timeoutMs: TIMEOUT_MS }).then(
       (s) => live && setSchema(s),
       (err) => live && setSchemaError(settingsErrorText(err))

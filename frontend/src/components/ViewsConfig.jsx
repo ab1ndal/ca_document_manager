@@ -138,15 +138,13 @@ export default function ViewsConfig({ api, initialListing, initialViewId = null,
   }, [load]);
 
   // The draft follows the selected view; a saved or adopted copy (new version) restarts it.
+  // Adjusted during render (not in an effect), so no paint pairs a new view with the old draft.
   const stamp = view ? `${view.id}@${view.version}` : "";
-  useEffect(() => {
-    if (!view) {
-      setDraft(null);
-      return;
-    }
-    setDraft(draftFromView(view));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stamp]);
+  const [draftStamp, setDraftStamp] = useState(null);
+  if (draftStamp !== stamp) {
+    setDraftStamp(stamp);
+    setDraft(view ? draftFromView(view) : null);
+  }
 
   const set = (patch) => setDraft((d) => ({ ...d, ...patch }));
   // Locks follow the saved copy: a required column saved as hidden keeps its switch.

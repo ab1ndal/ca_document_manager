@@ -42,9 +42,14 @@ export default function ActivityLog({ api, filters: initial, onFiltersChange, to
   const moreCtrl = useRef(null);
   const [personText, setPersonText] = useState(personLabel(initial?.by || ""));
 
+  // a new request resets during render (not in the effect): the same states, no extra pass
+  const [facetsFor, setFacetsFor] = useState([api, facetAttempt]);
+  if (facetsFor[0] !== api || facetsFor[1] !== facetAttempt) {
+    setFacetsFor([api, facetAttempt]);
+    setFacets((f) => ({ ...f, state: "loading" }));
+  }
   useEffect(() => {
     const ctrl = new AbortController();
-    setFacets((f) => ({ ...f, state: "loading" }));
     fetchAuditFacets(api, { signal: ctrl.signal })
       .then((data) => setFacets({ state: "ready", data }))
       .catch((e) => { if (!isAbortError(e)) setFacets({ state: "error", data: null, error: e }); });
@@ -58,10 +63,14 @@ export default function ActivityLog({ api, filters: initial, onFiltersChange, to
   }, [filters, onFiltersChange]);
 
   // first page: on every filter change, the older request aborted
+  const [listFor, setListFor] = useState([api, filters, listAttempt]);
+  if (listFor[0] !== api || listFor[1] !== filters || listFor[2] !== listAttempt) {
+    setListFor([api, filters, listAttempt]);
+    setList({ entries: [], next: null, state: "loading", error: null });
+  }
   useEffect(() => {
     const ctrl = new AbortController();
     moreCtrl.current?.abort();
-    setList({ entries: [], next: null, state: "loading", error: null });
     fetchAudit(api, filters, null, { signal: ctrl.signal })
       .then((d) => setList({ entries: d?.entries || [], next: d?.next || null, state: "ready", error: null }))
       .catch((e) => { if (!isAbortError(e)) setList({ entries: [], next: null, state: "error", error: e }); });
@@ -69,9 +78,13 @@ export default function ActivityLog({ api, filters: initial, onFiltersChange, to
   }, [api, filters, listAttempt]);
 
   // the result line, debounced
+  const [countFor, setCountFor] = useState([api, filters]);
+  if (countFor[0] !== api || countFor[1] !== filters) {
+    setCountFor([api, filters]);
+    setCount(null);
+  }
   useEffect(() => {
     const ctrl = new AbortController();
-    setCount(null);
     const timer = setTimeout(() => {
       fetchAuditCount(api, filters, { signal: ctrl.signal })
         .then((d) => setCount(d))
