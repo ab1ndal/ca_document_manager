@@ -108,9 +108,8 @@ set`). Values in angle brackets are yours to fill in.
 | `ENABLE_ORYX_BUILD` | `false` | Same |
 | `PYTHONPATH` | `/home/site/wwwroot/.python_packages/lib/site-packages` | Where the shipped dependencies live |
 | `FORWARDED_ALLOW_IPS` | `*` | uvicorn then trusts App Service's `X-Forwarded-Proto`/`-For`, so `request.url` is `https` behind the TLS front end. Safe here: the container is reachable only through the App Service front end |
-| `APP_VERSION` | optional, e.g. the deployed commit | shown by `/api/health` (default `2.0.0-dev`) |
 
-Do **not** set: `BIND_HOST` (prod default `0.0.0.0` is right), `PG_TEST_DB`, `RUN_LIVE`,
+Do **not** set: `APP_VERSION` (it would override the release in `backend/VERSION`; `/api/health` shows `<VERSION>+<sha12>`), `BIND_HOST` (prod default `0.0.0.0` is right), `PG_TEST_DB`, `RUN_LIVE`,
 `AZURE_CLIENT_ID` / `AZURE_CLIENT_SECRET` / `AZURE_TENANT_ID` (Graph must use the system-assigned
 identity), `WEB_CONCURRENCY` (the sync scheduler and refresh coordinator live in the process: run one
 worker, one instance), `ACC_PROJECT_ID` (only for the one-off `projects_cli`). `PORT` is set by
