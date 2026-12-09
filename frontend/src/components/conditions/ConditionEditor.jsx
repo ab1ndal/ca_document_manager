@@ -62,6 +62,8 @@ import { cn } from "@/lib/utils";
  * Groups (and "None of") sit behind the "Advanced: groups" switch, which is on, and can't be
  * turned off, while the rule holds a group: a stored nested rule is never flattened. Showing
  * the editor or flipping the switch never changes the rule; only an edit calls onChange.
+ * The switch is per rule shown: callers showing another rule (another view) give the editor a
+ * new `key`, so the choice never carries over; it can't be flipped while read-only.
  */
 
 const control =
@@ -442,7 +444,14 @@ export default function ConditionEditor({
   const switchId = useId();
   const flat = isFlatCondition(cond);
   // The switch is the user's choice; a rule with groups (or "None of" at the top) keeps it on.
+  // It is never kept from a read-only showing: going read-only and back starts from the rule
+  // again (a parent showing another rule, e.g. another view, remounts the editor by `key`).
   const [advancedChosen, setAdvancedChosen] = useState(!flat);
+  const [wasReadOnly, setWasReadOnly] = useState(readOnly);
+  if (wasReadOnly !== readOnly) {
+    setWasReadOnly(readOnly);
+    setAdvancedChosen(!flat);
+  }
   const advanced = advancedChosen || !flat;
   const byPath = useMemo(() => errorsByPath(errors), [errors]);
 
@@ -489,8 +498,10 @@ export default function ConditionEditor({
       <Switch
         id={switchId}
         checked={advanced}
-        disabled={!flat}
-        onCheckedChange={(on) => setAdvancedChosen(on)}
+        disabled={!flat || readOnly}
+        onCheckedChange={(on) => {
+          if (!readOnly) setAdvancedChosen(on);
+        }}
         aria-describedby={flat ? undefined : `${switchId}-why`}
       />
       <label htmlFor={switchId} className="whitespace-nowrap text-sm text-slate-600">

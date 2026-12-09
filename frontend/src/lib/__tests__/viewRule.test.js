@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import {
-  ruleSentence, labelOptions, togglePlace, labelPlaces, presetProblem, WHERE_REQUIRED, customStart, draftToCustom,
+  ruleSentence, labelOptions, labelChoices, OUTSIDE_LABEL_SET, togglePlace, labelPlaces, presetProblem, WHERE_REQUIRED, customStart, draftToCustom,
   draftFromView, draftChanges, putBody, saveBlockers, placeOffReason, NO_LABEL_FIELD,
   customStartFor, EDIT_AS_CUSTOM_SAVE_FIRST, EDIT_AS_CUSTOM_OFF,
 } from "../viewsConfig.js";
@@ -97,6 +97,15 @@ describe("the label form helpers", () => {
     expect(labelPlaces("submittal").map((p) => p.id)).toEqual(["title"]);
     expect(presetProblem(preset([]))).toBe(WHERE_REQUIRED);
     expect(presetProblem(preset(["title"]))).toBe("");
+  });
+
+  it("a stored label outside the tag set's range is offered by name, never blank", () => {
+    const labels = (v) => labelChoices("inc", v, schema).map((o) => o.label);
+    expect(labels(3)).toEqual(["INC 1", "INC 2", "INC 3", "INC 4", "INC 5", "INC 6"]);
+    expect(labels(8)).toEqual(["INC 1", "INC 2", "INC 3", "INC 4", "INC 5", "INC 6", `INC 8 (${OUTSIDE_LABEL_SET})`]);
+    expect(labelChoices("inc", 8, schema).at(-1)).toMatchObject({ value: 8, outside: true });
+    expect(labels(null)).toHaveLength(6);
+    expect(labelChoices("missing", 2, schema).map((o) => o.label)).toEqual([`MISSING 2 (${OUTSIDE_LABEL_SET})`]);
   });
 
   it("a label view's draft sends only the preset body when the form changed it", () => {

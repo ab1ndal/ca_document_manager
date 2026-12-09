@@ -26,7 +26,7 @@ import {
   customStartFor,
   draftToCustom,
   labelFormHelp,
-  labelOptions,
+  labelChoices,
   labelPlaces,
   placeOffReason,
   presetSentence,
@@ -297,6 +297,7 @@ export default function ViewsConfig({ api, initialListing, initialViewId = null,
 
                 <Section title={NARROW_TITLE} hint={`Extra conditions: the view lists only its ${ui.countMany} that also match them.`}>
                   <ConditionWithTry
+                    key={`filter:${view.id}`}
                     api={api}
                     label={NARROW_TITLE}
                     value={draft.filter}
@@ -344,6 +345,7 @@ export default function ViewsConfig({ api, initialListing, initialViewId = null,
                       <div className="space-y-2">
                         <h4 className="text-sm font-semibold text-slate-900">{listWhenTitle(ui.countMany)}</h4>
                         <ConditionEditor
+                          key={`include:${view.id}`}
                           value={draft.include}
                           schema={schema}
                           onChange={(include) => set({ include })}
@@ -362,6 +364,7 @@ export default function ViewsConfig({ api, initialListing, initialViewId = null,
                       </div>
                       {draft.usesReview ? (
                         <ConditionEditor
+                          key={`review:${view.id}`}
                           value={draft.review}
                           schema={schema}
                           onChange={(review) => set({ review })}
@@ -444,7 +447,7 @@ export default function ViewsConfig({ api, initialListing, initialViewId = null,
  */
 function LabelForm({ preset, schema, kind, noun, onChange, custom, onCustom }) {
   const { start, off } = custom;
-  const options = labelOptions(preset.tagSet, schema);
+  const options = labelChoices(preset.tagSet, preset.value, schema);
   const places = labelPlaces(kind);
   const helpId = "label-form-help";
   return (

@@ -136,6 +136,16 @@ describe("ConditionEditor flat mode", () => {
     expect(JSON.stringify(FLAT)).toBe(before);
   });
 
+  it("read-only shows no switch, and the choice does not survive a read-only showing", () => {
+    const { rerender } = render(<ConditionEditor value={FLAT} schema={SCHEMA} onChange={() => {}} />);
+    fireEvent.click(screen.getByRole("switch", { name: "Advanced: groups" }));
+    expect(screen.getByRole("switch", { name: "Advanced: groups" }).getAttribute("aria-checked")).toBe("true");
+    rerender(<ConditionEditor value={FLAT} schema={SCHEMA} onChange={() => {}} readOnly />);
+    expect(screen.queryByRole("switch", { name: "Advanced: groups" })).toBeNull();
+    rerender(<ConditionEditor value={FLAT} schema={SCHEMA} onChange={() => {}} />);
+    expect(screen.getByRole("switch", { name: "Advanced: groups" }).getAttribute("aria-checked")).toBe("false");
+  });
+
   it("an edit in flat mode keeps the rest of the rule as it was", () => {
     const onChange = vi.fn();
     render(<ConditionEditor value={FLAT} schema={SCHEMA} onChange={onChange} />);
