@@ -3,6 +3,9 @@ import { UUID_SOURCE } from "../fieldCatalog.js";
 import {
   GROUP_WORDS,
   OP_WORDS,
+  flatLead,
+  isFlatCondition,
+  onlyTagSet,
   emptyCondition,
   nodeGroup,
   addLeaf,
@@ -438,5 +441,26 @@ describe("editor helpers", () => {
       { depth: 1, text: "Any of (Late)", group: true },
       { depth: 2, text: "Due date is overdue" },
     ]);
+  });
+});
+
+describe("flat editor helpers", () => {
+  const row = { field: "status", op: "in", values: ["open"] };
+  it("isFlatCondition: all / any of conditions only", () => {
+    expect(isFlatCondition({ v: 1, kind: "rfi", root: { all: [] } })).toBe(true);
+    expect(isFlatCondition({ v: 1, kind: "rfi", root: { any: [row, row] } })).toBe(true);
+    expect(isFlatCondition({ v: 1, kind: "rfi", root: { none: [row] } })).toBe(false);
+    expect(isFlatCondition({ v: 1, kind: "rfi", root: { all: [row, { any: [row] }] } })).toBe(false);
+    expect(isFlatCondition(null)).toBe(false);
+  });
+  it("flatLead names the kind's items", () => {
+    expect(flatLead("rfi")).toBe("Show RFIs that match");
+    expect(flatLead("submittal")).toMatch(/^Show .*ubmittals that match$/);
+  });
+  it("onlyTagSet: one set, used by the row", () => {
+    const schema = { tagSets: [{ id: "inc", name: "INC" }] };
+    expect(onlyTagSet({ tag: "inc" }, schema)).toBe(true);
+    expect(onlyTagSet({ tag: "gone" }, schema)).toBe(false);
+    expect(onlyTagSet({ tag: "inc" }, { tagSets: [...schema.tagSets, { id: "ph", name: "PH" }] })).toBe(false);
   });
 });

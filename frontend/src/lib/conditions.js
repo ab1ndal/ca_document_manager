@@ -7,7 +7,7 @@
 
 import { formatDate } from "./dates.js";
 import { isOpaqueId } from "./fieldCatalog.js";
-import { DEFAULT_KIND, normalizeKind } from "./itemKinds.js";
+import { DEFAULT_KIND, KIND_UI, normalizeKind } from "./itemKinds.js";
 import { displayFieldName } from "./fieldNames.js";
 
 export const GROUP_WORDS = { all: "All of", any: "Any of", none: "None of" };
@@ -309,6 +309,31 @@ export function errorsByPath(errors) {
 
 /** The group selector's choices: [{op, label}]. */
 export const GROUP_CHOICES = GROUP_OPS.map((op) => ({ op, label: GROUP_WORDS[op] }));
+
+/** The flat editor's root switch: "match [all / any] of". "None of" needs Advanced: groups. */
+export const FLAT_MATCH_CHOICES = [
+  { op: "all", label: "all" },
+  { op: "any", label: "any" },
+];
+
+/**
+ * Whether a condition fits the flat editor: the root combines with all / any and holds
+ * conditions only (no groups). Anything else opens with "Advanced: groups" on, never flattened.
+ */
+export function isFlatCondition(cond) {
+  const g = nodeGroup(cond?.root);
+  if (!g || !FLAT_MATCH_CHOICES.some((c) => c.op === g.op)) return false;
+  return g.children.every((c) => !nodeGroup(c));
+}
+
+/** The flat editor's lead words, e.g. "Show RFIs that match". */
+export const flatLead = (kind) => `Show ${KIND_UI[normalizeKind(kind)].nounPlural} that match`;
+
+/** Whether a tag row can drop its tag-set select: one tag set, and the row already uses it. */
+export function onlyTagSet(leaf, schema) {
+  const sets = tagSetChoices(schema);
+  return sets.length === 1 && leaf?.tag === sets[0].id;
+}
 
 const OP_CHOICE_WORDS = { has_tag: "has a tag" };
 

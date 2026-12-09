@@ -1,9 +1,11 @@
+// @vitest-environment jsdom
 // Smoke render of the shared condition editor and Try-it panel (static markup only — no DOM
 // test setup): every control is labelled and no id reaches the page. Behaviour lives in
 // lib/conditions.js and lib/views.js and is tested there.
 import React from "react";
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import ConditionEditor from "../ConditionEditor.jsx";
 import TryItPanel from "../TryItPanel.jsx";
 
@@ -69,6 +71,78 @@ describe("ConditionEditor markup", () => {
     const ro = renderToStaticMarkup(<ConditionEditor value={COND} schema={SCHEMA} readOnly />);
     expect(ro).toContain("Status is any of Open");
     expect(visibleText(ro)).not.toMatch(UUID_RE);
+  });
+});
+
+const FLAT = {
+  v: 1,
+  kind: "rfi",
+  root: {
+    any: [
+      { field: "status", op: "in", values: ["open"] },
+      { field: "title", op: "has_tag", tag: "inc", match: "clean", values: [3] },
+    ],
+  },
+};
+
+describe("ConditionEditor flat mode", () => {
+  afterEach(cleanup);
+
+  it("shows a flat rule as one switch and rows, with no group controls", () => {
+    const html = renderToStaticMarkup(<ConditionEditor value={FLAT} schema={SCHEMA} onChange={() => {}} label="Filter" />);
+    const text = visibleText(html).replace(/\s+/g, " ");
+    expect(text).toContain("Show RFIs that match");
+    expect(text).toContain("of these conditions:");
+    expect(html).toContain("Advanced: groups");
+    for (const gone of ["Add group", "Remove group", "Group 1", "None of"]) expect(html).not.toContain(gone);
+    // one tag set: the row needs no tag-set select
+    expect(html).not.toContain("Tag for condition");
+    expect(html).toContain("How the tag must match, condition 2");
+  });
+
+  it("keeps the tag-set select when the project has several tag sets", () => {
+    const schema = { ...SCHEMA, tagSets: [...SCHEMA.tagSets, { id: "ph", name: "PH", from: 1, to: 4 }] };
+    const html = renderToStaticMarkup(<ConditionEditor value={FLAT} schema={schema} onChange={() => {}} />);
+    expect(html).toContain("Tag for condition 2");
+  });
+
+  it("opens a nested stored rule with Advanced: groups on and locked", () => {
+    render(<ConditionEditor value={COND} schema={SCHEMA} onChange={() => {}} label="Filter" />);
+    const sw = screen.getByRole("switch", { name: "Advanced: groups" });
+    expect(sw.getAttribute("aria-checked")).toBe("true");
+    expect(sw.disabled).toBe(true);
+    expect(screen.getAllByText("Add group").length).toBeGreaterThan(0);
+  });
+
+  it("treats a None of root as advanced", () => {
+    const none = { ...FLAT, root: { none: FLAT.root.any } };
+    render(<ConditionEditor value={none} schema={SCHEMA} onChange={() => {}} />);
+    expect(screen.getByRole("switch", { name: "Advanced: groups" }).getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("round trip: showing the editor and flipping the switch never change the rule", () => {
+    const before = JSON.stringify(FLAT);
+    const onChange = vi.fn();
+    render(<ConditionEditor value={FLAT} schema={SCHEMA} onChange={onChange} />);
+    const sw = screen.getByRole("switch", { name: "Advanced: groups" });
+    expect(sw.getAttribute("aria-checked")).toBe("false");
+    expect(screen.queryByText("Add group")).toBeNull();
+    fireEvent.click(sw);
+    expect(sw.getAttribute("aria-checked")).toBe("true");
+    expect(screen.getByText("Add group")).toBeTruthy();
+    fireEvent.click(sw);
+    expect(screen.queryByText("Add group")).toBeNull();
+    expect(onChange).not.toHaveBeenCalled();
+    expect(JSON.stringify(FLAT)).toBe(before);
+  });
+
+  it("an edit in flat mode keeps the rest of the rule as it was", () => {
+    const onChange = vi.fn();
+    render(<ConditionEditor value={FLAT} schema={SCHEMA} onChange={onChange} />);
+    fireEvent.click(screen.getByText("Add condition"));
+    const next = onChange.mock.calls[0][0];
+    expect(next.root.any.slice(0, 2)).toEqual(FLAT.root.any);
+    expect(next.root.any[2]).toEqual({ field: null, op: null });
   });
 });
 
