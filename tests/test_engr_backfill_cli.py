@@ -150,7 +150,8 @@ def test_whitespace_split_matches_full_cell(store, tmp_path, monkeypatch, capsys
     assert got[rfis["01001"]["id"]] == [people["AM"]]
 
 
-def test_confirm_writes_audits_and_skips_locked(store, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("mode", [[], ["--bulk"], ["--per-cell"]])
+def test_confirm_writes_audits_and_skips_locked(store, tmp_path, monkeypatch, capsys, mode):
     rfis, people, col = setup(store)
     store.set_directory_active(P, people["CB"], False, expected_version=None, by=BY)
     store.acquire_cell_lock(P, column_id=col["id"], item_id=rfis["01002"]["id"],
@@ -160,9 +161,10 @@ def test_confirm_writes_audits_and_skips_locked(store, tmp_path, monkeypatch, ca
     path = write_log(tmp_path / "l.xlsx", [("01001", "AM"), ("1002", "AG, AZ"),
                                            ("01004", "JP/CB")])
     code, body, text, _err = _run(monkeypatch, store,
-                                  ["--project", P, "--xlsx", path, "--confirm", "--by", BY],
-                                  capsys)
+                                  ["--project", P, "--xlsx", path, "--confirm", "--by", BY,
+                                   *mode], capsys)
     assert text.startswith("database: localhost / cadocmgr_test")
+    assert body["mode"] == ("per_cell" if mode == ["--per-cell"] else "bulk")
     assert code == 1 and body["written"] == 2 and body["locked"] == ["01002"]
     assert body["inactivePeopleUsed"] == [{"person": "Cy Bell (CB)", "status": "inactive",
                                            "cells": 1}]
@@ -171,16 +173,27 @@ def test_confirm_writes_audits_and_skips_locked(store, tmp_path, monkeypatch, ca
                    rfis["01004"]["id"]: [people["JP"], people["CB"]]}
     actions = [a["action"] for a in store.search_audit(AuditQuery(project_id=P), 200)]
     assert actions.count("engr_backfill") == 1
-    assert actions.count("internal_value_set") == 2
-    assert actions.count("inactive_person_assigned") == 1
+    if mode == ["--per-cell"]:
+        assert actions.count("internal_value_set") == 2
+        assert actions.count("inactive_person_assigned") == 1
+        assert actions.count("internal_values_bulk_set") == 0
+    else:
+        assert actions.count("internal_value_set") == 0
+        [bulk] = [a for a in store.search_audit(AuditQuery(project_id=P), 200)
+                  if a["action"] == "internal_values_bulk_set"]
+        assert (bulk["detail"]["count"], bulk["detail"]["locked"]) == (2, 1)
+        assert bulk["detail"]["inactivePeople"] == [
+            {"person": people["CB"], "status": "inactive", "cells": 1}]
+        assert bulk["detail"]["run"]["file"] == "l.xlsx"
     run = next(a for a in store.search_audit(AuditQuery(project_id=P), 200)
                if a["action"] == "engr_backfill")
     assert run["detail"]["written"] == 2 and run["detail"]["locked"] == ["01002"]
     assert run["detail"]["file"] == "l.xlsx"
+    assert run["detail"]["mode"] == body["mode"]
     # a second run: nothing to write, the written cells are already the same
     code, body, _text, _err = _run(monkeypatch, store,
-                                   ["--project", P, "--xlsx", path, "--confirm", "--by", BY],
-                                   capsys)
+                                   ["--project", P, "--xlsx", path, "--confirm", "--by", BY,
+                                    *mode], capsys)
     assert body["counts"]["alreadySame"] == 2 and body["written"] == 0
 
 
@@ -293,3 +306,65 @@ def test_rounds_listed_unless_merged(store, tmp_path, monkeypatch, capsys):
     code, body, _text, _err = _run(monkeypatch, store, ["--project", P, "--xlsx", path], capsys)
     assert code == 1 and body["counts"]["conflictsDuplicateRows"] == 1
     assert body["counts"]["cellsToWrite"] == 0 and body["counts"]["roundsMerged"] == 0
+
+
+@pytest.mark.parametrize("mode", [[], ["--per-cell"]])
+def test_written_meanwhile_same_or_conflict(store, tmp_path, monkeypatch, capsys, mode):
+    """Cells filled between the plan and the write: the same team counts as already same, a
+    different one is a conflict (never overwritten), in both modes."""
+    rfis, people, col = setup(store)
+    path = write_log(tmp_path / "l.xlsx", [("01001", "AM"), ("01002", "AG"), ("01003", "AZ")])
+    real = eb.plan
+
+    def plan_then_someone_writes(*a, **k):
+        out = real(*a, **k)
+        for n, who in (("01001", "AM"), ("01002", "YH")):
+            store.set_internal_value(P, column_id=col["id"], rfi_id=rfis[n]["id"],
+                                     value=[people[who]], expected_version=None,
+                                     by="x@nya.com", by_name=None, audit={"rfi": n})
+        return out
+
+    monkeypatch.setattr(eb, "plan", plan_then_someone_writes)
+    code, body, _text, _err = _run(monkeypatch, store, ["--project", P, "--xlsx", path,
+                                                        "--confirm", "--by", BY, *mode], capsys)
+    assert code == 1
+    assert (body["written"], body["alreadySameAtWrite"], body["conflictsAtWrite"]) == (
+        1, 1, ["01002"])
+    got = _ids(rfis, people, store, col)
+    assert got[rfis["01002"]["id"]] == [people["YH"]]
+    assert got[rfis["01003"]["id"]] == [people["AZ"]]
+
+
+def test_bulk_batches_and_refused_batch_falls_back(store, tmp_path, monkeypatch, capsys):
+    """BULK_BATCH cells per call (one bulk audit each); a batch the store refuses as a whole is
+    retried cell by cell, so only the refused cell is listed as failed."""
+    from backend.store import UnknownPerson
+
+    rfis, people, col = setup(store)
+    monkeypatch.setattr(eb, "BULK_BATCH", 2)
+    path = write_log(tmp_path / "l.xlsx", [("01001", "AM"), ("01002", "AG"), ("01003", "AZ"),
+                                           ("01004", "YH"), ("01005", "JP")])
+    real_bulk = store.set_internal_values_bulk
+    real_one = store.set_internal_value
+    bad = rfis["01004"]["id"]
+
+    def bulk(*a, **k):
+        if any(i == bad for i, _ in k["items"]):
+            raise UnknownPerson()
+        return real_bulk(*a, **k)
+
+    def one(*a, **k):
+        if k["rfi_id"] == bad:
+            raise UnknownPerson()
+        return real_one(*a, **k)
+
+    monkeypatch.setattr(store, "set_internal_values_bulk", bulk)
+    monkeypatch.setattr(store, "set_internal_value", one)
+    code, body, _text, _err = _run(monkeypatch, store, ["--project", P, "--xlsx", path,
+                                                        "--confirm", "--by", BY], capsys)
+    assert code == 1 and body["written"] == 4
+    assert [f["rfi"] for f in body["failed"]] == ["01004"]
+    actions = [a["action"] for a in store.search_audit(AuditQuery(project_id=P), 200)]
+    assert actions.count("internal_values_bulk_set") == 2  # batches 1 and 3 (01005 alone)
+    assert actions.count("internal_value_set") == 1  # 01003 of the refused batch
+    assert len(_ids(rfis, people, store, col)) == 4

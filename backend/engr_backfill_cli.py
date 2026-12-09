@@ -20,11 +20,13 @@ lead), listed under `roundsMerged`. `--alias FROM=TO` (repeatable) rewrites a wh
 before matching: a misspelling ("AMa=AM"), a second name of one company ("SIDEPLATE=SP"), or a
 joined pair ("HBW-CDC=HBW, CDC"); case folded.
 
-Without `--confirm` nothing is written (dry run). With it (and `--by`) every planned cell goes
-through `Store.set_internal_value` (the NYA cell write: compare-and-set from empty, live
-notify, `internal_value_set` audit, `inactive_person_assigned` for inactive people), in
-batches; a cell someone is editing (a live cell lock) is skipped and listed. One
-`engr_backfill` audit row records the run's counts. The database host is printed first.
+Without `--confirm` nothing is written (dry run). With it (and `--by`) the planned cells are
+written `--bulk` (the default): BULK_BATCH cells per `Store.set_internal_values_bulk` call (one
+transaction, empty cells only, one `internal_values_bulk_set` audit and one live `columns`
+event per call). `--per-cell` keeps the old path: each cell through `Store.set_internal_value`
+(compare-and-set from empty, live `cell` notify, `internal_value_set` audit,
+`inactive_person_assigned` for inactive people). Either way a cell someone is editing (a live
+cell lock) is skipped and listed. One `engr_backfill` audit row records the run's counts. The database host is printed first.
 
 Output: one JSON object (counts + lists by RFI number and initials / names, never ids).
 Exit 0 ok; 1 when anything was listed (conflicts, unmatched / ambiguous / too many, RFI
@@ -48,7 +50,8 @@ from backend.store import fold_name, number_key
 HEADER_SCAN_ROWS = 15
 ENGR_HEADERS = ("engr", "engineer", "engr assigned", "engineer assigned")
 DEFAULT_COLUMN = "Engineer assigned"
-BATCH = 200
+BATCH = 200       # --per-cell: progress every BATCH cells
+BULK_BATCH = 500  # --bulk: cells per `set_internal_values_bulk` call
 EXAMPLES = 5  # example RFI numbers per unmatched token
 AUDIT_LIST_MAX = 200
 AUDIT_ACTION = "engr_backfill"
@@ -342,54 +345,115 @@ def find_column(store, project_id: str, wanted: str) -> dict:
     return hit[0]
 
 
-def write(store, project_id: str, column: dict, the_plan: dict, *, by: str,
-          progress=None) -> dict:
-    """Every planned cell through `set_internal_value` (from empty: expected version None; a
-    cleared cell's tombstone version is taken from the conflict it answers), BATCH at a time.
-    -> {written, alreadySame, conflicts, locked, failed} (lists by RFI number)."""
+def _write_cell(store, project_id: str, column: dict, rfi_id: str, team: list[str],
+                number: str, *, by: str, allow: bool, out: dict) -> None:
+    """One planned cell through `set_internal_value` (from empty: expected version None; a
+    cleared cell's tombstone version is taken from the conflict it answers), counted in `out`."""
     from backend.errors import CellLocked, InternalValueConflict
     from backend.store import PersonNotAssignable, UnknownPerson
 
-    out = {"written": 0, "alreadySame": 0, "conflicts": [], "locked": [], "failed": []}
-    items = sorted(the_plan["writes"].items(), key=lambda kv: the_plan["numbers"][kv[0]])
+    audit = {"column": column["id"], "columnName": column["name"], "view": None,
+             "viewName": None, "rfi": rfi_id, "rfiNumber": number, "source": AUDIT_ACTION}
+    expected = None
+    for _attempt in range(2):
+        try:
+            cell = store.set_internal_value(
+                project_id, column_id=column["id"], rfi_id=rfi_id, value=team,
+                expected_version=expected, by=by, by_name=None, audit=audit,
+                allow_inactive=allow, strict=True)
+        except InternalValueConflict as e:
+            current = e.current or {}
+            if current.get("value") is None and expected is None \
+                    and current.get("version") is not None:
+                expected = current["version"]  # an emptied cell: its tombstone
+                continue
+            if current.get("value") == team:
+                out["alreadySame"] += 1
+            else:
+                out["conflicts"].append(number)
+            return
+        except CellLocked:
+            out["locked"].append(number)
+            return
+        except (UnknownPerson, PersonNotAssignable, ValueError, KeyError) as e:
+            out["failed"].append({"rfi": number, "error": type(e).__name__
+                                  if not str(e) else str(e)})
+            return
+        else:
+            if cell.get("version") is not None:
+                out["written"] += 1
+            return
+
+
+def _new_result() -> dict:
+    return {"written": 0, "alreadySame": 0, "conflicts": [], "locked": [], "failed": []}
+
+
+def _planned(the_plan: dict) -> list[tuple[str, list[str]]]:
+    return sorted(the_plan["writes"].items(), key=lambda kv: the_plan["numbers"][kv[0]])
+
+
+def write(store, project_id: str, column: dict, the_plan: dict, *, by: str,
+          progress=None) -> dict:
+    """`--per-cell`: every planned cell through `set_internal_value` (its own transaction,
+    `internal_value_set` audit and live `cell` event), BATCH at a time.
+    -> {written, alreadySame, conflicts, locked, failed} (lists by RFI number)."""
+    out = _new_result()
+    items = _planned(the_plan)
     allow = bool(the_plan["inactive"])
     for start in range(0, len(items), BATCH):
         for rfi_id, team in items[start:start + BATCH]:
-            number = the_plan["numbers"][rfi_id]
-            audit = {"column": column["id"], "columnName": column["name"], "view": None,
-                     "viewName": None, "rfi": rfi_id, "rfiNumber": number,
-                     "source": AUDIT_ACTION}
-            expected = None
-            for _attempt in range(2):
-                try:
-                    cell = store.set_internal_value(
-                        project_id, column_id=column["id"], rfi_id=rfi_id, value=team,
-                        expected_version=expected, by=by, by_name=None, audit=audit,
-                        allow_inactive=allow, strict=True)
-                except InternalValueConflict as e:
-                    current = e.current or {}
-                    if current.get("value") is None and expected is None \
-                            and current.get("version") is not None:
-                        expected = current["version"]  # an emptied cell: its tombstone
-                        continue
-                    if current.get("value") == team:
-                        out["alreadySame"] += 1
-                    else:
-                        out["conflicts"].append(number)
-                    break
-                except CellLocked:
-                    out["locked"].append(number)
-                    break
-                except (UnknownPerson, PersonNotAssignable, ValueError, KeyError) as e:
-                    out["failed"].append({"rfi": number, "error": type(e).__name__
-                                          if not str(e) else str(e)})
-                    break
-                else:
-                    if cell.get("version") is not None:
-                        out["written"] += 1
-                    break
+            _write_cell(store, project_id, column, rfi_id, team, the_plan["numbers"][rfi_id],
+                        by=by, allow=allow, out=out)
         if progress is not None:
             progress(min(start + BATCH, len(items)), len(items))
+    return out
+
+
+def write_bulk(store, project_id: str, column: dict, the_plan: dict, *, by: str,
+               run_info: dict | None = None, progress=None) -> dict:
+    """`--bulk` (the default): the planned cells through `Store.set_internal_values_bulk`,
+    BULK_BATCH per call (one transaction, one `internal_values_bulk_set` audit and one live
+    `columns` event each; empty cells only, cells under a live lock skipped). A cell found
+    filled is `alreadySame` when it holds the planned team, else a conflict. A batch the
+    store refuses as a whole (a person no longer assignable, a value refused) is retried cell
+    by cell, so only the refused cells are listed under `failed`. Same result shape as
+    `write`."""
+    from backend.internal_columns import InvalidValue
+    from backend.store import PersonNotAssignable, UnknownPerson
+
+    out = _new_result()
+    items = _planned(the_plan)
+    allow = bool(the_plan["inactive"])
+    numbers = the_plan["numbers"]
+    for start in range(0, len(items), BULK_BATCH):
+        batch = items[start:start + BULK_BATCH]
+        try:
+            got = store.set_internal_values_bulk(
+                project_id, column_id=column["id"], items=batch, by=by, by_name=None,
+                audit_run={"source": AUDIT_ACTION, **(run_info or {}),
+                           "batch": start // BULK_BATCH + 1},
+                allow_inactive=allow)
+        except (UnknownPerson, PersonNotAssignable, InvalidValue):
+            for rfi_id, team in batch:
+                _write_cell(store, project_id, column, rfi_id, team, numbers[rfi_id],
+                            by=by, allow=allow, out=out)
+        else:
+            out["written"] += len(got["written"])
+            out["locked"].extend(numbers[i] for i in got["locked"])
+            if got["skipped_not_empty"]:
+                now = {c["rfiId"]: c["value"]
+                       for c in store.internal_column_values(project_id, column["id"])}
+                planned = dict(batch)
+                for i in got["skipped_not_empty"]:
+                    have = now.get(i)
+                    have = have if isinstance(have, list) or have is None else [have]
+                    if have == planned[i]:
+                        out["alreadySame"] += 1
+                    else:
+                        out["conflicts"].append(numbers[i])
+        if progress is not None:
+            progress(min(start + BULK_BATCH, len(items)), len(items))
     return out
 
 
@@ -428,7 +492,7 @@ def _err(text: str) -> None:
 
 def run(store, settings, *, project: str, xlsx: str, sheet: str, column_name: str,
         confirm: bool, by: str | None, aliases: dict[str, str] | None = None,
-        merge_rounds: bool = False) -> int:
+        merge_rounds: bool = False, bulk: bool = True) -> int:
     path = Path(xlsx)
     if not path.is_file():
         raise Refused(f"no file {xlsx!r}")
@@ -448,11 +512,16 @@ def run(store, settings, *, project: str, xlsx: str, sheet: str, column_name: st
         print(json.dumps(report, indent=2, ensure_ascii=False))
         return 1 if listed(report) else 0
     print(f"database: {getattr(settings, 'pg_host', '?')} / {getattr(settings, 'pg_db', '?')}")
-    result = write(store, project, column, the_plan, by=by,
-                   progress=lambda done, total: _err(f"written {done} / {total}"))
+    progress = lambda done, total: _err(f"written {done} / {total}")  # noqa: E731
+    if bulk:
+        result = write_bulk(store, project, column, the_plan, by=by,
+                            run_info={"file": path.name, "sheet": sheet}, progress=progress)
+    else:
+        result = write(store, project, column, the_plan, by=by, progress=progress)
     store.add_audit(project, by, "engr_backfill",
-                    audit_detail(column, the_plan["report"], result, sheet, path.name))
-    report.update(dryRun=False, written=result["written"],
+                    {**audit_detail(column, the_plan["report"], result, sheet, path.name),
+                     "mode": "bulk" if bulk else "per_cell"})
+    report.update(dryRun=False, mode="bulk" if bulk else "per_cell", written=result["written"],
                   alreadySameAtWrite=result["alreadySame"],
                   conflictsAtWrite=result["conflicts"], locked=result["locked"],
                   failed=result["failed"])
@@ -478,6 +547,13 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--merge-rounds", action="store_true",
                    help="merge the teams of an RFI's review rounds into one cell (default: list"
                         " them, unwritten)")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--bulk", dest="bulk", action="store_true", default=True,
+                      help="write in batches of %d cells, one transaction each (default)"
+                           % BULK_BATCH)
+    mode.add_argument("--per-cell", dest="bulk", action="store_false",
+                      help="write each cell in its own transaction (per-cell audit and live"
+                           " event; slow)")
     return p
 
 
@@ -497,7 +573,7 @@ def main(argv: list[str] | None = None) -> int:
         return run(store, settings, project=args.project, xlsx=args.xlsx, sheet=args.sheet,
                    column_name=args.column, confirm=args.confirm,
                    by=(args.by or "").strip() or None, aliases=aliases,
-                   merge_rounds=args.merge_rounds)
+                   merge_rounds=args.merge_rounds, bulk=args.bulk)
     except Refused as e:
         _err(str(e))
         return 2

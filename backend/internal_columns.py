@@ -837,3 +837,71 @@ def inactive_audits(audit: dict, added_inactive: list[tuple[str, str]]) -> list[
     `internal_value_set` audit names it) + the person's directory id and status."""
     target = {k: audit[k] for k in _AUDIT_TARGET_KEYS if k in audit}
     return [{**target, "person": pid, "status": status} for pid, status in added_inactive]
+
+
+# ------------------------------------------------------------------ bulk fill (pure)
+# Shared by both stores' `set_internal_values_bulk` (one column, many cells, fill-empty only).
+
+BULK_MAX = 5000  # cells per call
+
+
+def bulk_normalize(column: dict, items) -> list[tuple[str, object]]:
+    """[(item id, value)] -> [(item id, normalized value)], every value validated as the
+    single write validates it (`validate_value`) before anything is read or written.
+    ValueError("duplicate_item") / ("too_many_items"); InvalidValue (also "empty" for a value
+    that would clear the cell: a fill never clears)."""
+    pairs = [(str(i), v) for i, v in items]
+    if len(pairs) > BULK_MAX:
+        raise ValueError("too_many_items")
+    if len({i for i, _ in pairs}) != len(pairs):
+        raise ValueError("duplicate_item")
+    out = []
+    for item_id, value in pairs:
+        normalized = validate_value(column, value)
+        if normalized is None:
+            raise InvalidValue("empty")
+        out.append((item_id, normalized))
+    return out
+
+
+def bulk_team_ids(column: dict, normalized: list[tuple[str, object]]) -> list[str]:
+    """Every person id named by the planned values (sorted, distinct; [] unless Person)."""
+    if column.get("type") != "person":
+        return []
+    return sorted({pid for _, v in normalized for pid in stored_person_ids(v)})
+
+
+def plan_bulk(column: dict, normalized: list[tuple[str, object]], stored: dict[str, dict],
+              locked: set[str], people: dict[str, dict], *, allow_inactive: bool):
+    """The fill of one call, given the cells as locked (`stored`: item id -> {value, version}
+    of the rows that exist) and the items under a live cell lock: -> (writes [(item id,
+    normalized, stored row or None)], skipped_not_empty [ids], locked [ids], inactive
+    {person id: (status, cells)}). An empty cell is no row or a null (cleared) row; a locked
+    cell is skipped whatever it holds. Person values are judged by `check_team` against the
+    (empty) stored team: UnknownPerson / PersonNotAssignable fail the whole call."""
+    writes, skipped, held = [], [], []
+    inactive: dict[str, tuple[str, int]] = {}
+    for item_id, value in normalized:
+        if item_id in locked:
+            held.append(item_id)
+            continue
+        row = stored.get(item_id)
+        if row is not None and row.get("value") is not None:
+            skipped.append(item_id)
+            continue
+        for pid, status in check_team(column, people, value, row,
+                                      allow_inactive=allow_inactive):
+            inactive[pid] = (status, inactive.get(pid, (status, 0))[1] + 1)
+        writes.append((item_id, value, row))
+    return writes, skipped, held, inactive
+
+
+def bulk_audit(column: dict, *, requested: int, written: int, skipped: int, locked: int,
+               inactive: dict[str, tuple[str, int]], audit_run: dict | None) -> dict:
+    """The one `internal_values_bulk_set` audit detail of a call (ids and counts only)."""
+    return {"column": column["id"], "columnName": column.get("name"),
+            "itemKind": kind_of(column), "count": written, "requested": requested,
+            "skippedNotEmpty": skipped, "locked": locked,
+            "inactivePeople": [{"person": pid, "status": st, "cells": n}
+                               for pid, (st, n) in sorted(inactive.items())],
+            "run": dict(audit_run or {})}
