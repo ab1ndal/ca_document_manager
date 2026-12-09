@@ -110,11 +110,12 @@ describe("ProjectSetupPage checklist", () => {
     expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
   });
 
-  it("puts the checklist first and the project status last", () => {
+  it("puts the checklist first, then the project status and (Admins) Delete project last", () => {
     const { container } = renderPage();
     const sections = [...container.querySelectorAll("main > section")];
     expect(sections[0].id).toBe("setup-checklist");
-    expect(sections.at(-1).id).toBe("project-status");
+    expect(sections.at(-2).id).toBe("project-status");
+    expect(sections.at(-1).id).toBe("delete-project");
   });
 });
 

@@ -1246,6 +1246,9 @@ def _run_locked(source, store, project_id, mode, lock, now, trigger, profile, op
         finished = run.list_complete
     except _DetailFailing:
         error = DETAIL_FAILING
+    except sync_core.ProjectGone:
+        logger.info("submittal sync %s %s stopped: project deleted", project_id, kind)
+        error = sync_core.PROJECT_DELETED
     except sync_core.Fenced as e:
         logger.error("submittal sync %s %s fenced: %s", project_id, kind, e)
         error = "fenced"
@@ -1279,6 +1282,8 @@ def _run_locked(source, store, project_id, mode, lock, now, trigger, profile, op
     status = "error" if error else ("warning" if run.warnings else "ok")
     result = record.finish(status, run.counts, run.warnings, error, new_watermark,
                            run.durations)
+    if error == sync_core.PROJECT_DELETED:
+        result = {**result, "status": "skipped"}  # back-off unchanged; listed nowhere again
     sync_core.record_run_extras(store, project_id, result, {"submittals": run.calls()},
                                 item_kind=KIND, now=now)
     return result

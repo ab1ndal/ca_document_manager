@@ -1245,6 +1245,12 @@ _MIGRATION_OPEN_ROUND = """SET LOCAL lock_timeout = '5s';
 ALTER TABLE rfi_derived ADD COLUMN open_round_at timestamptz;
 """
 
+# Wave 3 (docs/superpowers/plans/2026-12-08-delete-project.md): a soft-deleted project keeps its
+# row and data; `deleted_at` set = hidden everywhere (the store's project reads skip it).
+_MIGRATION_PROJECT_DELETED = """SET LOCAL lock_timeout = '5s';
+ALTER TABLE projects ADD COLUMN deleted_at timestamptz, ADD COLUMN deleted_by text;
+"""
+
 
 # (version, sql). Append only; never edit an applied migration.
 MIGRATIONS: list[tuple[int, str]] = [
@@ -1275,6 +1281,7 @@ MIGRATIONS: list[tuple[int, str]] = [
     (25, _MIGRATION_PEOPLE_DIRECTORY),
     (26, _MIGRATION_SUBMITTAL_REVISIONS),
     (27, _MIGRATION_OPEN_ROUND),
+    (28, _MIGRATION_PROJECT_DELETED),
 ]
 
 DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",

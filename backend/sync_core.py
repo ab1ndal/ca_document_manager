@@ -18,13 +18,14 @@ from typing import Callable
 
 from backend import item_kinds
 from backend.store import Store, SyncLock
-from backend.sync import Fenced, _pick_still_valid, _safe_history, _utcnow
+from backend.sync import (PROJECT_DELETED, Fenced, ProjectGone, _pick_still_valid,
+                          _safe_history, _utcnow)
 from backend.sync import _result as result
 from backend.version import APP_VERSION
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["Fenced", "RunRecord", "acquire_sync_lock", "batch_loop", "pick_still_valid",
+__all__ = ["PROJECT_DELETED", "Fenced", "ProjectGone", "RunRecord", "acquire_sync_lock", "batch_loop", "pick_still_valid",
            "record_run_extras", "result", "waiting_sync_lock", "_utcnow"]
 
 BATCH_LOOP_MAX = 1000  # batches per call: a `due` that never shrinks still ends
@@ -88,7 +89,7 @@ def pick_still_valid(store: Store, project_id: str, expect_platform, *,
     """Under the kind's sync lock: `backend.sync._pick_still_valid` (still syncable, the
     stored platform project is the one the client was built for) and, for a non-RFI kind,
     the kind still enabled for the project (a kind switched off mid-run: the next batch is
-    skipped, nothing written)."""
+    skipped, nothing written). A deleted project (`get_project` None) is never syncable."""
     _check_kind(kind)
     if not _pick_still_valid(store, project_id, expect_platform):
         return False
@@ -135,6 +136,8 @@ class RunRecord:
         self.heartbeat()
         if not lock.alive():
             raise Fenced("sync lock lost")
+        if self.store.get_project(self.pid) is None:
+            raise ProjectGone("project deleted")
         if credentials_version() != gen:
             raise Fenced("ACC connection changed")
 

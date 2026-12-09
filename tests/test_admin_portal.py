@@ -357,6 +357,7 @@ SAMPLES = {
     "platform_project_set": {"name": "UCSF ACC", "region": "US", "changed": True},
     "project_created": {"name": "UCSF", "connector": "acc"},
     "project_updated": {"changes": {"name": {"from": "A", "to": "B"}}},
+    "project_deleted": {"name": "UCSF", "status": "active"},
     "internal_column_created": {"column": SENTINEL, "name": "Notes", "type": "text",
                                 "scope": "view", "view": "v-uuid"},
     "internal_column_updated": {"column": SENTINEL, "before": {"name": "N", "options": []},

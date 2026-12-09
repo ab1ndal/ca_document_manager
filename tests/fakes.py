@@ -272,6 +272,8 @@ class InMemoryStore:
         # tests read)
         self.sync_locks_held: dict[Any, InMemoryLock] = {}
         self._projects: dict[str, dict] = {}
+        # soft-deleted projects (migration 28's deleted_at / deleted_by): row and data kept
+        self._deleted_projects: dict[str, dict] = {}
         self._members: dict[tuple[str, str], dict] = {}  # (pid, user_key) -> row
         self._audit: list[dict] = []
         self._audit_seq = 0  # audit_log.id (bigserial)
@@ -603,6 +605,7 @@ class InMemoryStore:
             for k in [k for k in self._rules if k[0] == project_id]:
                 del self._rules[k]
             del self._projects[project_id]
+            self._deleted_projects.pop(project_id, None)
             self._audit_add(project_id, by, "project_unregistered", {})
 
     # ------------------------------------------------------------ config
@@ -661,12 +664,24 @@ class InMemoryStore:
 
     def get_project(self, project_id) -> dict | None:
         with self._lock:
+            if project_id in self._deleted_projects:
+                return None
             return copy.deepcopy(self._projects.get(project_id))
 
-    def list_projects(self) -> list[dict]:
+    def list_projects(self, *, include_deleted: bool = False) -> list[dict]:
         with self._lock:
-            return sorted((copy.deepcopy(p) for p in self._projects.values()),
+            return sorted((copy.deepcopy(p) for pid, p in self._projects.items()
+                           if include_deleted or pid not in self._deleted_projects),
                           key=lambda p: (p["name"], p["id"]))
+
+    def delete_project(self, project_id, by) -> None:
+        with self._lock:
+            if project_id not in self._projects or project_id in self._deleted_projects:
+                raise KeyError(project_id)
+            self._deleted_projects[project_id] = {"deleted_at": self.now(), "deleted_by": by}
+            p = self._projects[project_id]
+            self._audit_add(project_id, by, "project_deleted",
+                            {"name": p["name"], "status": p["status"]})
 
     def update_project(self, project_id, changes, by) -> dict:
         check_project_changes(changes)
@@ -1508,6 +1523,8 @@ class InMemoryStore:
         for (pid, _), d in self._directory.items():
             if d["kind"] != "staff" or d["firm_person_id"] != person_id:
                 continue
+            if pid in self._deleted_projects:
+                continue
             members = sorted((m for (mp, _), m in self._members.items()
                               if mp == pid and m.get("firm_person_id") == person_id),
                              key=lambda m: m["added_at"])
@@ -1756,6 +1773,11 @@ class InMemoryStore:
                 if d["kind"] == "staff" and d["firm_person_id"] == person_id]
         return sorted(rows, key=lambda d: (d["created_at"], d["project_id"]))
 
+    def _live_staff_of(self, person_id) -> list[dict]:
+        """`_staff_of` without deleted projects' rows (pg `_staff_rows(live_only=True)`)."""
+        return [d for d in self._staff_of(person_id)
+                if d["project_id"] not in self._deleted_projects]
+
     def _dir_label(self, d) -> str:
         firm = self._firm.get(d["firm_person_id"]) if d["firm_person_id"] else None
         return fr.directory_label(d, firm)
@@ -1816,7 +1838,7 @@ class InMemoryStore:
             for c in items:
                 r = self._firm[c["id"]]
                 if c["state"] == "excluded" and r["review_state"] != "excluded" \
-                        and self._staff_of(c["id"]):
+                        and self._live_staff_of(c["id"]):
                     raise PersonConflict("person_on_projects", self._firm_out(c["id"]))
             for c in items:
                 r = self._firm[c["id"]]
@@ -1825,7 +1847,7 @@ class InMemoryStore:
                 detail = {}
                 self._bump_firm(r, by, review_state=c["state"])
                 if c["state"] == "kept" and not r["initials"]:
-                    staff = self._staff_of(c["id"])
+                    staff = self._live_staff_of(c["id"])
                     value = fr.derive_firm_initials(
                         r, self._taken_for_firm(c["id"], staff),
                         [d["initials"] for d in staff if d["initials"]])
@@ -1860,7 +1882,7 @@ class InMemoryStore:
         with self._lock:
             r = self._need_firm(person_id)
             self._check_version(r, expected_version)
-            staff = self._staff_of(person_id)
+            staff = self._live_staff_of(person_id)
             if value is not None and value != r["initials"]:
                 taken = self._initials_holder(value, person_id, staff)
                 if taken is not None:

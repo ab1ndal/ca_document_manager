@@ -257,6 +257,7 @@ AUDIT_LABELS: dict[str, str] = {
     "project_updated": "Project changed",
     "project_registered": "Project registered",
     "project_unregistered": "Project unregistered",
+    "project_deleted": "Project deleted",
     "item_kinds_set": "Document types changed",
     # the NYA list (migration 25)
     "firm_person_imported": "Added to the NYA list from Microsoft Entra",
@@ -361,7 +362,7 @@ AUDIT_GROUPS: dict[str, tuple[str, ...]] = {
     "Exports and downloads": (
         "rfis_exported", "attachments_downloaded", "internal_values_read", "audit_exported"),
     "Other": ("project_created", "project_updated", "project_registered",
-              "project_unregistered", "item_kinds_set"),
+              "project_unregistered", "project_deleted", "item_kinds_set"),
 }
 
 # every detail key whose value audit_summary resolves to a name (and nothing else is looked up):
@@ -730,6 +731,8 @@ def _summary(action: str, d: dict, names: AuditNames) -> str | None:  # noqa: C9
         return "Changed the project"
     if action == "project_unregistered":
         return "Unregistered the project"
+    if action == "project_deleted":
+        return f"Deleted project {_quoted(d.get('name'))}"
     if action == "sync_requested":
         return f"Started a {_s(d.get('mode')) or 'full'} sync"
     if action == "sync_backoff_cleared":
