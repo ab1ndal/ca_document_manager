@@ -67,6 +67,19 @@ export function labelOptions(tagSetId, schema) {
   return out;
 }
 
+/** Words for a stored label outside the tag set's range (kept, never shown blank). */
+export const OUTSIDE_LABEL_SET = "not in the label set";
+
+/**
+ * The label form's choices: the tag set's range, plus the stored `value` when it lies outside
+ * it ("INC 8 (not in the label set)"), so the form shows what the view holds instead of a blank.
+ */
+export function labelChoices(tagSetId, value, schema) {
+  const options = labelOptions(tagSetId, schema);
+  if (!Number.isInteger(value) || options.some((o) => o.value === value)) return options;
+  return [...options, { value, label: `${labelText(tagSetId, value, schema)} (${OUTSIDE_LABEL_SET})`, outside: true }];
+}
+
 /** A preset's sentence built here (when the server sends no `baseSummary`). */
 export function presetSentence(preset, ui = {}, schema = null) {
   const noun = ui.countMany || "RFIs";

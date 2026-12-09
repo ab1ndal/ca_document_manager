@@ -104,6 +104,21 @@ describe("ViewsConfig page", () => {
   });
 });
 
+describe("ViewsConfig Advanced: groups", () => {
+  it("starts from each view's rule: a switch turned on in one view is off in the next", async () => {
+    const other = { ...VIEW, id: "v4", name: "Other list", version: 1 };
+    renderViews({ views: [VIEW, other] });
+    await act(() => Promise.resolve());
+    const sw = () => screen.getByRole("switch", { name: "Advanced: groups" });
+    expect(sw().getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(sw());
+    expect(sw().getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(screen.getByRole("button", { name: /Other list/ }));
+    expect(screen.getByLabelText("Name").value).toBe("Other list");
+    expect(sw().getAttribute("aria-checked")).toBe("false");
+  });
+});
+
 describe("ViewsConfig label views", () => {
   const PRESET = { preset: "label", v: 1, tagSet: "inc", value: 3, where: ["field", "type", "title"] };
   const SENTENCE = "RFIs labelled INC 3 in Increment (the label field), the type or the title.";
@@ -122,6 +137,14 @@ describe("ViewsConfig label views", () => {
     render(<ViewsConfig api={api} initialListing={{ views: [view] }} initialViewId={view.id} onCancel={vi.fn()} onSaved={vi.fn()} />);
     return api;
   }
+
+  it("a stored label outside the tag set's range shows by name in the form, not blank", async () => {
+    const outside = { ...PRESET, value: 8 };
+    renderLabel({ ...LABEL, baseFilter: outside, rulePreset: outside, baseSummary: "RFIs labelled INC 8." });
+    await act(() => Promise.resolve());
+    fireEvent.click(screen.getByRole("button", { name: "Change" }));
+    expect(screen.getByRole("combobox", { name: "Label" }).textContent).toBe("INC 8 (not in the label set)");
+  });
 
   it("shows the sentence and no form until Change; the list says Label view", async () => {
     renderLabel();
