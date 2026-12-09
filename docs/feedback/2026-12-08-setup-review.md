@@ -110,7 +110,9 @@ an archived column.
 4. New project whose ACC account can't read submittals: keep Submittals on; say so in words with a
    one-click "Turn off Submittals".
 5. Sources: ACC, Procore, Email / PDF, Excel log (last three inactive, "coming later").
-6. Submittal export import (#11): fill **companies and people**; waits for a real UCSF ACC
+6. Submittal export import (#11): fill **companies and people**, and also check custom-field matching
+   (submittal custom fields / options: names that differ from ACC's, unnamed or clashing ones, as the
+   RFI import does); waits for a real UCSF ACC
    submittal export (xlsx) under `backups/` (user to provide).
 7. Private RFI count stays ops-only (not on the status line).
 
