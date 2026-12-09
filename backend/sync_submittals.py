@@ -313,7 +313,9 @@ def build_party_names(parties_by_item: dict[str, list[dict]], user_company: dict
     """(`company_names`, `role_names`, warnings) for `submittal_lookups` (Definitions
     "Company-id names"). Order: a name the payload carried next to the id; the Admin read
     (`admin_names`, "company:<id>" / "role:<id>" -> name; empty when refused: the previous
-    admin names stay); else, companies only, learned from users: in a ball-in-court slot
+    admin names stay); a name an ACC export import stored (`previous` entries with source
+    "export", `backend.import_submittal_export`; kept as they are); else, companies only,
+    learned from users: in a ball-in-court slot
     holding exactly one company and users whose `people.company` all agree, that item votes
     for the name; a company is named once two items agree and none disagrees (a
     disagreement leaves it unnamed: `company_name_conflict:<n>`). `unnamed_companies:<n>`
@@ -347,14 +349,22 @@ def build_party_names(parties_by_item: dict[str, list[dict]], user_company: dict
         return {k: v["name"] for k, v in prev.items()
                 if isinstance(v, dict) and v.get("source") == "admin" and v.get("name")}
 
+    def exported_of(kind: str) -> dict[str, dict]:
+        prev = previous.get(f"{kind}_names") or {}
+        return {k: dict(v) for k, v in prev.items()
+                if isinstance(v, dict) and v.get("source") == "export" and v.get("name")}
+
     out: dict[str, dict[str, dict]] = {"company": {}, "role": {}}
     for kind in ("company", "role"):
         admin = admin_of(kind)
-        for pid in sorted(seen[kind] | set(admin)):
+        exported = exported_of(kind)
+        for pid in sorted(seen[kind] | set(admin) | set(exported)):
             if (kind, pid) in payload:
                 out[kind][pid] = {"name": payload[(kind, pid)], "source": "payload"}
             elif pid in admin:
                 out[kind][pid] = {"name": admin[pid], "source": "admin"}
+            elif pid in exported:
+                out[kind][pid] = exported[pid]
     conflicts = 0
     for cid, vs in sorted(votes.items()):
         if cid in out["company"]:

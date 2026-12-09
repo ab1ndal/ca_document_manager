@@ -13,6 +13,19 @@ export const UNNAMED_FIELD = "Unnamed field";
 export const UNNAMED_OPTION = "Unnamed option";
 export const NEEDS_NAME = "Needs a name";
 export const IMPORT_INSTRUCTIONS = "In ACC: RFIs → Export → Excel, with all columns.";
+export const SUBMITTAL_IMPORT_INSTRUCTIONS = "In ACC: Submittals → Export → Excel, with all columns.";
+
+/** The Fields section's text when a kind has no custom fields to list (editors). */
+export function emptyCustomText(kind = DEFAULT_KIND) {
+  return normalizeKind(kind) === "submittal"
+    ? "ACC sends submittal custom fields with their names. Import an ACC export to name companies and people and to check the custom columns."
+    : "No custom fields yet. They appear here once a sync finds them on RFIs, or when you import an ACC export.";
+}
+
+/** Where to get the export of one document kind (the Fields section's hint). */
+export function importInstructions(kind = DEFAULT_KIND) {
+  return normalizeKind(kind) === "submittal" ? SUBMITTAL_IMPORT_INSTRUCTIONS : IMPORT_INSTRUCTIONS;
+}
 export const STALE_CATALOG =
   "Someone else changed the fields — your edit was re-applied to the latest list.";
 export const NOT_AVAILABLE = "Naming and hiding fields isn't available on this server yet.";
@@ -175,14 +188,69 @@ export function builtinSummary(catalog) {
 
 const count = (n) => (typeof n === "number" && Number.isFinite(n) && n > 0 ? n : 0);
 
+// A custom column's check (submittal import `fieldChecks[].status`) in words; "match" says nothing.
+const FIELD_CHECK_WORDS = {
+  few_values: "too few values to check",
+  by_values: "matched by its values",
+  values_differ: "values differ from ACC",
+};
+
+/**
+ * A Submittals log import summary in words (see importPreview). Nothing about fields is
+ * written (ACC names submittal custom fields itself): the columns are only checked.
+ */
+function submittalImportPreview(s) {
+  const c = count(s.companiesNamed);
+  const r = count(s.rolesNamed);
+  const p = count(s.peopleNamed);
+  const conflicts = (Array.isArray(s.conflicts) ? s.conflicts : []).filter(isText).map(scrubIds);
+  const what = `${plural(c, "company", "companies")}, ${plural(r, "role")} and ${plural(p, "person", "people")}`;
+  const line =
+    s.dryRun === false
+      ? `Named ${what}.`
+      : `This export names ${what}; ${conflicts.length ? plural(conflicts.length, "conflict") : "no conflicts"}.`;
+  const rows = count(s.rows);
+  const parts = [];
+  if (rows) parts.push(`Matched ${count(s.joined)} of ${plural(rows, "submittal")} in the export to this project.`);
+  const changed = count(s.changed);
+  if (changed) {
+    parts.push(`${plural(changed, "submittal")} changed in ACC since the export: only ${changed === 1 ? "its creator was" : "their creators were"} read.`);
+  }
+  const companies = count(s.peopleCompanies);
+  if (companies) parts.push(`Adds the company of ${plural(companies, "person", "people")}.`);
+  const checks = (Array.isArray(s.fieldChecks) ? s.fieldChecks : []).filter((f) => f && isText(f.header));
+  const matched = checks.filter((f) => f.status === "match").length;
+  const fieldsLine = checks.length
+    ? `Custom fields: ${matched} of ${plural(checks.length, "column")} match the fields ACC sends by name.`
+    : "";
+  const fieldNotes = [
+    ...checks
+      .filter((f) => FIELD_CHECK_WORDS[f.status])
+      .map((f) => `“${f.header}”: ${FIELD_CHECK_WORDS[f.status]}`),
+    ...(Array.isArray(s.fieldNotes) ? s.fieldNotes : []).filter(isText),
+  ].map(scrubIds);
+  return {
+    line,
+    detail: parts.join(" "),
+    kept: [],
+    conflicts,
+    fieldsLine,
+    fieldNotes,
+    keepNote: "Names this project already has are never replaced.",
+  };
+}
+
 /**
  * The import summary (`summary["ui"]` from the server) in words:
- * {line, detail, kept: [string], conflicts: [string]}.
- * `line` = "This export names 3 fields and 14 options; 1 conflict." (dry run) or
- * "Named 3 fields and 14 options." (applied).
+ * {line, detail, kept: [string], conflicts: [string], fieldsLine, fieldNotes: [string], keepNote}.
+ * RFI log: `line` = "This export names 3 fields and 14 options; 1 conflict." (dry run) or
+ * "Named 3 fields and 14 options." (applied). Submittals log (`kind: "submittal"`):
+ * "This export names 2 companies, 1 role and 5 people; no conflicts.", with the custom
+ * columns' checks in `fieldsLine` / `fieldNotes`.
  */
 export function importPreview(summary) {
   const s = summary && typeof summary === "object" ? summary : {};
+  if (s.kind === "submittal") return submittalImportPreview(s);
   const f = count(s.fieldsNamed);
   const o = count(s.optionsNamed);
   const conflicts = (Array.isArray(s.conflicts) ? s.conflicts : []).filter(isText).map(scrubIds);
@@ -198,7 +266,7 @@ export function importPreview(summary) {
   const kept = (Array.isArray(s.kept) ? s.kept : [])
     .filter((k) => k && isText(k.name) && isText(k.header))
     .map((k) => scrubIds(`Kept your name "${k.name}" for column "${k.header}"`));
-  return { line, detail, kept, conflicts };
+  return { line, detail, kept, conflicts, fieldsLine: "", fieldNotes: [], keepNote: "Names you gave by hand are never replaced." };
 }
 
 /** null when `name` can be saved ("" clears the hand-given name), else what to fix. */
@@ -225,6 +293,7 @@ const ERROR_TEXT = {
   invalid_name: "Use 1 to 120 characters, without line breaks or tabs.",
   unsupported_file: "Choose an Excel (.xlsx, .xlsm) or CSV file.",
   unreadable_file: "Couldn't read that file. Export it again from ACC as Excel, with all columns.",
+  sync_running: "A submittal sync is running — try again in a minute. Nothing was changed.",
 };
 
 /** User-facing text for a Fields failure; `fallback` for anything unrecognised. */

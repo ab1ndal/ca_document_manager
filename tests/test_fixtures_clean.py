@@ -20,9 +20,24 @@ def test_fixture_dir_present():
     assert any(p.suffix == ".json" for p in FILES)
 
 
+def fixture_text(path: Path) -> str:
+    """A fixture's text: a workbook's every cell (all sheets), else the file as UTF-8."""
+    if path.suffix.lower() == ".xlsx":
+        from openpyxl import load_workbook
+
+        wb = load_workbook(path, read_only=True, data_only=True)
+        try:
+            return "\n".join(str(c) for ws in wb.worksheets
+                             for row in ws.iter_rows(values_only=True)
+                             for c in row if c is not None)
+        finally:
+            wb.close()
+    return path.read_text(encoding="utf-8")
+
+
 @pytest.mark.parametrize("path", FILES, ids=lambda p: p.name)
 def test_fixture_is_clean(path):
-    assert fixture_leaks(path.read_text(encoding="utf-8")) == []
+    assert fixture_leaks(fixture_text(path)) == []
 
 
 @pytest.mark.parametrize("text, reason", [
@@ -38,7 +53,7 @@ def test_scanner_catches(text, reason):
 
 @pytest.mark.parametrize("path", FILES, ids=lambda p: p.name)
 def test_fixture_holds_no_known_real_names(path):
-    text = path.read_text(encoding="utf-8").casefold()
+    text = fixture_text(path).casefold()
     assert [n for n in DENY if n in text] == []
 
 

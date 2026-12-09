@@ -122,3 +122,67 @@ describe("FieldsSection Show switch", () => {
     expect(onMissingNames).not.toHaveBeenCalledWith(null);
   });
 });
+
+describe("FieldsSection ACC export import per kind", () => {
+  const subCatalog = {
+    projectId: "p1",
+    itemKind: "submittal",
+    version: 3,
+    fields: [{ key: "status", origin: "builtin", name: "Status", hidden: false }],
+  };
+  const preview = {
+    kind: "submittal",
+    dryRun: true,
+    rows: 8,
+    joined: 7,
+    changed: 0,
+    companiesNamed: 2,
+    rolesNamed: 1,
+    peopleNamed: 5,
+    peopleCompanies: 0,
+    conflicts: [],
+    fieldChecks: [{ header: "PHASE", field: "PHASE", status: "match" }],
+    fieldNotes: ['The ACC field "Cost Code" has no column in this export'],
+    fieldsNamed: 0,
+    optionsNamed: 0,
+    columns: [],
+    kept: [],
+  };
+
+  it("offers the import for submittals and posts it with the kind", async () => {
+    const api = {
+      get: vi.fn().mockResolvedValue(subCatalog),
+      patch: vi.fn(),
+      postForm: vi
+        .fn()
+        .mockResolvedValueOnce(preview)
+        .mockResolvedValueOnce({ ...preview, dryRun: false }),
+    };
+    const onToast = vi.fn();
+    const { container } = render(<FieldsSection api={api} canEdit onToast={onToast} kind="submittal" />);
+    await screen.findByRole("button", { name: "Import ACC export" });
+    expect(container.textContent).toMatch(/Submittals → Export → Excel/);
+    expect(container.textContent).toMatch(/ACC sends submittal custom fields with their names/);
+    const input = container.querySelector('input[type="file"]');
+    fireEvent.change(input, { target: { files: [new File(["x"], "Submittals.xlsx")] } });
+    await screen.findByText("This export names 2 companies, 1 role and 5 people; no conflicts.");
+    expect(api.postForm.mock.calls[0][0]).toBe("/fields/import?kind=submittal");
+    expect(screen.getByText("Custom fields: 1 of 1 column match the fields ACC sends by name.")).toBeTruthy();
+    expect(screen.getByText('The ACC field "Cost Code" has no column in this export')).toBeTruthy();
+    expect(screen.getByText("Names this project already has are never replaced.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Apply names" }));
+    await waitFor(() => expect(onToast).toHaveBeenCalledWith("Named 2 companies, 1 role and 5 people.", "success"));
+    expect(api.postForm.mock.calls[1][0]).toBe("/fields/import?kind=submittal");
+  });
+
+  it("keeps the RFI import posting with the RFI kind", async () => {
+    const api = { ...stubApi(), postForm: vi.fn().mockResolvedValue({ dryRun: true, fieldsNamed: 1, optionsNamed: 0, conflicts: [] }) };
+    const { container } = render(<FieldsSection api={api} canEdit onToast={() => {}} />);
+    await screen.findByRole("button", { name: "Import ACC export" });
+    expect(container.textContent).toMatch(/RFIs → Export → Excel/);
+    fireEvent.change(container.querySelector('input[type="file"]'), { target: { files: [new File(["x"], "log.xlsx")] } });
+    await screen.findByText("This export names 1 field and 0 options; no conflicts.");
+    expect(api.postForm.mock.calls[0][0]).toBe("/fields/import?kind=rfi");
+    expect(screen.getByText("Names you gave by hand are never replaced.")).toBeTruthy();
+  });
+});

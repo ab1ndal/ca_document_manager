@@ -257,6 +257,7 @@ PROTECTED = [
     ("PATCH", f"{BASE}/fields/status", {"hidden": True, "version": 0}, "edit_settings"),
     ("PATCH", f"{BASE}/fields/status/options/open", {"hidden": True, "version": 0}, "edit_settings"),
     ("POST", f"{BASE}/fields/import", None, "edit_settings"),
+    ("GET", f"{BASE}/fields/import/last", None, "view"),
     ("GET", f"{BASE}/views", None, "view"),
     ("POST", f"{BASE}/views", {"name": "Mine", "visibility": "private"}, "view"),
     ("PUT", f"{BASE}/views/order", {"ids": []}, "edit_settings"),
