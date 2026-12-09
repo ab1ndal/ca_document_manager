@@ -60,6 +60,7 @@ FEATURES = [
     ("Release 2026-12", "#53 Co-reviewer RFI NYA answered -> Open, with others", "Backend", "PR #28", "27", "Live", "2026-12-07", "2026-12-07", "0 RFIs move today (live-copy proof); regroup at first sync"),
     ("Next", "#55 Earlier NYA ACC accounts count as NYA's", "Full stack", "", "", "Waiting on user", "2026-12-08", "2026-12-11", "User names the accounts"),
     ("Next", "Excel log import (one log at a time)", "Full stack", "", "", "Planned", "2026-12-14", "2026-12-18", "After people directory; needs UCSF column mapping"),
+    ("Next", "Setup flow (wave 2): source, side rail, document types on/off, review time, submittal export, sync status line", "Full stack", "feat/setup-flow", "", "In progress", "2026-12-08", "2026-12-09", "2.3.0 built; PR to main pending (#3-6, #11-13)"),
     ("Next", "Multi-source intake (Procore, email/PDF, Excel)", "Full stack", "", "", "Planned", "2026-12-21", "2027-01-08", "Own plan; dates are a placeholder"),
 ]
 

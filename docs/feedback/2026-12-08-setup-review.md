@@ -6,7 +6,7 @@ order of work, not a promise of dates; each wave becomes a plan in `docs/superpo
 before any build (CLAUDE.md working rule 7).
 
 Status legend: `open` · `answered` (question, no build needed beyond wording) · `planned (wave N)`
-· `done (PR #)`.
+· `built, in <version> (pending deploy)` · `done (PR #)`.
 
 ## Comments
 
@@ -14,17 +14,17 @@ Status legend: `open` · `answered` (question, no build needed beyond wording) �
 |---|---|---|---|---|
 | 1 | "New project" asks for a Project ID: what is it? Not ACC; projects not on ACC? Add hints | wording + question | 1 | planned |
 | 2 | Admins can delete a project, with confirmation and a long press on Delete | feature | 3 | planned |
-| 3 | Two near-duplicate "App to allow in ACC" messages; only for ACC projects; pick the source (dropdown) on the first screen and show only that source's setup steps | wording + feature | 1 (duplicate) / 2 (source picker) | planned |
-| 4 | Setup steps always visible in a side rail (not scrolled away) | UI | 2 | planned |
-| 5 | Submittals are first-class like RFIs, not an optional add-on | feature | 2 | planned |
-| 6 | Either document type can be turned off; both on at the start | feature | 2 | planned |
+| 3 | Two near-duplicate "App to allow in ACC" messages; only for ACC projects; pick the source (dropdown) on the first screen and show only that source's setup steps | wording + feature | 1 (duplicate) / 2 (source picker) | built, in 2.3.0 (pending deploy) |
+| 4 | Setup steps always visible in a side rail (not scrolled away) | UI | 2 | built, in 2.3.0 (pending deploy) |
+| 5 | Submittals are first-class like RFIs, not an optional add-on | feature | 2 | built, in 2.3.0 (pending deploy) |
+| 6 | Either document type can be turned off; both on at the start | feature | 2 | built, in 2.3.0 (pending deploy) |
 | 7 | Later: a library of standard log formats to pick from, with a preview of each | feature | 4 | planned |
 | 8 | "Add increment views" is UCSF wording: "Add project views" | wording | 1 | planned |
 | 9 | Scope vs "Received by NYA": is the second just the definition? How are specific NYA people assigned? | question + wording | 1 (wording) / 4 (people) | answered |
 | 10 | Tags "may or may not apply to a new project": what are they, how do they differ from views? | question + wording | 1 | answered |
-| 11 | Like the RFI export used for field mapping, prompt users for an ACC submittal export too so submittal fields get mapped | feature | 2 | planned |
-| 12 | NYA review time is contractual for RFIs and Submittals both: setup asks for each value | feature | 2 | planned |
-| 13 | "Sync history" on Project setup gives nothing useful: give it value or remove it | UI | 2 | planned |
+| 11 | Like the RFI export used for field mapping, prompt users for an ACC submittal export too so submittal fields get mapped | feature | 2 | built, in 2.3.0 (pending deploy) |
+| 12 | NYA review time is contractual for RFIs and Submittals both: setup asks for each value | feature | 2 | built, in 2.3.0 (pending deploy) |
+| 13 | "Sync history" on Project setup gives nothing useful: give it value or remove it | UI | 2 | built, in 2.3.0 (pending deploy) |
 | 14 | "Fields" split into RFI fields and Submittal fields; it only shows a server timeout | bug + UI | fix now / 2 | in progress |
 | 15 | Not sure what "Archived NYA columns" is for | question + wording | 2 | answered |
 | 16 | "Back to RFIs" should say "Back to CA Log" | wording | 1b | in progress |
