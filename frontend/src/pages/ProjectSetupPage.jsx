@@ -20,7 +20,7 @@ import SetupRail from "@/components/setup/SetupRail";
 import DocumentTypesSection from "@/components/setup/DocumentTypesSection";
 import KindSwitch from "@/components/KindSwitch";
 import { BACK_TO_LOG, DEFAULT_KIND, kindParam, kindUi } from "@/lib/itemKinds";
-import { kindHref, switchKinds } from "@/lib/kindLocation";
+import { enabledKinds, kindHref, switchKinds } from "@/lib/kindLocation";
 // Loaded on demand: keeps the condition editor out of the first-paint bundle.
 const ConditionSettings = React.lazy(() => import("@/components/setup/ConditionSettings"));
 import { Note, Section } from "@/components/setup/parts";
@@ -135,10 +135,13 @@ export default function ProjectSetupPage({
   kind = DEFAULT_KIND,
   onSwitchKind,
 }) {
-  // The setup page follows the header's document type: Fields, NYA columns and Views are the
-  // kind's; the project, ACC, people and document types are the project's.
+  // The setup page follows the header's document type (the project's landing kind unless
+  // another is chosen): Fields, NYA columns and Views are the kind's; the project, ACC, people
+  // and document types are the project's. The RFI-only sections (scope / received / tags, the
+  // starter views) show only while RFIs are on (the page is never on a kind that is off once the
+  // detail is in; before it, the list entry's kinds are unknown).
   const ui = kindUi(kind);
-  const isRfi = ui.kind === DEFAULT_KIND;
+  const isRfi = ui.kind === DEFAULT_KIND && (detailState !== "ready" || enabledKinds(project).includes(DEFAULT_KIND));
   const [notice, setNotice] = useState(initialNotice || null);
   // a toast with Undo stays long enough to use it, and stops while hovered or focused
   const { toasts, toast, dismissToast, holdToast } = useToast({ durationMs: toastMsByKind });
@@ -325,7 +328,7 @@ export default function ProjectSetupPage({
             />
           </div>
           <KindSwitch
-            kinds={switchKinds(project)}
+            kinds={switchKinds(project, ui.kind)}
             value={ui.kind}
             hrefFor={(k) => `${kindHref(project.id, k)}&page=setup`}
             onSwitch={onSwitchKind}

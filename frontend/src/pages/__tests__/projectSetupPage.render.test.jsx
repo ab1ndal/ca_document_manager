@@ -149,6 +149,19 @@ describe("ProjectSetupPage setup rail", () => {
     for (const id of ids) expect(document.getElementById(id), id).toBeTruthy();
   });
 
+  it("the RFI-only settings (scope / received / tags) show only while RFIs are on", () => {
+    const ids = () =>
+      within(within(rail()).getByText("On this page").parentElement)
+        .getAllByRole("link")
+        .map((a) => a.getAttribute("href").slice(1));
+    renderPage();
+    expect(ids()).toContain("rules");
+    cleanup();
+    renderPage({ project: project({ itemKinds: ["submittal"] }) });
+    expect(ids()).not.toContain("rules");
+    expect(document.getElementById("rules")).toBeNull();
+  });
+
   it("an unknown source: no ACC section, said in words", () => {
     renderPage({ project: project({ source: "procore" }) });
     const region = screen.getByRole("region", { name: "Source" });

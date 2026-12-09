@@ -3,7 +3,8 @@
 // the UI.
 
 import { AccDisconnectedError, ApiError, ForbiddenError, NotFoundError, TimeoutError } from "./api.js";
-import { ALL_KINDS, DEFAULT_KIND, SUBMITTAL, kindUi } from "./itemKinds.js";
+import { SUBMITTAL, kindUi } from "./itemKinds.js";
+import { enabledKinds } from "./kindLocation.js";
 
 const PROJECT_ID_RE = /^[a-z0-9][a-z0-9-]{1,39}$/;
 const RESERVED_IDS = new Set(["global"]); // the pre-projects connection row
@@ -70,12 +71,9 @@ export const SUBMITTAL_SETTINGS_TIMEOUT_MS = 120000;
 // (the connected account and the first list page) before anything is stored.
 export const ITEM_KINDS_TIMEOUT_MS = 60000;
 
-/** The project's document types as stored, in the app's order (none stored: RFIs). */
-export function projectKinds(project) {
-  const stored = Array.isArray(project?.itemKinds) ? project.itemKinds : [];
-  const list = ALL_KINDS.filter((k) => stored.includes(k));
-  return list.length ? list : [DEFAULT_KIND];
-}
+/** The project's document types as stored, in the app's order (none stored: RFIs); the one rule
+ * is `enabledKinds` (lib/kindLocation.js), shared with the header switch and the landing kind. */
+export const projectKinds = enabledKinds;
 
 const nounOf = (kind) => kindUi(kind).nounPlural;
 const lowerOf = (kind) => kindUi(kind).countMany;
