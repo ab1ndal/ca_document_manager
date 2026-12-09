@@ -85,7 +85,8 @@ from backend.rfi_rules import IGNORED_STATUSES, STATUS_GROUPS
 from backend.store import (TOO_MANY_PRIVATE_VIEWS, check_catalog_name, plan_new_views,
                            view_columns_ok)
 from backend.sync import waiting_sync_lock
-from backend.views import ViewService, _owner_key, forget_internal_stamp
+from backend.views import (GENERATION_TTL_SECONDS, GENERATIONS, ViewService, _HealthCache,
+                           _owner_key, forget_generation, forget_internal_stamp)
 
 __all__ = ["TRY_TARGETS", "TryRequest", "add_condition_routes", "stored_view",
            "VIEW_DECISION_ERRORS"]
@@ -1651,13 +1652,35 @@ def _nya_parties_kind(kind, project) -> str | JSONResponse:
     return got
 
 
-def _party_names(store, pid: str) -> tuple[list[dict], str, dict]:
-    """(options, options version, (kind, id) -> shown name) from stored data only."""
-    from backend.submittal_rows import SubmittalNames
+def _build_party_names(store, pid: str) -> tuple[list[dict], str, dict]:
+    """(options, options version, (kind, id) -> shown name) from stored data only: one read
+    of every stored submittal + derived row (shared by the names and the options)."""
+    from backend.submittal_rows import SubmittalNames, _stored_parties
 
-    names = SubmittalNames.from_store(store, pid)
-    options, version = submittal_parties.party_options(store, pid, names.name)
+    rows = store.submittal_rederive_rows(pid)
+    names = SubmittalNames.from_store(store, pid, parties=_stored_parties(rows))
+    options, version = submittal_parties.party_options(store, pid, names.name, rows=rows)
     return options, version, {o["key"]: o["name"] for o in options}
+
+
+# The NYA-parties picker options per (store, project, submittal view generation): building
+# them reads every stored submittal (~12 MB on 3k submittals, ~1.5 s), so the setup page's
+# burst must not pay that per request. Everything they read is a submittal view input
+# (`submittals`, `submittal_derived`, `submittal_revisions`, `people`, `submittal_lookups`,
+# `item_kind_state` (account parties) and the `:submittal` config keys, incl.
+# `nya_parties:submittal`), so the generation moves with any change of them. Single flight,
+# one entry per (store, project) (`_HealthCache`); never mutated by callers.
+PARTY_OPTIONS = _HealthCache()
+
+
+def _party_names(store, pid: str, *, fresh: bool = False) -> tuple[list[dict], str, dict]:
+    """`_build_party_names`, cached per submittal view generation. `fresh`: the generation
+    is read now (a save validating refs, or reading back what it just wrote), else reused
+    for `GENERATION_TTL_SECONDS` (this process's own writes forget it at once)."""
+    ttl = 0.0 if fresh else GENERATION_TTL_SECONDS
+    gen = GENERATIONS.get(store, store, pid, ttl, kind=SUBMITTAL)
+    return PARTY_OPTIONS.get((id(store), (pid, "nya_parties"), gen),
+                             lambda: _build_party_names(store, pid), store)
 
 
 def _party_name(key: tuple[str, str], shown: dict) -> str:
@@ -1665,12 +1688,12 @@ def _party_name(key: tuple[str, str], shown: dict) -> str:
                               "user": "Unnamed person"}.get(key[0], "Unnamed")
 
 
-def _parties_doc(store, pid: str) -> dict:
+def _parties_doc(store, pid: str, *, fresh: bool = False) -> dict:
     """The picker: the saved setup parties (names; a `ref` when still an option), the options
     from stored parties (names, seen-with users, example numbers; never a raw id) and whether
     the last sync could tell NYA's own company / role."""
     doc = store.get_settings_doc(pid, NYA_PARTIES_KEY)
-    options, version, shown = _party_names(store, pid)
+    options, version, shown = _party_names(store, pid, fresh=fresh)
     refs = {o["key"]: f"{i}.{version}" for i, o in enumerate(options)}
     current = sorted(submittal_parties.normalize_setup(doc.get("value")),
                      key=lambda k: (k[0], _party_name(k, shown).casefold(), k[1]))
@@ -1683,7 +1706,7 @@ def _parties_doc(store, pid: str) -> dict:
     }
 
 
-def _resolve_refs(store, pid: str, refs):
+def _resolve_refs(store, pid: str, refs, *, fresh: bool = False):
     """Picker refs -> (party keys, shown names). A malformed ref or an index out of range ->
     422; refs of another options version -> 409 `stale_options` (the options changed)."""
     if not isinstance(refs, list) or not all(isinstance(r, str) for r in refs):
@@ -1691,7 +1714,7 @@ def _resolve_refs(store, pid: str, refs):
     parsed = [_REF.match(r) for r in refs]
     if any(m is None for m in parsed):
         return _err("invalid_parties", 422)
-    options, version, shown = _party_names(store, pid)
+    options, version, shown = _party_names(store, pid, fresh=fresh)
     if any(m.group(2) != version for m in parsed):
         return _err("stale_options", 409)
     keys: list[tuple[str, str]] = []
@@ -1785,7 +1808,7 @@ def _add_nya_parties_routes(app: FastAPI) -> None:
         if not isinstance(body, dict) or not _is_int(body.get("version")):
             return _bad("version and refs are required")
         store = request.app.state.store
-        got = _resolve_refs(store, ctx.pid, body.get("refs"))
+        got = _resolve_refs(store, ctx.pid, body.get("refs"), fresh=True)
         if isinstance(got, JSONResponse):
             return got
         keys, shown = got
@@ -1797,6 +1820,7 @@ def _add_nya_parties_routes(app: FastAPI) -> None:
         if isinstance(saved, JSONResponse):
             return saved
         version, counts, warning = saved
+        forget_generation(ctx.pid)  # the read-back below sees the new value (fresh)
 
         def named(ks) -> list[str]:
             return sorted((_party_name(k, shown) for k in ks), key=str.casefold)
@@ -1809,7 +1833,7 @@ def _add_nya_parties_routes(app: FastAPI) -> None:
         except Exception:  # noqa: BLE001 - the save stands (the settings write is audited)
             logger.warning("project %s: nya_parties audit not written", ctx.pid,
                            exc_info=True)
-        out = {"version": version, "parties": _parties_doc(store, ctx.pid)["parties"],
+        out = {"version": version, "parties": _parties_doc(store, ctx.pid, fresh=True)["parties"],
                **counts}
         if warning is not None:
             out["warning"] = warning

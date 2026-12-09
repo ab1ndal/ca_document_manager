@@ -38,7 +38,9 @@ import {
   validateName,
 } from "@/lib/fieldsSetup";
 
-const TIMEOUT_MS = 8000;
+const TIMEOUT_MS = 8000; // edits (PATCH)
+// the catalog load: Project setup opens ~18 requests at once, so a busy server can need more
+const LOAD_TIMEOUT_MS = 20000;
 const IMPORT_TIMEOUT_MS = 60000;
 
 /**
@@ -302,7 +304,7 @@ export default function FieldsSection({ api, canEdit, onToast, onMissingNames, k
   const fetchCatalog = useCallback(
     () =>
       api
-        .get(canEdit ? `/fields?${kindParam(kind)}&all=1` : `/fields?${kindParam(kind)}`, { timeoutMs: TIMEOUT_MS })
+        .get(canEdit ? `/fields?${kindParam(kind)}&all=1` : `/fields?${kindParam(kind)}`, { timeoutMs: LOAD_TIMEOUT_MS })
         .then((raw) => {
           const next = normalizeCatalog(raw);
           if (!next) throw new Error("bad catalog");
