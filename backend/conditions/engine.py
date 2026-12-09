@@ -9,6 +9,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -21,8 +24,10 @@ from backend.conditions.model import (_UNREADABLE, CompileError, ConditionContex
 from backend.conditions.tags import Finding, find, find_labels, findings_key, normalize
 from backend.rfi_rules import is_terminal
 
-__all__ = ["SIGNATURE_VERSION", "Compiled", "CompiledBase", "compile", "compile_base",
-           "search_hint"]
+__all__ = ["SIGNATURE_VERSION", "Compiled", "CompiledBase", "CompiledLabelBase", "compile",
+           "compile_base", "search_hint"]
+
+log = logging.getLogger(__name__)
 
 SIGNATURE_VERSION = 1
 
@@ -414,9 +419,15 @@ class CompiledBase:
         return _signature(evals, data, self.include.kind)
 
 
-def compile_base(base: dict, ctx: ConditionContext) -> CompiledBase | CompileError:
+def compile_base(base: dict, ctx: ConditionContext, view_id: str | None = None
+                 ) -> CompiledBase | CompiledLabelBase | CompileError:
     """`base = {"include": cond, "review": cond | None}`; both need at least one rule. The two
-    halves share one tag-findings memo."""
+    halves share one tag-findings memo. A label preset (`presets.is_label_rule`) compiles to
+    `CompiledLabelBase`: this is the one entry point every reader of a stored `base_filter`
+    uses. `view_id` only names the view in the label shadow's log."""
+    from backend.conditions import presets  # lazy: presets imports this module lazily too
+    if presets.is_label_rule(base):
+        return _compile_label_base(base, ctx, view_id)
     if not isinstance(base, dict) or "include" not in base or not set(base) <= {
             "include", "review"}:
         return CompileError((_UNREADABLE,))
@@ -429,6 +440,120 @@ def compile_base(base: dict, ctx: ConditionContext) -> CompiledBase | CompileErr
     if errors:
         return CompileError(tuple(dict.fromkeys(m for e in errors for m in e.messages)))
     return CompiledBase(include, review)
+
+
+# ---------------------------------------------------------------- label presets + shadow
+#
+# A stored label rule is evaluated natively (`presets.CompiledLabel`). For one release its
+# expansion (`presets.expand_label`, today's stored condition data) runs beside it as a shadow:
+# any bucket or signature difference logs a rate-limited WARNING `label_rule_mismatch` (ids
+# only); results always come from the native evaluator. The expansion's halves also give the
+# match explanations (`include` / `review`), so rows read exactly as before.
+
+SHADOW_LOG_WINDOW_S = 300.0
+SHADOW_LOG_PER_WINDOW = 5
+_shadow_lock = threading.Lock()
+_shadow_windows: dict[str, tuple[float, int]] = {}
+
+
+def _shadow_may_log(view_id: str) -> bool:
+    """At most SHADOW_LOG_PER_WINDOW mismatch lines per view per window."""
+    now = time.monotonic()
+    with _shadow_lock:
+        start, n = _shadow_windows.get(view_id, (now, 0))
+        if now - start >= SHADOW_LOG_WINDOW_S:
+            start, n = now, 0
+        _shadow_windows[view_id] = (start, n + 1)
+        if len(_shadow_windows) > 1000:  # bounded: forget the oldest windows
+            for k in sorted(_shadow_windows, key=lambda k: _shadow_windows[k][0])[:500]:
+                _shadow_windows.pop(k, None)
+        return n < SHADOW_LOG_PER_WINDOW
+
+
+def _shadow_reset() -> None:
+    """Tests: forget the rate-limit windows."""
+    with _shadow_lock:
+        _shadow_windows.clear()
+
+
+class _NoExplain:
+    """A half of a label rule without an expansion (too wide, or no label field): no per-leaf
+    explanation."""
+
+    def explain(self, data: dict) -> dict:
+        return {}
+
+
+_NO_EXPLAIN = _NoExplain()
+
+
+class CompiledLabelBase:
+    """A label preset as a compiled base rule: `bucket` / `signature` as `CompiledBase` (from
+    the native evaluator), `include` / `review` for explanations, the expansion as shadow."""
+
+    def __init__(self, native, shadow: CompiledBase | None, view_id: str | None):
+        self.native, self.shadow, self.view_id = native, shadow, view_id
+        self.include = shadow.include if shadow is not None else _NO_EXPLAIN
+        self.review = (shadow.review if shadow is not None and shadow.review is not None
+                       else _NO_EXPLAIN)
+
+    def _mismatch(self, what: str, data: dict, got, want) -> None:
+        key = self.view_id or "-"
+        if _shadow_may_log(key):
+            log.warning("label_rule_mismatch view=%s item=%s %s native=%s expanded=%s",
+                        key, data.get("id"), what, got, want,
+                        extra={"data": {"event": "label_rule_mismatch", "view": key,
+                                        "item": data.get("id"), "what": what,
+                                        "native": got, "expanded": want}})
+
+    def _compare(self, what: str, data: dict, got):
+        if self.shadow is None:
+            return got
+        try:
+            want = getattr(self.shadow, what)(data)
+        except Exception:  # noqa: BLE001 - the shadow never breaks a view
+            log.debug("label shadow %s failed", what, exc_info=True)
+            return got
+        if want != got:
+            self._mismatch(what, data, got, want)
+        return got
+
+    def bucket(self, data: dict) -> Literal["include", "review"] | None:
+        return self._compare("bucket", data, self.native.bucket(data))
+
+    def signature(self, data: dict) -> str:
+        return self._compare("signature", data, self.native.signature(data))
+
+
+def _label_field_key(rule, ctx: ConditionContext) -> str | None:
+    """The label field's key when the rule ticks it: the Increment field found by name
+    (`named_fields.increment_field`), as the routes build today's rules."""
+    if "field" not in rule.where:
+        return None
+    from backend.named_fields import increment_field
+    return increment_field(ctx.catalog).key
+
+
+def _compile_label_base(base: dict, ctx: ConditionContext, view_id: str | None
+                        ) -> CompiledLabelBase | CompileError:
+    from backend.conditions import presets
+    try:
+        rule = presets.LabelRule.from_json(base)
+        field_key = _label_field_key(rule, ctx)
+        if "field" in rule.where and field_key is None:
+            # never drop the tick silently: the view says its rule isn't applied (plan, risks)
+            raise presets.LabelRuleError("label_field_missing", "Label field not found")
+        native = presets.compile_label(rule, ctx, field_key)
+    except presets.LabelRuleError as e:
+        return CompileError((e.message,))
+    shadow = None
+    try:
+        expanded = compile_base(presets.expand_label(rule, ctx, field_key), ctx)
+        if not isinstance(expanded, CompileError):
+            shadow = expanded
+    except presets.LabelRuleError:
+        pass  # no expansion (too wide / no label field): native only, no explanations
+    return CompiledLabelBase(native, shadow, view_id)
 
 
 # ---------------------------------------------------------------- sync search hint

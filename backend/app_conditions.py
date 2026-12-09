@@ -262,12 +262,14 @@ def _can_edit(view: dict, ctx: ProjectCtx) -> bool:
 
 
 def _has_review(view: dict) -> bool:
-    base = view.get("base_filter")
-    return isinstance(base, dict) and base.get("review") is not None
+    return presets.base_has_review(view.get("base_filter"))
 
 
 def _summary(cond, cctx: ConditionContext) -> str:
+    """Plain words of a condition, or of a label preset (its one sentence)."""
     try:
+        if presets.is_label_rule(cond):
+            return presets.describe_label(cond, cctx)
         return describe(cond, cctx)
     except Exception:  # noqa: BLE001 - a summary never breaks the list
         logger.warning("view filter summary failed", exc_info=True)
@@ -399,10 +401,7 @@ def _view_changes(body: dict, *, skip_null: tuple[str, ...] = ()) -> dict | JSON
 
 
 def _view_conditions(changes: dict) -> list:
-    conds = [changes.get("filter")]
-    base = changes.get("base_filter")
-    if isinstance(base, dict):
-        conds += [base.get("include"), base.get("review")]
+    conds = [changes.get("filter"), *presets.base_conditions(changes.get("base_filter"))]
     return [c for c in conds if isinstance(c, dict)]
 
 
@@ -1628,10 +1627,9 @@ def _try_kind_condition(body: dict, kind: str, cctx: ConditionContext, target: s
 
 def _try_kind_base(body: dict, kind: str, cctx: ConditionContext, data: list[dict]) -> dict:
     base_def = body.get("baseFilter")
-    if isinstance(base_def, dict):
-        for cond in (base_def.get("include"), base_def.get("review")):
-            if isinstance(cond, dict) and cond.get("kind", kind) != kind:
-                return _failed([CONDITION_OTHER_KIND])
+    for cond in presets.base_conditions(base_def):
+        if cond.get("kind", kind) != kind:
+            return _failed([CONDITION_OTHER_KIND])
     base = compile_base(base_def, cctx)
     if isinstance(base, CompileError):
         return _failed(base.messages)

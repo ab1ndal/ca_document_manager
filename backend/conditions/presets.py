@@ -26,7 +26,8 @@ __all__ = ["DEFAULT_FIELDS", "EMPTY_FILTER", "LABEL_PLACES", "MAX_INCREMENT_VALU
            "expand_label", "increment_base_filter", "increment_views", "is_label_rule",
            "match_label", "max_increment_values", "starter_columns",
            "submittal_increment_base_filter", "submittal_increment_view",
-           "too_many_increments", "view_columns"]
+           "too_many_increments", "view_columns", "base_conditions", "base_has_review",
+           "base_tag_set_ids", "describe_label"]
 
 TYPE, TITLE, QUESTION = "rfiTypeId", "title", "question"
 # Leaf labels by field; any other field is the project's Increment field (found by name,
@@ -440,6 +441,63 @@ class LabelRule:
 def is_label_rule(base) -> bool:
     """Whether a stored `base_filter` is a label preset (else `{include, review}` or None)."""
     return isinstance(base, dict) and base.get("preset") == LABEL_PRESET
+
+
+# Readers of a stored `base_filter` other than the compiler go through these (never through
+# `base["include"]` / `base["review"]`: a label preset has neither; `tests/test_label_wiring.py`
+# greps for it).
+
+def base_conditions(base) -> list[dict]:
+    """The raw condition halves of a stored base filter (include, review; a label preset or
+    None has none)."""
+    if not isinstance(base, dict) or is_label_rule(base):
+        return []
+    return [c for c in (base.get("include"), base.get("review")) if isinstance(c, dict)]
+
+
+def base_has_review(base) -> bool:
+    """Whether a stored base filter can send items to Needs review (a label preset always
+    can: a conflict or a question-only mention)."""
+    if is_label_rule(base):
+        return True
+    return isinstance(base, dict) and base.get("review") is not None
+
+
+def base_tag_set_ids(base) -> set[str]:
+    """Tag set ids a label preset names (raw halves: `referenced_tag_sets` over
+    `base_conditions`)."""
+    if is_label_rule(base) and isinstance(base.get("tagSet"), str):
+        return {base["tagSet"]}
+    return set()
+
+
+_WHERE_WORDS = {"type": "the type", "title": "the title"}
+
+
+def _join_or(parts: list[str]) -> str:
+    return parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " or " + parts[-1]
+
+
+def describe_label(rule, ctx: ConditionContext, field_name: str | None = None) -> str:
+    """The plain-words sentence of a label rule (names only, never ids): what it lists and
+    what goes to Needs review. LabelRuleError when the rule can't be used."""
+    rule = _rule(rule)
+    ts = rule.check(ctx)
+    label = f"{ts.word} {rule.value}".strip()
+    if ctx.kind == "submittal":
+        return (f"Submittals labelled {label} in the title. Submittals where the label is "
+                f"misspelled, or that mention {label} only in the description or spec title, "
+                "go to Needs review.")
+    if field_name is None and "field" in rule.where and ctx.catalog is not None:
+        from backend.named_fields import increment_field  # lazy, as the engine reads it
+        key = increment_field(ctx.catalog).key
+        found = ctx.catalog.field(key) if key is not None else None
+        field_name = found.label if found is not None else None
+    places = [(f"{field_name} (the label field)" if field_name else "the label field")
+              if p == "field" else _WHERE_WORDS[p] for p in rule.where]
+    review = (f"RFIs where these disagree, or that mention {label} only in the question,"
+              if len(places) > 1 else f"RFIs that mention {label} only in the question")
+    return f"RFIs labelled {label} in {_join_or(places)}. {review} go to Needs review."
 
 
 def _rule(rule) -> LabelRule:

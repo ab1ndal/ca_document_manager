@@ -569,9 +569,11 @@ def tag_sets_in_use(store, project_id: str, *, kind: str = KIND) -> set[str]:
     else:
         conds = [scope_condition(_project(store, project_id)),
                  _received_condition(received_definition(store, project_id))]
+    from backend.conditions import presets  # lazy: keeps this module's imports light
+    labels: set[str] = set()
     for view in store.list_all_views(project_id, kind):
         conds.append(view.get("filter"))
         base = view.get("base_filter")
-        if isinstance(base, dict):
-            conds += [base.get("include"), base.get("review")]
-    return {t for c in conds if isinstance(c, dict) for t in referenced_tag_sets(c)}
+        conds += presets.base_conditions(base)
+        labels |= presets.base_tag_set_ids(base)
+    return labels | {t for c in conds if isinstance(c, dict) for t in referenced_tag_sets(c)}

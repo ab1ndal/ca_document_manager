@@ -46,7 +46,7 @@ from backend.conditions.engine import compile as compile_condition
 from backend.conditions.fields import PT, with_value_lists
 from backend.conditions.history import received_value
 from backend.conditions.model import CompileError, ConditionContext
-from backend.conditions.presets import column_keys
+from backend.conditions.presets import base_has_review, column_keys
 from backend.conditions.tags import parse_view_increment
 from backend.errors import Conflict, NotFound
 from backend.history import activity_timeline, comment_list, replace_mentions
@@ -2428,7 +2428,7 @@ class ViewService:
         skipped with a warning (the RFIs in scope still show)."""
         base = None
         if view.get("base_filter") is not None:
-            got = compile_base(view["base_filter"], cctx)
+            got = compile_base(view["base_filter"], cctx, view_id=view.get("id"))
             if isinstance(got, CompileError):
                 log.warning("view %s: review rules not applied: %s", view.get("id"),
                             "; ".join(got.messages))
@@ -3241,7 +3241,7 @@ class ViewService:
             "view": view["name"],
             "viewId": view["id"],
             "increment": parse_view_increment(view["name"]),
-            "hasReview": isinstance(base, dict) and base.get("review") is not None,
+            "hasReview": base_has_review(base),
             "generatedAt": self.now().isoformat(),
             **out,
             "warnings": warnings,
@@ -3509,8 +3509,7 @@ class ViewService:
 
     def _decide_view(self, view: dict, rfi_id: str, decision: str | None,
                      expected_version: int | None, signature: str, user) -> dict:
-        base_def = view.get("base_filter")
-        if not isinstance(base_def, dict) or base_def.get("review") is None:
+        if not base_has_review(view.get("base_filter")):
             raise ValueError("no_review_pile")
         if self.kind != RFI:
             return self._kind_decide_view(view, rfi_id, decision, expected_version, signature,
