@@ -20,6 +20,10 @@ any of these is an assignee / co-reviewer (RFIs) or ball in court / manager / st
 2. a company or role picked in setup (UCSF: the company "NYA");
 3. a person of a picked company (auto-filled, kept current, see Members), or a person added by hand.
 
+**Ever, not only now** (user, 2026-12-09: "We are counting anything that may have been in our scope
+at any point"): an item counts when any NYA party was **ever** in one of those slots, not only
+today. See D6.
+
 Out of scope: writing to ACC; reading ACC Admin (see "Later: full member lists"); changing the
 increment rules, scope, groups' rule or the INC 3 log.
 
@@ -135,7 +139,7 @@ derived on read, the doc keeps only the exceptions).
   proposed doc (picks, members switches, added / removed people) answers:
   - the resolved list: picks with names, people with how they were found ("Company in ACC: NYA",
     "Added by hand", "Taken out on 20 Dec"), the "can't see everyone" line, suggestions;
-  - per kind (`rfi`, `submittal`): `newlyMarked`, `enterWithNyaNow`, `leaveWithNyaNow`,
+  - per kind (`rfi`, `submittal`): `newlyMarked` (split `now` / `history`, see D6), `enterWithNyaNow`, `leaveWithNyaNow`,
     `receivedChanged` (RFIs whose "Received by NYA" moves earlier / later), submittals
     `unmarked` (pick removals only), each with up to 10 examples (number + title or the submittal
     label "03 30 00-12 rev 2"; names only, never ids); RFI numbers come from a **dry-run**
@@ -176,6 +180,27 @@ parties added to the options source), named; an unnamed pick shows "Unnamed comp
 `NyaSet` users" instead of the connected account only. Only projects with picks change (the set is
 the connection alone otherwise), and the preview's `leaveWithNyaNow` includes these moves (see
 open question 2).
+
+### D6. Counted if NYA was ever a party: backfill from all stored evidence
+
+- **RFIs**: the received rule is already "first true in history" over the stored activity log
+  (`assignedTo` / `coReviewers` changes and snapshots), so with `{"ref": "nya"}` the confirm's
+  `apply_rules` re-derives every RFI's received date over its whole log and marks every RFI where
+  any NYA party was ever an assignee / co-reviewer (a member counts for entries up to their
+  `until` day). RFIs whose log is unread / stale are marked once the history crawl reads them
+  (today's path); the preview counts them as "history not read yet: N".
+- **Submittals**: the rule pass marks a submittal revision row when an NYA party is the stored
+  ball in court / manager of that revision, or held a started review task in **any** stored
+  revision (`submittal_rules.took_part` over all `revisions[].steps[].tasks`), using the stored
+  `submittal_derived.parties` / `revisions` only (DB, never ACC).
+- **Limit, said plainly** (in the preview and the runbook): ACC has no submittal activity API
+  (read-only probe 2026-12-09), so a ball-in-court holder or manager from before our first
+  submittal sync that left no review task can't be recovered; such submittals count only if NYA
+  shows up again. RFIs have no such gap beyond logs not read yet.
+- **Preview split**: per kind, newly counted items split by evidence: "now" (a current slot),
+  "history" (RFIs: an earlier activity entry; submittals: an earlier revision's task or stored
+  ball / manager), with examples for each; RFIs with unread history counted separately.
+- Marks stay permanent, as everywhere.
 
 ## UI (Project setup)
 
