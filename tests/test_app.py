@@ -2077,8 +2077,14 @@ def test_lifespan_uses_separate_sync_pool(monkeypatch, clock):
         assert len(pools) == 4 and all(p.opened for p, _ in pools)
         (req_pool, req_kw), (sync_pool, sync_kw), (warm_pool, warm_kw), (live_pool, live_kw)             = pools
         # live updates: their own small pool with a statement timeout (never request ones)
-        assert live_kw == {"max_size": app_mod.LIVE_POOL_SIZE, "min_size": 1,
-                           "statement_timeout_ms": app_mod.LIVE_STATEMENT_TIMEOUT_MS}
+        assert live_kw == {"max_size": app_mod.LIVE_POOL_SIZE, "min_size": 0,
+                           "statement_timeout_ms": app_mod.LIVE_STATEMENT_TIMEOUT_MS,
+                           "max_idle": app_mod.IDLE_POOL_MAX_IDLE}
+        # fewer idle connections: request 2 warm, sync 1, pre-warm / live none; idle close 2 min
+        assert req_kw["min_size"] == 2 and "max_idle" not in req_kw
+        assert app_mod.IDLE_POOL_MAX_IDLE == 120.0
+        assert sync_kw["min_size"] == 1 and sync_kw["max_idle"] == 120.0
+        assert warm_kw["min_size"] == 0 and warm_kw["max_idle"] == 120.0
         assert app.state.pools["live"] is live_pool and app.state.live.enabled
         assert "max_size" not in req_kw  # requests keep the existing pool (default size)
         # request connections carry the statement timeout from connect; the others none

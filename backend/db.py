@@ -115,9 +115,11 @@ def _conninfo_and_auth(settings, options: str, *,
 
 
 def make_pool(settings, max_size: int = 5, min_size: int = 1,
-              statement_timeout_ms: int | None = None) -> ConnectionPool:
+              statement_timeout_ms: int | None = None,
+              max_idle: float = 600.0) -> ConnectionPool:
     """`statement_timeout_ms`: the session default of every connection (set once at connect,
-    not a `SET LOCAL` round trip per transaction); None = the server's (no timeout)."""
+    not a `SET LOCAL` round trip per transaction); None = the server's (no timeout).
+    `max_idle`: seconds an idle connection above `min_size` stays open."""
     options = "-c TimeZone=UTC"
     if statement_timeout_ms is not None:
         options += f" -c statement_timeout={int(statement_timeout_ms)}"
@@ -129,6 +131,7 @@ def make_pool(settings, max_size: int = 5, min_size: int = 1,
         max_size=max_size,
         timeout=10,
         max_lifetime=2700,
+        max_idle=max_idle,
         kwargs=kwargs,
         reset=_reset,
         name=f"cadocmgr-{settings.pg_db}",
