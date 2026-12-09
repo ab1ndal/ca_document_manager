@@ -3477,6 +3477,14 @@ class ViewService:
         # the condition context read the people already (`store.get_people`)
         people = cctx.people_names
         _name_mentions(flat, people)
+        # awaiting NYA (`highlight_data`: "With NYA now" + `nya_ball.ball_state`, the
+        # dashboard's / tally's / "is overdue" gate): the panel's due chips show only then
+        from backend.conditions.engine import NYA_AWAITING_KEY
+        ball_ctx = {"user_id": cctx.connection_user_id,
+                    "conditions_since": self.store.conditions_since(self.project_id)}
+        awaiting = bool(self.highlight_data(rfi, received, None, ball_ctx)[NYA_AWAITING_KEY])
+        responded = (inc3_log.first_response_at(data, received, cctx.connection_user_id)
+                     if received is not None else None)
         timeline_ctx = {"people": people, "locations": locations,
                         "types": types, "attr_labels": labels, "option_map": option_map,
                         "date_keys": dates}
@@ -3490,6 +3498,10 @@ class ViewService:
             "customFields": [self._custom_field(catalog.field(aid), labels[aid], values[aid])
                              for aid in shown],
             "receivedByNyaAt": received.isoformat() if received else None,
+            "respondedByNyaAt": responded.isoformat() if responded else None,
+            # True only while "With NYA now" and NYA has not answered this round: the
+            # panel's due chips (overdue / due today / due in) show only then
+            "nyaAwaiting": awaiting,
             # "NYA due (calculated)": Received by NYA + the project's RFI review time
             "nyaReviewDue": self.review_due_iso(
                 received, review_time.read(self.store, self.project_id, RFI)),

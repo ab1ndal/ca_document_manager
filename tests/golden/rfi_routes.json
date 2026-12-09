@@ -694,8 +694,10 @@
     "since": "2026-11-25T12:00:00+00:00",
     "source": "current"
    },
+   "nyaAwaiting": true,
    "nyaReviewDue": "2026-11-08",
    "receivedByNyaAt": "2026-11-01T12:01:00+00:00",
+   "respondedByNyaAt": null,
    "rfi": {
     "assignedTo": [
      {
