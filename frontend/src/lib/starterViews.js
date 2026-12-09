@@ -1,7 +1,9 @@
 // Setup page "Views" section: the starter presets (POST /views/starter) — "All RFIs" for a
 // project with no shared views, "Add project views" on any project (the admin's own tag word,
-// range and phase names; no default tags) — the listing summary and the "Use the Increment
-// field" notice. Pure, so every word and request body is testable; no ids ever reach the text.
+// range and view names; no default tags) — the listing summary and the "Use the label field"
+// notice. Pure, so every word and request body is testable; no ids ever reach the text. Screens
+// say "label" (the project's tag set supplies the word, e.g. INC 3, PH 2), never "increment":
+// only a project's own field or tag names may carry that word.
 
 import { describeSetupError } from "./setup.js";
 
@@ -9,12 +11,16 @@ export const VIEWS_TITLE = "Views";
 /** Next to a listed view with a review pile (its base filter's review rule): what that does. */
 export const REVIEW_PILE_TEXT = "Doubts go to Needs review";
 export const VIEWS_DESCRIPTION ="The lists people pick from in the CA log.";
-export const LEGACY_MODE_NOTE = "This project still uses the old increment setup. Ask an admin to switch it.";
+export const LEGACY_MODE_NOTE = "This project still uses the old view setup. Ask an admin to switch it.";
 export const NOT_SYNCED_TEXT = "Run the first sync before creating project views.";
-export const WITH_ALL_LABEL = 'Also create "All RFIs" (every RFI, in a phase or not)';
-export const WITH_ALL_WARNING = "RFIs that name no phase won't be in any view.";
-export const WITHOUT_FIELD_LABEL = "Create without the Increment field";
-export const USE_FIELD_LABEL = "Use the Increment field";
+export const WITH_ALL_LABEL = 'Also create "All RFIs" (every RFI, labelled or not)';
+export const WITH_ALL_WARNING = "RFIs that carry no label won't be in any view.";
+export const WITHOUT_FIELD_LABEL = "Create without a label field";
+export const USE_FIELD_LABEL = "Use the label field";
+/** The starter card that makes one view per value of a tag set. */
+export const LABEL_VIEWS_TITLE = "One view per label";
+/** increment_field_missing: the project has no field where the team picks the label. */
+export const NO_LABEL_FIELD_TEXT = "No label field found. The views can still find the label in RFI titles and types.";
 export const CREATE_LABEL = "Create this";
 export const NO_VIEWS_TEXT = "No views yet.";
 export const ADD_INCREMENTS_LABEL = "Add project views";
@@ -41,8 +47,8 @@ export function starterCards({ canEditSettings, tagSets = [], syncDone = false, 
   const sets = Array.isArray(tagSets) ? tagSets : [];
   const increments = {
     key: "increments",
-    title: hasViews ? ADD_INCREMENTS_LABEL : "Project views",
-    text: "One view per phase of the project, found by a tag word in RFI titles, types and the Increment field (e.g. PH 2). RFIs whose tags disagree go to a review pile.",
+    title: LABEL_VIEWS_TITLE,
+    text: "One view per phase or package, found by a label your team writes, e.g. PH 2, in the label field, the RFI type or the title. RFIs where these disagree go to Needs review.",
     button: hasViews ? ADD_INCREMENTS_LABEL : CREATE_LABEL,
     disabled: !syncDone,
     disabledText: syncDone ? null : NOT_SYNCED_TEXT,
@@ -178,17 +184,29 @@ export function describeStarterError(err) {
   const body = err?.body || {};
   const code = body.error;
   if (code === "increment_field_missing") {
-    return { message: body.message || "The Increment field isn't used to place RFIs.", action: "withoutField", actionLabel: WITHOUT_FIELD_LABEL };
+    // the server's message names its own field; the screen keeps the general words
+    return { message: NO_LABEL_FIELD_TEXT, action: "withoutField", actionLabel: WITHOUT_FIELD_LABEL };
   }
   if (code === "invalid_tag_set") {
     const messages = Array.isArray(body.messages) ? body.messages.filter((m) => typeof m === "string") : [];
-    return { message: messages.join(" ") || "That tag set can't be used.", action: null };
+    // the server's checks say "increments" (its own word for a tag set's values): screens say labels
+    const text = messages.join(" ").replace(/\bincrements\b/gi, "labels").replace(/\bincrement\b/gi, "label");
+    return { message: text || "That tag set can't be used.", action: null };
   }
   if (code && STARTER_MESSAGES[code]) return { message: STARTER_MESSAGES[code], action: code === "views_exist" ? "reload" : null };
   return { message: describeSetupError(err, "Couldn't create the views — please try again."), action: null };
 }
 
-export const createdToast = (n) => `Created ${n} ${n === 1 ? "view" : "views"}.`;
+/**
+ * The starter response's notices as screen words: the server's "field isn't used" warning
+ * (it names its own field and why) becomes the general NO_LABEL_FIELD_TEXT; others pass.
+ */
+export function starterNotices(res) {
+  const list = Array.isArray(res?.notices) ? res.notices.filter((n) => typeof n === "string" && n) : [];
+  return [...new Set(list.map((n) => (/field isn't used to place RFIs/i.test(n) ? NO_LABEL_FIELD_TEXT : n)))];
+}
+
+export const createdToast = (n) =>`Created ${n} ${n === 1 ? "view" : "views"}.`;
 
 /** The shared views to list (by position): [{id, name, hasReview}]. */
 export function sharedViewRows(listing) {
@@ -209,8 +227,7 @@ export function sharedViewRows(listing) {
 export function incrementRulesNotice(listing, canEditSettings) {
   const flagged = (Array.isArray(listing?.views) ? listing.views : []).filter((v) => v.rulesWithoutIncrementField === true);
   if (!flagged.length) return null;
-  const text = (Array.isArray(listing?.notices) && listing.notices.find((n) => typeof n === "string" && /use the Increment field yet/.test(n)))
-    || `${flagged.length} increment ${flagged.length === 1 ? "view doesn't" : "views don't"} use the Increment field yet.`;
+  const text = `${flagged.length} label ${flagged.length === 1 ? "view doesn't" : "views don't"} use the label field yet.`;
   const decisions = flagged.reduce((sum, v) => sum + (Number.isInteger(v.decisionsToRecheck) ? v.decisionsToRecheck : 0), 0);
   return {
     text,
@@ -229,13 +246,19 @@ export function incrementRulesNotice(listing, canEditSettings) {
 export function tooManyPhasesNotice(listing) {
   const views = (Array.isArray(listing?.views) ? listing.views : []).filter((v) => v.incrementFieldTooMany === true);
   if (!views.length) return null;
-  const said = Array.isArray(listing?.notices) && listing.notices.find((n) => typeof n === "string" && /more phases than/.test(n));
-  return said || `${views.length} increment ${views.length === 1 ? "view has" : "views have"} more phases than a rule with the Increment field can hold: they keep placing RFIs by title and type.`;
+  const said = Array.isArray(listing?.notices) ? listing.notices.find((n) => typeof n === "string" && /more phases than/.test(n)) : null;
+  return `${views.length} label ${views.length === 1 ? "view has" : "views have"} more labels than a rule with the label field can hold${capWords(said)}: they keep finding the label in titles and types.`;
+}
+
+// The server's words name the cap ("(up to 6)"); the screen keeps the number, not the words.
+function capWords(text) {
+  const m = typeof text === "string" ? text.match(/\(up to (\d+)\)/) : null;
+  return m ? ` (up to ${m[1]} labels)` : "";
 }
 
 /** The toast after POST /views/increment-rules: `n` views updated, `decisions` to look at again. */
 export function rebuiltToast(n, decisions) {
-  const views = `${n} increment ${n === 1 ? "view uses" : "views use"} the Increment field now.`;
+  const views = `${n} label ${n === 1 ? "view uses" : "views use"} the label field now.`;
   if (!(decisions > 0)) return views;
   return `${views} ${decisions} ${decisions === 1 ? "decision needs" : "decisions need"} a second look.`;
 }
@@ -248,10 +271,10 @@ const REBUILD_MESSAGES = {
 export function describeRebuildError(err) {
   const code = err?.body?.error;
   if (code === "too_many_increments") {
-    return typeof err.body.message === "string" && err.body.message ? err.body.message : "These views have more phases than a rule with the Increment field can hold.";
+    return `These views have more labels than a rule with the label field can hold${capWords(err.body.message)}.`;
   }
   return REBUILD_MESSAGES[code] || describeSetupError(err, "Couldn't update the views — please try again.");
 }
 
-/** Whether the setup page shows the "old increment setup" note for this listing. */
+/** Whether the setup page shows the "old view setup" note for this listing. */
 export const legacyModeNote = (listing) => (listing && listing.mode !== "conditions" ? LEGACY_MODE_NOTE : null);

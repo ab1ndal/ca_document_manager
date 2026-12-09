@@ -258,9 +258,9 @@ describe("ProjectSetupPage views", () => {
     await waitFor(() => expect(within(region).queryByRole("button", { name: "Create this" })).toBeNull());
   });
 
-  it("says when the project still uses the old increment setup", async () => {
+  it("says when the project still uses the old view setup", async () => {
     renderPage({ api: stubApi({ views: { mode: "legacy", canCreateShared: false, views: [] } }) });
     const region = await screen.findByRole("region", { name: "Views" });
-    await waitFor(() => expect(region.textContent).toMatch(/still uses the old increment setup/));
+    await waitFor(() => expect(region.textContent).toMatch(/still uses the old view setup/));
   });
 });

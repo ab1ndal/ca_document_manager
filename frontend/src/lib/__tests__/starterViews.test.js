@@ -11,6 +11,8 @@ import {
   describeStarterError,
   firstSyncDone,
   incrementRulesNotice,
+  starterNotices,
+  NO_LABEL_FIELD_TEXT,
   legacyModeNote,
   rebuiltToast,
   retryOnSavedTagSet,
@@ -34,12 +36,12 @@ describe("starterCards", () => {
     expect(starterCards({ canEditSettings: false, syncDone: true })).toEqual([]);
   });
 
-  it("offers All RFIs and increment views with their words", () => {
+  it("offers All RFIs and label views with their words", () => {
     const [all, inc] = starterCards({ canEditSettings: true, syncDone: true });
     expect([all.title, all.text, all.button]).toEqual(["One list: All RFIs", "One list of every RFI NYA took part in.", "Create this"]);
-    expect(inc.title).toBe("Project views");
+    expect(inc.title).toBe("One view per label");
     expect(inc.text).not.toMatch(/\bINC\b/); // INC is one project's word, not a default
-    expect(inc.allLabel).toBe('Also create "All RFIs" (every RFI, in a phase or not)');
+    expect(inc.allLabel).toBe('Also create "All RFIs" (every RFI, labelled or not)');
     expect(inc.form).toBe("inline");
     const withSets = starterCards({ canEditSettings: true, syncDone: true, tagSets: [{ id: "phase", name: "Phase" }] })[1];
     expect(withSets.form).toBe("select");
@@ -48,10 +50,10 @@ describe("starterCards", () => {
 
   it("a project with views is offered only Add project views, and no second All RFIs", () => {
     const cards = starterCards({ canEditSettings: true, syncDone: true, hasViews: true, hasAllView: true, withAll: false });
-    expect(cards.map((c) => [c.key, c.title, c.button])).toEqual([["increments", "Add project views", "Add project views"]]);
+    expect(cards.map((c) => [c.key, c.title, c.button])).toEqual([["increments", "One view per label", "Add project views"]]);
     expect([cards[0].allLabel, cards[0].warning]).toEqual([null, null]);
     const noAll = starterCards({ canEditSettings: true, syncDone: true, hasViews: true, hasAllView: false })[0];
-    expect(noAll.allLabel).toBe('Also create "All RFIs" (every RFI, in a phase or not)');
+    expect(noAll.allLabel).toBe('Also create "All RFIs" (every RFI, labelled or not)');
   });
 
   it("starterCards disables the increments card until the first sync", () => {
@@ -66,7 +68,7 @@ describe("starterCards", () => {
   it("starterCards shows the no-increment warning only when All RFIs is unchecked", () => {
     expect(starterCards({ canEditSettings: true, syncDone: true, withAll: true })[1].warning).toBe(null);
     expect(starterCards({ canEditSettings: true, syncDone: true, withAll: false })[1].warning).toBe(WITH_ALL_WARNING);
-    expect(WITH_ALL_WARNING).toBe("RFIs that name no phase won't be in any view.");
+    expect(WITH_ALL_WARNING).toBe("RFIs that carry no label won't be in any view.");
   });
 });
 
@@ -138,7 +140,7 @@ describe("describeStarterError", () => {
     expect(describeStarterError(err({ error: "conditions_not_enabled" })).message).toBe(LEGACY_MODE_NOTE);
     expect(describeStarterError(err({ error: "sync_running" })).message).toBe("A sync is running — try again in a minute.");
     expect(describeStarterError(err({ error: "tag_set_exists" })).message).toMatch(/already exists/);
-    expect(describeStarterError(err({ error: "invalid_tag_set", messages: ["Up to 6 increments."] }, 422)).message).toBe("Up to 6 increments.");
+    expect(describeStarterError(err({ error: "invalid_tag_set", messages: ["Up to 6 increments."] }, 422)).message).toBe("Up to 6 labels.");
     expect(describeStarterError({ status: 0 }).message).toBe("Can't reach the server.");
     expect(describeStarterError(new Error("x")).message).toBe("Couldn't create the views — please try again.");
   });
@@ -147,9 +149,13 @@ describe("describeStarterError", () => {
     expect(describeStarterError(err({ error: "not_synced" })).message).toBe(NOT_SYNCED_TEXT);
     const msg = 'The Increment field isn\'t used to place RFIs: no field named "Increment" in this project';
     expect(describeStarterError(err({ error: "increment_field_missing", message: msg }))).toEqual({
-      message: msg, action: "withoutField", actionLabel: WITHOUT_FIELD_LABEL,
+      message: NO_LABEL_FIELD_TEXT, action: "withoutField", actionLabel: WITHOUT_FIELD_LABEL,
     });
-    expect(WITHOUT_FIELD_LABEL).toBe("Create without the Increment field");
+    expect(NO_LABEL_FIELD_TEXT).toMatch(/^No label field found\./);
+    expect(WITHOUT_FIELD_LABEL).toBe("Create without a label field");
+    // the success notice with the same server words reads the same
+    expect(starterNotices({ notices: [msg, msg, "Other note", 3] })).toEqual([NO_LABEL_FIELD_TEXT, "Other note"]);
+    expect(starterNotices(null)).toEqual([]);
   });
 });
 
@@ -171,7 +177,7 @@ describe("listing helpers", () => {
 
   it("incrementRulesNotice shows the rebuild button only with edit_settings", () => {
     const n = incrementRulesNotice(listing, true);
-    expect(n.text).toBe("2 increment views don't use the Increment field yet.");
+    expect(n.text).toBe("2 label views don't use the label field yet.");
     expect(n.views).toEqual([{ id: "inc-1-a1b2c3", version: 3 }, { id: "inc-2-a1b2c3", version: 1 }]);
     expect(n.button).toBe(USE_FIELD_LABEL);
     expect(n.recheck).toBe(null); // no decisions in these views
@@ -205,10 +211,12 @@ describe("listing helpers", () => {
         "1 increment view has more phases than a rule with the Increment field can hold (up to 6): they keep placing RFIs by title and type.",
       ],
     };
-    expect(tooManyPhasesNotice(wide)).toMatch(/^1 increment view has more phases/);
-    expect(incrementRulesNotice(wide, true).text).toBe("1 increment view doesn't use the Increment field yet.");
+    expect(tooManyPhasesNotice(wide)).toBe(
+      "1 label view has more labels than a rule with the label field can hold (up to 6 labels): they keep finding the label in titles and types.",
+    );
+    expect(incrementRulesNotice(wide, true).text).toBe("1 label view doesn't use the label field yet.");
     expect(incrementRulesNotice(wide, true).views).toEqual([{ id: "z-1-a1b2c3", version: 1 }]);
-    expect(tooManyPhasesNotice({ views: wide.views })).toMatch(/1 increment view has more phases/);
+    expect(tooManyPhasesNotice({ views: wide.views })).toMatch(/^1 label view has more labels than a rule with the label field can hold: /);
     expect(tooManyPhasesNotice(listing)).toBe(null);
   });
 
@@ -231,9 +239,9 @@ describe("listing helpers", () => {
   });
 
   it("rebuiltToast names the updated views and the decisions to look at again", () => {
-    expect(rebuiltToast(6, 0)).toBe("6 increment views use the Increment field now.");
-    expect(rebuiltToast(1, 1)).toBe("1 increment view uses the Increment field now. 1 decision needs a second look.");
-    expect(rebuiltToast(6, 4)).toBe("6 increment views use the Increment field now. 4 decisions need a second look.");
+    expect(rebuiltToast(6, 0)).toBe("6 label views use the label field now.");
+    expect(rebuiltToast(1, 1)).toBe("1 label view uses the label field now. 1 decision needs a second look.");
+    expect(rebuiltToast(6, 4)).toBe("6 label views use the label field now. 4 decisions need a second look.");
   });
 
   it("says when the project still uses the old setup", () => {
@@ -247,8 +255,10 @@ describe("listing helpers", () => {
     expect(createdToast(1)).toBe("Created 1 view.");
     expect(describeRebuildError(err({ error: "view_changed" }))).toMatch(/changed meanwhile/);
     const msg = "7 increment views have more phases than a rule with the Increment field can hold (up to 6): they keep placing RFIs by title and type.";
-    expect(describeRebuildError(err({ error: "too_many_increments", message: msg }))).toBe(msg);
-    expect(describeRebuildError(err({ error: "too_many_increments" }))).toMatch(/more phases than/);
+    expect(describeRebuildError(err({ error: "too_many_increments", message: msg }))).toBe(
+      "These views have more labels than a rule with the label field can hold (up to 6 labels).",
+    );
+    expect(describeRebuildError(err({ error: "too_many_increments" }))).toBe("These views have more labels than a rule with the label field can hold.");
   });
 
   it("never shows an id", () => {
