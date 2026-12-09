@@ -1,4 +1,4 @@
-import { defineConfig } from 'vite'
+import { defineConfig, searchForWorkspaceRoot } from 'vite'
 import react from '@vitejs/plugin-react'
 import path from "path";
 import process from "node:process";
@@ -28,6 +28,10 @@ export default defineConfig({
   // The deployed build's id, sent with browser telemetry ("dev" for local builds).
   define: {
     __BUILD_ID__: JSON.stringify(process.env.VITE_BUILD_ID || process.env.GITHUB_SHA?.slice(0, 12) || "dev"),
+  },
+  // The dev server may read the views guide (docs/guides, imported with ?raw by the in-app help).
+  server: {
+    fs: { allow: [searchForWorkspaceRoot(root), path.resolve(root, "../docs/guides")] },
   },
   resolve: {
     alias: {

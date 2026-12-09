@@ -9,6 +9,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import ConditionEditor from "@/components/conditions/ConditionEditor";
 import TryItPanel from "@/components/conditions/TryItPanel";
+import HowViewsWork from "@/components/views/HowViewsWork";
 import { useItemKind } from "@/hooks/useItemKind";
 import { BACK_TO_LOG, kindParam } from "@/lib/itemKinds";
 import { normalizeViews } from "@/lib/views";
@@ -401,6 +402,9 @@ function Header({ onCancel, showBack }) {
       <div>
         <h2 className="text-2xl font-semibold tracking-tight text-slate-900">Edit views</h2>
         <p className="mt-1 text-sm text-slate-500">The name, who sees it and what each view you can edit lists.</p>
+        <div className="mt-1.5">
+          <HowViewsWork />
+        </div>
       </div>
       {showBack ? <Button variant="outline" onClick={onCancel}>{BACK_TO_LOG}</Button> : null}
     </div>

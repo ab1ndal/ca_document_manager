@@ -64,6 +64,13 @@ describe("ViewsConfig page", () => {
     confirm.mockRestore();
   });
 
+  it("the header's How views work opens the help panel", async () => {
+    renderViews();
+    await act(() => Promise.resolve());
+    fireEvent.click(screen.getByRole("button", { name: "How views work" }));
+    expect(await screen.findByRole("dialog", { name: "How views work" })).toBeTruthy();
+  });
+
   it("without onOpenColumns the line stays, without a link", async () => {
     renderViews({ onOpenColumns: null });
     await act(() => Promise.resolve());
