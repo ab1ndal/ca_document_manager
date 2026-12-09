@@ -100,6 +100,10 @@ never deleted, only archived; their values are kept. This section lists them so 
 one or download its values. Wave 2: say that in its description, and show it only when there is
 an archived column.
 
+**Wave 2 answers (2026-12-08):** Q1 review time = **business days only**, one number per document
+type (RFIs and Submittals) asked in setup (UCSF's RFI "+7 days" needs a business-day value: ask).
+Q2 existing RFI-only projects: Submittals stay off until an Admin turns them on.
+
 ## Waves
 
 **Wave 1: words only (small; frontend; no review beyond one Codex pass).** #1 Project ID hint,
