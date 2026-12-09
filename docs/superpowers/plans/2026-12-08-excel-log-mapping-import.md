@@ -1,3 +1,5 @@
+Status: draft; update for the user's 2026-12-09 answers in docs/TODO.md (mapping step, re-import default, PM/Admin only) and renumber its migration past 28.
+
 # Excel log mapping import (ask, map, preview, one informed backfill)
 
 Date: 2026-12-08. Status: plan, not started. Source: user, 2026-12-08.
