@@ -19,10 +19,12 @@ raised exceptions end `error`.
 
 Task 0 (live read-only probe of UCSF, 2026-12-07) answers, S1-S8:
 
-- S1 wrong: `filter[stateId]=sbc-1,mgr-1,rev,mgr-2` answered 200 but a total of 1,324 while
-  the list held 1,331 open items, so the open-state filter is not trusted
-  (`OPEN_STATE_FILTER_PROVED = False`): the background open pass reads the whole list and
-  filters here, the on-open pass reads by id.
+- S1 holds (re-probed 2026-12-09, `scripts/probe_submittal_open_filter.py`): the first probe's
+  1,331 "open items in the list" counted the unsorted list's repeated rows. With `sort=id asc`
+  the comma list `filter[stateId]=sbc-1,mgr-1,rev,mgr-2` answered a total of 1,500 = the sum
+  of the four single-state totals = the open items of the whole (2,966, no repeats) list, the
+  same ids, only open states (`OPEN_STATE_FILTER_PROVED = True`): the background open pass
+  lists only the open states (`_Run._open_pass_filtered`); the on-open pass still reads by id.
 - S2 holds: `filter[stateId]=void` lists the void items (total 239), so full runs page it
   (`VOID_LIST_PROVED`, `_Run.void_list_step`) and read by id only stored items missing from
   both lists.
@@ -73,6 +75,12 @@ PACIFIC = ZoneInfo("America/Los_Angeles")
 MODES = ("incremental", "full")
 PROFILES = ("background", "on_open", "manual")
 PAGE_SIZE = 50  # the source's page limit (ACC: at most 50)
+# List pages fetched at once after the first page gave the total (`page_verified(workers=)`;
+# each call still takes an ACC_SEMAPHORE permit and the Submittals rate bucket, and waits out a
+# 429 pause, in the client). 3 = the submittal crawls' night share of the 8 permits; the
+# list never runs alongside this run's crawls. Measured on UCSF (2,966 items, 60 pages): 52 s
+# one page at a time, 20 s with 3. Runs with a call budget (on open) page one at a time.
+LIST_WORKERS = 3
 
 # Caps per run, from the measured cost (check 9: a detail read = 2 calls, a files read = 1).
 # The detail caps doubled for the same call budget as the 4-calls-per-item estimate: a full
@@ -98,8 +106,13 @@ DETAIL_FAIL_FRACTION = 0.75
 DETAIL_FAIL_MIN = 4  # ... and at least this many were tried
 BATCH_FAIL_MIN = 4  # a backfill batch fails when more than half (>= this many) fail
 
-# Task 0 check 2 (see the module docstring): S1 wrong (1,324 vs 1,331 open items), S2 holds.
-OPEN_STATE_FILTER_PROVED = False
+# Task 0 check 2 (see the module docstring): S1 holds (re-probed 2026-12-09), S2 holds.
+OPEN_STATE_FILTER_PROVED = True
+# The background open pass lists these states only (`_Run._open_pass_filtered`).
+OPEN_PASS_STATES = ("awaiting_submission", "submitted", "in_review", "reviewed")
+# ... and reads by id the stored open items that list omits (closed, voided, deleted or private
+# since, without a move of `updatedAt`); more than this: the whole list instead.
+OPEN_MISSING_BY_ID_CAP = 50
 VOID_LIST_PROVED = True
 # The recovery listing of a short list (`_Run._recover_list`): every state a plain list holds.
 LIST_RECOVERY_STATES = ("draft", "awaiting_submission", "submitted", "in_review", "reviewed",
@@ -646,8 +659,10 @@ class _Run:
         return dict(lk.party_names)
 
     def load_stored(self) -> None:
+        t0 = time.monotonic()
         self.stored = {item.id: (item, derived or {})
                        for item, derived in self.store.submittal_rederive_rows(self.pid)}
+        self.durations["load_stored"] = int((time.monotonic() - t0) * 1000)
 
     def _upsert_row(self, rec: SubmittalRecord, stored_rows: dict | None = None, *,
                     now: datetime) -> SubmittalUpsert:
@@ -702,25 +717,28 @@ class _Run:
         for k in ("inserted", "updated", "unchanged"):
             self.count(k, out.get(k, 0))
 
-    def _paged(self, updated_from: date | None, state: str | None = None
+    def _paged(self, updated_from: date | None, state: str | tuple[str, ...] | None = None
                ) -> tuple[list[SubmittalRecord], bool, int | None]:
         """Every listed record once (deduplicated by id: an unsorted ACC list repeats rows
         across pages, Task 0 check 6), whether the distinct ids match the source's total, and
-        that total. `state`: only that neutral state's items."""
-        pages = [0]
+        that total. `state`: only that neutral state's items (a tuple: those states').
+        Pages are fetched `LIST_WORKERS` at a time (one at a time under a call budget) and
+        consumed in offset order (`page_verified`): the same records as one page at a time."""
         totals: list[int | None] = [None]
         kw = {} if state is None else {"state": state}
 
-        def fetch(offset: int):
+        def fetch(offset: int):  # on pool threads too: only the source, never the store
             self.spend()
-            if pages[0] and pages[0] % LIST_HEARTBEAT_PAGES == 0:
-                self.record.heartbeat()  # a long list never reads as a stopped run
-            pages[0] += 1
             page = self.source.list_items(updated_from=updated_from, offset=offset, **kw)
-            if page.total is not None:
-                totals[0] = int(page.total)
             return list(page.items), page.total
-        rows, ok = page_verified(fetch, page_size=PAGE_SIZE)
+
+        def consumed(n: int, total: int | None) -> None:  # the run's thread, in page order
+            if total is not None:
+                totals[0] = int(total)
+            if n % LIST_HEARTBEAT_PAGES == 0:
+                self.record.heartbeat()  # a long list never reads as a stopped run
+        workers = 1 if self.call_budget is not None else LIST_WORKERS
+        rows, ok = page_verified(fetch, page_size=PAGE_SIZE, workers=workers, on_page=consumed)
         unique = list({r.source_id: r for r in rows}.values())
         if len(unique) < len(rows):
             self.count("list_repeats", len(rows) - len(unique))
@@ -767,22 +785,92 @@ class _Run:
         self.listed_ids = {r.source_id for r in records}
         stamps = [r.updated_at for r in records if r.updated_at is not None]
         self.max_updated = max(stamps) if stamps else None
+        t1 = time.monotonic()
         self.upsert(records)
+        self.durations["upsert"] = int((time.monotonic() - t1) * 1000)
         self.list_complete = True
         return count_ok
 
     def open_pass_step(self) -> None:
         """Step 3b: every open item's list-level fields (ball in court, state) without the
-        `updatedAt` filter, so group 1 follows ball moves that never touch `updatedAt`."""
+        `updatedAt` filter, so group 1 follows ball moves that never touch `updatedAt`.
+        Background / manual: the open states' list (S1), else the whole list; on open: by id."""
         if self.profile == "on_open":
             return self._open_pass_by_id()
-        records, _, _ = self._paged(None)  # no open-state filter proved (S1): filter here
-        stored_state = {sid: row[0].state for sid, row in self.stored.items()}
-        due = [r for r in records if r.source_id not in self.listed_ids and (
-            r.state not in submittal_rules.TERMINAL_STATES
-            or stored_state.get(r.source_id, r.state) not in submittal_rules.TERMINAL_STATES)]
+        t0 = time.monotonic()
+        try:
+            if not (OPEN_STATE_FILTER_PROVED and self._open_pass_filtered()):
+                self._open_pass_full()
+        finally:
+            self.durations["open_pass"] = int((time.monotonic() - t0) * 1000)
+
+    def _open_due(self, records: list[SubmittalRecord]) -> list[SubmittalRecord]:
+        """The listed records the open pass upserts: not in this run's list, and open now or
+        stored open (an item closed since is written closed)."""
+        terminal = submittal_rules.TERMINAL_STATES
+        return [r for r in records if r.source_id not in self.listed_ids and (
+            r.state not in terminal
+            or (self.stored[r.source_id][0].state if r.source_id in self.stored else r.state)
+            not in terminal)]
+
+    def _open_pass_full(self) -> None:
+        """The whole list, filtered here (the fallback of the open states' list)."""
+        records, _, _ = self._paged(None)
+        due = self._open_due(records)
         self.count("open_listed", len(due))
         self.upsert(due)
+
+    def _open_pass_filtered(self) -> bool:
+        """The open states' list (`OPEN_PASS_STATES`), plus a by-id read of each stored item
+        whose stored state is open (or unknown) that neither this list nor the run's list
+        holds: it left the open states without a move of `updatedAt` (closed, voided, back to
+        draft), was deleted or turned private. A record is upserted (so a closed item leaves
+        group 1 now, as with the whole list); gone / private ones are left to the full run's
+        step 5 (counted). False (nothing written) when the list is short of its total or more
+        than `OPEN_MISSING_BY_ID_CAP` stored open items are missing: the caller lists all."""
+        records, ok, _ = self._paged(None, OPEN_PASS_STATES)
+        if not ok:
+            self.count("open_filter_fallback")
+            return False
+        seen = {r.source_id for r in records} | self.listed_ids
+        skip = submittal_rules.TERMINAL_STATES | submittal_rules.IGNORED_STATES
+        live = self.store.submittal_live_ids(self.pid)
+        missing = sorted(sid for sid, (item, _) in self.stored.items()
+                         if sid in live and sid not in seen and item.state not in skip
+                         and item.inaccessible_at is None)
+        if len(missing) > OPEN_MISSING_BY_ID_CAP:
+            self.count("open_filter_fallback")
+            return False
+        due = self._open_due(records)
+        self.count("open_listed", len(due))
+        read: list[SubmittalRecord] = []
+        gone = forbidden = failed = 0
+        for sid in missing:
+            self.spend()
+            try:
+                rec = self.source.item(sid)
+            except SourceError as e:
+                if e.code == "not_supported":
+                    raise
+                if e.code == "not_found":
+                    gone += 1
+                elif e.code == "forbidden":
+                    forbidden += 1
+                else:
+                    failed += 1
+                continue
+            if rec is None:
+                gone += 1
+            else:
+                read.append(rec)
+        self.count("open_by_id", len(missing))
+        self.count("open_by_id_gone", gone)
+        self.count("open_by_id_forbidden", forbidden)
+        if failed:
+            self.count("open_read_failed", failed)
+            self.warn(f"open_read_failed:{failed}")
+        self.upsert(due + read)
+        return True
 
     def _open_pass_by_id(self) -> None:
         """On open (bounded): items stored open with NYA in group 1 or 2, by id, rotating
@@ -831,7 +919,9 @@ class _Run:
         list leaves them out) and upsert the stored ones that are not void yet, so step 5
         reads by id only items gone from both lists. A short void list is a warning
         (`void_count_mismatch`); its items stay due for step 5."""
+        t0 = time.monotonic()
         records, ok, _ = self._paged(None, "void")
+        self.durations["void_list"] = int((time.monotonic() - t0) * 1000)
         if not ok:
             self.warn(VOID_COUNT_MISMATCH)
         due = []
@@ -1227,7 +1317,9 @@ def _run_locked(source, store, project_id, mode, lock, now, trigger, profile, op
         run.guard()
         run.nya_parties()
         if not (profile == "on_open" and kind == "incremental"):
+            t_lk = time.monotonic()
             run.admin_names = run.lookups()
+            run.durations["lookups"] = int((time.monotonic() - t_lk) * 1000)
         run.load_stored()
         run.list_and_upsert(watermark)
         if kind == "incremental" and open_pass:
@@ -1236,7 +1328,9 @@ def _run_locked(source, store, project_id, mode, lock, now, trigger, profile, op
             run.void_list_step()
         if kind == "full":
             # also when the list is still short: the items it missed are read by id
+            t_by_id = time.monotonic()
             run.missing_by_id()
+            run.durations["by_id"] = int((time.monotonic() - t_by_id) * 1000)
         run.company_check()
         if not (profile == "on_open" and kind == "incremental"):
             run.party_names()

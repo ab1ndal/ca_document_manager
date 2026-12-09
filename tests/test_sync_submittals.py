@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import dataclasses
 import threading
+import time
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 
@@ -111,7 +112,8 @@ class FakeSource:
             raise self.list_error
         rows = [r for sid, r in sorted(self.records.items())
                 if sid not in self.hidden
-                and (r.state != "void" if state is None else r.state == state)
+                and (r.state != "void" if state is None
+                     else r.state in (state if isinstance(state, tuple) else (state,)))
                 and (updated_from is None or (r.updated_at and r.updated_at.date()
                                               >= updated_from))]
         total = len(rows)
@@ -472,6 +474,138 @@ def test_open_pass_follows_ball_without_updated_at(store, clock):
     assert store.view_generation(P, "submittal") == gen
 
 
+def test_open_pass_lists_open_states_only(store, clock):
+    src, x = _open_pass_env(store, clock)
+    src.log.clear()
+    res = sync(src, store, clock, mode="incremental", profile="background")
+    assert res["status"] == "ok", res
+    assert src.names("list_state") == [ss.OPEN_PASS_STATES]  # never the whole list
+    assert len(src.names("list")) == 1 and src.names("list")[0] is not None  # the window
+    assert not src.names("item")
+    assert "open_filter_fallback" not in res["counts"]
+
+
+def test_open_pass_reads_by_id_a_stored_open_item_closed_quietly(store, clock):
+    src, x = _open_pass_env(store, clock)
+    # closed in the source without a move of updatedAt: not in the window, not in the open list
+    src.records["X"] = dataclasses.replace(x, state="closed")
+    src.log.clear()
+    res = sync(src, store, clock, mode="incremental", profile="background")
+    assert res["status"] == "ok", res
+    assert src.names("item") == ["X"] and res["counts"]["open_by_id"] == 1
+    assert group(store, "X") == 3 and store.get_submittal(P, "X").state == "closed"
+    src.log.clear()  # stored closed now: never read again
+    assert sync(src, store, clock, mode="incremental", profile="background")["status"] == "ok"
+    assert not src.names("item")
+
+
+def test_open_pass_by_id_gone_or_private_left_to_the_full_run(memory_store, clock):
+    store = memory_store
+    src, x = _open_pass_env(store, clock)
+    src.hidden.add("X")
+    src.by_id["X"] = None  # deleted
+    res = sync(src, store, clock, mode="incremental", profile="background")
+    assert res["status"] == "ok", res
+    assert res["counts"]["open_by_id_gone"] == 1
+    assert "X" in store.submittal_live_ids(P)  # step 5 of the full run marks it deleted
+    src.by_id["X"] = SourceError("forbidden", status=403)
+    res = sync(src, store, clock, mode="incremental", profile="background")
+    assert res["status"] == "ok" and res["counts"]["open_by_id_forbidden"] == 1
+    src.by_id["X"] = SourceError("failed", status=500)
+    res = sync(src, store, clock, mode="incremental", profile="background")
+    assert res["status"] == "warning" and "open_read_failed:1" in res["warnings"]
+
+
+def test_open_pass_too_many_missing_lists_everything(memory_store, clock, monkeypatch):
+    store = memory_store
+    src, x = _open_pass_env(store, clock)
+    monkeypatch.setattr(ss, "OPEN_MISSING_BY_ID_CAP", 0)
+    src.records["X"] = dataclasses.replace(x, state="closed")
+    src.log.clear()
+    res = sync(src, store, clock, mode="incremental", profile="background")
+    assert res["status"] == "ok", res
+    assert res["counts"]["open_filter_fallback"] == 1
+    assert None in src.names("list") and not src.names("item")  # the whole list instead
+    assert group(store, "X") == 3
+
+
+def test_open_pass_short_open_list_lists_everything(memory_store, clock):
+    store = memory_store
+    src, x = _open_pass_env(store, clock)
+
+    class Short(FakeSource):
+        def list_items(self, *, updated_from, offset, state=None):
+            page = super().list_items(updated_from=updated_from, offset=offset, state=state)
+            if isinstance(state, tuple):  # the open list says one more than it holds
+                return dataclasses.replace(page, total=page.total + 1)
+            return page
+    short = Short(list(src.records.values()))
+    short.records["X"] = dataclasses.replace(x, ball_in_court=(Party("user", NYA_U),))
+    res = sync(short, store, clock, mode="incremental", profile="background")
+    assert res["status"] == "ok", res
+    assert res["counts"]["open_filter_fallback"] == 1 and None in short.names("list")
+    assert group(store, "X") == 1
+
+
+def test_open_pass_without_the_filter_lists_everything(memory_store, clock, monkeypatch):
+    store = memory_store
+    src, x = _open_pass_env(store, clock)
+    monkeypatch.setattr(ss, "OPEN_STATE_FILTER_PROVED", False)
+    src.records["X"] = dataclasses.replace(x, ball_in_court=(Party("user", NYA_U),))
+    src.log.clear()
+    res = sync(src, store, clock, mode="incremental", profile="background")
+    assert res["status"] == "ok", res
+    assert not src.names("list_state") and None in src.names("list")
+    assert group(store, "X") == 1
+
+
+def test_run_durations_name_each_step(memory_store, clock):
+    store = memory_store
+    env(store)
+    src = FakeSource(_many(3))
+    full = sync(src, store, clock)
+    assert {"lookups", "load_stored", "list", "upsert", "void_list", "by_id", "detail",
+            "files", "total"} <= set(full["durations_ms"]), full["durations_ms"]
+    inc = sync(src, store, clock, mode="incremental", profile="background")
+    assert {"lookups", "load_stored", "list", "upsert", "open_pass", "detail", "files",
+            "total"} <= set(inc["durations_ms"]), inc["durations_ms"]
+    assert all(isinstance(v, int) and v >= 0 for v in inc["durations_ms"].values())
+
+
+def test_list_pages_fetched_in_parallel_same_records(memory_store, clock):
+    store = memory_store
+    env(store)
+    threads: set[str] = set()
+
+    class Slow(FakeSource):
+        def list_items(self, **kw):
+            with self.mu:
+                threads.add(threading.current_thread().name)
+            time.sleep(0.01)
+            return super().list_items(**kw)
+    src = Slow(_many(420))
+    res = sync(src, store, clock, detail_cap=0, files_cap=0, open_slice=0)
+    assert res["status"] == "ok" and res["counts"]["listed"] == 420
+    assert len(store.submittal_live_ids(P)) == 420
+    assert any(t.startswith("page-ahead") for t in threads)
+    assert len(src.names("list")) == 9  # each page once
+
+
+def test_list_pages_one_at_a_time_under_a_call_budget(memory_store, clock):
+    store = memory_store
+    env(store)
+    src = FakeSource(_many(300))
+    assert sync(src, store, clock, detail_cap=0, files_cap=0, open_slice=0)["status"] == "ok"
+    src.records = {sid: dataclasses.replace(r, updated_at=T0 + timedelta(days=2))
+                   for sid, r in src.records.items()}
+    threads: set[str] = set()
+    src.list_hook = lambda: threads.add(threading.current_thread().name)
+    clock.advance(days=3)
+    res = sync(src, store, clock, mode="incremental", profile="on_open")
+    assert res["counts"].get("budget_stopped") or res["status"] == "ok"
+    assert threads == {threading.current_thread().name}
+
+
 def test_open_slice_rereads_detail_when_task_changes(memory_store, clock):
     store = memory_store
     env(store)
@@ -814,7 +948,8 @@ def test_manual_profile_no_budget(memory_store, clock):
     assert res["status"] == "ok" and "budget_stopped" not in res["counts"]
     assert src.calls - before > ss.ON_OPEN_CALL_BUDGET
     assert src.names("lookups") and src.names("account")
-    assert len(src.names("list")) >= 12  # window + the whole open pass
+    assert len(src.names("list")) == 6  # the window
+    assert src.names("list_state") == [ss.OPEN_PASS_STATES] * 6  # the open states' pass
 
 
 def test_on_open_call_budget(memory_store, clock):
