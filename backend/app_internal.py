@@ -886,7 +886,9 @@ def add_internal_routes(app: FastAPI) -> None:
         if not got.ball.user_id:
             warnings.append(TALLY_NO_ACCOUNT)
         out: dict[str, Any] = {"groupTotal": len(ids), "today": today.isoformat(),
-                               "built": got.built}
+                               "built": got.built,
+                               # which due date "overdue" counts against (project setting)
+                               "overdueBy": got.ball.overdue_by}
         if pcol is not None:
             values = values_of(pcol)
             team_ids = [i for v in values.values() for i in ic.stored_person_ids(v)]

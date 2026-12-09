@@ -292,6 +292,9 @@ function RfiBody({ item: rfi, detail, row, error, itemId: rfiId, api, lookups, c
   const missing = (key) => !detail && !(row && key in row);
   const gap = error ? "Not available right now." : "Loading…";
   const received = detail?.receivedByNyaAt ?? row?.receivedByNyaAt ?? null;
+  // the two due dates: ours (Received by NYA + the review time, from the server) and ACC's
+  const ourDue = detail?.nyaReviewDue ?? row?.nyaReviewDue ?? null;
+  const ourState = ourDue ? dueState({ status: rfi.status, dueDate: ourDue }) : null;
   const peopleList = peopleRows(rfi, people);
   const details = detail ? detailRows(detail) : [];
   const keyDates = historyRows(rfi, received);
@@ -302,7 +305,13 @@ function RfiBody({ item: rfi, detail, row, error, itemId: rfiId, api, lookups, c
   return (
     <>
       <Facts>
-        <Fact label="Due (per ACC)">
+        <Fact label="NYA due (calculated)">
+          {ourDue ? formatCalendarDate(ourDue) : missing("nyaReviewDue") ? (error ? "—" : "…") : "None"}
+          {ourState ? (
+            <span className={`mt-1 flex w-fit rounded-full border px-2 py-0.5 text-[11px] font-semibold ${DUE_TONE[ourState.kind]}`}>{ourState.text}</span>
+          ) : null}
+        </Fact>
+        <Fact label="Due (ACC)">
           {rfi.dueDate ? formatCalendarDate(rfi.dueDate) : "None"}
           {due ? (
             <span className={`mt-1 flex w-fit rounded-full border px-2 py-0.5 text-[11px] font-semibold ${DUE_TONE[due.kind]}`}>{due.text}</span>

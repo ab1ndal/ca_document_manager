@@ -301,14 +301,14 @@ function SubmittalBody({
         <Fact label="Received by NYA">{has("receivedByNyaAt") ? day(s.receivedByNyaAt) : "…"}</Fact>
         <Fact label="Responded by NYA">{has("respondedByNyaAt") ? day(s.respondedByNyaAt) : "…"}</Fact>
         <Fact label="Days held">{has("daysHeld") ? (s.daysHeld ?? "—") : "…"}</Fact>
-        <Fact label="NYA review due">
+        <Fact label="NYA due (calculated)">
           {has("nyaReviewDue") ? (
             <span title={days ? `Received by NYA + ${days} business days (Mon-Fri, no holidays)` : "Received by NYA + the project's NYA review time in business days (Mon-Fri, no holidays)"}>
               {s.nyaReviewDue ? formatCalendarDate(s.nyaReviewDue) : "None"}
             </span>
           ) : "…"}
         </Fact>
-        <Fact label="NYA due (ACC)">{has("nyaDueDate") ? (s.nyaDueDate ? formatCalendarDate(s.nyaDueDate) : "None") : "…"}</Fact>
+        <Fact label="Due (ACC)">{has("nyaDueDate") ? (s.nyaDueDate ? formatCalendarDate(s.nyaDueDate) : "None") : "…"}</Fact>
       </Facts>
 
       {s.description ? (

@@ -209,19 +209,19 @@ def test_overdue_only_on_due_date():
 
 def test_missing_value_message_exact():
     assert validate(leaf("dueDate", "within_next_days"), CTX) == [
-        "Due (per ACC): 'within next days' needs a number of days"]
+        "Due (ACC): 'within next days' needs a number of days"]
 
 
 @pytest.mark.parametrize("node, message", [
     ({"field": "dueDate", "op": "within_last_days", "value": -1},
-     "Due (per ACC): 'within last days' needs a number of days"),
+     "Due (ACC): 'within last days' needs a number of days"),
     ({"field": "dueDate", "op": "more_than_days_ago", "value": True},
-     "Due (per ACC): 'more than days ago' needs a number of days"),
+     "Due (ACC): 'more than days ago' needs a number of days"),
     ({"field": "dueDate", "op": "before", "value": "2026-13-01"},
-     "Due (per ACC): 'before' needs a date"),
-    ({"field": "dueDate", "op": "after", "value": 3}, "Due (per ACC): 'after' needs a date"),
+     "Due (ACC): 'before' needs a date"),
+    ({"field": "dueDate", "op": "after", "value": 3}, "Due (ACC): 'after' needs a date"),
     ({"field": "dueDate", "op": "after", "value": "20261103"},
-     "Due (per ACC): 'after' needs a date"),
+     "Due (ACC): 'after' needs a date"),
     ({"field": "daysOpen", "op": "more_than", "value": "30"},
      "Days open: 'more than' needs a number"),
     ({"field": "status", "op": "in", "values": []}, "Status: 'in' needs at least one value"),
@@ -241,9 +241,9 @@ def test_missing_value_message_exact():
     ({"field": "title", "op": "has_tag", "tag": "inc", "match": "other"},
      "Title: 'has tag' needs at least one value"),
     ({"field": "dueDate", "op": "is_empty", "value": 3},
-     "Due (per ACC): 'is empty' doesn't take a value"),
+     "Due (ACC): 'is empty' doesn't take a value"),
     ({"field": "dueDate", "op": "overdue", "values": ["x"]},
-     "Due (per ACC): 'overdue' doesn't take a value"),
+     "Due (ACC): 'overdue' doesn't take a value"),
     ({"field": "status", "op": "in", "values": ["open"], "value": 3},
      "Status: 'in' doesn't take a value"),
     ({"field": "title", "op": "contains", "values": ["x"], "tag": "inc"},
@@ -285,7 +285,7 @@ def test_messages_listed_once_in_order():
     bad = {"field": "status", "op": "contains", "values": ["x"]}
     due = {"field": "dueDate", "op": "before"}
     assert validate(cond({"all": [bad, due, bad]}), CTX) == [
-        "Status: 'contains' can't be used on this field", "Due (per ACC): 'before' needs a date"]
+        "Status: 'contains' can't be used on this field", "Due (ACC): 'before' needs a date"]
 
 
 # ---------------------------------------------------------------- references
@@ -326,17 +326,17 @@ def test_describe_groups_and_labels():
     ({"field": "assignedTo", "op": "is_empty"}, "Assigned To is empty"),
     ({"field": "assignedTo", "op": "in", "values": [{"person": PERSON}]},
      "Assigned To is any of Pat Lee"),
-    ({"field": "dueDate", "op": "overdue"}, "Due (per ACC) is overdue"),
+    ({"field": "dueDate", "op": "overdue"}, "Due (ACC) is overdue"),
     ({"field": "dueDate", "op": "within_next_days", "value": 7},
-     "Due (per ACC) is within the next 7 days"),
+     "Due (ACC) is within the next 7 days"),
     ({"field": "dueDate", "op": "within_last_days", "value": 1},
-     "Due (per ACC) was within the last 1 day"),
+     "Due (ACC) was within the last 1 day"),
     ({"field": "createdAt", "op": "more_than_days_ago", "value": 30},
      "Created At is more than 30 days ago"),
     ({"field": "dueDate", "op": "before", "value": "2026-11-03"},
-     "Due (per ACC) is before Nov 3, 2026"),
+     "Due (ACC) is before Nov 3, 2026"),
     ({"field": "dueDate", "op": "after", "value": "2026-11-03"},
-     "Due (per ACC) is after Nov 3, 2026"),
+     "Due (ACC) is after Nov 3, 2026"),
     ({"field": "daysOpen", "op": "more_than", "value": 30}, "Days open more than 30 days"),
     ({"field": "daysOpen", "op": "at_most", "value": 1}, "Days open at most 1 day"),
     ({"field": "anyText", "op": "contains", "values": ["door", "frame"]},

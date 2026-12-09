@@ -218,6 +218,10 @@ def _date_test(leaf: Leaf, ctx: ConditionContext) -> Predicate:
         return lambda d: not dates(d)
     if op == "overdue":  # never for an item that has ended (closed, void, rejected)
         ended = _ended(ik)
+        if key == NYA_DUE_KEY:  # ours: also ended once NYA answered (as the dashboard counts)
+            answered = _nya_answered(ik)
+            return lambda d: (not ended(d) and not answered(d)
+                              and any(x < today for x in dates(d)))
         return lambda d: not ended(d) and any(x < today for x in dates(d))
     if op in ("before", "after"):
         day = date.fromisoformat(leaf.value)
@@ -234,6 +238,21 @@ def _date_test(leaf: Leaf, ctx: ConditionContext) -> Predicate:
         limit = today - timedelta(days=leaf.value)
         return lambda d: any(x < limit for x in dates(d))
     raise AssertionError(op)  # validate rejects every other op
+
+
+NYA_DUE_KEY = "nyaReviewDue"
+# RFIs: put on the data next to `nyaReviewDue` by the view (`ViewService.highlight_data`):
+# True while the RFI is "With NYA now" and awaiting NYA (`nya_ball.ball_state`, the dashboard's
+# and the "Engr" tally's gate); missing = not awaiting.
+NYA_AWAITING_KEY = "_nyaAwaiting"
+
+
+def _nya_answered(kind: str) -> Predicate:
+    """Has NYA answered for "NYA due (calculated)" (its "is overdue" no longer holds)? RFIs:
+    not awaiting NYA (`NYA_AWAITING_KEY`); submittals: the revision has "Responded by NYA"."""
+    if kind == "rfi":
+        return lambda d: not d.get(NYA_AWAITING_KEY, False)
+    return lambda d: bool(d.get("respondedByNyaAt"))
 
 
 def _ended(kind: str) -> Predicate:

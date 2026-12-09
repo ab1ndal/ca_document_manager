@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 from backend import internal_columns as ic
+from backend import review_time
 from backend import views as views_mod
 from backend.dashboard_metrics import (ACC_ASSIGNEE, BAD_PERSON_VALUE, RESPONDER_INITIALS,
                                        WEEK_CHOICES, build_fact, summarize)
@@ -36,10 +37,11 @@ class _Facts:
     now" count, the connected NYA account, how it was built (for the timing log) and the
     Person column's teams (rfi id -> ids, lead first; None without a Person column)."""
     __slots__ = ("facts", "warnings", "project_with_nya", "evaluated", "reused", "kind",
-                 "user_id", "engineers")
+                 "user_id", "engineers", "overdue_by")
 
     def __init__(self, facts, warnings, project_with_nya, evaluated, reused, kind, user_id,
-                 engineers=None):
+                 engineers=None, overdue_by=review_time.OVERDUE_BY_DEFAULT):
+        self.overdue_by = overdue_by  # the due date the facts' `due_day` is (project setting)
         self.user_id = user_id
         self.engineers = engineers
         self.facts = facts
@@ -99,12 +101,15 @@ class DashboardService:
         earlier = frozenset(a for a in self.store.nya_seen_accounts(self.project_id)
                             if a != user_id)
         since = self.store.conditions_since(self.project_id)
+        # the due date "overdue" counts against (project setting) and the RFI review time
+        overdue_by = ctx.get("overdue_by") or review_time.OVERDUE_BY_DEFAULT
+        rt = ctx.get("review_time")
         versions = inp.versions
         memo = None
         if versions is not None:
             key = (id(v._cache_store), self.project_id, view["id"] if view else None)
             context = v.memo_context(gen, ctx, cctx, dated=view is not None) + (
-                spec[1], user_id, tuple(sorted(earlier)), since)
+                spec[1], user_id, tuple(sorted(earlier)), since, overdue_by, rt)
             memo = DASHBOARD_MEMOS.get(key, context, v._cache_store)
         results: list[Any] = []
         todo: list[int] = []
@@ -142,7 +147,8 @@ class DashboardService:
                     rfi.data, received_at=at, received_reason=why, view_group=rfi.view_group,
                     became_candidate_at=rfi.became_candidate_at,
                     first_seen_at=rfi.first_seen_at, conditions_since=since, user_id=user_id,
-                    people=people, earlier_accounts=earlier)
+                    people=people, earlier_accounts=earlier, overdue_by=overdue_by,
+                    review_time=rt)
         if memo is not None:
             memo.put_many(((rid, rkey, results[i]) for i, (rid, rkey) in keys.items()),
                           versions)
@@ -150,7 +156,7 @@ class DashboardService:
         kind = "full" if memo is None or len(todo) == len(inp.rows) else "incremental"
         return _Facts(facts, list(inp.warnings), inp.group_counts.get(1, 0), len(todo),
                       len(inp.rows) - len(todo), kind, user_id,
-                      self.engineers(person_column))
+                      self.engineers(person_column), overdue_by)
 
     def _facts(self, view: dict | None, user, gen: str, *, person_column: dict | None = None,
                extra_key: tuple = ()) -> tuple[_Facts, bool]:
@@ -258,6 +264,8 @@ class DashboardService:
                "today": today.isoformat(), "weeks": weeks, "scope": meta_scope,
                "dataAsOf": sync.get("lastIncrementalSuccessAt"),
                "warnings": warnings, **body,
+               # the due date "overdue", "due today / soon" and "on time" count against
+               "overdueBy": built.overdue_by,
                "durationMs": round((time.perf_counter() - t0) * 1000, 1)}
         if view is None and weeks == FIRM_WEEKS and not getattr(user, "is_admin", False):
             # the firm overview's row (non-admin only: admin-only warnings never reach it)

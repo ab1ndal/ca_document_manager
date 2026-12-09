@@ -48,7 +48,7 @@ RECORD_FIELDS: tuple[dict, ...] = (
     _f("watchers", "Watchers", "partylist", "people"),
     _f("response", "Response", "string", "review", "options"),
     _f("responseComment", "Response comment", "string", "review"),
-    _f("dueDate", "Due date", "date", "dates"),
+    _f("dueDate", "Submittal due date", "date", "dates"),
     _f("requiredOnSiteDate", "Required on site", "date", "dates"),
     _f("requiredApprovalDate", "Required approval date", "date", "dates"),
     _f("submitterDueDate", "Submitter due date", "date", "dates"),
@@ -72,10 +72,10 @@ DERIVED_FIELDS: tuple[dict, ...] = (
     _f("receivedByNyaAt", "Received by NYA", "datetime", "nya"),
     _f("respondedByNyaAt", "Responded by NYA", "datetime", "nya"),
     _f("daysHeld", "Days held", "int", "nya"),
-    _f("nyaDueDate", "NYA due (ACC)", "date", "nya"),
+    _f("nyaDueDate", "Due (ACC)", "date", "nya"),
     # Received by NYA + the project's NYA review time in business days (Mon-Fri, no
     # holidays; `submittal_revisions.REVIEW_DAYS_KEY`), computed on read
-    _f("nyaReviewDue", "NYA review due (business days)", "date", "nya"),
+    _f("nyaReviewDue", "NYA due (calculated)", "date", "nya"),
     _f("attachmentsCount", "Files", "int", "nya"),
 )
 
@@ -96,8 +96,8 @@ def field(key: str) -> dict | None:
 
 # The columns a new submittal view shows, in order (the rest are listed, hidden).
 DEFAULT_SHOWN: tuple[str, ...] = ("number", "title", "specSection", "state", "ballInCourt",
-                                  "receivedByNyaAt", "respondedByNyaAt", "nyaReviewDue",
-                                  "daysHeld", "nyaDueDate")
+                                  "receivedByNyaAt", "nyaReviewDue", "nyaDueDate",
+                                  "respondedByNyaAt", "daysHeld")
 
 
 def default_columns() -> list[dict]:

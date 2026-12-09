@@ -3,7 +3,7 @@
 // the UI.
 
 import { AccDisconnectedError, ApiError, ForbiddenError, NotFoundError, TimeoutError } from "./api.js";
-import { SUBMITTAL, kindUi } from "./itemKinds.js";
+import { RFI, SUBMITTAL, kindUi } from "./itemKinds.js";
 import { enabledKinds } from "./kindLocation.js";
 
 const PROJECT_ID_RE = /^[a-z0-9][a-z0-9-]{1,39}$/;
@@ -216,7 +216,7 @@ export function describeNyaPartiesError(err, { saving = false } = {}) {
 }
 
 // The NYA review time (PM, Admin; per document type): the contract's business days after
-// "Received by NYA" for the "NYA review due" date. Computed when rows are read, so a save
+// "Received by NYA" for the "NYA due (calculated)" date. Computed when rows are read, so a save
 // rewrites nothing. Saved in business days only (the contract's unit).
 const dayWords = (n, unit) =>
   `${n} ${unit === "calendar" ? "calendar" : "business"} ${Number(n) === 1 ? "day" : "days"}`;
@@ -237,6 +237,29 @@ export const REVIEW_TIME_WORDS = {
   loadFailed: "Couldn't load the NYA review time.",
   saveFailed: "Couldn't save the NYA review time. Try again.",
 };
+
+// "Overdue by" (PM, Admin; one per project): which of the two due dates the dashboard and the
+// "Engr" tally count "overdue" against. Unset = Due (ACC) (existing projects keep today's
+// numbers); new projects start on NYA due (calculated).
+export const OVERDUE_BY_PATH = "/settings/overdue-by";
+export const OVERDUE_BY_WORDS = {
+  title: "Overdue by",
+  description: "Which due date the dashboard and the Engr counts use for overdue and due soon.",
+  label: "Count overdue by",
+  options: [
+    { value: "review_time", label: "NYA due (calculated)", hint: "Received by NYA + the NYA review time" },
+    { value: "acc", label: "Due (ACC)", hint: "The due date in ACC" },
+  ],
+  saved: (value) => `Overdue now counts by ${value === "acc" ? "Due (ACC)" : "NYA due (calculated)"} for everyone on this project.`,
+  loadFailed: "Couldn't load the overdue setting.",
+  saveFailed: "Couldn't save the overdue setting. Try again.",
+};
+
+/** The table / export name of the due date "overdue" counts against (`overdueBy` of an answer). */
+/** "Overdue by" is offered only while RFIs are on: the dashboard and the Engr counts are RFI-only. */
+export const overdueByOffered = (kinds) => Array.isArray(kinds) && kinds.includes(RFI);
+
+export const overdueDateName = (value) => (value === "review_time" ? "NYA due (calculated)" : "Due (ACC)");
 
 /**
  * A review-days answer as {days, unit, saved}; an older answer with only

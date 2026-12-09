@@ -58,7 +58,7 @@ from pydantic import BaseModel, Field
 
 from backend import attachments, db, item_kinds, live
 from backend.access import allowed, permissions, resolve_access
-from backend import firm_refresh, obs
+from backend import firm_refresh, obs, review_time
 from backend.entra_directory import GraphDirectory
 from backend.acc.client import authorize_url, safe_filename
 from backend.app_conditions import VIEW_DECISION_ERRORS, add_condition_routes, stored_view
@@ -1220,6 +1220,9 @@ def _add_routes(app: FastAPI) -> None:
             # a new project offers no log layout until a PM turns one on (setup page);
             # projects without the setting keep the INC 3 log (`log_layouts.project_layouts`)
             store.set_config(pid, LOG_LAYOUTS_KEY, [])
+            # a new project counts "overdue" against "NYA due (calculated)"; projects
+            # without the setting keep ACC's due date (`review_time.overdue_by`)
+            store.set_config(pid, review_time.OVERDUE_BY_KEY, review_time.NEW_PROJECT_OVERDUE_BY)
         except ValueError as e:
             if "already exists" in str(e):
                 return _error("project_exists")

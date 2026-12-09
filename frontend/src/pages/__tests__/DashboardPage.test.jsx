@@ -74,7 +74,7 @@ describe("DashboardPage", () => {
     expect(screen.getByText(/from 38 responses/)).toBeTruthy();
     expect(screen.getByText("72%")).toBeTruthy();
     expect(screen.getByText("81%")).toBeTruthy();
-    expect(screen.getByText("34 of 42 answered by the ACC due date; 5 had no due date")).toBeTruthy();
+    expect(screen.getByText("34 of 42 answered by the Due (ACC) date; 5 had no due date")).toBeTruthy();
     expect(screen.getAllByText(/31 awaiting NYA/).length).toBeGreaterThan(0);
     expect(screen.queryByText(/n =/)).toBeNull();
     expect(screen.queryByText(/across the project/)).toBeNull();

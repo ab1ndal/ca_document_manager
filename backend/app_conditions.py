@@ -33,7 +33,7 @@ options changed, 422 for a bad ref) and `/settings/nya-parties/preview` counts w
 would mark / unmark without writing. `GET|PUT /settings/review-days?kind=rfi|submittal`
 (`backend.review_time`: `{days, unit, saved}`; a save is 1..90 business days, PUT
 `edit_settings`, 422 `bad_review_days`, audited `review_time_set`; defaults RFI 7 calendar
-days, submittal 21 business days): the NYA review time the "NYA review due" date adds to
+days, submittal 21 business days): the NYA review time the "NYA due (calculated)" date adds to
 Received by NYA (computed on read: a plain config write, only that kind's view context
 moves). A view's conditions must be of the view's kind (400
 `condition_other_kind`); a submittal view's leaf must name a submittal field (400
@@ -73,7 +73,8 @@ from backend.conditions.fields import PT, RECEIVED_KEY
 from backend.conditions.history import (check_received_definition, compile_received,
                                         received_at)
 from backend.conditions.model import (ALL_IN_SCOPE, CONDITION_OTHER_KIND, CONDITION_VERSION,
-                                      CONNECTION_PERSON, DUE_DATE_KEY, MAX_TAG_SETS, OPERATORS,
+                                      CONNECTION_PERSON, DUE_DATE_KEYS, HIGHLIGHT_KEYS,
+                                      MAX_TAG_SETS, OPERATORS,
                                       PSEUDO_FIELDS, TOO_DEEP, UNKNOWN_FIELD, CompileError,
                                       ConditionContext, describe, kind_of, leaves, parse,
                                       pseudo_fields, too_deep, validate)
@@ -364,7 +365,8 @@ def _view_json(view: dict, ctx: ProjectCtx, cctx: ConditionContext,
         "baseSummary": _base_summary(preset or view.get("base_filter"), cctx),
         "ruleConditions": _rule_conditions(preset, cctx),
         "query": view.get("query") or "", "columns": view_columns(
-            view.get("columns"), cctx.catalog if cctx is not None else None),
+            view.get("columns"), cctx.catalog if cctx is not None else None,
+            kind=cctx.kind if cctx is not None else (view.get("kind") or KIND)),
         "rulesWithoutIncrementField": flagged,
         # a starter view without the Increment field whose tag set has more phases than the
         # rule with the field holds: it can't be upgraded (it keeps reading titles and types)
@@ -655,6 +657,9 @@ def _condition_over(t: TryRequest, *, require_leaf: bool, delta: bool) -> dict:
         rows, saved = t.views.try_view_rows(t.view, t.ctx.user, t.cctx)
     else:
         rows = _scope_data(t)
+    if t.cctx.highlight and compiled.reads & HIGHLIGHT_KEYS:
+        # the values the table puts on the data it highlights ("NYA due (calculated)")
+        rows = t.views.with_highlight_values(rows, t.cctx)
     matched = [d for d in rows if compiled.matches(d)]
     out = {"count": len(matched),
            "examples": _examples(matched, lambda d: _reason(compiled, d, ALL_IN_SCOPE)),
@@ -675,7 +680,9 @@ def try_filter(t: TryRequest) -> dict:
 
 def try_highlight(t: TryRequest) -> dict:
     """A draft highlight rule (piece 4; needs at least one rule): over the same rows as a
-    view filter (`viewId`) or the scope rows; no delta."""
+    view filter (`viewId`) or the scope rows; no delta. Validated as a highlight (may read
+    `HIGHLIGHT_KEYS`)."""
+    t = replace(t, cctx=replace(t.cctx, highlight=True))
     return _condition_over(t, require_leaf=True, delta=False)
 
 
@@ -739,7 +746,7 @@ TRY_ACCESS: dict[str, str] = {"highlight": "edit_rules"}
 
 def _operators(key: str, kind: str | None) -> list[str]:
     ops = OPERATORS.get(kind or "unknown", ())
-    return [o for o in ops if o != "overdue" or key == DUE_DATE_KEY]
+    return [o for o in ops if o != "overdue" or key in DUE_DATE_KEYS]
 
 
 def _options(field) -> list[dict]:
@@ -791,7 +798,7 @@ def schema_json(store, pid: str, cctx: ConditionContext) -> dict:
     catalog = cctx.catalog
     fields: list[dict] = []
     for f in catalog.visible_fields():
-        if f.key in VIEW_ONLY_KEYS:
+        if f.key in VIEW_ONLY_KEYS and not (cctx.highlight and f.key in HIGHLIGHT_KEYS):
             continue  # a table column only: conditions have no value for it
         kind = kind_of(f.key, catalog)
         ops = _operators(f.key, kind)
@@ -1223,13 +1230,18 @@ def add_condition_routes(app: FastAPI) -> None:
         return _json(out)
 
     @app.get("/api/projects/{pid}/conditions/schema")
-    def condition_schema(request: Request, kind: str = KIND,
+    def condition_schema(request: Request, kind: str = KIND, use: str = "",
                          ctx: ProjectCtx = Depends(project_access("view"))):
+        """`use=highlight`: the highlight rule editor's schema (RFIs: also the view-only
+        fields a highlight may read, `HIGHLIGHT_KEYS`)."""
         kind = _kind_of_request(kind, ctx.project)
         if isinstance(kind, JSONResponse):
             return kind
         store = store_of(request)
-        return _json(schema_json(store, ctx.pid, _cctx(ctx, store, kind)))
+        cctx = _cctx(ctx, store, kind)
+        if use == "highlight":
+            cctx = dataclasses.replace(cctx, highlight=True)
+        return _json(schema_json(store, ctx.pid, cctx))
 
     @app.post("/api/projects/{pid}/conditions/tags/parse")
     def parse_tags(request: Request, body: Any = Body(None), kind: str = KIND,
@@ -1884,7 +1896,7 @@ def _resolve_refs(store, pid: str, refs, *, fresh: bool = False):
 
 def _add_review_days_routes(app: FastAPI) -> None:
     """The NYA review time of a kind (`?kind=rfi|submittal`, default RFI; `review_time`):
-    days after "Received by NYA" for the "NYA review due" date (and the RFIs' INC 3 log due
+    days after "Received by NYA" for the "NYA due (calculated)" date (and the RFIs' INC 3 log due
     column). GET answers `{days, unit, saved}` (+ `reviewBusinessDays` for submittals); PUT
     `{days, unit?: "business"}` (or the older `{reviewBusinessDays}`), business days only,
     1..90, else 422 `bad_review_days`; audited `review_time_set` when the stored value
@@ -1926,6 +1938,35 @@ def _add_review_days_routes(app: FastAPI) -> None:
                 and store.get_config(ctx.pid, review_time.LEGACY_SUBMITTAL_KEY) != days):
             store.set_config(ctx.pid, review_time.LEGACY_SUBMITTAL_KEY, days)
         return _json(review_time.to_json(kind, review_time.read(store, ctx.pid, kind)))
+
+    over = "/api/projects/{pid}/settings/overdue-by"
+
+    def _overdue_json(store, pid: str) -> dict:
+        raw = store.get_config(pid, review_time.OVERDUE_BY_KEY)
+        return {"overdueBy": review_time.overdue_by(raw), "saved": raw in review_time.OVERDUE_BY}
+
+    @app.get(over)
+    def get_overdue_by(request: Request, ctx: ProjectCtx = Depends(project_access("view"))):
+        """Which due date "overdue" counts against (the dashboard, the "Engr" tally):
+        `{overdueBy: "review_time" | "acc", saved}`; unset = "acc" (`review_time`)."""
+        return _json(_overdue_json(request.app.state.store, ctx.pid))
+
+    @app.put(over)
+    def put_overdue_by(request: Request, body: Any = Body(None),
+                       ctx: ProjectCtx = Depends(project_access("edit_settings"))):
+        """`{overdueBy: "review_time" | "acc"}`, else 422 `bad_overdue_by`; audited
+        `overdue_by_set` when it changes. A plain config write (an RFI view context input:
+        the dashboard and the tally count again; nothing re-derived)."""
+        value = body.get("overdueBy") if isinstance(body, dict) else None
+        if value not in review_time.OVERDUE_BY:
+            return _err("bad_overdue_by", 422)
+        store = request.app.state.store
+        raw = store.get_config(ctx.pid, review_time.OVERDUE_BY_KEY)
+        if raw != value:
+            store.set_config(ctx.pid, review_time.OVERDUE_BY_KEY, value)
+            store.add_audit(ctx.pid, ctx.user.upn, "overdue_by_set",
+                            {"before": review_time.overdue_by(raw), "after": value})
+        return _json(_overdue_json(store, ctx.pid))
 
 
 def _add_nya_parties_routes(app: FastAPI) -> None:

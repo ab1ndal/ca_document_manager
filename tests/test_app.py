@@ -284,6 +284,8 @@ PROTECTED = [
     ("GET", f"{BASE}/settings/review-days?kind=submittal", None, "view"),
     ("PUT", f"{BASE}/settings/review-days?kind=submittal", {"reviewBusinessDays": 15},
      "edit_settings"),
+    ("GET", f"{BASE}/settings/overdue-by", None, "view"),
+    ("PUT", f"{BASE}/settings/overdue-by", {"overdueBy": "acc"}, "edit_settings"),
     ("GET", f"{BASE}/highlight-rules", None, "view"),
     ("POST", f"{BASE}/highlight-rules", {"kind": "rfi", "name": "X", "color": "red"}, "edit_rules"),
     ("PUT", f"{BASE}/highlight-rules/order", {"kind": "rfi", "ids": []}, "edit_rules"),
@@ -2756,7 +2758,7 @@ def test_rfi_detail_route(env):
     r = env.http.get(f"{BASE}/rfis/{rfi['id']}", headers=AUTH)
     assert r.status_code == 200
     body = r.json()
-    assert set(body) == {"rfi", "typeName", "customFields", "receivedByNyaAt",
+    assert set(body) == {"rfi", "typeName", "customFields", "receivedByNyaAt", "nyaReviewDue",
                          "attachmentNames", "attachments", "hasDetail", "activity",
                          "comments", "involvement"}
     assert body["activity"] is None and body["comments"] is None  # not read by a sync yet

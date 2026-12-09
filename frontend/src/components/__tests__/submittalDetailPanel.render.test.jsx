@@ -291,12 +291,12 @@ describe("SubmittalDetailPanel per revision", () => {
     expect(onOpenRevision).toHaveBeenCalledWith(REV_ROWS[2]);
   });
 
-  it("shows NYA review due (business days) and NYA due (ACC)", async () => {
+  it("shows NYA due (calculated) and Due (ACC)", async () => {
     const row = { ...ROW, nyaReviewDue: "2026-12-02" };
     panel({ row, api: apiWith({ detail: { ...DETAIL, submittal: { ...DETAIL.submittal, nyaReviewDue: "2026-12-02" } } }), bodyProps: { reviewDays: 21 } });
     await flush();
-    expect(screen.getByText("NYA review due")).toBeTruthy();
-    expect(screen.getByText("NYA due (ACC)")).toBeTruthy();
+    expect(screen.getByText("NYA due (calculated)")).toBeTruthy();
+    expect(screen.getByText("Due (ACC)")).toBeTruthy();
     expect(screen.getByTitle("Received by NYA + 21 business days (Mon-Fri, no holidays)")).toBeTruthy();
   });
 

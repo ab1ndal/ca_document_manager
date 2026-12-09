@@ -118,7 +118,7 @@ describe("buildDashboardSheets", () => {
     expect(text).toContain("Period: last 26 weeks");
     expect(text).toContain("Warning: Sync is stale — data may be out of date");
     expect(text.some((t) => t.startsWith("Data as of: 12/04/2026"))).toBe(true);
-    expect(text).toContain("On time: 81%: 34 of 42 answered by the ACC due date; 5 had no due date");
+    expect(text).toContain("On time: 81%: 34 of 42 answered by the Due (ACC) date; 5 had no due date");
     expect(text).toContain("Moved on without a NYA answer: 6");
     expect(text).toContain("Due in the next 5 business days: 7");
     expect(text).toContain("Data quality: No received date (not in the timing numbers): 2");
@@ -142,7 +142,7 @@ describe("buildDashboardSheets", () => {
     const data = { ...PAYLOAD, rfis: [{ number: "0101", title: "Beam", status: "Open", group: "With NYA now", received: "2026-11-01T10:00:00+00:00", receivedReason: null, answered: null, businessDays: null, calendarDays: null, due: "2026-11-20", overdue: true, onTime: null, assignees: ["Acme"] }] };
     const s = buildDashboardSheets(data, meta).find((x) => x.name === "RFIs");
     const headers = s.columns.map((c) => c.header);
-    for (const h of ["Received by NYA", "Received date source", "Responded by NYA", "Business days", "Calendar days", "Due (per ACC)"]) expect(headers).toContain(h);
+    for (const h of ["Received by NYA", "Received date source", "Responded by NYA", "Business days", "Calendar days", "Due (ACC)"]) expect(headers).toContain(h);
     const bd = s.columns.find((c) => c.key === "businessDays");
     expect(bd.type).toBe("int");
     expect(dashboardCell(s.rows[0].businessDays, "int")).toBeNull();
