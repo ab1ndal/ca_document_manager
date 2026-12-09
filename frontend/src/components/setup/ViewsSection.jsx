@@ -26,6 +26,7 @@ import {
   tooManyPhasesNotice,
   sharedViewRows,
   starterCards,
+  starterNotices,
   starterRequest,
   tagSetSlug,
   validateStarterForm,
@@ -270,7 +271,7 @@ export default function ViewsSection({ api, project, listingState, canEditSettin
       }
       const n = Array.isArray(res?.views) ? res.views.length : 0;
       onToast(createdToast(n), "success");
-      for (const notice of res?.notices || []) onToast(notice, "warning");
+      for (const notice of starterNotices(res)) onToast(notice, "warning");
       setAdding(false);
       setForm(DEFAULT_FORM);
       await onChanged();

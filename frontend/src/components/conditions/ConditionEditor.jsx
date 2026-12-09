@@ -3,8 +3,10 @@ import { AlertCircle, ListPlus, Plus, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
 import ValuePicker from "@/components/conditions/ValuePicker";
 import {
+  FLAT_MATCH_CHOICES,
   GROUP_CHOICES,
   TAG_MATCH_CHOICES,
   addGroup,
@@ -25,7 +27,10 @@ import {
   emptyCondition,
   errorsByPath,
   fieldChoices,
+  flatLead,
+  isFlatCondition,
   nodeGroup,
+  onlyTagSet,
   opChoices,
   opInput,
   pathKey,
@@ -52,6 +57,11 @@ import { cn } from "@/lib/utils";
  *   showErrors  show the editor's own checks inline (default true)
  *   label       accessible name of the editor
  *   emptyText   what an empty condition means in this place
+ *
+ * Flat by default: "Show RFIs that match [all / any] of these conditions:" and a list of rows.
+ * Groups (and "None of") sit behind the "Advanced: groups" switch, which is on, and can't be
+ * turned off, while the rule holds a group: a stored nested rule is never flattened. Showing
+ * the editor or flipping the switch never changes the rule; only an edit calls onChange.
  */
 
 const control =
@@ -152,21 +162,25 @@ function PhraseValues({ leaf, schema, onPatch, label, describedBy, invalid }) {
 function TagValues({ leaf, schema, onPatch, n, describedBy, invalid }) {
   const sets = tagSetChoices(schema);
   const known = sets.some((s) => s.id === leaf.tag);
+  // One tag set and the row uses it: nothing to choose, so no select.
+  const single = onlyTagSet(leaf, schema);
   return (
     <div className="flex min-w-0 flex-col gap-1.5">
       <div className="flex flex-wrap gap-2">
-        <Select value={known ? leaf.tag : ""} onValueChange={(id) => onPatch(changeTagSet(leaf, id))}>
-          <SelectTrigger aria-label={`Tag for condition ${n}`} className={cn(control, "w-auto min-w-[7rem]")}>
-            <SelectValue placeholder={sets.length ? "Choose a tag" : "No tags set up"} />
-          </SelectTrigger>
-          <SelectContent>
-            {sets.map((s) => (
-              <SelectItem key={s.id} value={s.id}>
-                {s.name}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+        {single ? null : (
+          <Select value={known ? leaf.tag : ""} onValueChange={(id) => onPatch(changeTagSet(leaf, id))}>
+            <SelectTrigger aria-label={`Tag for condition ${n}`} className={cn(control, "w-auto min-w-[7rem]")}>
+              <SelectValue placeholder={sets.length ? "Choose a tag" : "No tags set up"} />
+            </SelectTrigger>
+            <SelectContent>
+              {sets.map((s) => (
+                <SelectItem key={s.id} value={s.id}>
+                  {s.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        )}
         <Select value={leaf.match ?? ""} onValueChange={(m) => onPatch(changeMatch(leaf, m))}>
           <SelectTrigger aria-label={`How the tag must match, condition ${n}`} className={cn(control, "w-auto min-w-[9rem]")}>
             <SelectValue placeholder="Choose how" />
@@ -303,6 +317,8 @@ function GroupNode({ node, path, ctx }) {
   const depth = path.length;
   const n = ctx.number(path);
   const name = isRoot ? ctx.label : `group ${n}`;
+  const flatRoot = isRoot && !ctx.advanced;
+  const choices = flatRoot ? FLAT_MATCH_CHOICES : GROUP_CHOICES;
   return (
     <div
       role="group"
@@ -313,20 +329,25 @@ function GroupNode({ node, path, ctx }) {
         !isRoot && (depth % 2 === 1 ? "bg-slate-50" : "bg-white")
       )}
     >
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
+        {flatRoot ? <span className="whitespace-nowrap text-sm text-slate-700">{ctx.lead}</span> : null}
         <Select value={group.op ?? ""} onValueChange={(op) => ctx.edit((c) => setGroupOp(c, path, op))}>
-          <SelectTrigger aria-label={`How the conditions in ${name} combine`} className={cn(control, "w-auto min-w-[6.5rem] font-medium")}>
+          <SelectTrigger
+            aria-label={`How the conditions in ${name} combine`}
+            className={cn(control, "w-auto font-medium", flatRoot ? "min-w-[4.5rem]" : "min-w-[6.5rem]")}
+          >
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            {GROUP_CHOICES.map((c) => (
+            {choices.map((c) => (
               <SelectItem key={c.op} value={c.op}>
                 {c.label}
               </SelectItem>
             ))}
           </SelectContent>
         </Select>
-        <span className="whitespace-nowrap text-sm text-slate-600">these conditions</span>
+        <span className="whitespace-nowrap text-sm text-slate-600">{flatRoot ? "of these conditions:" : "these conditions"}</span>
+        {isRoot ? ctx.advancedSwitch : null}
         {!isRoot ? (
           <Button
             type="button"
@@ -369,7 +390,7 @@ function GroupNode({ node, path, ctx }) {
           <Plus aria-hidden="true" />
           Add condition
         </Button>
-        {canAddGroup(path) ? (
+        {ctx.advanced && canAddGroup(path) ? (
           <Button
             type="button"
             variant="ghost"
@@ -418,6 +439,11 @@ export default function ConditionEditor({
   const root = useRef(null);
   const focusNext = useRef(null);
   const errors = useMemo(() => clientErrors(cond, schema, { requireLeaf }), [cond, schema, requireLeaf]);
+  const switchId = useId();
+  const flat = isFlatCondition(cond);
+  // The switch is the user's choice; a rule with groups (or "None of" at the top) keeps it on.
+  const [advancedChosen, setAdvancedChosen] = useState(!flat);
+  const advanced = advancedChosen || !flat;
   const byPath = useMemo(() => errorsByPath(errors), [errors]);
 
   useEffect(() => {
@@ -458,9 +484,32 @@ export default function ConditionEditor({
   };
   walk(cond.root, []);
 
+  const advancedSwitch = (
+    <div className="ml-auto flex items-center gap-2">
+      <Switch
+        id={switchId}
+        checked={advanced}
+        disabled={!flat}
+        onCheckedChange={(on) => setAdvancedChosen(on)}
+        aria-describedby={flat ? undefined : `${switchId}-why`}
+      />
+      <label htmlFor={switchId} className="whitespace-nowrap text-sm text-slate-600">
+        Advanced: groups
+      </label>
+      {flat ? null : (
+        <span id={`${switchId}-why`} className="sr-only">
+          Stays on while the rule has groups or uses None of.
+        </span>
+      )}
+    </div>
+  );
+
   const ctx = {
     schema,
     label,
+    advanced,
+    advancedSwitch,
+    lead: flatLead(cond.kind),
     emptyText,
     showErrors,
     errors: byPath,
