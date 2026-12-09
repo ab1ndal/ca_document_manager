@@ -129,7 +129,9 @@ simple form or a flatter editor with a plain sentence first. User (Q-A): use gen
 "increment" (labels / tags such as Phase 3, Package B, INC 3); the user picks only which label and
 where it may appear; the conflict check (why the rule scans INC 1-6: other labels in the title /
 field send an RFI to Needs review) is built in, never shown as conditions. Needs a user guide to
-defining views (docs + in-app "How views work").
+defining views (docs + in-app "How views work"). Q-C: fixed priority (label field, type, title)
+for every project. Q-D: question-only mentions -> Needs review, built in for all projects. Plan
+ready: `docs/superpowers/plans/2026-12-08-edit-views-simplify.md` (branch `docs/edit-views-proposal`).
 
 **20. Saved filters inside a view.** Today the table has ad-hoc filters (Filters panel, header
 filters, highlight chips) that are not saved by name. Ask: anyone defines named filters (e.g. "Mine,
