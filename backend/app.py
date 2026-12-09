@@ -132,6 +132,8 @@ from backend.store import (
     PersonConflict,
     SYNCABLE_STATUSES,
     check_project_name,
+    enabled_sync_healths,
+    primary_sync_health,
     error_text,
     is_syncable,
 )
@@ -736,10 +738,16 @@ def _content_disposition(name: str) -> str:
 
 def _views_of(ctx: ProjectCtx, kind: str | None):
     """The ViewService of `kind` (None / "rfi": the project's RFI service, as before; another
-    kind: its own, KindRefused 400 / 404 when unknown / not switched on)."""
-    if kind is None or kind == "rfi":
-        return ctx.runtime.views
+    kind: its own). KindRefused 400 when unknown, 404 `kind_not_enabled` when not switched on
+    (RFIs too: a route called without `?kind=` answers 404 while RFIs are off)."""
     return ctx.kind_runtime(kind).views
+
+
+def _reconnect_syncs(rt) -> None:
+    """A reconnect changed the ACC account: a full RFI sync, only while RFIs are on."""
+    if rt.rfi_enabled:
+        logger.info("ACC identity changed; starting a full sync")
+        rt.sync.start_soon("full")
 
 
 def _project_json(p: dict) -> dict:
@@ -780,6 +788,16 @@ def aggregate_health(healths: list[dict]) -> dict:
         "lastError": "sync_failed" if any(h.get("lastError") for h in healths) else None,
         "stale": any(h.get("stale") for h in healths),
     }
+
+
+def _synced_before(store, project: dict) -> bool:
+    """A sync state of any enabled kind exists (the project synced before)."""
+    for kind in item_kinds.enabled_kinds(project):
+        kw = {} if kind == item_kinds.RFI else {"item_kind": kind}
+        if (store.get_sync_state(project["id"], "incremental", **kw)
+                or store.get_sync_state(project["id"], "full", **kw)):
+            return True
+    return False
 
 
 def _still_admin(settings: Settings, upn: str | None, emails=()) -> bool:
@@ -1187,7 +1205,7 @@ def _add_routes(app: FastAPI) -> None:
                           ctx: ProjectCtx = Depends(project_access("manage_members"))):
         store = request.app.state.store
         ident = store.get_acc_identity(ctx.pid) or {}
-        health = store.sync_health(ctx.pid)
+        health = primary_sync_health(store, ctx.project or ctx.runtime.project)
         return {**_connection_json(store, ctx.pid, details=True),
                 "connectedAt": ident.get("connected_at"),
                 "connectedBy": ident.get("connected_by"),
@@ -1269,8 +1287,7 @@ def _add_routes(app: FastAPI) -> None:
             else:
                 after = (st.store.get_acc_identity(project_id) or {}).get("user_id")
                 if platform and after and after != before:
-                    logger.info("ACC identity changed; starting a full sync")
-                    rt.sync.start_soon("full")
+                    _reconnect_syncs(rt)
                 resp = land("connected")
         resp.delete_cookie(NONCE_COOKIE, path="/callback")
         return resp
@@ -1452,7 +1469,8 @@ def _add_routes(app: FastAPI) -> None:
         view of that id or name, of `kind`, default rfi)."""
         args = (body.rfiId, body.decision, body.expectedVersion, body.signature, ctx.user)
         try:
-            saved = stored_view(request.app.state.store, ctx.pid, view, ctx.user)
+            saved = stored_view(request.app.state.store, ctx.pid, view, ctx.user,
+                                project=ctx.project)
             views = _views_of(ctx, saved.get("item_kind", "rfi") if saved is not None
                               else kind)
             if saved is not None:  # read and checked once: handed on
@@ -1470,7 +1488,8 @@ def _add_routes(app: FastAPI) -> None:
         """A saved view's id first (keyed by the id); else by name (the aliased view's id;
         shared views of `kind`, default rfi)."""
         try:
-            saved = stored_view(request.app.state.store, ctx.pid, view, ctx.user)
+            saved = stored_view(request.app.state.store, ctx.pid, view, ctx.user,
+                                project=ctx.project)
             views = _views_of(ctx, saved.get("item_kind", "rfi") if saved is not None
                               else kind)
             if saved is not None:  # read and checked once: handed on
@@ -1488,7 +1507,8 @@ def _add_routes(app: FastAPI) -> None:
         """Undo of "mark all seen" (compare-and-set): 409 seen_moved when the mark changed since
         (another tab, a second click; nothing written). Same key resolution as `seen`."""
         try:
-            saved = stored_view(request.app.state.store, ctx.pid, view, ctx.user)
+            saved = stored_view(request.app.state.store, ctx.pid, view, ctx.user,
+                                project=ctx.project)
             views = _views_of(ctx, saved.get("item_kind", "rfi") if saved is not None
                               else kind)
             restored = views.undo_seen(view, ctx.user, body.cutoff, body.previous,
@@ -1544,13 +1564,14 @@ def _add_routes(app: FastAPI) -> None:
         if ok:
             try:
                 rows = syncable_health(st.store)
-                out = aggregate_health([st.store.sync_health(p["id"])
-                                        for p, _, syncable in rows if syncable])
+                # worst-of over every enabled kind of each syncable project (a kind switched
+                # off never goes stale or alerts; its sync state is kept)
+                out = aggregate_health([h for p, _, syncable in rows if syncable
+                                        for h in enabled_sync_healths(st.store, p).values()])
                 disconnected = sum(
                     1 for p, _, syncable in rows
                     if not syncable and p.get("status") in SYNCABLE_STATUSES
-                    and (st.store.get_sync_state(p["id"], "incremental")
-                         or st.store.get_sync_state(p["id"], "full")))
+                    and _synced_before(st.store, p))
             except Exception as e:  # noqa: BLE001 - health never errors
                 logger.warning("health: database check failed: %s", e)
                 ok = False
@@ -1575,8 +1596,9 @@ def _add_routes(app: FastAPI) -> None:
         """Stored, non-deleted RFIs of this project by typed number, open or closed (database
         only): `{"rfis": [{id, number, title, status, match}]}`, see ViewService.find_rfis.
         Empty, too long or odd text -> 400 bad_number."""
+        views = ctx.rfi_views()  # 404 kind_not_enabled while RFIs are off
         try:
-            return {"rfis": ctx.runtime.views.find_rfis(number)}
+            return {"rfis": views.find_rfis(number)}
         except ValueError:
             return _error("bad_number", 400)
 
@@ -1585,7 +1607,7 @@ def _add_routes(app: FastAPI) -> None:
     def rfi_detail(rfi_id: str, ctx: ProjectCtx = Depends(project_access("view"))):
         """One stored RFI of this project for the detail panel (database only, never ACC);
         unknown, other-project or deleted RFIs -> 404."""
-        return json_response(ctx.runtime.views.rfi_detail(rfi_id, project=ctx.project))
+        return json_response(ctx.rfi_views().rfi_detail(rfi_id, project=ctx.project))
 
     @app.get("/api/projects/{pid}/lookups")
     def lookups(request: Request, ctx: ProjectCtx = Depends(project_access("view"))):
@@ -1615,6 +1637,7 @@ def _add_routes(app: FastAPI) -> None:
         read keeps the stored real names, else the folder names (never an id-only one). Names
         and records are written through when there are any (an empty list would read as
         "synced" yet hide the files ACC counts)."""
+        ctx.require_rfis()
         store = request.app.state.store
         _, urn = _rfi_folder(store, ctx.pid, rfi_id)
         client = ctx.runtime.client
@@ -1643,6 +1666,7 @@ def _add_routes(app: FastAPI) -> None:
                             ctx: ProjectCtx = Depends(project_access("export"))):
         """Every file of the RFI's attachment folder as `<RFI number>/<file name>` (see
         backend.attachments for limits, de-duplication, deadline and partial failure)."""
+        ctx.require_rfis()
         data, urn = _rfi_folder(request.app.state.store, ctx.pid, rfi_id)
         ident = str(data.get("customIdentifier") or "").strip()
         folder = safe_filename(ident) if ident else "rfi"
@@ -1670,6 +1694,7 @@ def _add_routes(app: FastAPI) -> None:
                             ctx: ProjectCtx = Depends(project_access("export"))):
         """One file by its opaque ref, resolved against a fresh listing of this RFI's own
         folder; a ref that matches nothing there -> 404."""
+        ctx.require_rfis()
         store = request.app.state.store
         _, urn = _rfi_folder(store, ctx.pid, rfi_id)
         client = ctx.runtime.client

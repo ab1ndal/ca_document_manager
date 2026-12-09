@@ -159,7 +159,7 @@ def _recheck(app, store, user: User, pid: str, view_id: str, kind: str):
         return ("access",)
     ctx = ProjectCtx(app.state.registry.get(pid, project=project), access, user, project)
     try:
-        saved = stored_view(store, pid, view_id, user)
+        saved = stored_view(store, pid, view_id, user, project=project)
     except NotFound:
         saved = None
     if saved is None or ai._view_kind(saved) != kind:

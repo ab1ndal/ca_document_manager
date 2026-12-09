@@ -33,10 +33,13 @@ RFI = "rfi"
 
 
 def _kind_syncs(rt) -> list[tuple[str, object]]:
-    """(kind, coordinator) of a runtime, RFI first. A runtime without `kinds` (a test
-    stand-in) has only its RFI `sync`."""
-    kinds = getattr(rt, "kinds", None) or {RFI: None}
-    out = [(RFI, rt.sync)]
+    """(kind, coordinator) of a runtime's enabled kinds, RFI first. A runtime without `kinds`
+    (a test stand-in) has only its RFI `sync`; one whose `kinds` lacks "rfi" has RFIs
+    switched off: no RFI job (its coordinator is still built, never started here)."""
+    kinds = getattr(rt, "kinds", None)
+    if not kinds:
+        return [(RFI, rt.sync)]
+    out = [(RFI, rt.sync)] if RFI in kinds else []
     out += [(k, kr.sync) for k, kr in kinds.items() if k != RFI]
     return out
 

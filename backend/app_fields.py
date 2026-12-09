@@ -247,7 +247,8 @@ def add_field_routes(app: FastAPI) -> None:
     def rfi_attributes(request: Request, ctx: ProjectCtx = Depends(project_access("view"))):
         """Legacy alias (until the frontend reads /fields): the visible catalog fields in the
         old shape, from the project catalog. Database unavailable -> built-ins only
-        (never raw custom keys)."""
+        (never raw custom keys). 404 `kind_not_enabled` while RFIs are off."""
+        ctx.require_rfis()
         try:
             catalog = load_catalog(request.app.state.store, ctx.pid)
         except DB_ERRORS as e:

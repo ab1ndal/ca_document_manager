@@ -64,7 +64,8 @@ from fastapi.responses import JSONResponse, Response
 from backend import item_kinds, submittal_parties, sync_core
 from backend.access import allowed
 from backend.acc.fields import STATUS_OPTIONS, VIEW_ONLY_KEYS
-from backend.api_deps import ProjectCtx, iso, json_response, project_access, public_error
+from backend.api_deps import (KindOff, ProjectCtx, iso, json_response, project_access,
+                              public_error)
 from backend.conditions import project as cproject
 from backend.conditions.engine import Compiled, compile_base
 from backend.conditions.engine import compile as compile_condition
@@ -185,7 +186,7 @@ def _kind_of_request(kind, project) -> str | JSONResponse:
     """The request's document kind: unknown -> 400 `bad_request`; not switched on for the
     project -> 404 `kind_not_enabled`."""
     if kind is None:
-        return KIND
+        kind = KIND  # RFIs, checked like any kind (404 while RFIs are off)
     if not isinstance(kind, str) or kind not in item_kinds.ALL_KINDS:
         return _bad("unknown item kind")
     if kind not in item_kinds.enabled_kinds(project or {}):
@@ -204,38 +205,43 @@ def _me(ctx: ProjectCtx) -> str:
     return _owner_key(ctx.user)
 
 
-def stored_view(store, pid: str, view_id: str, user) -> dict | None:
+def stored_view(store, pid: str, view_id: str, user, *,
+                project: dict | None = None) -> dict | None:
     """The saved view `view_id` the user may see; None when no view has that id; NotFound
-    when it is someone else's private view (indistinguishable from unknown) or a view of a
-    kind the project has not switched on (never None: the by-name RFI routes must not take
-    it). A view of another enabled kind is returned (`item_kind` says which)."""
+    when it is someone else's private view (indistinguishable from unknown); KindOff (a
+    NotFound: 404 `kind_not_enabled`) for a view of a kind the project has switched off,
+    RFIs included (never None: the by-name RFI routes must not take it). A view of another
+    enabled kind is returned (`item_kind` says which). `project`: the row the request read
+    (saves a read; None = read it here)."""
     view = store.get_view_def(pid, view_id) if view_id else None
     if view is None:
         return None
-    kind = view.get("item_kind", KIND)
-    if kind != KIND and kind not in item_kinds.enabled_kinds(store.get_project(pid) or {}):
-        raise NotFound()
     if view["visibility"] != "shared" and view.get("owner_key") != _owner_key(user):
-        raise NotFound()
+        raise NotFound()  # first: someone else's private view never says its kind
+    if project is None:
+        project = store.get_project(pid) or {}
+    if view.get("item_kind", KIND) not in item_kinds.enabled_kinds(project):
+        raise KindOff()
     return view
 
 
 def saved_view_service(store, ctx: ProjectCtx, view_id: str):
     """The ViewService that serves the saved view `view_id`: the RFI one, unless the project
     has another kind switched on and the view is of that kind (one view-definition read only
-    then; an RFI-only project reads nothing more than before). A kind switched off answers as
-    an unknown view (the service's own NotFound)."""
+    then; an RFI-only project reads nothing more than before). A view of a kind switched off
+    (RFIs too) -> KindOff (404 `kind_not_enabled`); an unknown view goes to the RFI service
+    (its own NotFound), or KindOff while RFIs are off."""
     if item_kinds.enabled_kinds(ctx.project or ctx.runtime.project) == (KIND,):
         return ctx.runtime.views
     saved = store.get_view_def(ctx.pid, view_id) if isinstance(view_id, str) and view_id         else None
-    kind = (saved or {}).get("item_kind", KIND)
-    if kind == KIND or kind not in (ctx.runtime.kinds or {}):
-        return ctx.runtime.views
-    return ctx.runtime.kinds[kind].views
+    if saved is None:
+        return ctx.rfi_views()
+    return ctx.kind_runtime(saved.get("item_kind", KIND)).views
 
 
-def _visible_view(store, pid: str, view_id, user) -> dict:
-    view = stored_view(store, pid, view_id, user) if isinstance(view_id, str) else None
+def _visible_view(store, pid: str, view_id, user, *, project: dict | None = None) -> dict:
+    view = (stored_view(store, pid, view_id, user, project=project)
+            if isinstance(view_id, str) else None)
     if view is None:
         raise NotFound()
     return view
@@ -863,7 +869,7 @@ def add_condition_routes(app: FastAPI) -> None:
     def unlisted_rfis(ctx: ProjectCtx = Depends(project_access("manage_members"))):
         """Coverage for those managing the project: the RFIs NYA took part in that no shared
         view lists (`{count, rfis: [{id, number, title}]}`), once per view generation."""
-        return _json(ctx.runtime.views.unlisted_rfis())
+        return _json(ctx.rfi_views().unlisted_rfis())
 
     @app.get("/api/projects/{pid}/views")
     def list_views(request: Request, kind: str = KIND,
@@ -886,6 +892,7 @@ def add_condition_routes(app: FastAPI) -> None:
                       ctx: ProjectCtx = Depends(project_access("edit_settings"))):
         if kind != KIND or (isinstance(body, dict) and body.get("kind", KIND) != KIND):
             raise NotFound()  # RFI-only (submittals: the enable route / seed CLI)
+        ctx.require_rfis()
         return _starter(store_of(request), ctx, body)
 
     # declared before /views/{view}
@@ -895,6 +902,7 @@ def add_condition_routes(app: FastAPI) -> None:
         # rewrites shared views' base rules: the same right as PUT /views with baseFilter
         if kind != KIND or (isinstance(body, dict) and body.get("kind", KIND) != KIND):
             raise NotFound()  # RFI-only
+        ctx.require_rfis()
         return _rebuild_increment_rules(store_of(request), ctx, body)
 
     @app.post("/api/projects/{pid}/views", status_code=201)
@@ -913,7 +921,7 @@ def add_condition_routes(app: FastAPI) -> None:
             return _bad("name and visibility are required")
         src = None
         if body.get("fromViewId") is not None:
-            src = _visible_view(store, ctx.pid, body["fromViewId"], ctx.user)
+            src = _visible_view(store, ctx.pid, body["fromViewId"], ctx.user, project=ctx.project)
             if src.get("item_kind", KIND) != kind:
                 return _bad("the view to copy is of another kind")
         for key, default in (("filter", _empty_filter(kind)), ("query", ""), ("columns", [])):
@@ -988,7 +996,7 @@ def add_condition_routes(app: FastAPI) -> None:
     def update_view(request: Request, view: str, body: Any = Body(None),
                     ctx: ProjectCtx = Depends(project_access("view"))):
         store = store_of(request)
-        current = _visible_view(store, ctx.pid, view, ctx.user)
+        current = _visible_view(store, ctx.pid, view, ctx.user, project=ctx.project)
         if not isinstance(body, dict):
             return _bad("expected a JSON object")
         version = body.get("version")
@@ -1045,7 +1053,7 @@ def add_condition_routes(app: FastAPI) -> None:
     def delete_view(request: Request, view: str, version: int | None = Query(None),
                     ctx: ProjectCtx = Depends(project_access("view"))):
         store = store_of(request)
-        current = _visible_view(store, ctx.pid, view, ctx.user)
+        current = _visible_view(store, ctx.pid, view, ctx.user, project=ctx.project)
         if version is None:
             return _bad("version is required")
         if not _can_edit(current, ctx):
@@ -1108,7 +1116,7 @@ def add_condition_routes(app: FastAPI) -> None:
         store = store_of(request)
         view = None
         if body.get("viewId") is not None:
-            view = _visible_view(store, ctx.pid, body["viewId"], ctx.user)
+            view = _visible_view(store, ctx.pid, body["viewId"], ctx.user, project=ctx.project)
         views = ctx.runtime.views
         out = run(TryRequest(ctx, store, views, views.condition_context(), body, view))
         out.setdefault("errors", [])

@@ -118,15 +118,25 @@ class KindRefused(Exception):
         self.code = code
 
 
+class KindOff(KindRefused, NotFound):
+    """404 `kind_not_enabled`: a known kind the project has switched off (RFIs too). Also a
+    NotFound, so code that treats a vanished view as gone (the live stream's re-check, the
+    pre-warm) treats a switched-off kind the same way."""
+
+    def __init__(self):
+        super().__init__(404, "kind_not_enabled")
+
+
 def check_kind(kind: str | None, project: dict | None) -> str:
     """`kind` (None = "rfi") checked before any cache key or coordinator lookup: unknown ->
-    KindRefused(400, invalid_kind); not enabled for `project` -> KindRefused(404,
-    kind_not_enabled)."""
+    KindRefused(400, invalid_kind); not enabled for `project` -> KindOff (404
+    kind_not_enabled). RFIs are checked like any kind: a route called without `?kind=` (RFIs)
+    answers 404 while RFIs are off."""
     kind = item_kinds.RFI if kind is None else kind
     if kind not in item_kinds.ALL_KINDS:
         raise KindRefused(400, "invalid_kind")
     if kind not in item_kinds.enabled_kinds(project or {}):
-        raise KindRefused(404, "kind_not_enabled")
+        raise KindOff()
     return kind
 
 
@@ -151,8 +161,18 @@ class ProjectCtx:
         kind = check_kind(kind, self.runtime.project)
         kr = (self.runtime.kinds or {}).get(kind)
         if kr is None:  # enabled on the row, runtime not rebuilt yet in this process
-            raise KindRefused(404, "kind_not_enabled")
+            raise KindOff()
         return kr
+
+    def rfi_views(self):
+        """The RFI ViewService (`runtime.views`) for an RFI-only route: KindOff (404
+        `kind_not_enabled`) while the project has RFIs switched off."""
+        return self.kind_runtime(item_kinds.RFI).views
+
+    def require_rfis(self) -> None:
+        """An RFI-only route that needs no view service: KindOff while RFIs are off."""
+        check_kind(item_kinds.RFI, self.project if self.project is not None
+                   else self.runtime.project)
 
 
 def project_access(action: str, *, runtime: bool = True) -> Callable[..., ProjectCtx]:

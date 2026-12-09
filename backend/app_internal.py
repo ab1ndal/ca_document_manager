@@ -265,9 +265,8 @@ def _views_by_id(store, pid: str, kinds: tuple[str, ...] = ("rfi",)) -> dict[str
 
 
 def _views_of(ctx: ProjectCtx, kind: str):
-    """The ViewService of `kind` (RFI: the project's own, as before)."""
-    if kind == "rfi":
-        return ctx.runtime.views
+    """The ViewService of `kind` (RFI: the project's own, as before); 404 `kind_not_enabled`
+    for a kind switched off (RFIs too)."""
     return ctx.kind_runtime(kind).views
 
 
@@ -422,7 +421,7 @@ def _cctx(ctx: ProjectCtx, view: dict | None = None):
 
 
 def _visible_view(store, ctx: ProjectCtx, view_id: str) -> dict:
-    view = stored_view(store, ctx.pid, view_id, ctx.user)
+    view = stored_view(store, ctx.pid, view_id, ctx.user, project=ctx.project)
     if view is None:
         raise NotFound()
     return view

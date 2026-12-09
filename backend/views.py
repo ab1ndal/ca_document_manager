@@ -1229,6 +1229,30 @@ class GroupPrewarmer:
             else:
                 self._kind_services[(service.project_id, kind)] = service
 
+    def retire_kinds(self, project_id: str, enabled) -> None:
+        """The project's runtime was (re)built with `enabled` kinds: forget the services,
+        landing groups and recents of every other kind (switched off: no group of it is built
+        again; RFIs too). The project's stored recents are rewritten without them at the next
+        pass. Never raises."""
+        enabled = set(enabled)
+        try:
+            with self._mu:
+                if RFI not in enabled:
+                    self._services.pop(project_id, None)
+                    self._landing.pop(project_id, None)
+                for k in [k for k in self._kind_services
+                          if k[0] == project_id and k[1] not in enabled]:
+                    del self._kind_services[k]
+                for k in [k for k in self._kind_landing
+                          if k[0] == project_id and k[1] not in enabled]:
+                    del self._kind_landing[k]
+                for k in [k for k, r in self._recent.items()
+                          if k[0] == project_id
+                          and getattr(r.service, "kind", RFI) not in enabled]:
+                    del self._recent[k]
+        except Exception:  # noqa: BLE001 - a pre-warm never fails the runtime build
+            log.exception("project %s: view pre-warm kinds not retired", project_id)
+
     def drop(self, project_id: str) -> None:
         """A deleted project: forget its services, recents, landing groups, pending kick and
         stats (a pass already running ends with its current pass). Never raises."""

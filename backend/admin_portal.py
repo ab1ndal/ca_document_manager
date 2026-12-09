@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from typing import Iterable, Iterator, Mapping
 from zoneinfo import ZoneInfo
 
+from backend import item_kinds
 from backend.settings import Settings, is_local_host
 
 PT = ZoneInfo("America/Los_Angeles")
@@ -906,9 +907,12 @@ def firm_headline(summary: dict) -> dict:
 def firm_headline_eligible(project: dict, identity: dict | None) -> str | None:
     """None = eligible (non-archived, platform project set, identity with a user id;
     `connected` not required: a disconnected project keeps its numbers); else the reason
-    "archived" | "no_platform_project" | "never_connected"."""
+    "archived" | "rfis_off" (RFIs switched off: no RFI numbers) | "no_platform_project" |
+    "never_connected"."""
     if (project or {}).get("status") == "archived":
         return "archived"
+    if item_kinds.RFI not in item_kinds.enabled_kinds(project or {}):
+        return "rfis_off"
     if not ((project.get("connector_settings") or {}).get("project_id")):
         return "no_platform_project"
     if not identity or not identity.get("user_id"):
