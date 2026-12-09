@@ -80,6 +80,52 @@ describe("HoldToConfirmButton", () => {
     expect(onConfirm).not.toHaveBeenCalled();
   });
 
+  it("Tab away (blur) while holding cancels", () => {
+    const onConfirm = vi.fn();
+    render(<HoldToConfirmButton onConfirm={onConfirm}>Hold to delete</HoldToConfirmButton>);
+    fireEvent.keyDown(holdButton(), { key: "Enter" });
+    fireEvent.blur(holdButton());
+    act(() => vi.advanceTimersByTime(HOLD_MS * 2));
+    expect(onConfirm).not.toHaveBeenCalled();
+    expect(live().textContent).toBe(HOLD_WORDS.released);
+  });
+
+  it("a key let go anywhere while holding cancels", () => {
+    const onConfirm = vi.fn();
+    render(<HoldToConfirmButton onConfirm={onConfirm}>Hold to delete</HoldToConfirmButton>);
+    fireEvent.keyDown(holdButton(), { key: " " });
+    fireEvent.keyUp(document.body, { key: " " });
+    act(() => vi.advanceTimersByTime(HOLD_MS * 2));
+    expect(onConfirm).not.toHaveBeenCalled();
+  });
+
+  it("the pointer leaving the button cancels", () => {
+    const onConfirm = vi.fn();
+    render(<HoldToConfirmButton onConfirm={onConfirm}>Hold to delete</HoldToConfirmButton>);
+    fireEvent.pointerDown(holdButton(), { button: 0, pointerId: 1 });
+    fireEvent.pointerLeave(holdButton(), { pointerId: 1 });
+    act(() => vi.advanceTimersByTime(HOLD_MS * 2));
+    expect(onConfirm).not.toHaveBeenCalled();
+  });
+
+  it("a click (also an assistive technology's, detail 0) offers the other way; disabled stays focusable", () => {
+    const onConfirm = vi.fn();
+    const onClickInstead = vi.fn();
+    const { rerender } = render(
+      <HoldToConfirmButton onConfirm={onConfirm} onClickInstead={onClickInstead}>Hold to delete</HoldToConfirmButton>
+    );
+    fireEvent.click(holdButton(), { detail: 0 });
+    expect(onClickInstead).toHaveBeenCalledTimes(1);
+    expect(onConfirm).not.toHaveBeenCalled();
+    rerender(
+      <HoldToConfirmButton onConfirm={onConfirm} onClickInstead={onClickInstead} disabled>Hold to delete</HoldToConfirmButton>
+    );
+    expect(holdButton().disabled).toBe(false);
+    expect(holdButton().getAttribute("aria-disabled")).toBe("true");
+    fireEvent.click(holdButton());
+    expect(onClickInstead).toHaveBeenCalledTimes(1);
+  });
+
   it("losing the window cancels the hold", () => {
     const onConfirm = vi.fn();
     render(<HoldToConfirmButton onConfirm={onConfirm}>Hold to delete</HoldToConfirmButton>);
@@ -103,7 +149,7 @@ describe("DeleteProjectSection", () => {
     const dialog = screen.getByRole("dialog");
     expect(screen.getByRole("heading", { name: "Delete UCSF Parnassus?" })).toBeTruthy();
     const text = dialog.textContent;
-    for (const words of ["Syncing with ACC stops.", "views, dashboard and exports", "Links and bookmarks", "Admins included", "data stays in the database"]) {
+    for (const words of ["Syncing with ACC stops (a sync already running stops at its next step).", "views, dashboard and exports", "Links and bookmarks", "Admins included", "data stays in the database"]) {
       expect(text).toContain(words);
     }
     expect(text).not.toContain("ucsf-1");
@@ -150,5 +196,77 @@ describe("DeleteProjectSection", () => {
     });
     expect(api.del).toHaveBeenCalledTimes(2);
     expect(onDeleted).toHaveBeenCalledTimes(1);
+  });
+
+  it("a 404 (deleted already) counts as deleted", async () => {
+    const gone = Object.assign(new Error("not found"), { status: 404, body: { error: "not_found" } });
+    const api = { del: vi.fn().mockRejectedValue(gone) };
+    const onDeleted = vi.fn();
+    render(<DeleteProjectSection api={api} project={project} onDeleted={onDeleted} />);
+    openDialog();
+    fireEvent.pointerDown(holdButton(), { button: 0, pointerId: 1 });
+    await act(async () => {
+      vi.advanceTimersByTime(HOLD_MS);
+    });
+    expect(onDeleted).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(/wasn't deleted/)).toBeNull();
+  });
+
+  it("a 404 without a body (no such route) is a failure", async () => {
+    const missing = Object.assign(new Error("not found"), { status: 404, body: {} });
+    const api = { del: vi.fn().mockRejectedValue(missing) };
+    const onDeleted = vi.fn();
+    render(<DeleteProjectSection api={api} project={project} onDeleted={onDeleted} />);
+    openDialog();
+    fireEvent.pointerDown(holdButton(), { button: 0, pointerId: 1 });
+    await act(async () => {
+      vi.advanceTimersByTime(HOLD_MS);
+    });
+    expect(onDeleted).not.toHaveBeenCalled();
+    const alert = screen.getByText(/wasn't deleted/);
+    expect(alert.closest("[tabindex='-1']")).toBe(document.activeElement);
+  });
+
+  it("can't hold: a click offers typing the name, then a plain Delete deletes", async () => {
+    const api = { del: vi.fn(async () => ({ deleted: true })) };
+    const onDeleted = vi.fn();
+    render(<DeleteProjectSection api={api} project={project} onDeleted={onDeleted} />);
+    openDialog();
+    expect(screen.queryByRole("textbox")).toBeNull();
+    fireEvent.click(holdButton(), { detail: 0 });
+    const input = screen.getByLabelText(/type UCSF Parnassus to delete it/i);
+    const del = screen.getByRole("button", { name: "Delete project" });
+    expect(del.getAttribute("aria-disabled")).toBe("true");
+    fireEvent.click(del);
+    expect(api.del).not.toHaveBeenCalled();
+    fireEvent.change(input, { target: { value: "UCSF" } });
+    fireEvent.click(del);
+    expect(api.del).not.toHaveBeenCalled();
+    fireEvent.change(input, { target: { value: "UCSF Parnassus" } });
+    expect(del.getAttribute("aria-disabled")).toBeNull();
+    await act(async () => {
+      fireEvent.click(del);
+    });
+    expect(api.del).toHaveBeenCalledTimes(1);
+    expect(onDeleted).toHaveBeenCalledTimes(1);
+  });
+
+  it("while deleting, Cancel and the hold button stay focusable (aria-disabled)", async () => {
+    let finish;
+    const api = { del: vi.fn(() => new Promise((r) => (finish = r))) };
+    render(<DeleteProjectSection api={api} project={project} />);
+    openDialog();
+    fireEvent.pointerDown(holdButton(), { button: 0, pointerId: 1 });
+    await act(async () => {
+      vi.advanceTimersByTime(HOLD_MS);
+    });
+    const cancel = screen.getByRole("button", { name: "Cancel" });
+    expect(cancel.disabled).toBe(false);
+    expect(cancel.getAttribute("aria-disabled")).toBe("true");
+    fireEvent.click(cancel);
+    expect(screen.getByRole("dialog")).toBeTruthy();
+    const deleting = screen.getByRole("button", { name: /deleting/i });
+    expect(deleting.getAttribute("aria-disabled")).toBe("true");
+    await act(async () => finish({ deleted: true }));
   });
 });

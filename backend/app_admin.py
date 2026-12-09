@@ -824,8 +824,12 @@ def add_portal_routes(app: FastAPI) -> None:  # noqa: C901 - one route table
         st = request.app.state
         seen, by = FACETS.get(st.store)
         actions = list(dict.fromkeys([*ap.AUDIT_LABELS, *seen]))
-        projects = sorted(({"id": p["id"], "name": p.get("name")}
-                           for p in st.store.list_projects()),
+        # deleted projects stay in the audit log: filterable, labelled "(deleted)"
+        live = {p["id"] for p in st.store.list_projects()}
+        projects = sorted(({"id": p["id"],
+                            "name": (p.get("name") if p["id"] in live
+                                     else f'{p.get("name") or ""} (deleted)'.lstrip())}
+                           for p in st.store.list_projects(include_deleted=True)),
                           key=lambda p: ((p["name"] or "").casefold(), p["id"]))
         return json_response({
             "actions": [{"action": a, "label": ap.audit_label(a),
@@ -864,7 +868,9 @@ def add_portal_routes(app: FastAPI) -> None:  # noqa: C901 - one route table
             if len(refs) < AUDIT_EXPORT_PAGE:
                 break
             cursor = (refs[-1]["at"], refs[-1]["id"])
-        projects = await run(_projects, store)
+        # the audit log keeps a deleted project's rows: they still name it
+        projects = await run(lambda: {p["id"]: p
+                                      for p in store.list_projects(include_deleted=True)})
         names = await run(resolve_names, store, ids, projects)
         state = {"rows": 0, "complete": False, "done": False}
 

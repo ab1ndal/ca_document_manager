@@ -1022,7 +1022,7 @@ def _add_routes(app: FastAPI) -> None:
 
     @app.delete("/api/projects/{pid}")
     def delete_project(request: Request,
-                       ctx: ProjectCtx = Depends(project_access("manage_project"))):
+                       ctx: ProjectCtx = Depends(project_access("manage_project", runtime=False))):
         """Soft delete (Admins; docs/runbooks/delete-project.md): the row and every data row
         stay, the project reads as unknown from now on (404 on its routes, left out of every
         list, the scheduler, the pre-warm and the health checks). Audited `project_deleted`.

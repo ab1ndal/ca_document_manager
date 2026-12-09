@@ -132,7 +132,7 @@ def check_kind(kind: str | None, project: dict | None) -> str:
 
 @dataclass(frozen=True)
 class ProjectCtx:
-    runtime: Any  # backend.projects.ProjectRuntime
+    runtime: Any  # backend.projects.ProjectRuntime (None: `project_access(runtime=False)`)
     access: Access
     user: User
     # the project row read by `project_access` for this request (reuse it: no second read)
@@ -140,6 +140,8 @@ class ProjectCtx:
 
     @property
     def pid(self) -> str:
+        if self.runtime is None:
+            return self.project["id"]
         return self.runtime.project["id"]
 
     def kind_runtime(self, kind: str | None = None):
@@ -153,11 +155,12 @@ class ProjectCtx:
         return kr
 
 
-def project_access(action: str) -> Callable[..., ProjectCtx]:
+def project_access(action: str, *, runtime: bool = True) -> Callable[..., ProjectCtx]:
     """Dependency for `/api/projects/{pid}/...`: unknown project, archived for a non-admin, or
     a caller marked "Left NYA" (everyone, env Admins and Principals too; R2.7) -> 404; known
     but `action` not allowed -> 403. An assignment inactive on the project or a person inactive
-    at NYA only loses the project role (`resolve_access` unchanged: firm roles stay)."""
+    at NYA only loses the project role (`resolve_access` unchanged: firm roles stay).
+    `runtime=False`: the context carries no runtime (none is built; e.g. the delete route)."""
     if action not in ACTIONS:
         raise ValueError(f"unknown action: {action!r}")
 
@@ -174,7 +177,8 @@ def project_access(action: str) -> Callable[..., ProjectCtx]:
             raise NotFound()
         if not allowed(access, action):
             raise Forbidden()
-        return ProjectCtx(st.registry.get(pid, project=project), access, user, project)
+        rt = st.registry.get(pid, project=project) if runtime else None
+        return ProjectCtx(rt, access, user, project)
 
     return dependency
 

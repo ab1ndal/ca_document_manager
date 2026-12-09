@@ -60,8 +60,11 @@ these two methods, a deleted project disappears from:
 | Browser events project id | `client_events` -> `list_projects` |
 | CLIs (`sync`, `conditions_cli`, ...) | `get_project` None -> "not found" / exit 2 |
 
-A sync already running when the delete lands finishes its run (it passed its pick check; its
-writes are kept data); nothing starts again.
+A sync already running when the delete lands stops at its next batch (`_Run.guard` /
+`RunRecord.guard` read the project as unknown: `ProjectGone`, result `skipped`, error
+`project_deleted`, run row `interrupted`); nothing starts again. Other instances drop the
+runtime, kind coordinators and pre-warm state at their next scheduler tick, sync end or
+pre-warm pass (review round).
 
 ## Route
 

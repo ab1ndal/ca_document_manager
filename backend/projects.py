@@ -200,6 +200,13 @@ class ProjectRegistry:
         project's firm headline once per Pacific day (a background build like the
         pre-warm: off with it, `VIEW_PREWARM=0`; it reads the RFI coordinator, so never
         after another kind's run). Never raises."""
+        try:
+            gone = self.store.get_project(project_id) is None
+        except Exception:  # noqa: BLE001 - never into the coordinator; treated as present
+            gone = False
+        if gone:  # deleted (maybe by another instance) while the run went: drop, no pre-warm
+            self.forget(project_id)
+            return
         if kind != "rfi":
             try:
                 self.kick_prewarm(project_id)
@@ -243,12 +250,14 @@ class ProjectRegistry:
         return kicked
 
     def forget(self, project_id: str) -> None:
-        """A deleted project: drop its runtime and its pre-warm state in this process (a sync
-        already running finishes; nothing lists the project again, so nothing restarts it).
-        Never raises."""
+        """A deleted project: drop its runtime, its kinds' coordinators and its pre-warm state
+        in this process (a sync already running stops at its next batch; nothing lists the
+        project again, so nothing restarts it). Never raises."""
         with self._lock:
             self._runtimes.pop(project_id, None)
             self._stale.discard(project_id)
+            for k in [k for k in self._kind_coords if k[0] == project_id]:
+                del self._kind_coords[k]
         try:
             forget_generation(project_id)
             if self.prewarm is not None:
@@ -271,6 +280,13 @@ class ProjectRegistry:
         projects = store.list_projects()
         # one coverage-count entry per project and cache store, every project fits
         size_coverage_caches(len(projects))
+        # runtimes of projects no longer listed (deleted, maybe by another instance)
+        listed = {p["id"] for p in projects}
+        with self._lock:
+            gone = {pid for pid in self._runtimes if pid not in listed}
+            gone |= {pid for pid, _ in self._kind_coords if pid not in listed}
+        for pid in gone:
+            self.forget(pid)
         for p in projects:
             try:
                 if p.get("status") not in SYNCABLE_STATUSES:

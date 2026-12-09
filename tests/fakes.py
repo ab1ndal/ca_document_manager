@@ -1773,6 +1773,11 @@ class InMemoryStore:
                 if d["kind"] == "staff" and d["firm_person_id"] == person_id]
         return sorted(rows, key=lambda d: (d["created_at"], d["project_id"]))
 
+    def _live_staff_of(self, person_id) -> list[dict]:
+        """`_staff_of` without deleted projects' rows (pg `_staff_rows(live_only=True)`)."""
+        return [d for d in self._staff_of(person_id)
+                if d["project_id"] not in self._deleted_projects]
+
     def _dir_label(self, d) -> str:
         firm = self._firm.get(d["firm_person_id"]) if d["firm_person_id"] else None
         return fr.directory_label(d, firm)
@@ -1833,7 +1838,7 @@ class InMemoryStore:
             for c in items:
                 r = self._firm[c["id"]]
                 if c["state"] == "excluded" and r["review_state"] != "excluded" \
-                        and self._staff_of(c["id"]):
+                        and self._live_staff_of(c["id"]):
                     raise PersonConflict("person_on_projects", self._firm_out(c["id"]))
             for c in items:
                 r = self._firm[c["id"]]
@@ -1842,7 +1847,7 @@ class InMemoryStore:
                 detail = {}
                 self._bump_firm(r, by, review_state=c["state"])
                 if c["state"] == "kept" and not r["initials"]:
-                    staff = self._staff_of(c["id"])
+                    staff = self._live_staff_of(c["id"])
                     value = fr.derive_firm_initials(
                         r, self._taken_for_firm(c["id"], staff),
                         [d["initials"] for d in staff if d["initials"]])
@@ -1877,7 +1882,7 @@ class InMemoryStore:
         with self._lock:
             r = self._need_firm(person_id)
             self._check_version(r, expected_version)
-            staff = self._staff_of(person_id)
+            staff = self._live_staff_of(person_id)
             if value is not None and value != r["initials"]:
                 taken = self._initials_holder(value, person_id, staff)
                 if taken is not None:

@@ -165,6 +165,7 @@ MAX_IDS_IN_WARNING = 50
 TYPES_MAX_AGE = timedelta(hours=6)
 FULL_SYNC_REQUIRED = "full_sync_required"
 PLATFORM_PICK_CHANGED = "platform_project_changed"
+PROJECT_DELETED = "project_deleted"  # the project was deleted while the run was going
 # received-by (v2) re-derivations per sync end: background syncs / the on-open refresh
 REDERIVE_LIMIT = 2000
 ON_OPEN_REDERIVE_LIMIT = 200
@@ -214,6 +215,11 @@ ATTRIBUTE_FIELDS = ["id", "customAttributes", "openedAt"]
 
 class Fenced(Exception):
     """The sync lock was lost or the ACC connection changed under a running sync."""
+
+
+class ProjectGone(Fenced):
+    """The project was deleted under a running sync: the run stops at its next batch and
+    ends `skipped` (error `project_deleted`)."""
 
 
 def _utcnow() -> datetime:
@@ -537,6 +543,8 @@ class _Run:
         self.store.heartbeat(self.pid, self.kind)
         if not self.lock.alive():
             raise Fenced("sync lock lost")
+        if self.store.get_project(self.pid) is None:
+            raise ProjectGone("project deleted")
         if self.acc.credentials_version() != self.gen:
             raise Fenced("ACC connection changed")
 
@@ -1874,6 +1882,9 @@ def _run_body(acc: AccLike, store: Store, project_id: str, kind: str, lock: Sync
         run.record_history_names()  # after the fields: names land on rows recorded just now
         run.refresh_scope()  # re-scope on a changed scope hash, then received v2 re-derivation
         run.guard()  # still the same connection before publishing a watermark
+    except ProjectGone:
+        logger.info("sync %s %s stopped: project deleted", project_id, kind)
+        error = PROJECT_DELETED
     except Fenced as e:
         logger.error("sync %s %s fenced: %s", project_id, kind, e)
         error = "fenced"
@@ -1897,8 +1908,11 @@ def _run_body(acc: AccLike, store: Store, project_id: str, kind: str, lock: Sync
         store.finish_sync(project_id, "incremental", status, run.counts, run.warnings, None,
                           new_watermark)
     if run_id is not None:
-        _safe_history("finish", store.finish_sync_run, run_id, status, run.counts["changed"],
-                      run.counts, run.warnings, error, run.durations)
+        _safe_history("finish", store.finish_sync_run, run_id,
+                      "interrupted" if error == PROJECT_DELETED else status,
+                      run.counts["changed"], run.counts, run.warnings, error, run.durations)
+    if error == PROJECT_DELETED:
+        status = "skipped"  # leaves the back-off as it is; nothing lists the project again
     return _result(status, kind, run.counts, run.warnings, run.durations, error, run_id)
 
 

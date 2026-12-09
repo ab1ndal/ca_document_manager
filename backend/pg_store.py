@@ -2751,11 +2751,16 @@ class PostgresStore:
                      " updated_at = %(at)s, updated_by = %(by)s WHERE id = %(id)s",
                      {**sets, "at": self.now(), "by": by, "id": person_id})
 
-    def _staff_rows(self, conn, person_id) -> list[dict]:
+    def _staff_rows(self, conn, person_id, *, live_only: bool = False) -> list[dict]:
+        """The person's staff rows; `live_only`: not in a deleted project (firm-level
+        initials / review checks ignore deleted projects; their rows stay as they are)."""
         keys = ("project_id", "id", "initials", "conflict_initials")
+        live = (" AND d.project_id IN (SELECT id FROM projects WHERE deleted_at IS NULL)"
+                if live_only else "")
         return [dict(zip(keys, r)) for r in conn.execute(
-            "SELECT project_id, id, initials, conflict_initials FROM directory_people"
-            " WHERE firm_person_id = %s ORDER BY created_at, project_id", (person_id,))]
+            "SELECT d.project_id, d.id, d.initials, d.conflict_initials FROM directory_people d"
+            " WHERE d.firm_person_id = %s" + live + " ORDER BY d.created_at, d.project_id",
+            (person_id,))]
 
     def _initials_holders(self, conn, value: str, person_id: str,
                           staff: list[dict]) -> InitialsTaken | None:
@@ -2777,7 +2782,8 @@ class PostgresStore:
             " JOIN directory_people d ON d.project_id = i.project_id AND d.id = i.person_id"
             " WHERE i.initials = %s AND (i.project_id, i.person_id) <> ALL ("
             "  SELECT * FROM unnest(%s::text[], %s::text[]))"
-            " AND i.project_id = ANY(%s) ORDER BY p.name, i.project_id LIMIT 1",
+            " AND i.project_id = ANY(%s) AND p.deleted_at IS NULL"
+            " ORDER BY p.name, i.project_id LIMIT 1",
             (value, [s["project_id"] for s in plain], [s["id"] for s in plain],
              [s["project_id"] for s in plain])).fetchone()
         if hit is None:
@@ -2848,9 +2854,10 @@ class PostgresStore:
             stale = [rows[c["id"]] for c in items if int(rows[c["id"]][0]["version"]) != c["version"]]
             if stale:
                 raise StalePerson(self._firm_views(conn, stale))
-            on_projects = {r[0] for r in conn.execute(
-                "SELECT DISTINCT firm_person_id FROM directory_people"
-                " WHERE firm_person_id = ANY(%s)", (ids,))}
+            on_projects = {r[0] for r in conn.execute(  # deleted projects don't count
+                "SELECT DISTINCT d.firm_person_id FROM directory_people d"
+                " JOIN projects p ON p.id = d.project_id"
+                " WHERE d.firm_person_id = ANY(%s) AND p.deleted_at IS NULL", (ids,))}
             for c in items:
                 r, h = rows[c["id"]]
                 if c["state"] == "excluded" and r["review_state"] != "excluded" \
@@ -2863,7 +2870,7 @@ class PostgresStore:
                 detail = {}
                 self._bump(conn, c["id"], by, review_state=c["state"])
                 if c["state"] == "kept" and not r["initials"]:
-                    staff = self._staff_rows(conn, c["id"])
+                    staff = self._staff_rows(conn, c["id"], live_only=True)
                     value = fr.derive_firm_initials(
                         r, self._taken_for(conn, c["id"], staff),
                         [s["initials"] for s in staff if s["initials"]])
@@ -2920,7 +2927,7 @@ class PostgresStore:
                 self._audit(conn, None, by, "firm_person_renamed", {"person": person_id})
                 changed = True
             if value is not None and value != r["initials"]:
-                staff = self._staff_rows(conn, person_id)
+                staff = self._staff_rows(conn, person_id, live_only=True)
                 taken = self._initials_holders(conn, value, person_id, staff)
                 if taken is not None:
                     raise taken

@@ -5,11 +5,20 @@ import { cn } from "@/lib/utils";
 
 /**
  * A button that fires only after a continuous hold of `duration` ms: pointer down, or Space /
- * Enter held down. Releasing early (pointer up / leaving the button / key up / window blur)
- * cancels. A fill sweeps across while held; a polite live region says what is happening.
- * A plain click does nothing but explain itself.
+ * Enter held down. Letting go early cancels: pointer up / leave / cancel, the button losing
+ * focus (Tab away), any key up anywhere, the window losing focus. A fill sweeps across while
+ * held; a polite live region says what is happening. A plain click (also an assistive
+ * technology's click, which can't hold) never fires: it explains itself and calls
+ * `onClickInstead` so the caller can offer another way (e.g. typing the name).
+ * `disabled` keeps the button focusable (`aria-disabled`): nothing starts while it is set.
  */
-export default function HoldToConfirmButton({ onConfirm, duration = HOLD_MS, disabled = false, children }) {
+export default function HoldToConfirmButton({
+  onConfirm,
+  onClickInstead,
+  duration = HOLD_MS,
+  disabled = false,
+  children,
+}) {
   const hintId = useId();
   const [holding, setHolding] = useState(false);
   const [live, setLive] = useState("");
@@ -60,11 +69,19 @@ export default function HoldToConfirmButton({ onConfirm, duration = HOLD_MS, dis
     };
   }, [stop]);
 
+  // while held: a key let go anywhere (focus may have moved off the button) cancels
+  useEffect(() => {
+    if (!holding) return undefined;
+    const up = () => stop(true);
+    window.addEventListener("keyup", up, true);
+    return () => window.removeEventListener("keyup", up, true);
+  }, [holding, stop]);
+
   return (
     <div className="flex flex-col items-stretch gap-1.5 sm:items-end">
       <button
         type="button"
-        disabled={disabled}
+        aria-disabled={disabled || undefined}
         aria-describedby={hintId}
         data-holding={holding || undefined}
         onPointerDown={(e) => {
@@ -73,6 +90,7 @@ export default function HoldToConfirmButton({ onConfirm, duration = HOLD_MS, dis
           start();
         }}
         onPointerUp={() => stop(true)}
+        onPointerLeave={() => stop(true)}
         onPointerCancel={() => stop(true)}
         onLostPointerCapture={() => stop(true)}
         onKeyDown={(e) => {
@@ -83,9 +101,12 @@ export default function HoldToConfirmButton({ onConfirm, duration = HOLD_MS, dis
         onKeyUp={(e) => {
           if (HOLD_KEYS.has(e.key)) stop(true);
         }}
+        onBlur={() => stop(true)}
         onClick={(e) => {
           e.preventDefault();
-          if (timer.current === null && !fired.current) setLive(HOLD_WORDS.hint);
+          if (disabled || timer.current !== null || fired.current) return;
+          setLive(HOLD_WORDS.hint);
+          onClickInstead?.();
         }}
         onContextMenu={(e) => e.preventDefault()} // touch long-press must not open a menu
         className={cn(
@@ -93,7 +114,7 @@ export default function HoldToConfirmButton({ onConfirm, duration = HOLD_MS, dis
           "border border-rose-600 bg-white text-sm font-medium text-rose-700 shadow-sm",
           "transition-colors duration-150 hover:bg-rose-50",
           "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 focus-visible:ring-offset-2",
-          "disabled:cursor-not-allowed disabled:opacity-60",
+          "aria-disabled:cursor-not-allowed aria-disabled:opacity-60 aria-disabled:hover:bg-white",
           "data-[holding]:text-white"
         )}
       >

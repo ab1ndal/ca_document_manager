@@ -290,3 +290,33 @@ def test_syncable_skips_deleted_and_forget_drops_runtime():
     with pytest.raises(NotFound):
         reg.get("gone")
     reg.forget("never-built")  # no runtime: nothing to drop, never raises
+
+
+def test_syncable_forgets_runtimes_of_projects_deleted_elsewhere():
+    # another instance deleted it: this registry never saw the DELETE route
+    store = InMemoryStore(FakeClock())
+    reg = ProjectRegistry(object(), store, InMemoryStore(),
+                          client_factory=lambda *a: FakeClient(*a),
+                          source_factory=lambda client: ("source", client))
+    add(store, "good")
+    add(store, "gone")
+    store.set_item_kinds("gone", ["rfi", "submittal"], "t")
+    assert reg.get("gone").kinds["submittal"].sync is not None
+    assert ("gone", "submittal") in reg._kind_coords
+    store.delete_project("gone", "t")
+    assert [r.project["id"] for r in reg.syncable()] == ["good"]
+    assert reg.peek("gone") is None
+    assert not any(k[0] == "gone" for k in reg._kind_coords)
+    assert reg.peek("good") is not None
+
+
+def test_forget_drops_the_kind_coordinators():
+    store = InMemoryStore(FakeClock())
+    reg = ProjectRegistry(object(), store, InMemoryStore(),
+                          client_factory=lambda *a: FakeClient(*a),
+                          source_factory=lambda client: ("source", client))
+    add(store, "p1")
+    store.set_item_kinds("p1", ["rfi", "submittal"], "t")
+    reg.get("p1")
+    reg.forget("p1")
+    assert reg._kind_coords == {} and reg.peek("p1") is None

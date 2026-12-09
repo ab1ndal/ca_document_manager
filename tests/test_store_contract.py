@@ -9562,6 +9562,25 @@ def test_leave_out_person_on_projects_refused(store, clock):
     assert _firm_audit(store)[-1]["action"] == "firm_person_left_out"
 
 
+def test_leave_out_person_only_on_deleted_projects(store, clock):
+    """A deleted project doesn't count as "on projects" (its rows stay as they are)."""
+    store.create_project("pa", "Project A", "acc", FP_BY)
+    _put_member(store, "pa", "ada@nyase.com", name="Ada Example", at=clock())
+    _migrate_25(store)
+    p = _by_upn(store, "ada@nyase.com")
+    store.delete_project("pa", FP_BY)
+    out = store.set_firm_review([{"id": p["id"], "state": "excluded", "version": p["version"]}],
+                                by=FP_BY)
+    assert out[0]["reviewState"] == "excluded"
+    # firm initials: a deleted project's rows are not checked nor written
+    store.set_firm_review([{"id": p["id"], "state": "kept", "version": out[0]["version"]}],
+                          by=FP_BY)
+    p = store.firm_person(p["id"])
+    got = store.set_firm_person(p["id"], expected_version=p["version"], by=FP_BY,
+                                initials="ADZ")
+    assert got["initials"] == "ADZ"
+
+
 def test_set_firm_status_audited_noop_when_same(store, clock):
     from backend.store import StalePerson
 

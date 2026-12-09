@@ -1238,6 +1238,9 @@ class GroupPrewarmer:
                 del self._kind_landing[k]
             for k in [k for k in self._recent if k[0] == project_id]:
                 del self._recent[k]
+            self._persisting.pop(project_id, None)  # a running save ends after its write
+        with self._restore_mu:
+            self._restored.discard(project_id)
 
     def _set_landing(self, pid: str, kind: str, value: tuple[tuple, _Recent]) -> None:
         """Caller holds `_mu`."""
@@ -1419,6 +1422,8 @@ class GroupPrewarmer:
         if not self.persist or service is None:
             return
         try:
+            if self._is_deleted(pid, service):
+                return  # deleted: never write its recents again
             self._restore(pid, service)
             if pid not in self._restored:
                 return  # never overwrite stored recents that could not be read
@@ -1515,6 +1520,8 @@ class GroupPrewarmer:
         return out[:self.max_keys]
 
     def _pass(self, pid: str) -> None:
+        if self._deleted(pid):
+            return
         todo = self._todo(pid)
         t0 = time.perf_counter()
         built = 0
@@ -1564,6 +1571,28 @@ class GroupPrewarmer:
                      len(todo), (time.perf_counter() - t0) * 1000.0)
             self._persist_soon(pid, todo[0][1].service)  # the one writer per project
             memtrim.trim("pre-warm")  # never raises
+
+    def _deleted(self, pid: str) -> bool:
+        """The project was deleted (maybe by another instance): drop its state here, True.
+        Unknown (no service, a failed read) counts as not deleted."""
+        with self._mu:
+            service = self._services.get(pid) or next(
+                (v for (p, _), v in self._kind_services.items() if p == pid), None)
+        if not self._is_deleted(pid, service):
+            return False
+        log.info("project %s: deleted, view pre-warm state dropped", pid)
+        self.drop(pid)
+        return True
+
+    def _is_deleted(self, pid: str, service) -> bool:
+        """The store reads the project as unknown (deleted). No service or a failed read:
+        False (the build reads it again anyway)."""
+        if service is None:
+            return False
+        try:
+            return self._config_store(service).get_project(pid) is None
+        except Exception:  # noqa: BLE001
+            return False
 
 
 def cache_stats(prewarm: GroupPrewarmer | None = None) -> dict:
