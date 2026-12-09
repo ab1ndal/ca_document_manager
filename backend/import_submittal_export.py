@@ -155,19 +155,61 @@ def items_from_rows(rows: Iterable[tuple]) -> list[Item]:
 
 # ====================================================================== the export
 
+# ACC's US text date-times ("11/14/2026 10:00 AM", with or without seconds, 24 h too)
+_US_TIME_FORMATS = ("%m/%d/%Y %I:%M %p", "%m/%d/%Y %I:%M:%S %p", "%m/%d/%Y %H:%M",
+                    "%m/%d/%Y %H:%M:%S")
+_US_DATE_FORMATS = ("%m/%d/%Y",)
+_REVISION = re.compile(r"^(\d+)(?:\.0+)?(?:\s*\(.*\))?$")  # "2", "2.0", "1 (reopened)"
+
+
 def _excel_time(value) -> datetime | None:
     """An export time as written (naive, the exporter's time zone), or None."""
     if isinstance(value, datetime):
         return value.replace(tzinfo=None)
     if isinstance(value, date):
         return datetime(value.year, value.month, value.day)
-    text = cell_text(value)
+    text = " ".join(cell_text(value).split())
     if not text:
         return None
     try:
         return datetime.fromisoformat(text.replace("Z", "")).replace(tzinfo=None)
     except ValueError:
+        pass
+    for fmt in _US_TIME_FORMATS + _US_DATE_FORMATS:
+        try:
+            return datetime.strptime(text.upper(), fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _excel_date_only(value) -> date | None:
+    """The day of a date-only export cell (a `date` value, "11/14/2026" or "2026-11-14"),
+    else None (a time is written, or no date at all)."""
+    if isinstance(value, datetime):
         return None
+    if isinstance(value, date):
+        return value
+    text = " ".join(cell_text(value).split())
+    for fmt in _US_DATE_FORMATS + ("%Y-%m-%d",):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _same_day(stored: datetime, day: date) -> bool:
+    """`stored` (aware) falls on `day` in some time zone of UTC-12 .. UTC+14."""
+    start = datetime(day.year, day.month, day.day)
+    utc = stored.astimezone(timezone.utc).replace(tzinfo=None)
+    return start - timedelta(seconds=_ZONE_MAX) <= utc < start + timedelta(hours=36)
+
+
+def _revision_number(text: str) -> int | None:
+    """An export "Revision" cell as its number ("1 (reopened)" folds into 1), else None."""
+    m = _REVISION.match(" ".join(str(text or "").split()))
+    return int(m.group(1)) if m else None
 
 
 def _same_moment(stored: datetime, exported: datetime) -> bool:
@@ -473,19 +515,23 @@ def learn(rows: list[list], items: list[Item], *, people: dict[str, str] | None 
 
 
 def _fresh(row: list, texts: list[str], item: Item, col) -> bool:
-    """The export row shows the submittal as stored: same revision and, when both sides have
-    it, the same "Updated at" (up to the export's time zone)."""
+    """The export row shows the submittal as stored: same revision and the same "Updated at"
+    (up to the export's time zone; a date-only cell: the same day). A column the export has
+    but whose cell is blank or can't be read (when the stored side has the value) is no
+    proof: not fresh (only "Created by" is read)."""
     j = col("revision")
-    if j is not None and j < len(texts) and texts[j]:
-        try:
-            if item.revision is not None and int(float(texts[j])) != item.revision:
-                return False
-        except ValueError:
-            pass
+    if j is not None and item.revision is not None:
+        number = _revision_number(texts[j] if j < len(texts) else "")
+        if number is None or number != item.revision:
+            return False
     j = col("updated at")
-    if j is not None and j < len(row) and item.updated_at is not None:
-        exported = _excel_time(row[j])
-        if exported is not None and not _same_moment(item.updated_at, exported):
+    if j is not None and item.updated_at is not None:
+        cell = row[j] if j < len(row) else None
+        day = _excel_date_only(cell)
+        if day is not None:
+            return _same_day(item.updated_at, day)
+        exported = _excel_time(cell)
+        if exported is None or not _same_moment(item.updated_at, exported):
             return False
     return True
 
@@ -645,7 +691,10 @@ def _lookup_name(entry) -> str | None:
 @dataclass
 class Plan:
     people: dict[str, str] = field(default_factory=dict)      # user id -> name (merge_people)
-    people_companies: dict[str, str] = field(default_factory=dict)
+    people_companies: dict[str, str] = field(default_factory=dict)  # with a name in `people`
+    # people already named in the project who only gain their company (the name untouched:
+    # `fill_people_companies`)
+    company_only: dict[str, str] = field(default_factory=dict)
     companies: dict[str, dict] = field(default_factory=dict)  # the whole new company_names
     roles: dict[str, dict] = field(default_factory=dict)      # the whole new role_names
     counts: dict[str, int] = field(default_factory=lambda: {
@@ -655,7 +704,9 @@ class Plan:
 def plan_names(learned: Learned, people: dict[str, str], user_companies: dict[str, str],
                lookups: dict) -> Plan:
     """What an apply writes: names only where the project has none (a different known name
-    is a conflict, kept)."""
+    is a conflict, kept), except a company named only by learning (source "learned", the
+    lowest rank): the export's name replaces it, as `sync_submittals.build_party_names`
+    orders them (payload > admin > export > learned)."""
     plan = Plan()
     tables = {"company": dict(lookups.get("company_names") or {}),
               "role": dict(lookups.get("role_names") or {})}
@@ -670,8 +721,10 @@ def plan_names(learned: Learned, people: dict[str, str], user_companies: dict[st
                                  f'as "{have}" (kept)')
             continue
         table = tables[kind]
-        have = _lookup_name(table.get(pid))
-        if not have:
+        entry = table.get(pid)
+        have = _lookup_name(entry)
+        learned_only = isinstance(entry, dict) and entry.get("source") == "learned"
+        if not have or (learned_only and norm_label(have) != norm_label(name)):
             table[pid] = {"name": name, "source": "export"}
             plan.counts["companiesNamed" if kind == "company" else "rolesNamed"] += 1
         elif norm_label(have) != norm_label(name):
@@ -685,8 +738,10 @@ def plan_names(learned: Learned, people: dict[str, str], user_companies: dict[st
         if not name or (uid not in plan.people and exported
                         and not _same_person_name(exported, name)):
             continue  # a company is stored with a name; never next to a name in doubt
-        plan.people.setdefault(uid, name)
-        plan.people_companies[uid] = company
+        if uid in plan.people:
+            plan.people_companies[uid] = company
+        else:  # named already: only the company is written, never the name again
+            plan.company_only[uid] = company
         plan.counts["peopleCompanies"] += 1
     if plan.counts["companiesNamed"]:
         plan.companies = tables["company"]
@@ -761,10 +816,12 @@ def import_submittal_export(path: str | Path, store, project_id: str, dry_run: b
                 store.set_submittal_lookups(project_id, lists, now=datetime.now(timezone.utc))
             counts = dict(plan.counts)
             if plan.people:
-                # names added or changed: the planned new names (a confirmed name that only
-                # gains its company counts in peopleCompanies)
+                # names added or changed: the planned new names
                 counts["peopleNamed"] = store.merge_people(project_id, plan.people, "export",
                                                            plan.people_companies or None)
+            if plan.company_only:
+                # a named person who only gains their company (counts in peopleCompanies)
+                store.fill_people_companies(project_id, plan.company_only)
     ui = _ui_summary(learned, counts, dry_run)
     return {
         "file": str(path),

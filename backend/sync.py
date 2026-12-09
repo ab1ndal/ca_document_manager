@@ -2071,6 +2071,8 @@ def backfill_attachments(acc: AccLike, store: Store, project_id: str, *, expect_
                        max_attempts=DEFAULT_MAX_ATTEMPTS)
             error = None
             try:
+                if _rfis_off(store, project_id):  # turned off since the last batch
+                    return result("skipped", KIND_NOT_ENABLED)
                 if expect_platform is not NO_PICK_CHECK and not _pick_still_valid(
                         store, project_id, expect_platform):
                     return result("skipped", PLATFORM_PICK_CHANGED)
@@ -2202,6 +2204,8 @@ def backfill_history(acc: AccLike, store: Store, project_id: str, *, expect_plat
             error = None
             read: list[str] = []
             try:
+                if _rfis_off(store, project_id):  # turned off since the last batch
+                    return result("skipped", KIND_NOT_ENABLED)
                 if expect_platform is not NO_PICK_CHECK and not _pick_still_valid(
                         store, project_id, expect_platform):
                     return result("skipped", PLATFORM_PICK_CHANGED)
@@ -2301,6 +2305,8 @@ def _backfill_history_cli(project_id: str, opts: dict) -> int:
     finally:
         pool.close()
     print(json.dumps(result, default=str), flush=True)
+    if result.get("error") == KIND_NOT_ENABLED:  # RFIs turned off between batches
+        return _say_rfis_off()
     c = result.get("counts") or {}
     pending = c.get("history_pending")
     print(f"history backfill {result['status']}: read {c.get('activity_rfis', 0)} "
@@ -2367,6 +2373,8 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             pool.close()
         print(json.dumps(result, default=str), flush=True)
+        if result.get("error") == KIND_NOT_ENABLED:  # RFIs turned off between batches
+            return _say_rfis_off()
         if result["status"] in ("ok", "warning"):
             return 0
         pending = (result.get("counts") or {}).get("attachments_pending")
@@ -2399,6 +2407,10 @@ def main(argv: list[str] | None = None) -> int:
                 logger.exception("sync %s failed", args.mode)
                 result = _result("error", args.mode, error=error_text(e, limit=MAX_ERROR_LEN))
             print(json.dumps(result, default=str), flush=True)
+            if result.get("error") == KIND_NOT_ENABLED:
+                # RFIs turned off after the start (e.g. mid `--every` loop): nothing to sync
+                # until they are on again
+                return _say_rfis_off()
             if result.get("error") == PLATFORM_PICK_CHANGED and deps is not None:
                 # the pick changed (or is not verified yet): rebuild the client next time
                 if deps[2] is not None:

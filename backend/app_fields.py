@@ -46,8 +46,9 @@ _TRUTHY = frozenset({"1", "true", "yes", "on"})
 # What a malformed upload raises while being read (never shown: the client gets a code).
 _UNREADABLE = (ValueError, KeyError, zipfile.BadZipFile, csv.Error, InvalidFileException)
 # A submittal import writes its names under the submittal sync lock (the sync rebuilds the
-# company / role lists): it waits this long for a running sync (busy -> 409 `sync_running`).
-IMPORT_LOCK_WAIT = 60.0
+# company / role lists): it waits this long for a running sync (busy -> 409 `sync_running`),
+# well below the browser's 60 s upload timeout, so the client always gets the 409.
+IMPORT_LOCK_WAIT = 20.0
 IMPORT_LOCK_RETRY = 0.5
 IMPORT_LOCK_CHECKOUT = 1.0
 _IMPORT_AUDIT_KEYS = {

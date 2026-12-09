@@ -230,11 +230,14 @@ def saved_view_service(store, ctx: ProjectCtx, view_id: str):
     has another kind switched on and the view is of that kind (one view-definition read only
     then; an RFI-only project reads nothing more than before). A view of a kind switched off
     (RFIs too) -> KindOff (404 `kind_not_enabled`); an unknown view goes to the RFI service
-    (its own NotFound), or KindOff while RFIs are off."""
+    (its own NotFound), or a plain NotFound (404 `not_found`) while RFIs are off: existence
+    first, so an unknown id never answers `kind_not_enabled`."""
     if item_kinds.enabled_kinds(ctx.project or ctx.runtime.project) == (KIND,):
         return ctx.runtime.views
     saved = store.get_view_def(ctx.pid, view_id) if isinstance(view_id, str) and view_id         else None
     if saved is None:
+        if KIND not in item_kinds.enabled_kinds(ctx.project or ctx.runtime.project):
+            raise NotFound()
         return ctx.rfi_views()
     return ctx.kind_runtime(saved.get("item_kind", KIND)).views
 

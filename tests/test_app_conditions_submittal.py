@@ -683,8 +683,10 @@ def test_review_days_get_defaults(senv):
 
 
 def test_review_days_old_submittal_key_is_the_default(senv):
+    """A present old key was saved by someone (the previous release's setting): saved."""
     senv.store.set_config(P, "review_business_days:submittal", 15)
-    assert _review_days(senv).json() == {**SUB_DEFAULT, "days": 15, "reviewBusinessDays": 15}
+    assert _review_days(senv).json() == {**SUB_DEFAULT, "days": 15, "reviewBusinessDays": 15,
+                                         "saved": True}
 
 
 def test_review_days_put_validates(senv):

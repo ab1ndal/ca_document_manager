@@ -1304,6 +1304,23 @@ def test_people_activity_source_and_companies(store):
     assert store.get_companies("other-project") == {}
 
 
+def test_fill_people_companies_only_fills_missing(store):
+    """Only a missing company of a stored person: the name, its rank and a known company
+    stay; unknown ids and blanks ignored; a repeat writes nothing (generation unchanged)."""
+    store.merge_people(P, {"A1": "Ann", "B1": "Bo"}, "activity", companies={"B1": "Bo Co"})
+    assert store.fill_people_companies(P, {"A1": "Acme", "B1": "Other", "Z9": "Nobody",
+                                           "": "x"}) == 1
+    assert store.get_people(P) == {"A1": "Ann", "B1": "Bo"}
+    assert store.get_companies(P) == {"A1": "Acme", "B1": "Bo Co"}
+    # the name's rank is untouched: an equal-rank source still renames
+    assert store.merge_people(P, {"A1": "Ann Lee"}, "activity") == 1
+    gen = store.view_generation(P)
+    assert store.fill_people_companies(P, {"A1": "Acme"}) == 0
+    assert store.fill_people_companies(P, {}) == 0
+    assert store.view_generation(P) == gen
+    assert store.fill_people_companies("other-project", {"A1": "Acme"}) == 0
+
+
 def test_activity_signatures_and_derived(store):
     t1 = parse_ts("2026-01-02T03:04:05Z")
     assert store.get_activity_signatures(P) == {}
@@ -7458,6 +7475,24 @@ def test_set_item_kinds_empty_refused(store, clock):
             store.set_item_kinds(P, empty, SUB_BY)
     assert store.get_project(P) == before
     assert len([a for a in store.list_audit(P) if a["action"] == "item_kinds_set"]) == 1
+
+
+def test_set_item_kinds_compare_and_set(store, clock):
+    """`expect` = the kinds the caller read: stored kinds that differ under the row lock ->
+    KindsChanged, nothing written; equal -> written as usual."""
+    from backend.store import KindsChanged
+    store.create_project(P, "Proj", "acc", "a@nyase.com")  # stored ["rfi"]
+    before = store.get_project(P)
+    clock.advance(minutes=1)
+    with pytest.raises(KindsChanged):
+        store.set_item_kinds(P, ["rfi", "submittal"], SUB_BY, expect=["submittal"])
+    assert store.get_project(P) == before
+    assert [a for a in store.list_audit(P) if a["action"] == "item_kinds_set"] == []
+    row = store.set_item_kinds(P, ["rfi", "submittal"], SUB_BY, expect=["rfi"])
+    assert row["item_kinds"] == ["rfi", "submittal"]
+    with pytest.raises(KindsChanged):  # a second writer read the old ["rfi"]
+        store.set_item_kinds(P, ["submittal"], SUB_BY, expect=("rfi",))
+    assert store.get_project(P)["item_kinds"] == ["rfi", "submittal"]
 
 
 def test_create_project_with_kinds(store):

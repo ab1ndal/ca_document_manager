@@ -25,7 +25,8 @@ def test_defaults_keep_todays_values():
     assert rt.review_time("rfi", None) == rt.ReviewTime(7, "calendar", False)
     assert rt.review_time("submittal", None) == rt.ReviewTime(21, "business", False)
     # the old submittal key (business days) is used until the new one is saved
-    assert rt.review_time("submittal", None, legacy=15) == rt.ReviewTime(15, "business", False)
+    # a present (valid) old key was saved by someone: saved True
+    assert rt.review_time("submittal", None, legacy=15) == rt.ReviewTime(15, "business", True)
     assert rt.review_time("submittal", None, legacy=0) == rt.ReviewTime(21, "business", False)
     # the legacy key is submittal-only
     assert rt.review_time("rfi", None, legacy=15) == rt.ReviewTime(7, "calendar", False)
@@ -44,7 +45,7 @@ def test_saved_value_wins():
                                  {"days": 2.5, "unit": "business"}, [5]])
 def test_bad_stored_value_falls_back(bad):
     assert rt.review_time("rfi", bad) == rt.ReviewTime(7, "calendar", False)
-    assert rt.review_time("submittal", bad, legacy=12) == rt.ReviewTime(12, "business", False)
+    assert rt.review_time("submittal", bad, legacy=12) == rt.ReviewTime(12, "business", True)
 
 
 def test_parse_body():

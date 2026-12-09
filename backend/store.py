@@ -233,6 +233,13 @@ def is_syncable(project: dict | None, identity: dict | None) -> bool:
             and bool(identity.get("user_id")))
 
 
+def stored_kinds(value) -> list[str]:
+    """A stored `projects.item_kinds` value as a list in `ALL_KINDS` order (none = RFIs), for
+    `set_item_kinds`' compare-and-set."""
+    value = value or [item_kinds.RFI]
+    return [k for k in item_kinds.ALL_KINDS if k in value]
+
+
 def kind_sync_health(store, project_id: str, kind: str) -> dict:
     """`store.sync_health` of one kind (RFI called without `item_kind`, as before kinds)."""
     if kind == item_kinds.RFI:
@@ -329,6 +336,14 @@ class PersonConflict(ValueError):
         super().__init__(code)
         self.code = code
         self.person = person
+
+
+class KindsChanged(Exception):
+    """`set_item_kinds(..., expect=)`: the stored kinds are no longer the ones the caller read
+    (another admin changed them meanwhile). Nothing was written."""
+
+    def __init__(self):
+        super().__init__("kinds_changed")
 
 
 class StalePerson(Exception):
@@ -2612,12 +2627,15 @@ class Store(Protocol):
         `normalize_account_parties`); True only when a value changed."""
         ...
 
-    def set_item_kinds(self, project_id: str, kinds: list[str], by: str) -> dict:
+    def set_item_kinds(self, project_id: str, kinds: list[str], by: str, *,
+                       expect: list[str] | tuple[str, ...] | None = None) -> dict:
         """The project's enabled kinds (`checked_item_kinds`: `item_kinds.ALL_KINDS` order, `rfi`
         only when given; an unknown kind or an empty list (`no_kind_on`) -> ValueError, nothing
         written; unknown project -> KeyError) with `updated_at` /
         `updated_by` under the project row lock, audited `item_kinds_set` {before, after}
-        when it changed. Returns the project row."""
+        when it changed. `expect` (compare-and-set): the kinds the caller read; when the stored
+        kinds (`stored_kinds`) differ under the lock -> KindsChanged, nothing written. Returns
+        the project row."""
         ...
 
     # visits
@@ -2648,6 +2666,12 @@ class Store(Protocol):
         ignored. `companies` (id -> company name, ids of `people` only) is stored with the name
         when the name may be written, and always fills a missing company. Returns how many
         names were added or changed. Unknown source -> ValueError."""
+        ...
+
+    def fill_people_companies(self, project_id: str, companies: dict[str, str]) -> int:
+        """Fills the missing company of stored people (user id -> company name); never a
+        name, its source or a known company; unknown ids and blank values ignored. Returns how
+        many companies were filled."""
         ...
 
     def get_people(self, project_id: str) -> dict[str, str]: ...

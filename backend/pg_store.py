@@ -141,7 +141,9 @@ from backend.store import (
     check_lookup_lists,
     check_state_kind,
     check_sync_item_kind,
+    KindsChanged,
     checked_item_kinds,
+    stored_kinds,
     plan_submittal_derivation,
     rank_submittal_matches,
     submittal_stored_data,
@@ -4178,6 +4180,18 @@ class PostgresStore:
                 (list(companies), list(companies.values()), project_id))
         return changed
 
+    def fill_people_companies(self, project_id, companies) -> int:
+        companies = clean_people(companies)
+        if not companies:
+            return 0
+        with self._tx() as conn:
+            return conn.execute(
+                "UPDATE people SET company = t.c"
+                " FROM unnest(%s::text[], %s::text[]) AS t(u, c)"
+                " WHERE people.project_id = %s AND people.user_id = t.u"
+                "   AND people.company IS NULL",
+                (list(companies), list(companies.values()), project_id)).rowcount
+
     def get_people(self, project_id) -> dict[str, str]:
         with self._tx() as conn:
             return {r[0]: r[1] for r in conn.execute(
@@ -6073,13 +6087,15 @@ class PostgresStore:
         return conn.execute(sql, (project_id, kind, *vals, self.now(), by)
                             ).fetchone() is not None
 
-    def set_item_kinds(self, project_id, kinds, by) -> dict:
+    def set_item_kinds(self, project_id, kinds, by, *, expect=None) -> dict:
         after = checked_item_kinds(kinds)
         with self._tx() as conn:
             row = conn.execute("SELECT item_kinds FROM projects WHERE id = %s FOR UPDATE",
                                (project_id,)).fetchone()
             if row is None:
                 raise KeyError(project_id)
+            if expect is not None and stored_kinds(row[0]) != list(expect):
+                raise KindsChanged()
             before = list(row[0] or [item_kinds.RFI])
             if before == after:
                 row = conn.execute(f"SELECT {_PROJECT_COLS} FROM projects WHERE id = %s",

@@ -31,7 +31,7 @@ LEGACY_SUBMITTAL_KEY = "review_business_days:submittal"
 class ReviewTime:
     days: int
     unit: str            # CALENDAR | BUSINESS
-    saved: bool = False  # written under `review_time:<kind>` (else a default)
+    saved: bool = False  # saved by someone (`review_time:<kind>` or the old submittal key)
 
 
 DEFAULTS = {"rfi": ReviewTime(7, CALENDAR), "submittal": ReviewTime(21, BUSINESS)}
@@ -49,12 +49,12 @@ def valid_days(value) -> bool:
 def review_time(kind: str, saved, legacy=None) -> ReviewTime:
     """The kind's review time from the stored `review_time:<kind>` value (`saved`) and, for
     submittals, the old `review_business_days:submittal` value (`legacy`). An invalid stored
-    value counts as unset."""
+    value counts as unset. A valid old submittal value counts as saved (someone set it)."""
     if (isinstance(saved, dict) and saved.get("unit") == BUSINESS
             and valid_days(saved.get("days"))):
         return ReviewTime(saved["days"], BUSINESS, True)
     if kind == "submittal" and valid_days(legacy):
-        return ReviewTime(legacy, BUSINESS, False)
+        return ReviewTime(legacy, BUSINESS, True)
     return DEFAULTS.get(kind, DEFAULTS["rfi"])
 
 

@@ -108,6 +108,18 @@ def test_cli_names_from_history(env, monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out)["fieldsNamed"] == 1
 
 
+def test_cli_names_from_history_refused_when_rfis_off(env, monkeypatch, capsys):
+    """RFIs turned off: exit 2 with the message, nothing read (no ACC call, no write)."""
+    store, _, client = env
+    store.set_item_kinds(PID, ["submittal"], "a@nya.com")
+    monkeypatch.setattr(catalog_cli, "_store_from_env", lambda: (store, None))
+    monkeypatch.setattr(catalog_cli, "_client_for", lambda s, pid: client)
+    version = store.get_catalog(PID, "rfi")["version"]
+    assert catalog_cli.main(["names-from-history", "--project", PID]) == 2
+    assert "RFIs are turned off for this project" in capsys.readouterr().err
+    assert client.calls == [] and store.get_catalog(PID, "rfi")["version"] == version
+
+
 def test_cli_all_reads_failed_exit_1(env, monkeypatch, capsys):
     store, rfis, _ = env
     client = Client({r["id"]: RuntimeError("down") for r in rfis})

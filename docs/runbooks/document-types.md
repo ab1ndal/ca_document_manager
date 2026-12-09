@@ -44,7 +44,30 @@ empty -> 400 `no_kind_on`, unknown -> 400 `invalid_kind`). Audited `item_kinds_s
   (Document types -> Check ACC access, or the platform project save).
 - The read check can be re-run any time: Document types -> Check again
   (`POST /api/projects/{pid}/item-kinds/check?kind=`); its answer is kept in app_config
-  `item_kind_check:<kind>` (not a view input) and audited `item_kind_checked`.
+  `item_kind_check:<kind>` with the platform project and ACC account it was given for (not a
+  view input; an answer for another pick or account reads as "not checked yet"), written and
+  audited `item_kind_checked` only when it is new or changed (a repeat writes nothing).
+- Two Admins switching at once: the second save answers 409 `kinds_changed` (the switches
+  changed since the page read them); reload and decide again.
+
+## Known limit: the ACC account must still read RFIs
+
+Connecting a project proves the ACC account with an RFI read (`identify`: the account plus one
+RFI search page of the platform project). An account that can read Submittals but not RFIs
+can't be identified, so the project can't sync at all, **even with RFIs turned off** (turning
+RFIs off doesn't remove that need). Connecting / identifying the account then fails, and the
+RFI read check keeps its refusal words (`rfis_forbidden` / `rfis_unavailable`). Fix: give the
+ACC account (at least read) access to the RFIs module of the platform project, then connect /
+check again.
+
+## Health while a type is new or refused
+
+`/api/health` takes the worst of every type that is on, but leaves out a non-RFI type whose
+stored read check (for the current platform project and account) is a refusal, and a non-RFI
+type that has never had a successful sync (no incremental and no full success yet): a new
+project whose account can't read Submittals, or whose first Submittals read is still running,
+never turns health `ok: false`. Once that type has synced successfully it counts like RFIs.
+RFIs always count, as before.
 
 ## Checks after a change
 

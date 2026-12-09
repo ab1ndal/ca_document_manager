@@ -238,11 +238,87 @@ def test_plan_known_person_gains_only_a_missing_company():
     lr = learned()
     people = {**S.KNOWN_PEOPLE, "u-alex": "ALEX RIVERA (Removed)", "u-fay": "F. Wong"}
     plan = m.plan_names(lr, people, {}, {})
-    assert plan.people["u-alex"] == "ALEX RIVERA (Removed)"  # same person: company added
-    assert plan.people_companies["u-alex"] == "Northwind Steel"
+    # same person: only the company is written, never the name again (its source stays)
+    assert "u-alex" not in plan.people and "u-alex" not in plan.people_companies
+    assert plan.company_only == {"u-alex": "Northwind Steel"}
+    assert plan.counts["peopleCompanies"] == 1
     assert "u-fay" not in plan.people  # another name: neither name nor company written
+    assert "u-fay" not in plan.company_only
     plan = m.plan_names(lr, people, {"u-alex": "Elsewhere"}, {})
-    assert "u-alex" not in plan.people  # a known company is never replaced
+    assert "u-alex" not in plan.people and plan.company_only == {}  # never replaced
+
+
+def test_plan_export_replaces_a_learned_company_name_only():
+    """A company named only by learning (lowest rank) takes the export's name; a payload /
+    admin / export name is kept (a different one is a conflict)."""
+    lr = learned()
+    lookups = {"company_names": {
+        "c-north": {"name": "Northwind (guess)", "source": "learned"},
+        "c-contoso": {"name": "Contoso Concrete", "source": "learned"},  # same name: no write
+        "c-known": {"name": "Known Co", "source": "admin"}}}
+    plan = m.plan_names(lr, dict(S.KNOWN_PEOPLE), {}, lookups)
+    assert plan.companies["c-north"] == {"name": "Northwind Steel", "source": "export"}
+    assert plan.companies["c-contoso"] == {"name": "Contoso Concrete", "source": "learned"}
+    assert plan.companies["c-known"] == {"name": "Known Co", "source": "admin"}
+    assert plan.counts["companiesNamed"] == 1
+    assert not any("Northwind" in c for c in lr.conflicts)
+    assert any("Known Co" in c for c in lr.conflicts)
+
+
+# ====================================================================== freshness
+
+class _Col:
+    def __init__(self, cols):
+        self.cols = cols
+
+    def __call__(self, name):
+        return self.cols.get(name)
+
+
+def _item(rev=2, updated=datetime(2026, 11, 14, 18, 0, tzinfo=timezone.utc)):
+    return dataclasses.replace(S.items()[0], revision=rev, updated_at=updated)
+
+
+@pytest.mark.parametrize("cell,fresh", [
+    ("11/14/2026 10:00 AM", True),          # Pacific (UTC-8), as ACC writes it
+    ("11/14/2026 10:00:00 AM", True),
+    ("11/14/2026 10:00 am", True),
+    ("11/14/2026 10:05 AM", False),          # another moment
+    ("11/14/2026", True),                    # date only: the same day in some zone
+    ("11/12/2026", False),
+    ("2026-11-14 10:00:00", True),
+    ("soon", False),                         # can't be read: no proof
+    ("", False),
+    (None, False),
+])
+def test_fresh_updated_at_cells(cell, fresh):
+    col = _Col({"updated at": 0})
+    assert m._fresh([cell], [cell_text(cell)], _item(), col) is fresh
+
+
+@pytest.mark.parametrize("cell,fresh", [
+    ("2", True), ("2.0", True), ("2 (reopened)", True), (2, True),
+    ("1 (reopened)", False), ("3", False), ("rev two", False), ("", False),
+])
+def test_fresh_revision_cells(cell, fresh):
+    col = _Col({"revision": 0})
+    assert m._fresh([cell], [cell_text(cell)], _item(), col) is fresh
+
+
+def test_fresh_without_the_columns_or_stored_values():
+    assert m._fresh([], [], _item(), _Col({})) is True
+    col = _Col({"revision": 0, "updated at": 1})
+    item = _item(rev=None, updated=None)
+    assert m._fresh(["x", "y"], ["x", "y"], item, col) is True
+
+
+def test_us_text_times_parse():
+    assert m._excel_time("11/14/2026 10:00 AM") == datetime(2026, 11, 14, 10, 0)
+    assert m._excel_time("11/14/2026 1:05:09 PM") == datetime(2026, 11, 14, 13, 5, 9)
+    assert m._excel_time("11/14/2026") == datetime(2026, 11, 14)
+    assert m._excel_time("14/14/2026") is None
+    assert m._revision_number("1 (reopened)") == 1
+    assert m._revision_number("x") is None
 
 
 # ====================================================================== store + route
@@ -298,6 +374,24 @@ _IDS = ("u-alex", "u-bo", "u-dev", "u-eli", "u-fay", "u-gus", "c-north", "c-cont
 def _no_ids(text: str) -> None:
     for raw in _IDS:
         assert f'"{raw}"' not in text, raw
+
+
+def test_import_company_only_keeps_the_person_name_and_source(senv, monkeypatch):
+    """A named person who only gains a company: `fill_people_companies`, never `merge_people`
+    with the export source for them (the name keeps its own source and rank)."""
+    env, _ = senv
+    env.store.merge_people(P, {"u-alex": "ALEX RIVERA (Removed)"}, "activity")
+    merged = []
+    real = env.store.merge_people
+    monkeypatch.setattr(env.store, "merge_people", lambda pid, people, source, companies=None:
+                        merged.append(dict(people)) or real(pid, people, source, companies))
+    out = m.import_submittal_export(S.FIXTURE, env.store, P)
+    assert out["peopleCompanies"] >= 1
+    assert all("u-alex" not in people for people in merged)
+    assert env.store.get_people(P)["u-alex"] == "ALEX RIVERA (Removed)"
+    assert env.store.get_companies(P)["u-alex"] == "Northwind Steel"
+    # still the activity rank: another activity name renames it
+    assert real(P, {"u-alex": "Alex R."}, "activity") == 1
 
 
 def test_route_dry_run_writes_nothing(senv):
@@ -383,6 +477,8 @@ def test_route_refusals(senv, monkeypatch):
     assert r.status_code == 409 and r.json()["error"] == "sync_running"
     assert env.store.get_submittal_lookups(P) == lk0
     assert _upload(env, dry="1").status_code == 200  # a preview takes no lock
+    # the server gives up well before the browser's 60 s upload timeout: the client gets 409
+    assert app_fields.IMPORT_LOCK_WAIT <= 30
 
 
 def test_route_csv_export(senv):

@@ -27,6 +27,13 @@ def audits(env, action, pid=P):
     return [a for a in env.store.list_audit(pid) if a["action"] == action]
 
 
+def subject(env, pid=P):
+    """The read check's stored subject: the platform project and the ACC account."""
+    project = env.store.get_project(pid)
+    return {"platformProjectId": project["connector_settings"]["project_id"],
+            "accountId": env.store.get_acc_identity(pid)["user_id"]}
+
+
 # ====================================================================== creation
 
 def test_create_project_source_defaults_to_acc_and_both_kinds_on(clock):
@@ -150,7 +157,7 @@ def test_turn_rfis_on_refused_by_acc(clock):
     assert r.status_code == 409 and r.json() == {"error": "rfis_forbidden"}
     assert env.store.get_project(P)["item_kinds"] == ["submittal"]  # nothing switched on
     assert env.store.get_config(P, "item_kind_check:rfi") == {
-        "ok": False, "code": "rfis_forbidden", "at": clock().isoformat()}
+        "ok": False, "code": "rfis_forbidden", "at": clock().isoformat(), **subject(env)}
 
 
 def test_turn_on_when_not_syncable_stores_with_check_pending(clock):
@@ -197,7 +204,7 @@ def test_check_rfi_ok_stores_and_audits(clock):
     assert r.json() == {"kind": "rfi", "ok": True, "code": None, "at": clock().isoformat(),
                         "enabled": True, "canTurnOff": True}
     assert env.store.get_config(P, "item_kind_check:rfi") == {
-        "ok": True, "code": None, "at": clock().isoformat()}
+        "ok": True, "code": None, "at": clock().isoformat(), **subject(env)}
     (entry,) = audits(env, "item_kind_checked")
     assert entry["detail"] == {"itemKind": "rfi", "ok": True, "code": None}
     # the setup page reads the stored answers from the project detail
@@ -208,7 +215,8 @@ def test_check_rfi_ok_stores_and_audits(clock):
 
 
 def test_check_same_answer_keeps_the_stored_time(clock):
-    """A repeat with the same answer writes no config (the view generation stays)."""
+    """A repeat with the same answer writes no config (the view generation stays) and no
+    audit row; a changed answer writes and audits again."""
     env = enable_env(clock)
     first = clock().isoformat()
     check(env, "rfi")
@@ -216,7 +224,53 @@ def test_check_same_answer_keeps_the_stored_time(clock):
     r = check(env, "rfi")
     assert r.json()["at"] == first
     assert env.store.get_config(P, "item_kind_check:rfi")["at"] == first
+    assert len(audits(env, "item_kind_checked")) == 1
+    env.src.list_error = SourceError("forbidden", status=403)
+    check(env, "submittal")
+    check(env, "submittal")
+    env.src.list_error = None
+    check(env, "submittal")
+    details = [a["detail"] for a in audits(env, "item_kind_checked")]
+    # newest first
+    assert [d["ok"] for d in details if d["itemKind"] == "submittal"] == [True, False]
+
+
+def test_check_answer_for_another_pick_or_account_is_no_answer(clock):
+    """An answer kept for another platform project or ACC account reads as never checked
+    (`itemKindChecks` null); the next check stores and audits again."""
+    env = enable_env(clock)
+    check(env, "rfi")
+    detail = env.http.get(BASE, headers=ADMIN_AUTH).json()
+    assert detail["itemKindChecks"]["rfi"]["ok"] is True
+    stored = env.store.get_config(P, "item_kind_check:rfi")
+    env.store.set_config(P, "item_kind_check:rfi", {**stored, "accountId": "other-user"})
+    assert env.http.get(BASE, headers=ADMIN_AUTH).json()["itemKindChecks"]["rfi"] is None
+    env.store.set_config(P, "item_kind_check:rfi",
+                         {**stored, "platformProjectId": "other-project"})
+    assert env.http.get(BASE, headers=ADMIN_AUTH).json()["itemKindChecks"]["rfi"] is None
+    # an answer stored before the subject was kept: never checked
+    env.store.set_config(P, "item_kind_check:rfi", {"ok": True, "code": None, "at": "t"})
+    assert env.http.get(BASE, headers=ADMIN_AUTH).json()["itemKindChecks"]["rfi"] is None
+    check(env, "rfi")
+    assert env.store.get_config(P, "item_kind_check:rfi") == {
+        "ok": True, "code": None, "at": clock().isoformat(), **subject(env)}
     assert len(audits(env, "item_kind_checked")) == 2
+
+
+def test_put_kinds_changed_meanwhile_is_409(clock, monkeypatch):
+    """Compare-and-set: the kinds stored under the row lock differ from the ones the request
+    read -> 409 `kinds_changed`, nothing written."""
+    env = enable_env(clock)
+    real = env.store.set_item_kinds
+
+    def racing(pid, kinds, by, **kw):
+        real(pid, ["rfi"], "other@nya.com")  # another admin, between the read and the write
+        return real(pid, kinds, by, **kw)
+
+    monkeypatch.setattr(env.store, "set_item_kinds", racing)
+    r = put_kinds(env, ["submittal"])
+    assert r.status_code == 409 and r.json() == {"error": "kinds_changed"}
+    assert env.store.get_project(P)["item_kinds"] == ["rfi"]
 
 
 def test_check_submittal_refusal_keeps_kind_on_with_prompt(clock):

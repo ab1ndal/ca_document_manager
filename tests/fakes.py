@@ -144,7 +144,9 @@ from backend.store import (
     check_lookup_lists,
     check_state_kind,
     check_sync_item_kind,
+    KindsChanged,
     checked_item_kinds,
+    stored_kinds,
     files_sig_current,
     plan_submittal_derivation,
     rank_submittal_matches,
@@ -4325,11 +4327,13 @@ class InMemoryStore:
         with self._lock:
             return self._put_kind_state(project_id, kind, fields)
 
-    def set_item_kinds(self, project_id, kinds, by) -> dict:
+    def set_item_kinds(self, project_id, kinds, by, *, expect=None) -> dict:
         after = checked_item_kinds(kinds)
         with self._lock:
             self._need_project(project_id)
             p = self._projects[project_id]
+            if expect is not None and stored_kinds(p.get("item_kinds")) != list(expect):
+                raise KindsChanged()
             before = list(p.get("item_kinds") or ["rfi"])
             if before != after:
                 p["item_kinds"] = list(after)
@@ -4411,6 +4415,20 @@ class InMemoryStore:
     def get_companies(self, project_id) -> dict[str, str]:
         with self._lock:
             return dict(self._companies.get(project_id, {}))
+
+    def fill_people_companies(self, project_id, companies) -> int:
+        companies = clean_people(companies)
+        filled = 0
+        with self._lock:
+            stored = self._people.get(project_id, {})
+            comp = self._companies.setdefault(project_id, {})
+            for uid, company in companies.items():
+                if uid in stored and uid not in comp:
+                    comp[uid] = company
+                    filled += 1
+            if filled:
+                self._moved()
+        return filled
 
     def get_people(self, project_id) -> dict[str, str]:
         with self._lock:
@@ -4911,8 +4929,9 @@ _GENERATION_NEUTRAL = frozenset({
 # Writes that move it themselves (`_moved`), only when they changed something: a repeated
 # identical write leaves it unchanged, as in Postgres (no new row version).
 _GENERATION_SELF = frozenset({
-    "set_config", "merge_people", "set_locations", "set_activity_results",
-    "set_attachment_names", "set_activity_log", "set_rfi_comments", "mark_history_stale",
+    "set_config", "merge_people", "fill_people_companies", "set_locations",
+    "set_activity_results", "set_attachment_names", "set_activity_log", "set_rfi_comments",
+    "mark_history_stale",
     "set_received_v2", "record_discovered", "set_catalog_names", "upsert_search_rows",
     "upsert_detail_rows", "create_internal_column", "add_internal_columns",
     # Text -> Person conversion (Task 5b): rewrites views only when one lists a source

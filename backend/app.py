@@ -129,10 +129,11 @@ from backend.store import (
     NO_KIND_ON,
     PLATFORM_PROJECT_LOCKED,
     PROJECT_CONNECTORS,
+    KindsChanged,
     PersonConflict,
     SYNCABLE_STATUSES,
     check_project_name,
-    enabled_sync_healths,
+    kind_sync_health,
     primary_sync_health,
     error_text,
     is_syncable,
@@ -918,9 +919,33 @@ _CHECK_FAILED = {"rfi": "rfis_check_failed", "submittal": "submittals_check_fail
 
 
 def item_kind_check_key(kind: str) -> str:
-    """The app_config key of a kind's last read-check answer `{ok, code, at}` (`at` = since
-    when this answer holds: a repeat with the same answer writes nothing)."""
+    """The app_config key of a kind's last read-check answer `{ok, code, at, platformProjectId,
+    accountId}` (`at` = since when this answer holds: a repeat with the same answer for the
+    same platform project and ACC account writes nothing)."""
     return f"item_kind_check:{kind}"
+
+
+def _check_subject(project: dict | None, identity: dict | None) -> dict:
+    """What a read-check answer was about: the platform project and the identified ACC
+    account (an answer for another pick or account is no answer)."""
+    return {"platformProjectId": (((project or {}).get("connector_settings") or {})
+                                  .get("project_id") or None),
+            "accountId": (identity or {}).get("user_id") or None}
+
+
+def _current_check(store, pid: str, project: dict, kind: str,
+                   identity: dict | None) -> dict | None:
+    """A kind's stored read-check answer `{ok, code, at}` when it was given for the current
+    platform project and ACC account; None = never checked (or checked for another pick /
+    account, or stored before the subject was kept)."""
+    v = store.get_config(pid, item_kind_check_key(kind))
+    if not isinstance(v, dict):
+        return None
+    subject = _check_subject(project, identity)
+    if (subject["platformProjectId"] is None or subject["accountId"] is None
+            or any(v.get(k) != subject[k] for k in subject)):
+        return None
+    return {"ok": v.get("ok"), "code": v.get("code"), "at": v.get("at")}
 
 
 class _CheckUnavailable(Exception):
@@ -965,28 +990,52 @@ def _read_check(st, ctx: ProjectCtx, kind: str) -> dict:
             "companyKnown": bool(account.company_role_known) or _persons_only(first)}
 
 
-def _keep_check(store, pid: str, kind: str, result: dict, by: str, now) -> dict:
-    """Stores a check answer (only when ok / code changed, so a repeat never moves the view
-    generation) and audits it (`item_kind_checked`). Returns the stored `{ok, code, at}`."""
-    key = item_kind_check_key(kind)
-    prev = store.get_config(pid, key)
-    if (isinstance(prev, dict) and prev.get("ok") is result["ok"]
-            and prev.get("code") == result["code"]):
-        kept = prev
-    else:
-        kept = {"ok": result["ok"], "code": result["code"], "at": now().isoformat()}
-        store.set_config(pid, key, kept)
+def _keep_check(store, pid: str, project: dict, kind: str, result: dict, by: str,
+                now) -> dict:
+    """Stores a check answer with its subject (platform project + ACC account) and audits it
+    (`item_kind_checked`), both only when it is the first answer for that subject or ok /
+    code changed: a repeat writes nothing (the view generation stays, no audit row). Returns
+    `{ok, code, at}`."""
+    identity = store.get_acc_identity(pid)
+    prev = _current_check(store, pid, project, kind, identity)
+    if (prev is not None and prev["ok"] is result["ok"]
+            and prev["code"] == result["code"]):
+        return prev
+    kept = {"ok": result["ok"], "code": result["code"], "at": now().isoformat()}
+    store.set_config(pid, item_kind_check_key(kind),
+                     {**kept, **_check_subject(project, identity)})
     store.add_audit(pid, by, "item_kind_checked",
                     {"itemKind": kind, "ok": result["ok"], "code": result["code"]})
     return kept
 
 
 def _item_kind_checks(store, pid: str, project: dict) -> dict:
-    """Per enabled kind its last stored read-check answer (None = never checked)."""
-    out = {}
+    """Per enabled kind its last stored read-check answer `{ok, code, at}` (None = never
+    checked for the current platform project and ACC account)."""
+    identity = store.get_acc_identity(pid)
+    return {kind: _current_check(store, pid, project, kind, identity)
+            for kind in item_kinds.enabled_kinds(project)}
+
+
+def _health_sync_healths(store, project: dict) -> list[dict]:
+    """The sync healths `/api/health` takes worst-of over: every enabled kind, except a
+    non-RFI kind the ACC account was refused (its stored read check for the current pick /
+    account is ok False) or that never had a successful sync (no incremental and no full
+    success: a new project's first read still running, or never possible). RFIs always
+    count, as before kinds."""
+    identity = None
+    out = []
     for kind in item_kinds.enabled_kinds(project):
-        v = store.get_config(pid, item_kind_check_key(kind))
-        out[kind] = v if isinstance(v, dict) else None
+        health = kind_sync_health(store, project["id"], kind)
+        if kind != item_kinds.RFI:
+            if identity is None:
+                identity = store.get_acc_identity(project["id"]) or {}
+            check = _current_check(store, project["id"], project, kind, identity)
+            if check is not None and check["ok"] is False:
+                continue
+            if not (health.get("lastIncrementalSuccessAt") or health.get("lastFullSuccessAt")):
+                continue
+        out.append(health)
     return out
 
 
@@ -1002,7 +1051,7 @@ def _check_item_kind(st, ctx: ProjectCtx, kind: str | None):
         result = _read_check(st, ctx, kind)
     except _CheckUnavailable as e:
         return e.response
-    kept = _keep_check(store, ctx.pid, kind, result, ctx.user.upn, store.now)
+    kept = _keep_check(store, ctx.pid, project, kind, result, ctx.user.upn, store.now)
     enabled = item_kinds.enabled_kinds(project)
     out = {"kind": kind, "ok": kept["ok"], "code": kept["code"], "at": kept["at"],
            "enabled": kind in enabled,
@@ -1025,7 +1074,10 @@ def _set_item_kinds(st, ctx: ProjectCtx, kinds: list[str]):
     before = item_kinds.enabled_kinds(project)
     added = [k for k in wanted if k not in before]
     if not added:  # only switching off (or nothing): every stored item is kept
-        stored = store.set_item_kinds(ctx.pid, wanted, ctx.user.upn)
+        try:
+            stored = store.set_item_kinds(ctx.pid, wanted, ctx.user.upn, expect=before)
+        except KindsChanged:
+            return _error("kinds_changed", 409)
         registry.invalidate(ctx.pid)
         return {"kinds": list(item_kinds.enabled_kinds(stored)), "syncStarted": False}
     out: dict[str, Any] = {}
@@ -1036,12 +1088,15 @@ def _set_item_kinds(st, ctx: ProjectCtx, kinds: list[str]):
                 result = _read_check(st, ctx, kind)
             except _CheckUnavailable as e:
                 return e.response
-            _keep_check(store, ctx.pid, kind, result, ctx.user.upn, store.now)
+            _keep_check(store, ctx.pid, project, kind, result, ctx.user.upn, store.now)
             if not result["ok"]:
                 return _error(result["code"], 409)
             if "companyKnown" in result:
                 out["companyKnown"] = result["companyKnown"]
-    stored = store.set_item_kinds(ctx.pid, wanted, ctx.user.upn)
+    try:  # compare-and-set: another admin's change since this request read the row -> 409
+        stored = store.set_item_kinds(ctx.pid, wanted, ctx.user.upn, expect=before)
+    except KindsChanged:
+        return _error("kinds_changed", 409)
     if item_kinds.SUBMITTAL in added:
         out["presetCreated"] = _ensure_all_submittals(store, ctx.pid, ctx.user.upn)
     registry.invalidate(ctx.pid)
@@ -1051,7 +1106,10 @@ def _set_item_kinds(st, ctx: ProjectCtx, kinds: list[str]):
     rt = registry.get(ctx.pid)
     started = queued = False
     for kind in added:  # a full read: after a long off period it is the honest catch-up
-        coord = rt.kinds[kind].sync
+        kind_rt = rt.kinds.get(kind)
+        if kind_rt is None:  # the rebuilt runtime has no such kind (switched off meanwhile)
+            continue
+        coord = kind_rt.sync
         job = coord.start_soon("full", trigger="manual")
         coord.store.add_audit(ctx.pid, ctx.user.upn, "sync_requested",
                               {"mode": "full", "started": job is not None, "itemKind": kind})
@@ -1572,8 +1630,9 @@ def _add_routes(app: FastAPI) -> None:
                 rows = syncable_health(st.store)
                 # worst-of over every enabled kind of each syncable project (a kind switched
                 # off never goes stale or alerts; its sync state is kept)
+                # (a non-RFI kind refused to the account or never synced yet left out)
                 out = aggregate_health([h for p, _, syncable in rows if syncable
-                                        for h in enabled_sync_healths(st.store, p).values()])
+                                        for h in _health_sync_healths(st.store, p)])
                 disconnected = sum(
                     1 for p, _, syncable in rows
                     if not syncable and p.get("status") in SYNCABLE_STATUSES

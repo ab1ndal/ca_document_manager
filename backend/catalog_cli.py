@@ -22,7 +22,7 @@ import json
 import sys
 from datetime import datetime, timezone
 
-from backend import history_names
+from backend import history_names, item_kinds
 from backend.catalog import load_catalog
 from backend.discovery import ITEM_KIND, rescan
 
@@ -121,8 +121,12 @@ def names_from_history(store, project_id: str, client=None, dry_run: bool = Fals
     a stored log per field/option still unnamed, read from ACC (read-only; `client` defaults
     to the project's ACC client). Runs under the project's sync lock (held elsewhere -> Busy)
     and writes only while the lock is alive and the ACC connection unchanged (else
-    ValueError, nothing written). Unknown project -> KeyError."""
+    ValueError, nothing written). Unknown project -> KeyError; RFIs turned off for the project
+    -> ValueError (nothing read: the logs are RFI logs)."""
     _need_project(store, project_id)
+    if item_kinds.RFI not in item_kinds.enabled_kinds(store.get_project(project_id)):
+        raise ValueError("RFIs are turned off for this project: nothing read (turn RFIs on"
+                         " in Project setup -> Document types)")
     with store.try_sync_lock(project_id) as lock:
         if lock is None:
             raise Busy(project_id)

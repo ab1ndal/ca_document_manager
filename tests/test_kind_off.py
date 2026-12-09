@@ -118,6 +118,17 @@ def test_rfi_routes_off_for_every_role(clock):
             assert (r.status_code, r.json()) == (404, OFF), (path, headers)
 
 
+def test_unknown_view_rows_is_not_found_while_rfis_off(clock):
+    """Existence first: an unknown view id answers a plain 404 `not_found`, never
+    `kind_not_enabled` (RFIs off or on)."""
+    env = rfis_off(clock)
+    r = env.http.get(f"{BASE}/views/no-such-view/rows", headers=PM_AUTH)
+    assert (r.status_code, r.json()) == (404, {"error": "not_found"}), r.text
+    env.store.set_item_kinds(P, ["rfi", "submittal"], "admin@nya.com")
+    r = env.http.get(f"{BASE}/views/no-such-view/rows", headers=PM_AUTH)
+    assert (r.status_code, r.json()) == (404, {"error": "not_found"}), r.text
+
+
 def test_live_stream_of_an_rfi_view_refused(clock):
     env = rfis_off(clock)
     r = env.http.get(f"{BASE}/views/{env.rfi_view}/live?session={'s' * 16}",
@@ -235,6 +246,53 @@ def test_sync_cli_runs_when_rfis_on(clock, monkeypatch):
     assert len(clients) == 1
 
 
+def test_sync_cli_every_exits_2_when_rfis_turn_off(clock, monkeypatch, capsys):
+    """`--every`: RFIs turned off mid-loop -> exit 2 with the message (no endless loop of
+    skipped runs)."""
+    env = enable_env(clock)
+    _real_build(monkeypatch, env)
+    runs = []
+
+    def run(*a, **k):
+        runs.append(1)
+        if len(runs) == 2:
+            env.store.set_item_kinds(P, ["submittal"], "admin@nya.com")
+        if sync_mod._rfis_off(env.store, P):  # as run_sync answers
+            return {"status": "skipped", "mode": "full", "error": "kind_not_enabled"}
+        return {"status": "ok", "mode": "full"}
+
+    monkeypatch.setattr(sync_mod, "run_sync", run)
+    monkeypatch.setattr(sync_mod, "record_run_extras", lambda *a, **k: None)
+    monkeypatch.setattr(sync_mod.time, "sleep", lambda s: None)
+    assert sync_mod.main(["--project", P, "--mode", "full", "--every", "60"]) == 2
+    assert len(runs) == 2
+    assert "RFIs are turned off for this project" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("name", ["backfill_attachments", "backfill_history"])
+def test_backfill_batches_recheck_rfis_off(clock, name):
+    """Each backfill batch re-checks RFIs-off under the lock: off -> skipped, nothing read."""
+    env = rfis_off(clock)
+    fn = getattr(sync_mod, name)
+    res = fn(env.acc, env.store, P, expect_platform=sync_mod.NO_PICK_CHECK, now=clock,
+             sleep=lambda s: None, yield_seconds=0)
+    assert res["status"] == "skipped" and res["error"] == "kind_not_enabled"
+    assert env.acc.calls == [] or all(n != "search_rfis" for n, _ in env.acc.calls)
+
+
+@pytest.mark.parametrize("argv,name", [(["--backfill-attachments"], "backfill_attachments"),
+                                       (["--backfill-history"], "backfill_history")])
+def test_backfill_cli_exits_2_when_rfis_turn_off_between_batches(clock, monkeypatch, capsys,
+                                                                 argv, name):
+    env = enable_env(clock)
+    _real_build(monkeypatch, env)
+    monkeypatch.setattr(sync_mod, name, lambda *a, **k: {
+        "status": "skipped", "batches": 1, "counts": {}, "warnings": [],
+        "error": "kind_not_enabled"})
+    assert sync_mod.main(["--project", P, *argv]) == 2
+    assert "RFIs are turned off for this project" in capsys.readouterr().err
+
+
 # ====================================================================== health
 
 def _stale_rfi_state(env, clock):
@@ -267,12 +325,54 @@ def test_health_ignores_an_off_rfi_kind(clock):
 
 def test_health_counts_every_enabled_kind(clock):
     env = enable_env(clock)
-    full_sync(env, clock)  # RFIs fresh, submittals never synced: stale
+    full_sync(env, clock)  # RFIs fresh, submittals never synced: their first read still due
     body = env.http.get("/api/health").json()
-    assert body["stale"] is True and body["ok"] is False
+    assert body["stale"] is False and body["ok"] is True
     _fresh_submittals(env, clock)
     body = env.http.get("/api/health").json()
     assert body["stale"] is False and body["ok"] is True
+    clock.advance(days=5)  # synced before, now out of date: counts
+    full_sync(env, clock)
+    body = env.http.get("/api/health").json()
+    assert body["stale"] is True and body["ok"] is False
+
+
+def test_health_never_synced_rfis_still_count(clock):
+    """RFIs behave as before: never synced = stale."""
+    env = enable_env(clock)
+    env.store.update_project(P, {"status": "active"}, "admin@nya.com")
+    body = env.http.get("/api/health").json()
+    assert body["stale"] is True and body["ok"] is False
+
+
+def _keep_check(env, kind, ok, code=None):
+    project = env.store.get_project(P)
+    app_module._keep_check(env.store, P, project, kind, {"ok": ok, "code": code},
+                           "admin@nya.com", env.store.now)
+
+
+def test_health_leaves_out_a_refused_submittal_kind(clock):
+    """A submittal kind refused to the account (stored check ok False for the current pick /
+    account) never flips health, even with a stale sync state; an answer for another account
+    is no answer (the stale state counts again)."""
+    env = enable_env(clock)
+    full_sync(env, clock)
+    _fresh_submittals(env, clock)
+    clock.advance(days=5)
+    full_sync(env, clock)  # RFIs fresh, submittals 5 days old
+    assert env.http.get("/api/health").json()["ok"] is False
+    _keep_check(env, "submittal", False, "submittals_forbidden")
+    body = env.http.get("/api/health").json()
+    assert body["stale"] is False and body["ok"] is True
+    # a check for another ACC account does not count
+    ident = env.store.get_acc_identity(P)
+    env.store.set_connection_user(P, "someone-else", ident["name"], ident["email"], "system")
+    assert env.http.get("/api/health").json()["ok"] is False
+    # an RFI refusal never hides RFIs
+    _keep_check(env, "submittal", True)
+    _keep_check(env, "rfi", False, "rfis_forbidden")
+    clock.advance(days=5)
+    assert env.http.get("/api/health").json()["ok"] is False
 
 
 def test_health_disconnected_counts_a_submittal_only_project(clock):
