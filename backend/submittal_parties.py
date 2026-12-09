@@ -142,7 +142,7 @@ def _slots(parties: list[dict]) -> dict[tuple, list[dict]]:
     return out
 
 
-def party_options(store, project_id: str, names: NameOf | None = None
+def party_options(store, project_id: str, names: NameOf | None = None, rows=None
                   ) -> tuple[list[dict], str]:
     """The NYA-parties picker options from stored `submittal_derived.parties` (list parties
     and stored revisions' task parties): the distinct company / role / user parties, each
@@ -151,7 +151,8 @@ def party_options(store, project_id: str, names: NameOf | None = None
     moves it). Unnamed parties are
     "Unnamed company / role / person N" (numbered by id within the kind). `seenWith`: up to 3
     named users seen in the same party slot; `examples`: up to 2 item numbers, sorted."""
-    rows = store.submittal_rederive_rows(project_id)
+    if rows is None:  # `rows`: the caller's `submittal_rederive_rows` read (read once)
+        rows = store.submittal_rederive_rows(project_id)
     name_of = names if names is not None else stored_name_of(store, project_id, rows)
     seen: dict[tuple[str, str], dict] = {}
     for item, derived in rows:
