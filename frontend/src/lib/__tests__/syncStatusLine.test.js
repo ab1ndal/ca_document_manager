@@ -2,6 +2,7 @@
 // kind in words, the stale rule as the server's, and "failing since" from the recent runs.
 import { describe, it, expect, vi } from "vitest";
 import {
+  FAILING_RUNS_LIMIT,
   ago,
   failingSince,
   failingText,
@@ -107,10 +108,15 @@ describe("failingSince", () => {
     expect(failingText(f, DAY)).toBe("Failing since 8:10 AM PT.");
   });
 
-  it("no finished run on the page: fails for longer; the newest finished one ok: nothing", () => {
-    const f = failingSince([run(2, "error", "2026-12-08T17:40:00Z"), run(1, "error", "2026-12-08T17:30:00Z")]);
-    expect(f).toEqual({ since: "2026-12-08T17:30:00Z", count: 2, more: true });
-    expect(failingText(f, DAY)).toBe("Failing for the last 2 syncs or more.");
+  it("no finished run on a full page: fails for longer; the newest finished one ok: nothing", () => {
+    const full = Array.from({ length: FAILING_RUNS_LIMIT }, (_, i) => run(100 - i, "error", `2026-12-08T17:${String(59 - i).padStart(2, "0")}:00Z`));
+    const f = failingSince(full);
+    expect(f).toMatchObject({ count: FAILING_RUNS_LIMIT, more: true });
+    expect(failingText(f, DAY)).toBe(`Failing for the last ${FAILING_RUNS_LIMIT} syncs or more.`);
+    // a shorter page is the whole history: "since" its oldest failure, never "or more"
+    const short = failingSince([run(2, "error", "2026-12-08T17:40:00Z"), run(1, "error", "2026-12-08T17:30:00Z")]);
+    expect(short).toEqual({ since: "2026-12-08T17:30:00Z", count: 2, more: false });
+    expect(failingText(short, DAY)).toBe("Failing since 9:30 AM PT.");
     expect(failingSince([run(2, "warning", "x"), run(1, "error", "y")])).toBeNull();
     expect(failingSince([])).toBeNull();
     expect(failingText(null)).toBeNull();

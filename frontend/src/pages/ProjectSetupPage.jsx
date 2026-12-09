@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import ProjectSwitcher from "@/components/ProjectSwitcher";
@@ -99,6 +99,39 @@ function useScrollToHash(settled) {
     const frame = requestAnimationFrame(() => goToSection(target, { smooth: false }));
     return () => cancelAnimationFrame(frame);
   }, [target, settled]);
+}
+
+/**
+ * Of `candidates` (section ids the page may show), those whose element is in the document after
+ * each commit of the page, and whenever a section mounts or leaves on its own (a MutationObserver
+ * on the page's `main`, its direct children only): a section that renders nothing, or not yet, is
+ * left out of "On this page". Checked before paint; the state changes only when the list does.
+ * Returns [ids, ref for the `main` element].
+ */
+function useRenderedSections(candidates) {
+  const [rendered, setRendered] = useState(null); // "id|id|..." once measured
+  const mainRef = useRef(null);
+  const key = candidates.join("|");
+  const measure = useCallback(() => {
+    const next = key
+      .split("|")
+      .filter((id) => id && document.getElementById(id))
+      .join("|");
+    setRendered((cur) => (cur === next ? cur : next));
+  }, [key]);
+  // measuring the DOM after a commit is what a layout effect is for; `measure` bails out when
+  // the list is unchanged, so it never loops
+  // eslint-disable-next-line react-hooks/set-state-in-effect
+  useLayoutEffect(measure);
+  useEffect(() => {
+    const main = mainRef.current;
+    if (!main || typeof MutationObserver === "undefined") return undefined;
+    const observer = new MutationObserver(measure);
+    observer.observe(main, { childList: true });
+    return () => observer.disconnect();
+  }, [measure]);
+  const ids = rendered === null ? candidates : rendered ? rendered.split("|") : [];
+  return [ids, mainRef];
 }
 
 const STATUS_TONE = {
@@ -295,7 +328,8 @@ export default function ProjectSetupPage({
   }, [api, kindsKey, onProjectChanged]);
   // Admins switch types; PMs set each type's review time (and NYA's company or role)
   const showDocumentTypes = can(project, "manage_project") || can(project, "edit_settings");
-  // The sections this page shows, for the rail's "On this page" (same conditions as below).
+  // The sections this page may show (same conditions as below); the rail's "On this page" lists
+  // those actually rendered (`useRenderedSections`).
   const shownSections = [
     "details",
     "acc",
@@ -310,6 +344,7 @@ export default function ProjectSetupPage({
     "project-status",
     can(project, "manage_project") && "delete-project",
   ].filter(Boolean);
+  const [renderedSections, mainRef] = useRenderedSections(shownSections);
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-white via-slate-50 to-sky-50 text-slate-900">
@@ -350,14 +385,14 @@ export default function ProjectSetupPage({
         <SetupRail
           api={api}
           steps={steps}
-          sections={pageSections(shownSections)}
+          sections={pageSections(renderedSections)}
           warning={railWarning(project)}
           unknownSource={!source}
           settled={settled}
           onActivated={onProjectChanged}
           onToast={toast}
         />
-        <main className="flex w-full min-w-0 max-w-4xl flex-1 flex-col gap-4 pb-10">
+        <main ref={mainRef} className="flex w-full min-w-0 max-w-4xl flex-1 flex-col gap-4 pb-10">
           <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 px-1">
             <h2 className="text-2xl font-semibold tracking-tight text-balance">Project setup</h2>
             <span className="min-w-0 truncate text-base text-slate-500">{project.name || "Untitled project"}</span>
@@ -403,6 +438,7 @@ export default function ProjectSetupPage({
                 project={project}
                 canSeeRuns={can(project, "manage_members")}
                 onOpenRecentSyncs={onOpenRecentSyncs}
+                onRefresh={onProjectChanged}
               />
               <PlatformProjectSection
                 api={api}

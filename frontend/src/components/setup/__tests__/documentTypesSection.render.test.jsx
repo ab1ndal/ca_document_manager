@@ -14,6 +14,13 @@ afterEach(cleanup);
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-/i;
 const CODE = /submittals_unavailable|submittals_forbidden|sync_running|stale_options|presetCreated|companyKnown/;
 const OFF = { id: "p", itemKinds: ["rfi"] };
+// can sync: turning a type on runs the ACC read check first
+const SYNCABLE_OFF = {
+  ...OFF,
+  status: "active",
+  connection: { connected: true, accountName: "Jane Doe" },
+  platformProject: { id: "b.1", name: "Tower" },
+};
 const ON = { id: "p", itemKinds: ["rfi", "submittal"], kinds: { submittal: { detailCompleteAt: null, sourceName: "ACC" } } };
 const OPTIONS = [
   { ref: "0.abcdef012345", name: "Unnamed company 1", seenWith: ["Jane Doe", "Raj Patel"], examples: ["00280", "00311"] },
@@ -45,7 +52,7 @@ describe("DocumentTypesSection: the switch", () => {
   it("runs the read check, says so, and turns Submittals on", async () => {
     let answer;
     const api = apiWith({ put: () => new Promise((r) => (answer = r)) });
-    const { onChanged, onToast } = show(OFF, api);
+    const { onChanged, onToast } = show(SYNCABLE_OFF, api);
     // RFIs are a row like Submittals; the only type on can't be switched off
     expect(screen.getByRole("switch", { name: "RFIs" }).disabled).toBe(true);
     expect(screen.getByText("At least one document type stays on.")).toBeTruthy();
@@ -55,6 +62,25 @@ describe("DocumentTypesSection: the switch", () => {
     answer({ kinds: ["rfi", "submittal"], syncStarted: true, companyKnown: true, presetCreated: true });
     await waitFor(() => expect(onChanged).toHaveBeenCalled());
     expect(onToast).toHaveBeenCalledWith("Submittals are on. The first read from ACC has started.", "success");
+  });
+
+  it("a project that can't sync yet: says Turning on..., never that ACC is checked", async () => {
+    const api = apiWith({ put: () => new Promise(() => {}) });
+    show(OFF, api);
+    fireEvent.click(screen.getByRole("switch", { name: "Submittals" }));
+    expect(screen.getByText("Turning on...")).toBeTruthy();
+    expect(screen.queryByText("Checking ACC access...")).toBeNull();
+  });
+
+  it("someone else changed the types meanwhile (409 kinds_changed): says so and re-reads the project", async () => {
+    const api = apiWith({ put: () => Promise.reject(conflict("kinds_changed")) });
+    const { container, onChanged } = show(OFF, api);
+    fireEvent.click(screen.getByRole("switch", { name: "Submittals" }));
+    expect(
+      await screen.findByText("Someone else changed the document types. The page has been refreshed; try again.")
+    ).toBeTruthy();
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+    expect(container.textContent).not.toMatch(/kinds_changed/);
   });
 
   it("says a refusal in words, never a code", async () => {

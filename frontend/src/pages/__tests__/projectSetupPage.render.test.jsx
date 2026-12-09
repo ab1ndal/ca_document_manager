@@ -5,8 +5,24 @@
 // the URL scrolls to the Fields section.
 import React from "react";
 import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import ProjectSetupPage from "../ProjectSetupPage.jsx";
+
+// Log formats stands in for a section that renders nothing until its own data says so:
+// `logFormats.hidden` at mount, `logFormats.show()` later (no page re-render).
+const logFormats = { hidden: false, show: null };
+vi.mock("@/components/setup/LogLayoutsSection", async () => {
+  const { useEffect, useState } = await import("react");
+  return {
+    default: function LogLayoutsStub() {
+      const [hidden, setHidden] = useState(logFormats.hidden);
+      useEffect(() => {
+        logFormats.show = () => setHidden(false);
+      }, []);
+      return hidden ? null : <section id="log-formats">Log formats</section>;
+    },
+  };
+});
 
 const ADMIN = ["view", "export", "decide", "edit_rules", "manage_members", "edit_settings", "connect", "manage_project"];
 const PM = ["view", "export", "decide", "edit_rules", "manage_members", "edit_settings"];
@@ -147,6 +163,23 @@ describe("ProjectSetupPage setup rail", () => {
     expect(ids).toContain("delete-project");
     expect(ids).not.toContain("highlights"); // no onOpenHighlights here
     for (const id of ids) expect(document.getElementById(id), id).toBeTruthy();
+  });
+
+  it("lists a section only while it is rendered, also when it shows up on its own", async () => {
+    const ids = () =>
+      within(within(rail()).getByText("On this page").parentElement)
+        .getAllByRole("link")
+        .map((a) => a.getAttribute("href").slice(1));
+    logFormats.hidden = true;
+    try {
+      renderPage();
+      expect(ids()).toContain("fields");
+      expect(ids()).not.toContain("log-formats"); // allowed, but it rendered nothing
+      act(() => logFormats.show());
+      await waitFor(() => expect(ids()).toContain("log-formats"));
+    } finally {
+      logFormats.hidden = false;
+    }
   });
 
   it("the RFI-only settings (scope / received / tags) show only while RFIs are on", () => {

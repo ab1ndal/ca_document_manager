@@ -26,6 +26,7 @@ import {
   FIELDS_DESCRIPTION,
   MISSING_NAMES_TITLE,
   errorText,
+  importErrorText,
   fieldPath,
   fieldsHeader,
   importPreview,
@@ -399,7 +400,7 @@ export default function FieldsSection({ api, canEdit, onToast, onMissingNames, k
       const preview = await api.postForm(`/fields/import?${kindParam(kind)}`, form, { timeoutMs: IMPORT_TIMEOUT_MS });
       setUpload({ file, preview: { ...preview, dryRun: true }, busy: false, error: "" });
     } catch (err) {
-      setUpload({ file, preview: null, busy: false, error: errorText(err, "Couldn't read that file — please try again.") });
+      setUpload({ file, preview: null, busy: false, error: importErrorText(err, "Couldn't read that file — please try again.") });
     }
   };
 
@@ -415,7 +416,7 @@ export default function FieldsSection({ api, canEdit, onToast, onMissingNames, k
       onToast(importPreview({ ...result, dryRun: false }).line, "success");
       await load();
     } catch (err) {
-      setUpload({ file, preview, busy: false, error: errorText(err, "Couldn't apply those names — please try again.") });
+      setUpload({ file, preview, busy: false, error: importErrorText(err, "Couldn't apply those names — please try again.") });
     }
   };
 

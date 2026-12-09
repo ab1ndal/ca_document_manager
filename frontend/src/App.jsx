@@ -305,16 +305,26 @@ function Workspace({ api, onLogout }) {
     if (!kindsKnown) return { kind: DEFAULT_KIND, refused: null };
     return resolveKind({ requested: kindAsked, remembered: rememberedKind, enabled: enabledKinds(project) });
   }, [kindsKnown, kindAsked, rememberedKind, project]);
-  const kind = kindPending ? null : kindChoice.kind;
+  // A refused kind's URL clean-up, due (written by the effect below, never during render); the
+  // page waits for it, so nothing mounts reading the refused kind's parameters.
+  const [kindUrlFix, setKindUrlFix] = useState(null);
+  const kind = kindPending || kindUrlFix ? null : kindChoice.kind;
   // an old link to a kind that is off: said once (the page's first toast); the ask is dropped,
   // and so are the refused kind's page parameters (its view, group, `?rfi=` / `?submittal=`)
   if (kindChoice.refused && kindAsked !== null) {
     setKindAsked(null);
     if (kindChoice.refused !== "unknown") {
       setNotice({ message: kindOffText(kindChoice.refused), kind: "warning" });
-      writeKindToUrl(kindChoice.kind, { switching: true });
+      setKindUrlFix(kindChoice.kind);
     }
   }
+  useEffect(() => {
+    if (!kindUrlFix) return;
+    writeKindToUrl(kindUrlFix, { switching: true });
+    // the URL is clean now: the page may render (one extra render, once per refused link)
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setKindUrlFix(null);
+  }, [kindUrlFix]);
   useEffect(() => {
     if (!projectId || !kind) return;
     if (detailState === "ready") rememberKind(projectId, kind);
