@@ -1853,8 +1853,10 @@ def _parties_doc(store, pid: str, *, fresh: bool = False) -> dict:
     return {
         "version": doc["version"],
         "parties": [{"name": _party_name(k, shown), "ref": refs.get(k)} for k in current],
-        "options": [{"ref": refs[o["key"]], "name": o["name"], "seenWith": o["seenWith"],
-                     "examples": o["examples"]} for o in options],
+        # `kind`: the party kind (company / role / user) the option is keyed by in
+        # `submittal_parties.party_options` (key = (kind, id)); the picker's kind chips
+        "options": [{"ref": refs[o["key"]], "kind": o["key"][0], "name": o["name"],
+                     "seenWith": o["seenWith"], "examples": o["examples"]} for o in options],
         "companyKnown": submittal_parties.stored_company_role_known(store, pid),
     }
 
