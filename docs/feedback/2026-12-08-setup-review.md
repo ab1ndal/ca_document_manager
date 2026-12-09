@@ -25,6 +25,11 @@ Status legend: `open` Â· `answered` (question, no build needed beyond wording) Â
 | 11 | Like the RFI export used for field mapping, prompt users for an ACC submittal export too so submittal fields get mapped | feature | 2 | planned |
 | 12 | NYA review time is contractual for RFIs and Submittals both: setup asks for each value | feature | 2 | planned |
 | 13 | "Sync history" on Project setup gives nothing useful: give it value or remove it | UI | 2 | planned |
+| 14 | "Fields" split into RFI fields and Submittal fields; it only shows a server timeout | bug + UI | fix now / 2 | in progress |
+| 15 | Not sure what "Archived NYA columns" is for | question + wording | 2 | answered |
+| 16 | "Back to RFIs" should say "Back to CA Log" | wording | 1b | in progress |
+| 17 | NYA's company or role also times out (nya-parties 8-12 s) | bug | fix now | in progress |
+| 18 | Views: "Review rules" button looks clickable but isn't | bug | 1b | in progress |
 
 ## Answers
 
@@ -80,6 +85,19 @@ page rework): remove the table from Project setup; put one status line where the
 is: "Up to date: last checked 3 min ago; nightly full check done 01:12 PT", plus, only when there
 is something to act on, the problem in words (sync failing since <time>: reason; N RFIs ACC
 won't show us; fields without names) with a link for Admins to Admin -> Recent syncs.
+
+**14 / 17. Setup page timeouts.** Root cause (2026-12-08, live logs + local timing): opening Project
+setup fires ~18 requests at once; "NYA's company or role" (`settings/nya-parties`) rebuilds its
+~365 picker options from all 2,971 stored submittals (~12 MB) on every open (0.9 s local, 8-12 s
+live) and slows every request running beside it; Fields (`/fields`, alone 0.1-0.3 s) then passes
+its 8 s limit. An empty project loads the same page in < 0.6 s. Fix (branch `fix/setup-page-speed`):
+cache the options per data generation, check schema/try for the same pattern, Fields load limit
+20 s. The split into "RFI fields" / "Submittal fields" sections goes with wave 2.
+
+**15. Archived NYA columns.** NYA columns (the app's own columns, e.g. "Engineer assigned") are
+never deleted, only archived; their values are kept. This section lists them so a PM can restore
+one or download its values. Wave 2: say that in its description, and show it only when there is
+an archived column.
 
 ## Waves
 
