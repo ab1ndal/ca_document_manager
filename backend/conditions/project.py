@@ -577,3 +577,72 @@ def tag_sets_in_use(store, project_id: str, *, kind: str = KIND) -> set[str]:
         conds += presets.base_conditions(base)
         labels |= presets.base_tag_set_ids(base)
     return labels | {t for c in conds if isinstance(c, dict) for t in referenced_tag_sets(c)}
+
+
+# ---------------------------------------------------------------- tag set save preview
+
+MOVE_STATES = {"include": "included", "review": "review", None: "not listed"}
+MOVES_LISTED = 200  # RFI numbers listed per view (the rest counted in `more`)
+
+
+class TagSetMoveError(ValueError):
+    """A view whose rule can't be used with the new tag sets (e.g. a label outside the new
+    range): the save is refused; `view` names it."""
+
+    def __init__(self, view: str, message: str):
+        super().__init__(message)
+        self.view = view
+        self.message = message
+
+
+def _view_state(view: dict, ctx: ConditionContext):
+    """data -> "include" | "review" | None for one view (its filter AND its base rule; no
+    decisions), or the compile messages when the view can't be used in `ctx`."""
+    from backend.conditions.engine import compile_base  # lazy, as presets
+    filt = compile(view["filter"], ctx) if view.get("filter") is not None else None
+    if isinstance(filt, CompileError):
+        return list(filt.messages)
+    base_def = view.get("base_filter")
+    base = compile_base(base_def, ctx) if base_def is not None else None
+    if isinstance(base, CompileError):
+        return list(base.messages)
+
+    def state(data: dict):
+        if filt is not None and not filt.matches(data):
+            return None
+        return base.bucket(data) if base is not None else "include"
+    return state
+
+
+def tag_set_moves(views: list[dict], rows: list[dict], old: ConditionContext,
+                  new: ConditionContext) -> dict:
+    """What saving new tag sets would change (Tags settings save preview): per view, the RFIs
+    (`rows` = engine data of the RFIs in scope) whose bucket (included / review / not listed,
+    before Accept/Reject decisions) differs between the `old` and the `new` context. Names and
+    RFI numbers only, never ids: `{rfis, views, moves: [{view, count, rfis: [{number, from,
+    to}], more}]}` (top `rfis` = distinct RFIs moving in any view). TagSetMoveError when a view
+    compiles today and not with the new tag sets; a view that can't be used today is skipped
+    (it lists nothing either way)."""
+    out, moved = [], set()
+    for view in views:
+        before = _view_state(view, old)
+        if not callable(before):
+            continue
+        after = _view_state(view, new)
+        if not callable(after):
+            raise TagSetMoveError(view.get("name") or "", (after or [""])[0])
+        changes = []
+        for data in rows:
+            a, b = before(data), after(data)
+            if a != b:
+                number = data.get("customIdentifier") or data.get("number") or ""
+                changes.append((str(number), a, b))
+                moved.add(data.get("id"))
+        if not changes:
+            continue
+        changes.sort(key=lambda c: c[0])
+        out.append({"view": view.get("name") or "", "count": len(changes),
+                    "rfis": [{"number": n, "from": MOVE_STATES[a], "to": MOVE_STATES[b]}
+                             for n, a, b in changes[:MOVES_LISTED]],
+                    "more": max(0, len(changes) - MOVES_LISTED)})
+    return {"rfis": len(moved), "views": len(out), "moves": out}

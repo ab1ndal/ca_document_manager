@@ -328,6 +328,19 @@ def preset_increment(view: dict, tag_sets: list[dict]) -> tuple[dict, int] | Non
     base = view.get("base_filter")
     if not isinstance(base, dict):
         return None
+    if is_label_rule(base):  # a stored preset: type + title = the rule without the field
+        try:
+            rule = LabelRule.from_json(base)
+        except LabelRuleError:
+            return None
+        if rule.where != ("type", "title"):
+            return None
+        ts = next((t for t in tag_sets if isinstance(t, dict)
+                   and t.get("id") == rule.tag_set), None)
+        try:
+            return (ts, rule.value) if ts is not None and rule.value in _values(ts) else None
+        except (KeyError, TypeError, ValueError):
+            return None
     named = _review_tags(base)
     for ts in tag_sets:
         if ts.get("id") not in named:
