@@ -441,10 +441,10 @@ a fixed fake RFI; checks schema adherence and usage numbers.
 
 INC 3's NYA columns "Reference detail", "Sequence" and "Engineer assigned" are the first target:
 one RFI rule each on the INC 3 view's columns, all on one deployment, so one call per RFI fills
-all three. Example RFI (UCSF, Travsafe L8 support; text kept out of this repo):
+all three. Example (an RFI whose title is followed by a "Reference:" line listing sheets; real text kept out of this repo):
 
 - **Reference detail**: the "Reference:" line lists sheets / details -> a plain pattern rule
-  (free) gives `FM6.0.B08; A2.08A; A3.5.15; A8.01-66; A8.03-35` (non-sheet words such as "PNA CAD
+  (free) gives `A2.01; A5.10-3; S3.02` (non-sheet words such as "vendor CAD
   and screenshot" dropped); the model only when the references sit inside the prose.
 - **Sequence**: filled only when the text states it explicitly; otherwise `not_found` (blank).
   Blank is a correct answer, never a guess (user: "completely fine to be left blank").
