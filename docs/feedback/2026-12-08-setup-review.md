@@ -31,6 +31,7 @@ Status legend: `open` Â· `answered` (question, no build needed beyond wording) Â
 | 17 | NYA's company or role also times out (nya-parties 8-12 s) | bug | fix now | in progress |
 | 18 | Views: "Review rules" button looks clickable but isn't | bug | 1b | in progress |
 | 19 | "Edit views" panel looks too detailed and maybe unnecessary (e.g. the INC 3 view's rules) | UI | 2 (proposal first) | open |
+| 20 | Own custom filters inside a view: define, save, pick between them quickly (different from views) | feature | 4 (plan) | open |
 
 ## Answers
 
@@ -110,7 +111,8 @@ an archived column.
 4. New project whose ACC account can't read submittals: keep Submittals on; say so in words with a
    one-click "Turn off Submittals".
 5. Sources: ACC, Procore, Email / PDF, Excel log (last three inactive, "coming later").
-6. Submittal export import (#11): fill **companies and people**, and also check custom-field matching
+6. Submittal export import (#11): the UCSF ACC submittal export (2026-12-08, 776 KB xlsx) is at
+   `backups/acc-submittal-export-20261208/ucsf-submittals.xlsx` (git-ignored). Fill **companies and people**, and also check custom-field matching
    (submittal custom fields / options: names that differ from ACC's, unnamed or clashing ones, as the
    RFI import does); waits for a real UCSF ACC
    submittal export (xlsx) under `backups/` (user to provide).
@@ -128,6 +130,12 @@ simple form or a flatter editor with a plain sentence first. User (Q-A): use gen
 where it may appear; the conflict check (why the rule scans INC 1-6: other labels in the title /
 field send an RFI to Needs review) is built in, never shown as conditions. Needs a user guide to
 defining views (docs + in-app "How views work").
+
+**20. Saved filters inside a view.** Today the table has ad-hoc filters (Filters panel, header
+filters, highlight chips) that are not saved by name. Ask: anyone defines named filters (e.g. "Mine,
+overdue", "Waiting on Schuff") within a view, saves them, and switches between them in one click
+(chips or a dropdown above the table). Open for the plan: personal or shared per view (or both),
+which fields/conditions (the same plain editor as #19), default filter per person.
 
 ## Waves
 
