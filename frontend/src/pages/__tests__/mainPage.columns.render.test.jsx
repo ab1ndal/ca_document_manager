@@ -13,7 +13,9 @@ vi.mock("@/components/ColumnsPanel", () => ({
       data-testid="columns-panel"
       data-open={String(props.open)}
       data-view={props.view?.id ?? ""}
-    />
+    >
+      {props.open ? <button type="button" onClick={props.onMore}>More view settings</button> : null}
+    </div>
   ),
 }));
 // The grid (AG Grid) is not what this test is about.
@@ -45,10 +47,12 @@ function stubApi({ listing }) {
   };
 }
 
-function renderPage(api) {
+function renderPage(api, { initialEdit = null } = {}) {
   return render(
     <MainPage
       api={api}
+      initialEdit={initialEdit}
+      onInitialEditDone={() => {}}
       me={{ name: "Jo", upn: "jo@example.com" }}
       project={project}
       projects={[project]}
@@ -87,5 +91,43 @@ describe("MainPage Table columns", () => {
     const panel = await screen.findByTestId("columns-panel");
     expect(panel.dataset.open).toBe("true");
     expect(panel.dataset.view).toBe("v5");
+  });
+
+  it("Edit views (from More view settings) links back to Table columns on the view being edited", async () => {
+    window.history.replaceState({}, "", "/?view=v5");
+    const listing = { mode: "conditions", canCreateShared: true, views: [VIEW("v3", "INC 3", 0), VIEW("v5", "INC 5", 1)] };
+    const api = stubApi({ listing });
+    renderPage(api);
+    await waitFor(() => expect(api.get).toHaveBeenCalledWith("/views?kind=rfi", expect.anything()));
+    await act(() => Promise.resolve());
+
+    fireEvent.click(await screen.findByRole("button", { name: "Table columns" }));
+    fireEvent.click(await screen.findByRole("button", { name: "More view settings" }));
+    expect(await screen.findByRole("heading", { name: "Edit views" })).toBeTruthy();
+    expect(screen.queryByText(/^Columns \(/)).toBeNull();
+    // edit the other view, then follow the link: the table opens it with the sheet
+    fireEvent.click(screen.getByRole("button", { name: /INC 3/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Open Table columns" }));
+    await waitFor(() => expect(screen.queryByRole("heading", { name: "Edit views" })).toBeNull());
+    const panel = await screen.findByTestId("columns-panel");
+    await waitFor(() => expect(panel.dataset.view).toBe("v3"));
+    expect(panel.dataset.open).toBe("true");
+  });
+
+  it("Edit views opened from Project setup goes to the main page with the Table columns sheet", async () => {
+    window.history.replaceState({}, "", "/?view=v5");
+    const listing = { mode: "conditions", canCreateShared: true, views: [VIEW("v3", "INC 3", 0), VIEW("v5", "INC 5", 1)] };
+    const api = stubApi({ listing });
+    renderPage(api, { initialEdit: "views" });
+    expect(await screen.findByRole("heading", { name: "Edit views" })).toBeTruthy();
+    // the sheet opens on the view open in the editor
+    const editing = await screen.findByRole("button", { current: true });
+    const editingId = editing.textContent.startsWith("INC 3") ? "v3" : "v5";
+    fireEvent.click(await screen.findByRole("button", { name: "Open Table columns" }));
+    await waitFor(() => expect(screen.queryByRole("heading", { name: "Edit views" })).toBeNull());
+    const panel = await screen.findByTestId("columns-panel");
+    await waitFor(() => expect(panel.dataset.view).toBe(editingId));
+    expect(panel.dataset.open).toBe("true");
+    expect(screen.getByRole("button", { name: "Table columns" })).toBeTruthy();
   });
 });

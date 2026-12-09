@@ -32,7 +32,9 @@ describe("list", () => {
     expect(pickView([], "a")).toBeNull();
   });
   it("words a row without ids", () => {
-    expect(viewListItem(view("a", { name: "INC 1", hasReview: true }))).toEqual({ id: "a", name: "INC 1", badge: "Shared", hint: "Has a review pile" });
+    expect(viewListItem(view("a", { name: "INC 1", hasReview: true }))).toEqual({ id: "a", name: "INC 1", badge: "Shared", hint: "" });
+    expect(viewListItem(view("a", { rulePreset: { preset: "label", v: 1, tagSet: "inc", value: 1, where: ["title"] } })).hint).toBe("Label view");
+    expect(JSON.stringify(viewListItem(view("a", { hasReview: true })))).not.toMatch(/review pile/i);
     expect(viewListItem(view("p", { visibility: "private" })).badge).toBe("Only me");
   });
   it("swaps a returned view into the listing", () => {
@@ -73,19 +75,19 @@ describe("draft", () => {
 });
 
 describe("checks", () => {
-  it("needs a name and a rule in Include", () => {
+  it("needs a name and a rule in List RFIs when", () => {
     const v = view("a", { baseFilter: base });
     const d = { ...draftFromView(v), name: " ", include: emptyCondition() };
     const out = saveBlockers(d, v, schema, { canEditBase: true });
     expect(out[0]).toBe(NAME_REQUIRED);
-    expect(out.some((l) => l.startsWith("Include: "))).toBe(true);
+    expect(out.some((l) => l.startsWith("List RFIs when: "))).toBe(true);
     expect(saveBlockers(draftFromView(v), v, schema, { canEditBase: true })).toEqual([]);
   });
-  it("checks Send to review only while it is on, base only with permission", () => {
+  it("checks Send to Needs review only while it is on, base only with permission", () => {
     const v = view("a", { baseFilter: base });
     const d = { ...draftFromView(v), include: emptyCondition(), usesReview: true, review: emptyCondition() };
     expect(saveBlockers(d, v, schema, { canEditBase: false })).toEqual([]);
-    expect(saveBlockers(d, v, schema, { canEditBase: true }).some((l) => l.startsWith("Send to review: "))).toBe(true);
+    expect(saveBlockers(d, v, schema, { canEditBase: true }).some((l) => l.startsWith("Send to Needs review when: "))).toBe(true);
   });
   it("sharing is disabled with the reason without permission", () => {
     const o = visibilityOptions({ canCreateShared: false }, view("p", { visibility: "private" }));

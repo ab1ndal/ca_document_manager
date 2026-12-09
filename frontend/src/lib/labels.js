@@ -37,7 +37,7 @@ export function statusLabel(value) {
 // Classifier evidence sources (backend/classify.py SOURCES).
 const SOURCES = {
   type: "RFI type",
-  dropdown: "Increment field",
+  dropdown: "Label field",
   title: "Title",
   question: "Question",
 };
@@ -61,7 +61,7 @@ export function matchedByLabel(value) {
 /**
  * Classifier reason, "; "-separated segments such as "dropdown = INC 3; title disagrees".
  * Only the leading source word of each segment is renamed, so RFI text inside a value is
- * never touched: "Increment field: INC 3; Title disagrees".
+ * never touched: "Label field: INC 3; Title disagrees".
  */
 export function reasonLabel(value) {
   if (!value) return "";

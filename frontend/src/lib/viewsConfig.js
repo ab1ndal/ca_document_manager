@@ -43,13 +43,16 @@ export function pickView(views, id) {
   return views.find((v) => v.id === id) ?? views[0] ?? null;
 }
 
-/** One row of the view list: {id, name, badge, hint}. */
+/** The list hint of a view built from the label form. */
+export const LABEL_VIEW_HINT = "Label view";
+
+/** One row of the view list: {id, name, badge, hint}; hint "Label view" for a label preset, else none. */
 export function viewListItem(view) {
   return {
     id: view.id,
     name: view.name,
     badge: view.visibility === "shared" ? "Shared" : "Only me",
-    hint: view.hasReview ? "Has a review pile" : "",
+    hint: isObject(view.rulePreset) && view.rulePreset.preset === "label" ? LABEL_VIEW_HINT : "",
   };
 }
 
@@ -76,10 +79,13 @@ export function reconcileListing(current, incoming, selectedId, dirty) {
 
 const hasReviewPile = (view) => isObject(view?.baseFilter) && isObject(view.baseFilter.review);
 
-/** Whether a view has a base filter at all (only then is the Base filter section offered). */
+/** Whether a view has a base filter at all (only then is "The rule" section offered). */
 export const hasBaseFilter = (view) => isObject(view?.baseFilter);
 
-/** The editable copy of a view. Conditions that are missing start empty. */
+/**
+ * The editable copy of a view. Conditions that are missing start empty. Its columns are edited
+ * only by Table columns (ColumnsPanel); Edit views leaves them as loaded, so it never sends them.
+ */
 export function draftFromView(view) {
   return {
     name: view.name ?? "",
@@ -119,17 +125,26 @@ export const isDraftDirty = (draft, view, opts) => Object.keys(draftChanges(draf
 /** The PUT body: the version the draft started from plus only what changed. */
 export const putBody = (draft, view, opts) => ({ version: view.version, ...draftChanges(draft, view, opts) });
 
+// Section and editor words of Edit views; `noun` is the kind's plural ("RFIs", "submittals").
+export const NARROW_TITLE = "Narrow this view";
+export const RULE_TITLE = "The rule";
+export const REVIEW_TITLE = "Send to Needs review when";
+export const ADVANCED_TITLE = "Advanced";
+export const COLUMNS_LINE = "Columns are set in Table columns.";
+export const COLUMNS_LINK = "Open Table columns";
+export const listWhenTitle = (noun = "RFIs") => `List ${noun} when`;
+
 /** Problems that stop a save, in words: [] when it can go. */
-export function saveBlockers(draft, view, schema, { canEditBase = false } = {}) {
+export function saveBlockers(draft, view, schema, { canEditBase = false, noun = "RFIs" } = {}) {
   const out = [];
   if (!draft.name.trim()) out.push(NAME_REQUIRED);
   const add = (cond, where, opts) => {
     for (const e of clientErrors(cond, schema, opts)) out.push(`${where}: ${e.message}`);
   };
-  add(draft.filter, "Filter");
+  add(draft.filter, NARROW_TITLE);
   if (canEditBase && hasBaseFilter(view)) {
-    add(draft.include, "Include", { requireLeaf: true });
-    if (draft.usesReview) add(draft.review, "Send to review", { requireLeaf: true });
+    add(draft.include, listWhenTitle(noun), { requireLeaf: true });
+    if (draft.usesReview) add(draft.review, REVIEW_TITLE, { requireLeaf: true });
   }
   return out;
 }
