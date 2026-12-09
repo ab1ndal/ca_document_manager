@@ -123,7 +123,8 @@ def _trimmed(row) -> list:
     return out
 
 
-def _read_capped(rows, scan_only: bool = False) -> list[list]:
+def _read_capped(rows, scan_only: bool = False, id_header: re.Pattern = _ID_HEADER
+                 ) -> list[list]:
     """Rows of one sheet / CSV, read lazily up to the limits. With `scan_only`, only the rows
     `find_header` looks at, and only those when they hold no header (the sheet isn't used)."""
     out: list[list] = []
@@ -132,7 +133,7 @@ def _read_capped(rows, scan_only: bool = False) -> list[list]:
     for row in islice(it, HEADER_SCAN_ROWS):
         out.append(_trimmed(row))
         cells += len(out[-1])
-    if scan_only and find_header(out) is None:
+    if scan_only and find_header(out, id_header) is None:
         return out
     for row in islice(it, MAX_ROWS - len(out) + 1):
         out.append(_trimmed(row))
@@ -146,10 +147,11 @@ def _read_capped(rows, scan_only: bool = False) -> list[list]:
     return out
 
 
-def read_rows(path: str | Path) -> list[list]:
-    """Rows of an .xlsx/.xlsm (the first sheet with an RFI-number header) or .csv file, each
-    without trailing blank cells. Raises `ExportTooLarge` past `MAX_ROWS` / `MAX_CELLS`; a
-    sheet without a header is only read as far as the header scan."""
+def read_rows(path: str | Path, id_header: re.Pattern = _ID_HEADER) -> list[list]:
+    """Rows of an .xlsx/.xlsm (the first sheet with a header row holding an `id_header` cell,
+    default an RFI-number header) or .csv file, each without trailing blank cells. Raises
+    `ExportTooLarge` past `MAX_ROWS` / `MAX_CELLS`; a sheet without a header is only read as
+    far as the header scan."""
     path = Path(path)
     suffix = path.suffix.lower()
     if suffix in (".xlsx", ".xlsm"):
@@ -159,10 +161,11 @@ def read_rows(path: str | Path) -> list[list]:
         try:
             first: list[list] | None = None
             for ws in wb.worksheets:
-                rows = _read_capped(ws.iter_rows(values_only=True), scan_only=True)
+                rows = _read_capped(ws.iter_rows(values_only=True), scan_only=True,
+                                    id_header=id_header)
                 if first is None:
                     first = rows
-                if find_header(rows) is not None:
+                if find_header(rows, id_header) is not None:
                     return rows
             return first or []
         finally:
@@ -176,14 +179,16 @@ def read_rows(path: str | Path) -> list[list]:
     return _read_capped(csv.reader(text.splitlines(), dialect))
 
 
-def find_header(rows: list[list]) -> tuple[int, int] | None:
-    """(header row index, RFI-number column) within the first rows, or None."""
+def find_header(rows: list[list], id_header: re.Pattern = _ID_HEADER
+                ) -> tuple[int, int] | None:
+    """(header row index, id column) within the first rows, or None: the first row with at
+    least 3 filled cells and a cell matching `id_header` (default: an RFI-number header)."""
     for i, row in enumerate(rows[:HEADER_SCAN_ROWS]):
         texts = [cell_text(c) for c in row]
         if sum(1 for t in texts if t) < 3:
             continue
         for j, t in enumerate(texts):
-            if _ID_HEADER.match(t.strip()):
+            if id_header.match(t.strip()):
                 return i, j
     return None
 

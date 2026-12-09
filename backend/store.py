@@ -135,6 +135,7 @@ PROJECT_DATA_TABLES = ("app_config", "review_decisions", "rfis", "sync_state", "
 # The submittal tables (migration 22; `project_id` on every one). Not in PROJECT_DATA_TABLES:
 # `register_existing` reports today's table set (submittals only exist after a project row
 # does, so registering never finds any), and unregister keeps them like `rfis`.
+# `project_row_counts` counts them too (after PROJECT_DATA_TABLES).
 SUBMITTAL_DATA_TABLES = ("submittals", "submittal_derived", "submittal_crawl",
                          "submittal_lookups", "submittal_sync_state", "item_kind_state",
                          "submittal_revisions")
@@ -232,6 +233,33 @@ def is_syncable(project: dict | None, identity: dict | None) -> bool:
             and bool(identity.get("user_id")))
 
 
+def stored_kinds(value) -> list[str]:
+    """A stored `projects.item_kinds` value as a list in `ALL_KINDS` order (none = RFIs), for
+    `set_item_kinds`' compare-and-set."""
+    value = value or [item_kinds.RFI]
+    return [k for k in item_kinds.ALL_KINDS if k in value]
+
+
+def kind_sync_health(store, project_id: str, kind: str) -> dict:
+    """`store.sync_health` of one kind (RFI called without `item_kind`, as before kinds)."""
+    if kind == item_kinds.RFI:
+        return store.sync_health(project_id)
+    return store.sync_health(project_id, item_kind=kind)
+
+
+def enabled_sync_healths(store, project: dict) -> dict[str, dict]:
+    """The sync health of every kind the project has switched on (`ALL_KINDS` order). A
+    switched-off kind is left out: its sync state is kept but never goes stale or alerts."""
+    return {k: kind_sync_health(store, project["id"], k)
+            for k in item_kinds.enabled_kinds(project)}
+
+
+def primary_sync_health(store, project: dict) -> dict:
+    """The sync health shown for a project as a whole (admin health / overview / status, the
+    connection's last sync): its landing kind's (RFIs while they are on, as before)."""
+    return kind_sync_health(store, project["id"], item_kinds.landing_kind(project))
+
+
 def normalize_platform_project_id(value) -> str:
     """The ACC project id without the Data Management "b." prefix."""
     pid = str(value or "").strip()
@@ -308,6 +336,14 @@ class PersonConflict(ValueError):
         super().__init__(code)
         self.code = code
         self.person = person
+
+
+class KindsChanged(Exception):
+    """`set_item_kinds(..., expect=)`: the stored kinds are no longer the ones the caller read
+    (another admin changed them meanwhile). Nothing was written."""
+
+    def __init__(self):
+        super().__init__("kinds_changed")
 
 
 class StalePerson(Exception):
@@ -697,15 +733,22 @@ def kind_config_key(key: str) -> str | None:
     return None
 
 
+NO_KIND_ON = "no_kind_on"
+
+
 def checked_item_kinds(kinds) -> list[str]:
-    """`set_item_kinds` input -> the stored list (`ALL_KINDS` order, `rfi` always kept);
-    an unknown kind or a non-list -> ValueError."""
+    """`set_item_kinds` / `create_project` input -> the stored list (`ALL_KINDS` order; `rfi`
+    only when given: a list without it means RFIs off). An unknown kind or a non-list ->
+    ValueError; an empty list -> ValueError("no_kind_on") (at least one kind stays on)."""
     if isinstance(kinds, (str, bytes)) or not isinstance(kinds, (list, tuple, set, frozenset)):
         raise ValueError("item kinds must be a list")
     bad = sorted(str(k) for k in kinds if k not in item_kinds.ALL_KINDS)
     if bad:
         raise ValueError(f"unknown item kinds {bad}")
-    return [k for k in item_kinds.ALL_KINDS if k == item_kinds.RFI or k in kinds]
+    out = [k for k in item_kinds.ALL_KINDS if k in kinds]
+    if not out:
+        raise ValueError(NO_KIND_ON)
+    return out
 
 
 def plan_submittal_derivation(row: "SubmittalDerivation", now: datetime, user: str | None,
@@ -1589,7 +1632,9 @@ def split_generation(gen: str) -> tuple[str, str]:
 PREWARM_RECENT_KEY = "view_prewarm_recent"
 VIEW_GENERATION_SKIP_CONFIG = ("rfi_types_at", "locations_at", "open_detail_cursor",
                                "shadow:conditions", PREWARM_RECENT_KEY,
-                               "log_layouts", "log_review_days")
+                               "log_layouts", "log_review_days",
+                               # the document-type read checks (`app.item_kind_check_key`)
+                               "item_kind_check:rfi", "item_kind_check:submittal")
 
 
 # ---------------------------------------------------------------- cross-project audit search
@@ -2582,11 +2627,15 @@ class Store(Protocol):
         `normalize_account_parties`); True only when a value changed."""
         ...
 
-    def set_item_kinds(self, project_id: str, kinds: list[str], by: str) -> dict:
-        """The project's enabled kinds (`item_kinds.ALL_KINDS` order, `rfi` always kept; an
-        unknown kind -> ValueError, unknown project -> KeyError) with `updated_at` /
+    def set_item_kinds(self, project_id: str, kinds: list[str], by: str, *,
+                       expect: list[str] | tuple[str, ...] | None = None) -> dict:
+        """The project's enabled kinds (`checked_item_kinds`: `item_kinds.ALL_KINDS` order, `rfi`
+        only when given; an unknown kind or an empty list (`no_kind_on`) -> ValueError, nothing
+        written; unknown project -> KeyError) with `updated_at` /
         `updated_by` under the project row lock, audited `item_kinds_set` {before, after}
-        when it changed. Returns the project row."""
+        when it changed. `expect` (compare-and-set): the kinds the caller read; when the stored
+        kinds (`stored_kinds`) differ under the lock -> KindsChanged, nothing written. Returns
+        the project row."""
         ...
 
     # visits
@@ -2617,6 +2666,12 @@ class Store(Protocol):
         ignored. `companies` (id -> company name, ids of `people` only) is stored with the name
         when the name may be written, and always fills a missing company. Returns how many
         names were added or changed. Unknown source -> ValueError."""
+        ...
+
+    def fill_people_companies(self, project_id: str, companies: dict[str, str]) -> int:
+        """Fills the missing company of stored people (user id -> company name); never a
+        name, its source or a known company; unknown ids and blank values ignored. Returns how
+        many companies were filled."""
         ...
 
     def get_people(self, project_id: str) -> dict[str, str]: ...
@@ -2831,11 +2886,13 @@ class Store(Protocol):
         ...
 
     # projects, members, audit (`by` = the acting user's upn; unknown project -> KeyError)
-    def create_project(self, project_id: str, name: str, connector: str, by: str) -> dict:
+    def create_project(self, project_id: str, name: str, connector: str, by: str,
+                       item_kinds: list[str] | None = None) -> dict:
         """New project in status `setup`, `conditions_mode` "conditions" (named in the
         INSERT; the column default is still 'legacy' until the schema contract),
-        `highlight_source` "rules". Bad id/connector or
-        duplicate id -> ValueError."""
+        `highlight_source` "rules", `item_kinds` = `checked_item_kinds(item_kinds)` (None ->
+        ["rfi"], today's default, so the CLIs keep their behaviour). Bad id/connector/kinds or
+        duplicate id -> ValueError, nothing created."""
         ...
 
     def get_project(self, project_id: str) -> dict | None:
@@ -3214,7 +3271,9 @@ class Store(Protocol):
 
     # registering the existing (pre-projects) project in place
     def project_row_counts(self, project_id: str) -> dict[str, int]:
-        """Rows under `project_id` in each of PROJECT_DATA_TABLES (read only)."""
+        """Rows under `project_id` in each of PROJECT_DATA_TABLES, then each of
+        SUBMITTAL_DATA_TABLES, in that order (read only). Any row in `rfis` / `sync_state` /
+        `submittals` / `submittal_sync_state` pins the platform project."""
         ...
 
     def register_existing(self, project_id: str, name: str, by: str,

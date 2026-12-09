@@ -15,7 +15,8 @@ import InternalColumnDialog from "@/components/columns/InternalColumnDialog";
 import RfiListSheet from "@/components/dashboard/RfiListSheet";
 import { ApiError, NotFoundError, auditExport, createInternalColumn, unavailableText } from "@/lib/api";
 import { formatFileStamp } from "@/lib/dates";
-import { BACK_TO_LOG } from "@/lib/itemKinds";
+import { BACK_TO_LOG, RFI } from "@/lib/itemKinds";
+import { enabledKinds } from "@/lib/kindLocation";
 import { downloadXlsx } from "@/lib/download";
 import { loadExcel } from "@/lib/loadExcel";
 import { isDisconnectedWarning } from "@/lib/notices";
@@ -25,6 +26,7 @@ import {
   ENGINEER_NONE,
   ENGINEER_PROMPT,
   PROJECT_SCOPE_NAME,
+  RFIS_OFF_TEXT,
   SCOPE_GONE_NOTICE,
   WAITING_CAVEAT,
   WEEK_CHOICES,
@@ -44,6 +46,8 @@ const PREPARING_AFTER_MS = 2000;
 const VIEWS_TIMEOUT_MS = 8000;
 const ALL = "__all__";
 const DISCONNECTED_TEXT = "ACC is disconnected, so responses can't be counted. Ask an admin to reconnect.";
+// only when the project's detail says so (the list entry carries no kinds)
+const rfisOff = (project) => Array.isArray(project?.itemKinds) && !enabledKinds(project).includes(RFI);
 const errorText = (err) => (err?.status === 503 ? unavailableText(err) : "Couldn't load the dashboard.");
 
 function Skeleton() {
@@ -59,11 +63,74 @@ function Skeleton() {
   );
 }
 
+/** The page header: app title, project switcher, back to the table, sign out. */
+function DashboardHeader({ me, project, projects, onSelectProject, onShowProjects, onNewProject, onOpenAdmin, onBack, onLogout }) {
+  return (
+    <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3 rounded-2xl border border-slate-200 bg-white/80 px-6 py-4 shadow-sm backdrop-blur">
+      <div className="flex min-w-0 items-center gap-3">
+        <AppTitle />
+        <span className="h-6 w-px shrink-0 bg-slate-200" aria-hidden="true" />
+        <ProjectSwitcher
+          projects={projects}
+          projectId={project.id}
+          onChange={onSelectProject}
+          onShowAll={onShowProjects}
+          onNewProject={onNewProject}
+          isAdmin={!!me?.isAdmin}
+          onOpenAdmin={onOpenAdmin}
+        />
+      </div>
+      <div className="flex flex-wrap items-center justify-end gap-3">
+        <Button variant="outline" onClick={onBack}>
+          <ArrowLeft aria-hidden="true" />
+          {BACK_TO_LOG}
+        </Button>
+        {me?.name ? <span className="hidden text-sm text-slate-500 md:inline">{me.name}</span> : null}
+        <Button variant="outline" onClick={onLogout} className="shadow-sm">
+          Sign out
+        </Button>
+      </div>
+    </header>
+  );
+}
+
+/**
+ * The dashboard counts RFIs only: with RFIs turned off for the project (its detail says so),
+ * the page says it in words and leads back to the table; nothing is asked of the server.
+ */
+function RfisOff(props) {
+  const { project, onBack } = props;
+  return (
+    <div className="min-h-screen bg-nya-ground px-4 py-4 sm:px-6">
+      <div className="mx-auto flex max-w-7xl flex-col gap-4">
+        <DashboardHeader {...props} />
+        <main className="flex flex-col gap-4">
+          <div className="min-w-0">
+            <h1 className="text-2xl font-semibold tracking-tight text-slate-900">Response dashboard</h1>
+            <p className="text-sm text-slate-600">{project.name}</p>
+          </div>
+          <div role="status" className="rounded-xl border border-slate-200 bg-white p-6 text-sm text-slate-700">
+            <p>{RFIS_OFF_TEXT}</p>
+            <button type="button" onClick={onBack} className="mt-2 rounded-sm font-medium text-sky-700 underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-sky-600">
+              {BACK_TO_LOG}
+            </button>
+          </div>
+        </main>
+      </div>
+    </div>
+  );
+}
+
 /**
  * Response dashboard (`?page=dashboard&scope=<view>&weeks=<n>`): how fast NYA answers and what
  * is waiting with NYA now, for the project or one saved view. Reads GET /dashboard only.
+ * RFIs only: a project with RFIs turned off gets a note instead.
  */
-export default function DashboardPage({
+export default function DashboardPage(props) {
+  return rfisOff(props.project) ? <RfisOff {...props} /> : <Dashboard {...props} />;
+}
+
+function Dashboard({
   api,
   me,
   project,
@@ -228,31 +295,17 @@ export default function DashboardPage({
     !!data && !data.now?.withNyaNow && !data.window?.received && !(data.series?.points || []).some((p) => p.answered);
 
   const header = (
-    <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3 rounded-2xl border border-slate-200 bg-white/80 px-6 py-4 shadow-sm backdrop-blur">
-      <div className="flex min-w-0 items-center gap-3">
-        <AppTitle />
-        <span className="h-6 w-px shrink-0 bg-slate-200" aria-hidden="true" />
-        <ProjectSwitcher
-          projects={projects}
-          projectId={project.id}
-          onChange={onSelectProject}
-          onShowAll={onShowProjects}
-          onNewProject={onNewProject}
-          isAdmin={!!me?.isAdmin}
-          onOpenAdmin={onOpenAdmin}
-        />
-      </div>
-      <div className="flex flex-wrap items-center justify-end gap-3">
-        <Button variant="outline" onClick={onBack}>
-          <ArrowLeft aria-hidden="true" />
-          {BACK_TO_LOG}
-        </Button>
-        {me?.name ? <span className="hidden text-sm text-slate-500 md:inline">{me.name}</span> : null}
-        <Button variant="outline" onClick={onLogout} className="shadow-sm">
-          Sign out
-        </Button>
-      </div>
-    </header>
+    <DashboardHeader
+      me={me}
+      project={project}
+      projects={projects}
+      onSelectProject={onSelectProject}
+      onShowProjects={onShowProjects}
+      onNewProject={onNewProject}
+      onOpenAdmin={onOpenAdmin}
+      onBack={onBack}
+      onLogout={onLogout}
+    />
   );
 
   return (

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import ProjectSwitcher from "@/components/ProjectSwitcher";
@@ -13,10 +13,10 @@ import FieldsSection from "@/components/setup/FieldsSection";
 import ArchivedColumnsSection from "@/components/setup/ArchivedColumnsSection";
 import LogLayoutsSection from "@/components/setup/LogLayoutsSection";
 import ViewsSection from "@/components/setup/ViewsSection";
-import SyncHistorySection from "@/components/setup/SyncHistorySection";
+import SyncStatusLine from "@/components/setup/SyncStatusLine";
 import ProjectStatusSection from "@/components/setup/ProjectStatusSection";
 import DeleteProjectSection from "@/components/setup/DeleteProjectSection";
-import SetupChecklist from "@/components/setup/SetupChecklist";
+import SetupRail from "@/components/setup/SetupRail";
 import DocumentTypesSection from "@/components/setup/DocumentTypesSection";
 import KindSwitch from "@/components/KindSwitch";
 import { BACK_TO_LOG, DEFAULT_KIND, kindParam, kindUi } from "@/lib/itemKinds";
@@ -26,9 +26,11 @@ const ConditionSettings = React.lazy(() => import("@/components/setup/ConditionS
 import { Note, Section } from "@/components/setup/parts";
 import { can } from "@/lib/projects";
 import { goToSection } from "@/lib/focus";
-import { showChecklist } from "@/lib/setupChecklist";
+import { IMPORTS_UNAVAILABLE, checklistSteps, showChecklist } from "@/lib/setupChecklist";
+import { pageSections, railWarning } from "@/lib/setupRail";
+import { UNKNOWN_SOURCE_TEXT, knownSource } from "@/lib/sources";
 import { normalizeViews } from "@/lib/views";
-import { PROJECT_STATUSES, showConditionSettings } from "@/lib/setup";
+import { PROJECT_STATUSES, projectKinds, runItemKindChecks, showConditionSettings } from "@/lib/setup";
 
 const VIEWS_TIMEOUT_MS = 8000;
 
@@ -36,7 +38,7 @@ const VIEWS_TIMEOUT_MS = 8000;
 function DetailPending({ state, onRetry }) {
   if (state === "error") {
     return (
-      <Section title="ACC">
+      <Section id="acc" title="ACC">
         <Note tone="error">
           Couldn't load this project's ACC connection and project.{" "}
           {onRetry ? (
@@ -49,7 +51,7 @@ function DetailPending({ state, onRetry }) {
     );
   }
   return (
-    <Section title="ACC">
+    <Section id="acc" title="ACC">
       <div className="flex flex-col gap-2.5" aria-busy="true" aria-label="Loading the ACC connection and project">
         {[0, 1, 2, 3].map((i) => (
           <div key={i} className="h-4 w-2/3 animate-pulse rounded bg-slate-100 motion-reduce:animate-none" />
@@ -99,6 +101,39 @@ function useScrollToHash(settled) {
   }, [target, settled]);
 }
 
+/**
+ * Of `candidates` (section ids the page may show), those whose element is in the document after
+ * each commit of the page, and whenever a section mounts or leaves on its own (a MutationObserver
+ * on the page's `main`, its direct children only): a section that renders nothing, or not yet, is
+ * left out of "On this page". Checked before paint; the state changes only when the list does.
+ * Returns [ids, ref for the `main` element].
+ */
+function useRenderedSections(candidates) {
+  const [rendered, setRendered] = useState(null); // "id|id|..." once measured
+  const mainRef = useRef(null);
+  const key = candidates.join("|");
+  const measure = useCallback(() => {
+    const next = key
+      .split("|")
+      .filter((id) => id && document.getElementById(id))
+      .join("|");
+    setRendered((cur) => (cur === next ? cur : next));
+  }, [key]);
+  // measuring the DOM after a commit is what a layout effect is for; `measure` bails out when
+  // the list is unchanged, so it never loops
+  // eslint-disable-next-line react-hooks/set-state-in-effect
+  useLayoutEffect(measure);
+  useEffect(() => {
+    const main = mainRef.current;
+    if (!main || typeof MutationObserver === "undefined") return undefined;
+    const observer = new MutationObserver(measure);
+    observer.observe(main, { childList: true });
+    return () => observer.disconnect();
+  }, [measure]);
+  const ids = rendered === null ? candidates : rendered ? rendered.split("|") : [];
+  return [ids, mainRef];
+}
+
 const STATUS_TONE = {
   setup: "border-amber-200 bg-amber-50 text-amber-800",
   active: "border-emerald-200 bg-emerald-50 text-emerald-700",
@@ -125,6 +160,7 @@ export default function ProjectSetupPage({
   onNewProject,
   onOpenAdmin,
   onOpenFirmList,
+  onOpenRecentSyncs,
   onProjectChanged,
   onLogout,
   initialNotice,
@@ -133,10 +169,13 @@ export default function ProjectSetupPage({
   kind = DEFAULT_KIND,
   onSwitchKind,
 }) {
-  // The setup page follows the header's document type: Fields, NYA columns and Views are the
-  // kind's; the project, ACC, people and document types are the project's.
+  // The setup page follows the header's document type (the project's landing kind unless
+  // another is chosen): Fields, NYA columns and Views are the kind's; the project, ACC, people
+  // and document types are the project's. The RFI-only sections (scope / received / tags, the
+  // starter views) show only while RFIs are on (the page is never on a kind that is off once the
+  // detail is in; before it, the list entry's kinds are unknown).
   const ui = kindUi(kind);
-  const isRfi = ui.kind === DEFAULT_KIND;
+  const isRfi = ui.kind === DEFAULT_KIND && (detailState !== "ready" || enabledKinds(project).includes(DEFAULT_KIND));
   const [notice, setNotice] = useState(initialNotice || null);
   // a toast with Undo stays long enough to use it, and stops while hovered or focused
   const { toasts, toast, dismissToast, holdToast } = useToast({ durationMs: toastMsByKind });
@@ -153,8 +192,18 @@ export default function ProjectSetupPage({
   const reportMembers = useCallback((members) => setMembersFor({ projectId, members }), [projectId]);
   const reportMissing = useCallback((n) => setMissingFor({ projectId, n }), [projectId]);
   const members = membersFor?.projectId === projectId ? membersFor.members : null;
+  // Each document type's NYA review time as Document types loads / saves it ({days, unit,
+  // saved} | false), for the "NYA review times" step.
+  const [reviewFor, setReviewFor] = useState(null); // {projectId, byKind}
+  const reportReviewTime = useCallback(
+    (kind, value) =>
+      setReviewFor((cur) => ({ projectId, byKind: { ...(cur?.projectId === projectId ? cur.byKind : {}), [kind]: value } })),
+    [projectId]
+  );
+  const reviewTimes = reviewFor?.projectId === projectId ? reviewFor.byKind : undefined;
   const missingNames = missingFor?.projectId === projectId ? missingFor.n : undefined;
-  useScrollToHash(`${detailState}|${members ? "m" : ""}|${missingNames ?? ""}|${viewsListing?.state ?? ""}`);
+  const settled = `${detailState}|${members ? "m" : ""}|${missingNames ?? ""}|${viewsListing?.state ?? ""}`;
+  useScrollToHash(settled);
 
   const viewsReq = useRef(0);
   // Fetch only (no state change before the reply), so the mount effect sets state only in callbacks.
@@ -198,6 +247,41 @@ export default function ProjectSetupPage({
         : null;
 
 
+  // The setup steps' "Create the views" is per enabled document type: the page's own kind comes
+  // from the Views section's listing, the others are read here (only while the steps show).
+  const checklistOn = showChecklist(project);
+  // the stored document types (RFIs can be off; the steps follow what is on)
+  const kinds = projectKinds(project);
+  const otherKindsKey = checklistOn ? kinds.filter((k) => k !== ui.kind).join(",") : "";
+  const [otherViews, setOtherViews] = useState(null); // {projectId, byKind: {<kind>: array | false}}
+  useEffect(() => {
+    if (!otherKindsKey) return undefined;
+    let live = true;
+    const put = (k, value) => {
+      if (!live) return;
+      setOtherViews((cur) => {
+        const byKind = cur?.projectId === projectId ? cur.byKind : {};
+        return { projectId, byKind: { ...byKind, [k]: value } };
+      });
+    };
+    for (const k of otherKindsKey.split(",")) {
+      api.get(`/views?${kindParam(k)}`, { timeoutMs: VIEWS_TIMEOUT_MS }).then(
+        (raw) => {
+          const listing = normalizeViews(raw);
+          put(k, listing ? listing.views.filter((v) => v.visibility === "shared") : false);
+        },
+        () => put(k, false)
+      );
+    }
+    return () => {
+      live = false;
+    };
+  }, [api, projectId, otherKindsKey]);
+  const viewsByKind = {
+    ...(otherViews?.projectId === projectId ? otherViews.byKind : {}),
+    [ui.kind]: sharedViews,
+  };
+
   // A platform-project save can clear (or confirm) the ACC account: re-read the connection too.
   const refreshAll = useCallback(async () => {
     const fresh = await onProjectChanged();
@@ -215,6 +299,52 @@ export default function ProjectSetupPage({
 
   const canConnect = can(project, "connect");
   const status = PROJECT_STATUSES.find((s) => s.value === project.status);
+  const source = knownSource(project);
+  // The steps (while setting up, for those who can activate), from the page's data: the ACC
+  // read checks from the detail (an older server without them reads "checking"), the review
+  // times as Document types reports them. No route says yet whether an ACC export was
+  // imported, so the optional import step is left out.
+  const detailReady = detailState === "ready";
+  const checks = detailReady && project.itemKindChecks && typeof project.itemKindChecks === "object" ? project.itemKindChecks : undefined;
+  const steps = checklistOn
+    ? checklistSteps({
+        project,
+        detailReady,
+        members,
+        missingNames,
+        views: viewsByKind,
+        kinds,
+        checks,
+        reviewTimes,
+        imports: IMPORTS_UNAVAILABLE,
+      })
+    : null;
+  // After the ACC project is saved: run each enabled type's ACC read check, then re-read the
+  // project (its `itemKindChecks`). A check that can't run yet (not syncable) is skipped.
+  const kindsKey = kinds.join(",");
+  const checkAfterPick = useCallback(async () => {
+    const answers = await runItemKindChecks(api, kindsKey.split(","));
+    if (answers.some(Boolean)) await onProjectChanged().catch(() => null);
+  }, [api, kindsKey, onProjectChanged]);
+  // Admins switch types; PMs set each type's review time (and NYA's company or role)
+  const showDocumentTypes = can(project, "manage_project") || can(project, "edit_settings");
+  // The sections this page may show (same conditions as below); the rail's "On this page" lists
+  // those actually rendered (`useRenderedSections`).
+  const shownSections = [
+    "details",
+    "acc",
+    showDocumentTypes && "document-types",
+    "people",
+    canManageMembers && "fields",
+    can(project, "edit_settings") && "archived-columns",
+    can(project, "edit_settings") && "log-formats",
+    canManageMembers && "views",
+    conditionSettings && isRfi && "rules",
+    onOpenHighlights && "highlights",
+    "project-status",
+    can(project, "manage_project") && "delete-project",
+  ].filter(Boolean);
+  const [renderedSections, mainRef] = useRenderedSections(shownSections);
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-white via-slate-50 to-sky-50 text-slate-900">
@@ -234,7 +364,7 @@ export default function ProjectSetupPage({
             />
           </div>
           <KindSwitch
-            kinds={switchKinds(project)}
+            kinds={switchKinds(project, ui.kind)}
             value={ui.kind}
             hrefFor={(k) => `${kindHref(project.id, k)}&page=setup`}
             onSwitch={onSwitchKind}
@@ -251,7 +381,18 @@ export default function ProjectSetupPage({
           </div>
         </header>
 
-        <main className="mx-auto flex w-full max-w-4xl flex-col gap-4 pb-10 pt-2">
+        <div className="mx-auto flex w-full max-w-[73.5rem] flex-col pt-2 lg:flex-row lg:items-start lg:gap-6">
+        <SetupRail
+          api={api}
+          steps={steps}
+          sections={pageSections(renderedSections)}
+          warning={railWarning(project)}
+          unknownSource={!source}
+          settled={settled}
+          onActivated={onProjectChanged}
+          onToast={toast}
+        />
+        <main ref={mainRef} className="flex w-full min-w-0 max-w-4xl flex-1 flex-col gap-4 pb-10">
           <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 px-1">
             <h2 className="text-2xl font-semibold tracking-tight text-balance">Project setup</h2>
             <span className="min-w-0 truncate text-base text-slate-500">{project.name || "Untitled project"}</span>
@@ -268,18 +409,6 @@ export default function ProjectSetupPage({
             </Note>
           ) : null}
 
-          {showChecklist(project) ? (
-            <SetupChecklist
-              api={api}
-              project={project}
-              detailReady={detailState === "ready"}
-              members={members}
-              missingNames={missingNames}
-              views={isRfi ? sharedViews : null}
-              onActivated={onProjectChanged}
-              onToast={toast}
-            />
-          ) : null}
           <ProjectDetails
             // re-seed the form whenever the server's name changes
             key={JSON.stringify([project.id, project.name])}
@@ -289,7 +418,11 @@ export default function ProjectSetupPage({
             onSaved={onProjectChanged}
             onToast={toast}
           />
-          {detailState === "ready" ? (
+          {!source ? (
+            <Section id="acc" title="Source">
+              <Note tone="warning">{UNKNOWN_SOURCE_TEXT}</Note>
+            </Section>
+          ) : detailState === "ready" ? (
             <Section id="acc" title="ACC">
               <ConnectionSection
                 api={api}
@@ -299,19 +432,28 @@ export default function ProjectSetupPage({
                 onChanged={onProjectChanged}
                 onToast={toast}
               />
+              <SyncStatusLine
+                key={`sync-status-${project.id}`}
+                api={api}
+                project={project}
+                canSeeRuns={can(project, "manage_members")}
+                onOpenRecentSyncs={onOpenRecentSyncs}
+                onRefresh={onProjectChanged}
+              />
               <PlatformProjectSection
                 api={api}
                 project={project}
                 canEdit={canConnect}
                 connected={!!project.connection?.connected}
                 onSaved={refreshAll}
+                onPicked={checkAfterPick}
                 onToast={toast}
               />
             </Section>
           ) : (
             <DetailPending state={detailState} onRetry={onRetryDetail} />
           )}
-          {can(project, "manage_project") || (can(project, "edit_settings") && enabledKinds(project).length > 1) ? (
+          {showDocumentTypes ? (
             <DocumentTypesSection
               key={`document-types-${project.id}`}
               api={api}
@@ -320,9 +462,9 @@ export default function ProjectSetupPage({
               canEditSettings={can(project, "edit_settings")}
               onChanged={onProjectChanged}
               onToast={toast}
+              onReviewTime={reportReviewTime}
             />
           ) : null}
-          {can(project, "manage_members") ? <SyncHistorySection key={`sync-history-${project.id}`} api={api} /> : null}
           <PeopleSection
             key={`people-${project.id}`}
             api={api}
@@ -365,13 +507,17 @@ export default function ProjectSetupPage({
           ) : null}
           {/* scope / received / tags: the RFI settings (another kind's come with its views) */}
           {conditionSettings && isRfi ? (
-            <React.Suspense fallback={null}>
-              <ConditionSettings key={`conditions-${project.id}`} api={api} canEdit={can(project, "edit_settings")} onToast={toast} />
-            </React.Suspense>
+            // one link target for the three sections ("On this page")
+            <div id="rules" tabIndex={-1} className="flex scroll-mt-16 flex-col gap-4 focus:outline-none lg:scroll-mt-4">
+              <React.Suspense fallback={null}>
+                <ConditionSettings key={`conditions-${project.id}`} api={api} canEdit={can(project, "edit_settings")} onToast={toast} />
+              </React.Suspense>
+            </div>
           ) : null}
 
           {onOpenHighlights ? (
             <Section
+              id="highlights"
               title="Highlight rules"
               description={`Which ${ui.countMany} get marked for attention, with a named color, in the table and the export.`}
               actions={
@@ -398,6 +544,7 @@ export default function ProjectSetupPage({
             <DeleteProjectSection key={`delete-${project.id}`} api={api} project={project} onDeleted={onProjectChanged} />
           ) : null}
         </main>
+        </div>
       </div>
       <Toaster toasts={toasts} onDismiss={dismissToast} onHold={holdToast} />
     </div>

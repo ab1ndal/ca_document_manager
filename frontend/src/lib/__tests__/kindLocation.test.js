@@ -6,6 +6,8 @@ import {
   firstReadState,
   kindHref,
   kindOffText,
+  knowsKinds,
+  landingKind,
   needsEnabledKinds,
   requestedKind,
   resolveKind,
@@ -52,13 +54,39 @@ describe("resolveKind", () => {
     expect(resolveKind({}).kind).toBe("rfi");
   });
 
-  it("waits for the project's kinds only when a non-RFI kind may be shown", () => {
-    expect(needsEnabledKinds(null, null)).toBe(false);
+  it("falls back to the landing kind (the first enabled) when RFIs are off", () => {
+    expect(resolveKind({ enabled: ["submittal"] })).toEqual({ kind: "submittal", refused: null });
+    expect(resolveKind({ remembered: "rfi", enabled: ["submittal"] })).toEqual({ kind: "submittal", refused: null });
+    // an old ?rfi= link to a project with RFIs off: refused (the toast), Submittals shown
+    expect(resolveKind({ requested: requestedKind("?project=p&rfi=05887"), enabled: ["submittal"] }))
+      .toEqual({ kind: "submittal", refused: "rfi" });
+    expect(resolveKind({ requested: "bogus", enabled: ["submittal"] })).toEqual({ kind: "submittal", refused: "unknown" });
+    expect(resolveKind({ enabled: [] }).kind).toBe("rfi");
+  });
+
+  it("waits for the project's kinds unless RFIs are asked or remembered", () => {
+    // a first visit: the landing kind depends on the project
+    expect(needsEnabledKinds(null, null)).toBe(true);
     expect(needsEnabledKinds(null, "rfi")).toBe(false);
     expect(needsEnabledKinds("rfi", "submittal")).toBe(false);
     expect(needsEnabledKinds(null, "submittal")).toBe(true);
     expect(needsEnabledKinds("submittal", null)).toBe(true);
     expect(needsEnabledKinds("bogus", null)).toBe(true);
+  });
+
+  it("never waits when the list entry already carries the project's kinds", () => {
+    const entry = { id: "p", itemKinds: ["submittal"] };
+    expect(knowsKinds(entry)).toBe(true);
+    expect(needsEnabledKinds(null, null, entry)).toBe(false);
+    expect(needsEnabledKinds("submittal", null, entry)).toBe(false);
+    expect(needsEnabledKinds(null, "submittal", { itemKinds: BOTH })).toBe(false);
+    // and the entry's kinds decide the landing kind on a first visit
+    expect(resolveKind({ enabled: enabledKinds(entry) })).toEqual({ kind: "submittal", refused: null });
+    // an older server's entry (no list, or nothing known in it): wait as before
+    expect(knowsKinds({ id: "p" })).toBe(false);
+    expect(needsEnabledKinds(null, null, { id: "p" })).toBe(true);
+    expect(needsEnabledKinds(null, null, { itemKinds: [] })).toBe(true);
+    expect(needsEnabledKinds(null, null, { itemKinds: ["bogus"] })).toBe(true);
   });
 
   it("says an old link's kind is off in words", () => {
@@ -104,9 +132,25 @@ describe("switchKinds", () => {
     expect(switchKinds(project({}, ["rfi"]), "submittal")).toEqual(["rfi"]);
   });
 
-  it("lists RFIs always among the enabled kinds", () => {
-    expect(enabledKinds({ itemKinds: ["submittal"] })).toEqual(["rfi", "submittal"]);
+  it("lists the enabled kinds in the app's order; RFIs can be off", () => {
+    expect(enabledKinds({ itemKinds: ["submittal"] })).toEqual(["submittal"]);
+    expect(enabledKinds({ itemKinds: ["submittal", "rfi"] })).toEqual(BOTH);
+    expect(enabledKinds({ itemKinds: ["bogus"] })).toEqual(["rfi"]);
+    expect(enabledKinds({ itemKinds: [] })).toEqual(["rfi"]);
     expect(enabledKinds({})).toEqual(["rfi"]);
+  });
+
+  it("opens a project on its first enabled kind", () => {
+    expect(landingKind({ itemKinds: BOTH })).toBe("rfi");
+    expect(landingKind({ itemKinds: ["submittal"] })).toBe("submittal");
+    expect(landingKind(null)).toBe("rfi");
+  });
+
+  it("offers no switch for a project with Submittals only", () => {
+    const only = { id: "p", itemKinds: ["submittal"], kinds: { submittal: { detailCompleteAt: null } } };
+    expect(switchKinds(only)).toEqual(["submittal"]);
+    expect(switchKinds(only, "submittal")).toEqual(["submittal"]);
+    expect(switchKinds({ ...only, kinds: { submittal: { detailCompleteAt: "x" } } }, "submittal")).toEqual(["submittal"]);
   });
 
   it("knows a kind's first read and source name", () => {

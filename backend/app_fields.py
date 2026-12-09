@@ -9,6 +9,7 @@ import csv
 import logging
 import os
 import tempfile
+import time
 import zipfile
 from typing import Any, Callable
 
@@ -18,18 +19,20 @@ from fastapi.responses import JSONResponse
 from openpyxl.utils.exceptions import InvalidFileException
 from starlette.concurrency import run_in_threadpool
 
-from backend import item_kinds
+from backend import item_kinds, sync_core
 from backend.access import allowed
 from backend.acc.fields import BUILTIN_RFI_FIELDS
 from backend.api_deps import DB_ERRORS, ProjectCtx, project_access
 from backend.catalog import catalog_json, catalog_usage, load_catalog
 from backend.errors import DuplicateName, Forbidden, StaleCatalog
+from backend.store import AuditQuery
 from backend.import_acc_export import (
     MAX_CELLS as IMPORT_MAX_CELLS,
     MAX_ROWS as IMPORT_MAX_ROWS,
     ExportTooLarge,
     import_export,
 )
+from backend.import_submittal_export import SyncBusy, import_submittal_export
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +45,24 @@ _XLSX_MAGIC = b"PK\x03\x04"
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 # What a malformed upload raises while being read (never shown: the client gets a code).
 _UNREADABLE = (ValueError, KeyError, zipfile.BadZipFile, csv.Error, InvalidFileException)
+# A submittal import writes its names under the submittal sync lock (the sync rebuilds the
+# company / role lists): it waits this long for a running sync (busy -> 409 `sync_running`),
+# well below the browser's 60 s upload timeout, so the client always gets the 409.
+IMPORT_LOCK_WAIT = 20.0
+IMPORT_LOCK_RETRY = 0.5
+IMPORT_LOCK_CHECKOUT = 1.0
+_IMPORT_AUDIT_KEYS = {
+    item_kinds.RFI: ("rows", "joined", "fieldsNamed", "optionsNamed", "peopleNamed"),
+    item_kinds.SUBMITTAL: ("rows", "joined", "companiesNamed", "rolesNamed", "peopleNamed",
+                           "peopleCompanies"),
+}
+# how far back the last-import read looks (newest audit rows of the action, any kind)
+_LAST_IMPORT_SCAN = 200
+
+
+def _import_sleep(seconds: float) -> None:
+    """The submittal import's lock wait (a seam for tests)."""
+    time.sleep(seconds)
 
 
 def _coded(code: str, status: int, **extra) -> JSONResponse:
@@ -198,12 +219,18 @@ def add_field_routes(app: FastAPI) -> None:
             **changes))
 
     @app.post("/api/projects/{pid}/fields/import")
-    async def import_fields(request: Request,
+    async def import_fields(request: Request, kind: str = "rfi",
                             ctx: ProjectCtx = Depends(project_access("edit_settings"))):
-        """Upload an ACC RFI log export (multipart `file`: .xlsx/.xlsm/.csv, at most 10 MB;
-        `dryRun` form field or query: preview, nothing written). Returns the import's id-free
-        summary; an applied import is audited `fields_imported`. The body is read only after
-        the access check."""
+        """Upload an ACC log export of the document `kind` (RFI log: field / option / people
+        names into the catalog; Submittals log: company / role / people names, custom
+        columns checked; multipart `file`: .xlsx/.xlsm/.csv, at most 10 MB; `dryRun` form
+        field or query: preview, nothing written). Returns the import's id-free summary; an
+        applied import is audited `fields_imported` (with `itemKind`). A submittal import
+        writes under the submittal sync lock (busy -> 409 `sync_running`, nothing written).
+        The body is read only after the access check."""
+        refused = _kind_refused(kind, ctx.project)
+        if refused is not None:
+            return refused
         declared = request.headers.get("content-length", "")
         if declared.isdigit() and int(declared) > IMPORT_MAX_BYTES + _MULTIPART_SLACK:
             return _coded("file_too_large", 413, maxMb=IMPORT_MAX_MB)
@@ -224,8 +251,19 @@ def add_field_routes(app: FastAPI) -> None:
             return error
         store = request.app.state.store
         try:
-            summary = await run_in_threadpool(import_export, path, store, ctx.pid,
-                                              dry_run, ctx.user.upn)
+            if kind == item_kinds.SUBMITTAL:
+                def lock():
+                    return sync_core.waiting_sync_lock(
+                        store, ctx.pid, lambda sec: _import_sleep(sec), IMPORT_LOCK_WAIT,
+                        IMPORT_LOCK_RETRY, kind=kind, checkout_timeout=IMPORT_LOCK_CHECKOUT)
+
+                summary = await run_in_threadpool(import_submittal_export, path, store,
+                                                  ctx.pid, dry_run, ctx.user.upn, lock)
+            else:
+                summary = await run_in_threadpool(import_export, path, store, ctx.pid,
+                                                  dry_run, ctx.user.upn)
+        except SyncBusy:
+            return _coded("sync_running", 409)
         except ExportTooLarge:  # a valid file, just too big to read: its own code
             logger.warning("fields import: export over the row/cell limits")
             return _coded("export_too_large", 413, maxRows=IMPORT_MAX_ROWS,
@@ -239,15 +277,32 @@ def add_field_routes(app: FastAPI) -> None:
         ui = summary["ui"]
         if not dry_run:
             await run_in_threadpool(store.add_audit, ctx.pid, ctx.user.upn, "fields_imported", {
-                k: ui[k] for k in ("rows", "joined", "fieldsNamed", "optionsNamed",
-                                   "peopleNamed")} | {"conflicts": len(ui["conflicts"])})
+                k: ui[k] for k in _IMPORT_AUDIT_KEYS[kind]} | {
+                    "conflicts": len(ui["conflicts"]), "itemKind": kind})
         return ui
+
+    @app.get("/api/projects/{pid}/fields/import/last")
+    def last_import(request: Request, kind: str = "rfi",
+                    ctx: ProjectCtx = Depends(project_access("view"))):
+        """When an ACC export of `kind` was last applied (`fields_imported` audit rows; one
+        without `itemKind` is an RFI import): `{imported, at}`; never who."""
+        refused = _kind_refused(kind, ctx.project)
+        if refused is not None:
+            return refused
+        rows = request.app.state.store.search_audit(
+            AuditQuery(project_id=ctx.pid, actions=("fields_imported",)), _LAST_IMPORT_SCAN)
+        for row in rows:
+            if ((row.get("detail") or {}).get("itemKind") or item_kinds.RFI) == kind:
+                at = row.get("at")
+                return {"imported": True, "at": at.isoformat() if at is not None else None}
+        return {"imported": False, "at": None}
 
     @app.get("/api/projects/{pid}/rfis/attributes")
     def rfi_attributes(request: Request, ctx: ProjectCtx = Depends(project_access("view"))):
         """Legacy alias (until the frontend reads /fields): the visible catalog fields in the
         old shape, from the project catalog. Database unavailable -> built-ins only
-        (never raw custom keys)."""
+        (never raw custom keys). 404 `kind_not_enabled` while RFIs are off."""
+        ctx.require_rfis()
         try:
             catalog = load_catalog(request.app.state.store, ctx.pid)
         except DB_ERRORS as e:

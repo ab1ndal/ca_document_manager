@@ -1304,6 +1304,23 @@ def test_people_activity_source_and_companies(store):
     assert store.get_companies("other-project") == {}
 
 
+def test_fill_people_companies_only_fills_missing(store):
+    """Only a missing company of a stored person: the name, its rank and a known company
+    stay; unknown ids and blanks ignored; a repeat writes nothing (generation unchanged)."""
+    store.merge_people(P, {"A1": "Ann", "B1": "Bo"}, "activity", companies={"B1": "Bo Co"})
+    assert store.fill_people_companies(P, {"A1": "Acme", "B1": "Other", "Z9": "Nobody",
+                                           "": "x"}) == 1
+    assert store.get_people(P) == {"A1": "Ann", "B1": "Bo"}
+    assert store.get_companies(P) == {"A1": "Acme", "B1": "Bo Co"}
+    # the name's rank is untouched: an equal-rank source still renames
+    assert store.merge_people(P, {"A1": "Ann Lee"}, "activity") == 1
+    gen = store.view_generation(P)
+    assert store.fill_people_companies(P, {"A1": "Acme"}) == 0
+    assert store.fill_people_companies(P, {}) == 0
+    assert store.view_generation(P) == gen
+    assert store.fill_people_companies("other-project", {"A1": "Acme"}) == 0
+
+
 def test_activity_signatures_and_derived(store):
     t1 = parse_ts("2026-01-02T03:04:05Z")
     assert store.get_activity_signatures(P) == {}
@@ -1577,6 +1594,23 @@ def test_prewarm_recents_config_keeps_view_generation(store, clock):
     assert store.get_config(P, PREWARM_RECENT_KEY) == {**value, "groups": []}
     store.set_config(P, "locations", {"a": "b"})
     assert store.view_generation(P) != g
+
+
+def test_item_kind_check_config_keeps_view_generation(store, clock):
+    """The document-type read checks (`item_kind_check:<kind>`) are no view input: writing
+    them moves neither the RFI nor the submittal generation."""
+    from backend.store import VIEW_GENERATION_SKIP_CONFIG
+
+    for key in ("item_kind_check:rfi", "item_kind_check:submittal"):
+        assert key in VIEW_GENERATION_SKIP_CONFIG
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    g_rfi = store.view_generation(P)
+    g_sub = store.view_generation(P, "submittal")
+    store.set_config(P, "item_kind_check:rfi", {"ok": True, "code": None, "at": "t1"})
+    store.set_config(P, "item_kind_check:submittal",
+                     {"ok": False, "code": "submittals_forbidden", "at": "t2"})
+    assert store.view_generation(P) == g_rfi
+    assert store.view_generation(P, "submittal") == g_sub
 
 
 def test_token_refresh_keeps_view_generation(store, clock):
@@ -2199,7 +2233,9 @@ def test_set_platform_project_change_clears_lookups_when_unlocked(store, clock):
         "people": 0, "attachment_crawl": 0, "rfi_derived": 0, "attribute_labels": 0,
         "catalog_fields": 0, "catalog_options": 0, "catalog_versions": 0, "views": 0,
         "view_decisions": 0, "highlight_rules": 0, "internal_columns": 0,
-        "internal_values": 0, "directory_initials": 0, "directory_people": 0}
+        "internal_values": 0, "directory_initials": 0, "directory_people": 0,
+        "submittals": 0, "submittal_derived": 0, "submittal_crawl": 0, "submittal_lookups": 0,
+        "submittal_sync_state": 0, "item_kind_state": 0, "submittal_revisions": 0}
 
 
 def test_set_platform_project_locked_while_sync_lock_held(store):
@@ -7398,7 +7434,7 @@ def test_set_item_kinds_audited(store, clock):
     store.create_project(P, "Proj", "acc", "a@nyase.com")
     before = store.get_project(P)["updated_at"]
     clock.advance(minutes=1)
-    row = store.set_item_kinds(P, ["submittal"], SUB_BY)
+    row = store.set_item_kinds(P, ["submittal", "rfi"], SUB_BY)
     assert row["item_kinds"] == ["rfi", "submittal"] == store.get_project(P)["item_kinds"]
     assert store.get_project(P)["updated_at"] > before
     assert store.get_project(P)["updated_by"] == SUB_BY
@@ -7408,9 +7444,85 @@ def test_set_item_kinds_audited(store, clock):
         store.set_item_kinds(P, ["bogus"], SUB_BY)
     with pytest.raises(ValueError):
         store.update_project(P, {"item_kinds": ["rfi", "submittal"]}, SUB_BY)
-    assert store.set_item_kinds(P, [], SUB_BY)["item_kinds"] == ["rfi"]
     with pytest.raises(KeyError):
         store.set_item_kinds("nobody", ["rfi"], SUB_BY)
+
+
+def test_set_item_kinds_rfi_off(store, clock):
+    """RFIs are no longer forced on: a list without `rfi` means RFIs off (setup flow)."""
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    clock.advance(minutes=1)
+    row = store.set_item_kinds(P, ["submittal"], SUB_BY)
+    assert row["item_kinds"] == ["submittal"] == store.get_project(P)["item_kinds"]
+    (audit,) = [a for a in store.list_audit(P) if a["action"] == "item_kinds_set"]
+    assert audit["detail"] == {"before": ["rfi"], "after": ["submittal"]}
+    # and back on: ALL_KINDS order, one more audit row
+    assert store.set_item_kinds(P, ["submittal", "rfi"], SUB_BY)["item_kinds"] == \
+        ["rfi", "submittal"]
+    details = [a["detail"] for a in store.list_audit(P) if a["action"] == "item_kinds_set"]
+    assert len(details) == 2
+    assert {"before": ["submittal"], "after": ["rfi", "submittal"]} in details
+
+
+def test_set_item_kinds_empty_refused(store, clock):
+    """At least one kind stays on: an empty list -> ValueError `no_kind_on`, nothing written."""
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.set_item_kinds(P, ["rfi", "submittal"], SUB_BY)
+    before = store.get_project(P)
+    clock.advance(minutes=1)
+    for empty in ([], (), set()):
+        with pytest.raises(ValueError, match="^no_kind_on$"):
+            store.set_item_kinds(P, empty, SUB_BY)
+    assert store.get_project(P) == before
+    assert len([a for a in store.list_audit(P) if a["action"] == "item_kinds_set"]) == 1
+
+
+def test_set_item_kinds_compare_and_set(store, clock):
+    """`expect` = the kinds the caller read: stored kinds that differ under the row lock ->
+    KindsChanged, nothing written; equal -> written as usual."""
+    from backend.store import KindsChanged
+    store.create_project(P, "Proj", "acc", "a@nyase.com")  # stored ["rfi"]
+    before = store.get_project(P)
+    clock.advance(minutes=1)
+    with pytest.raises(KindsChanged):
+        store.set_item_kinds(P, ["rfi", "submittal"], SUB_BY, expect=["submittal"])
+    assert store.get_project(P) == before
+    assert [a for a in store.list_audit(P) if a["action"] == "item_kinds_set"] == []
+    row = store.set_item_kinds(P, ["rfi", "submittal"], SUB_BY, expect=["rfi"])
+    assert row["item_kinds"] == ["rfi", "submittal"]
+    with pytest.raises(KindsChanged):  # a second writer read the old ["rfi"]
+        store.set_item_kinds(P, ["submittal"], SUB_BY, expect=("rfi",))
+    assert store.get_project(P)["item_kinds"] == ["rfi", "submittal"]
+
+
+def test_create_project_with_kinds(store):
+    """`create_project(..., item_kinds=)` stores the checked list; default today's ["rfi"]."""
+    p = store.create_project("ucsf-1", "UCSF", "acc", "a@nyase.com",
+                             item_kinds=["submittal", "rfi"])
+    assert p["item_kinds"] == ["rfi", "submittal"] == store.get_project("ucsf-1")["item_kinds"]
+    assert store.create_project("abc-2", "Alpha", "acc", "a@nyase.com")["item_kinds"] == ["rfi"]
+    assert store.create_project("sub-3", "Subs", "acc", "a@nyase.com",
+                                item_kinds=["submittal"])["item_kinds"] == ["submittal"]
+    for bad, match in ((["bogus"], "unknown item kinds"), ([], "^no_kind_on$"),
+                       ("rfi", "must be a list")):
+        with pytest.raises(ValueError, match=match):
+            store.create_project("bad-4", "Bad", "acc", "a@nyase.com", item_kinds=bad)
+    assert store.get_project("bad-4") is None
+
+
+def test_row_counts_include_submittals(store, clock):
+    """`project_row_counts` covers the submittal tables too (they pin the platform project)."""
+    from backend.store import PROJECT_DATA_TABLES, SUBMITTAL_DATA_TABLES
+
+    _sub_store(store)
+    counts = store.project_row_counts(P)
+    assert tuple(counts) == PROJECT_DATA_TABLES + SUBMITTAL_DATA_TABLES
+    assert not any(counts[t] for t in SUBMITTAL_DATA_TABLES)
+    store.upsert_submittals(P, [_sub("s1"), _sub("s2")], now=clock())
+    store.set_submittal_lookups(P, {"responses": {"a": "Approved"}}, now=clock())
+    counts = store.project_row_counts(P)
+    assert counts["submittals"] == 2 and counts["submittal_lookups"] == 1
+    assert counts["rfis"] == 0
 
 
 def test_upsert_writes_mark_and_group_change(store, clock):

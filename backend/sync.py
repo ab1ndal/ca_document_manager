@@ -70,7 +70,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Callable
 
-from backend import history_names, obs
+from backend import history_names, item_kinds, obs
 from backend.acc import stats as acc_stats
 from backend.version import APP_VERSION
 from backend.activity import activity_signature, harvest_people, received_at
@@ -1822,6 +1822,16 @@ def _effective_kind(store: Store, project_id: str, mode: str) -> tuple[str, date
     return "incremental", watermark
 
 
+KIND_NOT_ENABLED = "kind_not_enabled"  # a public error code (`api_deps.PUBLIC_ERROR_CODES`)
+RFIS_OFF_TEXT = "RFIs are turned off for this project"
+
+
+def _rfis_off(store: Store, project_id: str) -> bool:
+    """The project has RFIs switched off (a deleted project is left to the other checks)."""
+    project = store.get_project(project_id)
+    return project is not None and item_kinds.RFI not in item_kinds.enabled_kinds(project)
+
+
 def _pick_still_valid(store: Store, project_id: str, expect_platform) -> bool:
     """Under the sync lock (a changed pick is refused while it is held): the project is still
     syncable and its stored platform project is the one the client was built for."""
@@ -1837,6 +1847,10 @@ def _run_locked(acc: AccLike, store: Store, project_id: str, mode: str, lock: Sy
                 now: Callable[[], datetime], max_attempts: int,
                 allow_full_fallback: bool = True, lookups: bool = True, *,
                 expect_platform, trigger: str = "cli") -> dict:
+    if _rfis_off(store, project_id):
+        # RFIs switched off after the job was queued: nothing read, nothing written
+        logger.info("sync %s %s skipped: RFIs are turned off", project_id, mode)
+        return _result("skipped", mode, error=KIND_NOT_ENABLED)
     if expect_platform is not NO_PICK_CHECK and not _pick_still_valid(
             store, project_id, expect_platform):
         # the pick or identity changed after the gate passed: write nothing (no sync_state,
@@ -2057,6 +2071,8 @@ def backfill_attachments(acc: AccLike, store: Store, project_id: str, *, expect_
                        max_attempts=DEFAULT_MAX_ATTEMPTS)
             error = None
             try:
+                if _rfis_off(store, project_id):  # turned off since the last batch
+                    return result("skipped", KIND_NOT_ENABLED)
                 if expect_platform is not NO_PICK_CHECK and not _pick_still_valid(
                         store, project_id, expect_platform):
                     return result("skipped", PLATFORM_PICK_CHANGED)
@@ -2188,6 +2204,8 @@ def backfill_history(acc: AccLike, store: Store, project_id: str, *, expect_plat
             error = None
             read: list[str] = []
             try:
+                if _rfis_off(store, project_id):  # turned off since the last batch
+                    return result("skipped", KIND_NOT_ENABLED)
                 if expect_platform is not NO_PICK_CHECK and not _pick_still_valid(
                         store, project_id, expect_platform):
                     return result("skipped", PLATFORM_PICK_CHANGED)
@@ -2243,10 +2261,15 @@ def backfill_history(acc: AccLike, store: Store, project_id: str, *, expect_plat
 
 # ====================================================================== CLI
 
+class RfisOff(Exception):
+    """The CLI's project has RFIs switched off (the CLI reads RFIs only): exit 2."""
+
+
 def _build(project_id: str):
     """Settings, migrated pool (max_size=2), Postgres store and the project's ACC client.
     Returns (acc, store, pool, platform_id) - the platform project the client was built
-    for, re-checked by every sync under the lock."""
+    for, re-checked by every sync under the lock. RFIs switched off -> RfisOff (pool
+    closed, no client built, nothing read from ACC)."""
     from backend.acc.client import AccClient
     from backend.pg_store import open_store
     from backend.settings import Settings
@@ -2257,6 +2280,8 @@ def _build(project_id: str):
         project = store.get_project(project_id)
         if project is None:
             raise ValueError(f"project {project_id!r} not found")
+        if item_kinds.RFI not in item_kinds.enabled_kinds(project):
+            raise RfisOff(project_id)
         platform = (project.get("connector_settings") or {}).get("project_id")
         return AccClient(settings, store, project_id, platform), store, pool, platform
     except BaseException:
@@ -2264,13 +2289,24 @@ def _build(project_id: str):
         raise
 
 
+def _say_rfis_off() -> int:
+    print(f"{RFIS_OFF_TEXT}: nothing read (turn RFIs on in Project setup -> Document types)",
+          file=sys.stderr, flush=True)
+    return 2
+
+
 def _backfill_history_cli(project_id: str, opts: dict) -> int:
-    acc, store, pool, platform = _build(project_id)
+    try:
+        acc, store, pool, platform = _build(project_id)
+    except RfisOff:
+        return _say_rfis_off()
     try:
         result = backfill_history(acc, store, project_id, expect_platform=platform, **opts)
     finally:
         pool.close()
     print(json.dumps(result, default=str), flush=True)
+    if result.get("error") == KIND_NOT_ENABLED:  # RFIs turned off between batches
+        return _say_rfis_off()
     c = result.get("counts") or {}
     pending = c.get("history_pending")
     print(f"history backfill {result['status']}: read {c.get('activity_rfis', 0)} "
@@ -2327,13 +2363,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.backfill_attachments:
         if args.mode or args.every is not None:
             parser.error("--backfill-attachments takes no --mode / --every")
-        acc, store, pool, platform = _build(args.project)
+        try:
+            acc, store, pool, platform = _build(args.project)
+        except RfisOff:
+            return _say_rfis_off()
         try:
             result = backfill_attachments(acc, store, args.project, expect_platform=platform,
                                           **opts)
         finally:
             pool.close()
         print(json.dumps(result, default=str), flush=True)
+        if result.get("error") == KIND_NOT_ENABLED:  # RFIs turned off between batches
+            return _say_rfis_off()
         if result["status"] in ("ok", "warning"):
             return 0
         pending = (result.get("counts") or {}).get("attachments_pending")
@@ -2360,10 +2401,16 @@ def main(argv: list[str] | None = None) -> int:
                                   acc_stats.diff(acc_before,
                                                  acc_stats.calls_by_project(args.project)),
                                   _utcnow)
+            except RfisOff:  # never a loop error: nothing to sync until RFIs are on again
+                return _say_rfis_off()
             except Exception as e:  # noqa: BLE001 - e.g. DB unreachable; the loop survives
                 logger.exception("sync %s failed", args.mode)
                 result = _result("error", args.mode, error=error_text(e, limit=MAX_ERROR_LEN))
             print(json.dumps(result, default=str), flush=True)
+            if result.get("error") == KIND_NOT_ENABLED:
+                # RFIs turned off after the start (e.g. mid `--every` loop): nothing to sync
+                # until they are on again
+                return _say_rfis_off()
             if result.get("error") == PLATFORM_PICK_CHANGED and deps is not None:
                 # the pick changed (or is not verified yet): rebuild the client next time
                 if deps[2] is not None:

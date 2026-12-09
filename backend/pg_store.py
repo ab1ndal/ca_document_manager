@@ -66,6 +66,7 @@ from backend.store import (
     PLATFORM_CONFIG_PREFIXES,
     PLATFORM_PROJECT_LOCKED,
     PROJECT_DATA_TABLES,
+    SUBMITTAL_DATA_TABLES,
     CATALOG_FIELD_COLS,
     CATALOG_OPTION_COLS,
     SETTINGS_AUDIT_ACTIONS,
@@ -140,7 +141,9 @@ from backend.store import (
     check_lookup_lists,
     check_state_kind,
     check_sync_item_kind,
+    KindsChanged,
     checked_item_kinds,
+    stored_kinds,
     plan_submittal_derivation,
     rank_submittal_matches,
     submittal_stored_data,
@@ -1339,17 +1342,19 @@ class PostgresStore:
     # ------------------------------------------------------------ register existing
 
     @staticmethod
-    def _row_counts(conn, project_id) -> dict[str, int]:
-        # table names come from the PROJECT_DATA_TABLES constant, never from input
+    def _row_counts(conn, project_id, tables=PROJECT_DATA_TABLES) -> dict[str, int]:
+        # table names come from the PROJECT_DATA_TABLES / SUBMITTAL_DATA_TABLES constants,
+        # never from input
         sql = " UNION ALL ".join(
             f"SELECT '{t}', count(*) FROM {t} WHERE project_id = %(pid)s"
-            for t in PROJECT_DATA_TABLES)
+            for t in tables)
         rows = dict(conn.execute(sql, {"pid": project_id}).fetchall())
-        return {t: int(rows.get(t, 0)) for t in PROJECT_DATA_TABLES}
+        return {t: int(rows.get(t, 0)) for t in tables}
 
     def project_row_counts(self, project_id) -> dict[str, int]:
         with self._tx() as conn:
-            return self._row_counts(conn, project_id)
+            return self._row_counts(conn, project_id,
+                                    PROJECT_DATA_TABLES + SUBMITTAL_DATA_TABLES)
 
     def register_existing(self, project_id, name, by, seed_people) -> dict:
         check_new_project(project_id, "acc")
@@ -1453,18 +1458,20 @@ class PostgresStore:
                         (project_id,)).fetchone() is None:
             raise KeyError(project_id)
 
-    def create_project(self, project_id, name, connector, by) -> dict:
+    def create_project(self, project_id, name, connector, by, item_kinds=None) -> dict:
         check_new_project(project_id, connector)
+        kinds = checked_item_kinds(["rfi"] if item_kinds is None else item_kinds)
         now = self.now()
         try:
             with self._tx() as conn:
                 row = conn.execute(
                     # conditions_mode named (the column default is still 'legacy')
                     "INSERT INTO projects (id, name, connector, scope, status, conditions_mode,"
-                    " created_at, created_by, updated_at, updated_by)"
-                    " VALUES (%s, %s, %s, %s, 'setup', 'conditions', %s, %s, %s, %s)"
+                    " item_kinds, created_at, created_by, updated_at, updated_by)"
+                    " VALUES (%s, %s, %s, %s, 'setup', 'conditions', %s, %s, %s, %s, %s)"
                     f" RETURNING {_PROJECT_COLS}",
-                    (project_id, name, connector, Jsonb(default_scope()), now, by, now, by)
+                    (project_id, name, connector, Jsonb(default_scope()), Jsonb(kinds),
+                     now, by, now, by)
                 ).fetchone()
                 self._audit(conn, project_id, by, "project_created",
                             {"name": name, "connector": connector})
@@ -4173,6 +4180,18 @@ class PostgresStore:
                 (list(companies), list(companies.values()), project_id))
         return changed
 
+    def fill_people_companies(self, project_id, companies) -> int:
+        companies = clean_people(companies)
+        if not companies:
+            return 0
+        with self._tx() as conn:
+            return conn.execute(
+                "UPDATE people SET company = t.c"
+                " FROM unnest(%s::text[], %s::text[]) AS t(u, c)"
+                " WHERE people.project_id = %s AND people.user_id = t.u"
+                "   AND people.company IS NULL",
+                (list(companies), list(companies.values()), project_id)).rowcount
+
     def get_people(self, project_id) -> dict[str, str]:
         with self._tx() as conn:
             return {r[0]: r[1] for r in conn.execute(
@@ -6068,13 +6087,15 @@ class PostgresStore:
         return conn.execute(sql, (project_id, kind, *vals, self.now(), by)
                             ).fetchone() is not None
 
-    def set_item_kinds(self, project_id, kinds, by) -> dict:
+    def set_item_kinds(self, project_id, kinds, by, *, expect=None) -> dict:
         after = checked_item_kinds(kinds)
         with self._tx() as conn:
             row = conn.execute("SELECT item_kinds FROM projects WHERE id = %s FOR UPDATE",
                                (project_id,)).fetchone()
             if row is None:
                 raise KeyError(project_id)
+            if expect is not None and stored_kinds(row[0]) != list(expect):
+                raise KindsChanged()
             before = list(row[0] or [item_kinds.RFI])
             if before == after:
                 row = conn.execute(f"SELECT {_PROJECT_COLS} FROM projects WHERE id = %s",

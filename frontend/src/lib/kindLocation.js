@@ -1,9 +1,10 @@
-// Which document kind a project page shows (RFIs, or Submittals when the project has them on):
+// Which document kind a project page shows (each kind can be turned off; at least one is on):
 // the URL's `?kind=` (shareable), else the kind this user last opened in this project
 // (localStorage under `projectKey(pid, "itemKind")`, so it is per signed-in user and purged with
-// the other caches on sign-out), else RFIs. RFI URLs carry no `?kind=`, as before submittals.
+// the other caches on sign-out), else the project's landing kind (its first enabled kind: RFIs
+// when on). RFI URLs carry no `?kind=`, as before submittals.
 
-import { DEFAULT_KIND, KIND_UI, kindUi, normalizeKind } from "./itemKinds.js";
+import { ALL_KINDS, DEFAULT_KIND, KIND_UI, kindUi, normalizeKind } from "./itemKinds.js";
 import { projectKey } from "./viewCache.js";
 
 export const KIND_PARAM = "kind";
@@ -30,30 +31,52 @@ export function requestedKind(search) {
   return null;
 }
 
-/** The kinds a project has switched on (the project JSON's `itemKinds`); RFIs always. */
+/**
+ * The kinds a project has switched on (the project JSON's `itemKinds`), in the app's order.
+ * Any kind can be off (RFIs too); a project without a readable list (an older server, the
+ * list entry before the detail loads) has RFIs, as the server says for a project never set.
+ */
 export function enabledKinds(project) {
-  const list = Array.isArray(project?.itemKinds) ? project.itemKinds.filter(isKnown) : [];
-  return list.includes(DEFAULT_KIND) ? list : [DEFAULT_KIND, ...list];
+  const stored = Array.isArray(project?.itemKinds) ? project.itemKinds : [];
+  const list = ALL_KINDS.filter((k) => stored.includes(k));
+  return list.length ? list : [DEFAULT_KIND];
 }
+
+/** The kind a project opens on: its first enabled kind (RFIs when on). */
+export const landingKind = (project) => enabledKinds(project)[0];
 
 /**
  * The kind to show: the requested one when known and switched on, else the remembered one when
- * switched on, else RFIs. `refused` = the requested kind when it is known but not switched on
- * (an old link: the page says so), "unknown" for a value that is no kind, else null; either
- * way the URL's `?kind=` is to be removed.
+ * switched on, else the landing kind (the first of `enabled`). `refused` = the requested kind
+ * when it is known but not switched on (an old link: the page says so), "unknown" for a value
+ * that is no kind, else null; either way the URL's `?kind=` is to be removed.
  */
 export function resolveKind({ requested = null, remembered = null, enabled = [DEFAULT_KIND] } = {}) {
-  const on = (k) => isKnown(k) && (k === DEFAULT_KIND || enabled.includes(k));
+  const kinds = Array.isArray(enabled) && enabled.some(isKnown) ? enabled.filter(isKnown) : [DEFAULT_KIND];
+  const on = (k) => isKnown(k) && kinds.includes(k);
+  const fallback = on(remembered) ? remembered : kinds[0];
   if (requested !== null && requested !== undefined) {
     if (on(requested)) return { kind: requested, refused: null };
-    return { kind: on(remembered) ? remembered : DEFAULT_KIND, refused: isKnown(requested) ? requested : "unknown" };
+    return { kind: fallback, refused: isKnown(requested) ? requested : "unknown" };
   }
-  return { kind: on(remembered) ? remembered : DEFAULT_KIND, refused: null };
+  return { kind: fallback, refused: null };
 }
 
-/** Whether choosing between `requested` and `remembered` needs the project's enabled kinds. */
-export const needsEnabledKinds = (requested, remembered) =>
-  (requested != null && requested !== DEFAULT_KIND) || (requested == null && isKnown(remembered) && remembered !== DEFAULT_KIND);
+/** Whether `project` (a list entry or the detail) carries its enabled kinds (`itemKinds`). */
+export const knowsKinds = (project) =>
+  Array.isArray(project?.itemKinds) && project.itemKinds.some(isKnown);
+
+/**
+ * Whether choosing the kind needs the project's enabled kinds from its detail: never when
+ * `project` (the list entry) already carries them (`itemKinds`, newer servers); else a non-RFI
+ * kind asked or remembered, or nothing at all (a first visit: the landing kind depends on the
+ * project). RFIs asked (an `?rfi=` link) or remembered show at once; when RFIs turned out to be
+ * off, the page moves to the landing kind once the detail says so.
+ */
+export const needsEnabledKinds = (requested, remembered, project = null) => {
+  if (knowsKinds(project)) return false;
+  return requested != null ? requested !== DEFAULT_KIND : remembered !== DEFAULT_KIND;
+};
 
 /** The toast for an old link to a kind the project has not switched on. */
 export const kindOffText = (kind) =>
@@ -109,16 +132,17 @@ export function writeKindToUrl(kind, { switching = false } = {}) {
 }
 
 /**
- * The kinds the header switch offers: RFIs plus every switched-on kind whose first full read is
- * done (`kinds.<kind>.detailCompleteAt` in the project detail; a run ending with warnings
- * counts), plus `current` (the kind shown) when switched on, so a page of another kind whose
- * first read still runs (or whose detail has no `kinds` entry yet) always has the way back to
- * RFIs. Fewer than two: no switch.
+ * The kinds the header switch offers: the landing kind plus every switched-on kind whose first
+ * full read is done (`kinds.<kind>.detailCompleteAt` in the project detail; a run ending with
+ * warnings counts), plus `current` (the kind shown) when switched on, so a page of another kind
+ * whose first read still runs (or whose detail has no `kinds` entry yet) always has the way back
+ * to the landing kind. Fewer than two (e.g. a project with Submittals only): no switch.
  */
-export function switchKinds(project, current = DEFAULT_KIND) {
+export function switchKinds(project, current = null) {
   const kinds = project?.kinds && typeof project.kinds === "object" ? project.kinds : {};
+  const landing = landingKind(project);
   return enabledKinds(project).filter(
-    (k) => k === DEFAULT_KIND || k === current || !!kinds[k]?.detailCompleteAt
+    (k) => k === landing || k === current || !!kinds[k]?.detailCompleteAt
   );
 }
 

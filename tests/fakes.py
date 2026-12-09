@@ -75,6 +75,7 @@ from backend.store import (
     LEGACY_CONNECTION_ID,
     PLATFORM_PROJECT_LOCKED,
     PROJECT_DATA_TABLES,
+    SUBMITTAL_DATA_TABLES,
     SETTINGS_AUDIT_ACTIONS,
     UNSET,
     Credentials,
@@ -143,7 +144,9 @@ from backend.store import (
     check_lookup_lists,
     check_state_kind,
     check_sync_item_kind,
+    KindsChanged,
     checked_item_kinds,
+    stored_kinds,
     files_sig_current,
     plan_submittal_derivation,
     rank_submittal_matches,
@@ -555,6 +558,13 @@ class InMemoryStore:
                 "directory_people": sum(1 for k in self._directory if k[0] == project_id),
             }
             assert tuple(counts) == PROJECT_DATA_TABLES
+            sub = {
+                "submittals": self._subs, "submittal_derived": self._sub_derived,
+                "submittal_crawl": self._sub_crawl, "submittal_lookups": self._sub_lookups,
+                "submittal_sync_state": self._sub_sync, "item_kind_state": self._kind_state,
+                "submittal_revisions": self._sub_revs}
+            counts.update({t: sum(1 for k in sub[t] if k[0] == project_id) for t in sub})
+            assert tuple(counts) == PROJECT_DATA_TABLES + SUBMITTAL_DATA_TABLES
             return counts
 
     def register_existing(self, project_id, name, by, seed_people) -> dict:
@@ -564,7 +574,8 @@ class InMemoryStore:
             if project_id in self._projects:
                 raise ValueError(f"project {project_id!r} already exists")
             legacy = self._conns.get(LEGACY_CONNECTION_ID)
-            counts = self.project_row_counts(project_id)
+            counts = {t: n for t, n in self.project_row_counts(project_id).items()
+                      if t in PROJECT_DATA_TABLES}  # today's table set, as Postgres reports
             if legacy is None and not any(counts.values()):
                 raise ValueError(f"nothing to register under {project_id!r}")
             if legacy is not None and project_id in self._conns:
@@ -644,15 +655,16 @@ class InMemoryStore:
                             "project_id": project_id, "action": action,
                             "detail": copy.deepcopy(detail)})
 
-    def create_project(self, project_id, name, connector, by) -> dict:
+    def create_project(self, project_id, name, connector, by, item_kinds=None) -> dict:
         check_new_project(project_id, connector)
+        kinds = checked_item_kinds(["rfi"] if item_kinds is None else item_kinds)
         with self._lock:
             if project_id in self._projects:
                 raise ValueError(f"project {project_id!r} already exists")
             now = self.now()
             self._projects[project_id] = {
                 "id": project_id, "name": name, "connector": connector,
-                "connector_settings": {}, "item_kinds": ["rfi"], "scope": default_scope(),
+                "connector_settings": {}, "item_kinds": kinds, "scope": default_scope(),
                 "status": "setup", "created_at": now, "created_by": by,
                 "updated_at": now, "updated_by": by,
                 "scope_version": 0, "scope_hash": None, "involvement_hash": None,
@@ -4315,11 +4327,13 @@ class InMemoryStore:
         with self._lock:
             return self._put_kind_state(project_id, kind, fields)
 
-    def set_item_kinds(self, project_id, kinds, by) -> dict:
+    def set_item_kinds(self, project_id, kinds, by, *, expect=None) -> dict:
         after = checked_item_kinds(kinds)
         with self._lock:
             self._need_project(project_id)
             p = self._projects[project_id]
+            if expect is not None and stored_kinds(p.get("item_kinds")) != list(expect):
+                raise KindsChanged()
             before = list(p.get("item_kinds") or ["rfi"])
             if before != after:
                 p["item_kinds"] = list(after)
@@ -4401,6 +4415,20 @@ class InMemoryStore:
     def get_companies(self, project_id) -> dict[str, str]:
         with self._lock:
             return dict(self._companies.get(project_id, {}))
+
+    def fill_people_companies(self, project_id, companies) -> int:
+        companies = clean_people(companies)
+        filled = 0
+        with self._lock:
+            stored = self._people.get(project_id, {})
+            comp = self._companies.setdefault(project_id, {})
+            for uid, company in companies.items():
+                if uid in stored and uid not in comp:
+                    comp[uid] = company
+                    filled += 1
+            if filled:
+                self._moved()
+        return filled
 
     def get_people(self, project_id) -> dict[str, str]:
         with self._lock:
@@ -4901,8 +4929,9 @@ _GENERATION_NEUTRAL = frozenset({
 # Writes that move it themselves (`_moved`), only when they changed something: a repeated
 # identical write leaves it unchanged, as in Postgres (no new row version).
 _GENERATION_SELF = frozenset({
-    "set_config", "merge_people", "set_locations", "set_activity_results",
-    "set_attachment_names", "set_activity_log", "set_rfi_comments", "mark_history_stale",
+    "set_config", "merge_people", "fill_people_companies", "set_locations",
+    "set_activity_results", "set_attachment_names", "set_activity_log", "set_rfi_comments",
+    "mark_history_stale",
     "set_received_v2", "record_discovered", "set_catalog_names", "upsert_search_rows",
     "upsert_detail_rows", "create_internal_column", "add_internal_columns",
     # Text -> Person conversion (Task 5b): rewrites views only when one lists a source

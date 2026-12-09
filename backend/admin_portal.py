@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from typing import Iterable, Iterator, Mapping
 from zoneinfo import ZoneInfo
 
+from backend import item_kinds
 from backend.settings import Settings, is_local_host
 
 PT = ZoneInfo("America/Los_Angeles")
@@ -228,8 +229,10 @@ AUDIT_LABELS: dict[str, str] = {
     "log_layouts_set": "Log layouts changed",
     "log_review_days_set": "Log review days changed",
     "review_business_days_set": "NYA review time changed",
+    "review_time_set": "NYA review time changed",
     # Fields
     "field_updated": "Field changed",
+    "fields_imported": "ACC export imported",
     "option_updated": "Field option changed",
     "internal_column_created": "NYA column created",
     "internal_column_updated": "NYA column changed",
@@ -259,6 +262,7 @@ AUDIT_LABELS: dict[str, str] = {
     "project_unregistered": "Project unregistered",
     "project_deleted": "Project deleted",
     "item_kinds_set": "Document types changed",
+    "item_kind_checked": "Document type read check",
     # the NYA list (migration 25)
     "firm_person_imported": "Added to the NYA list from Microsoft Entra",
     "firm_person_added": "Added to the NYA list",
@@ -339,9 +343,10 @@ AUDIT_GROUPS: dict[str, tuple[str, ...]] = {
         "highlight_rule_updated", "highlight_rule_enabled", "highlight_rule_disabled",
         "highlight_rule_deleted", "highlight_rule_reordered", "highlight_rules_migrated",
         "highlight_source_set", "log_layouts_set", "submittal_scope_updated",
-        "nya_parties_updated", "log_review_days_set", "review_business_days_set"),
+        "nya_parties_updated", "log_review_days_set", "review_business_days_set", "review_time_set"),
     "Fields": (
-        "field_updated", "option_updated", "internal_column_created", "internal_column_updated",
+        "field_updated", "option_updated", "fields_imported", "internal_column_created",
+        "internal_column_updated",
         "internal_column_archived", "internal_column_restored", "internal_column_converted",
         "internal_value_set", "inactive_person_assigned", "cell_lock_taken_over"),
     "Members and access": (
@@ -358,7 +363,7 @@ AUDIT_GROUPS: dict[str, tuple[str, ...]] = {
     "Connection and sync": (
         "connected", "disconnected", "connect_failed", "connection_user_set",
         "connection_user_cleared", "platform_project_set", "sync_requested",
-        "sync_backoff_cleared"),
+        "sync_backoff_cleared", "item_kind_checked"),
     "Exports and downloads": (
         "rfis_exported", "attachments_downloaded", "internal_values_read", "audit_exported"),
     "Other": ("project_created", "project_updated", "project_registered",
@@ -904,9 +909,12 @@ def firm_headline(summary: dict) -> dict:
 def firm_headline_eligible(project: dict, identity: dict | None) -> str | None:
     """None = eligible (non-archived, platform project set, identity with a user id;
     `connected` not required: a disconnected project keeps its numbers); else the reason
-    "archived" | "no_platform_project" | "never_connected"."""
+    "archived" | "rfis_off" (RFIs switched off: no RFI numbers) | "no_platform_project" |
+    "never_connected"."""
     if (project or {}).get("status") == "archived":
         return "archived"
+    if item_kinds.RFI not in item_kinds.enabled_kinds(project or {}):
+        return "rfis_off"
     if not ((project.get("connector_settings") or {}).get("project_id")):
         return "no_platform_project"
     if not identity or not identity.get("user_id"):

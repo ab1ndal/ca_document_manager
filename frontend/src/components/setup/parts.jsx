@@ -24,7 +24,7 @@ export function Section({ id, title, description, actions, children, className }
       id={id}
       tabIndex={id ? -1 : undefined}
       aria-labelledby={headingId}
-      className={cn("scroll-mt-4 rounded-2xl border border-slate-200 bg-white px-6 py-5 shadow-sm focus:outline-none", className)}
+      className={cn("scroll-mt-16 lg:scroll-mt-4 rounded-2xl border border-slate-200 bg-white px-6 py-5 shadow-sm focus:outline-none", className)}
     >
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between sm:gap-6">
         <div className="min-w-0 flex-1">
@@ -52,7 +52,7 @@ export function Block({ id, title, description, actions, children, className }) 
       role="group"
       aria-labelledby={headingId}
       className={cn(
-        "scroll-mt-4 focus:outline-none [&+&]:mt-6 [&+&]:border-t [&+&]:border-slate-100 [&+&]:pt-5",
+        "scroll-mt-16 lg:scroll-mt-4 focus:outline-none [&+&]:mt-6 [&+&]:border-t [&+&]:border-slate-100 [&+&]:pt-5",
         className
       )}
     >

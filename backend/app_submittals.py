@@ -156,7 +156,8 @@ def add_submittal_routes(app: FastAPI, *, audit_download: Callable[..., None],
         saved = None
         if view:
             try:
-                saved = stored_view(store_of(request), ctx.pid, view, ctx.user)
+                saved = stored_view(store_of(request), ctx.pid, view, ctx.user,
+                                    project=ctx.project)
             except NotFound:
                 saved = None
             if saved is not None and (saved.get("item_kind") or "rfi") != KIND:

@@ -2,7 +2,10 @@ import { describe, it, expect, vi } from "vitest";
 import { ApiError, ConflictError, ForbiddenError, NotFoundError } from "../api.js";
 import {
   IMPORT_INSTRUCTIONS,
+  SUBMITTAL_IMPORT_INSTRUCTIONS,
   STALE_CATALOG,
+  emptyCustomText,
+  importInstructions,
   builtinRows,
   builtinSummary,
   checkImportFile,
@@ -362,5 +365,75 @@ describe("fields missing names", () => {
     const { missing, rest } = splitCustomRows(labelled);
     const all = [...missing, ...rest].flatMap((r) => [r.title, missingFacts(r), itemLabel(r), ...r.options.map((o) => itemLabel(o, r))]);
     for (const text of all) expect(text).not.toMatch(UUID_RE);
+  });
+});
+
+describe("submittal export import words", () => {
+  const summary = {
+    kind: "submittal",
+    dryRun: true,
+    rows: 8,
+    joined: 7,
+    changed: 2,
+    companiesNamed: 2,
+    rolesNamed: 1,
+    peopleNamed: 5,
+    peopleCompanies: 2,
+    conflicts: ['The export calls a company "Known Company Inc"; this project knows it as "Known Co" (kept)'],
+    fieldChecks: [
+      { header: "PHASE", field: "PHASE", status: "match" },
+      { header: "Review Kind", field: "Review Type", status: "by_values" },
+      { header: "Created By", field: "Created By", status: "few_values" },
+    ],
+    fieldNotes: [`Column "Extra Notes" matches no ACC field (${LOC})`],
+    fieldsNamed: 0,
+    optionsNamed: 0,
+    columns: [],
+    kept: [],
+  };
+
+  it("names companies, roles and people, and says what changed", () => {
+    const p = importPreview(summary);
+    expect(p.line).toBe("This export names 2 companies, 1 role and 5 people; 1 conflict.");
+    expect(p.detail).toBe(
+      "Matched 7 of 8 submittals in the export to this project. 2 submittals changed in ACC since the export: only their creators were read. Adds the company of 2 people.",
+    );
+    expect(p.fieldsLine).toBe("Custom fields: 1 of 3 columns match the fields ACC sends by name.");
+    expect(p.fieldNotes).toEqual([
+      "“Review Kind”: matched by its values",
+      "“Created By”: too few values to check",
+      'Column "Extra Notes" matches no ACC field (an unnamed item)',
+    ]);
+    expect(p.keepNote).toMatch(/already has are never replaced/);
+    expect(p.kept).toEqual([]);
+    for (const t of [p.line, p.detail, p.fieldsLine, ...p.fieldNotes, ...p.conflicts]) expect(t).not.toMatch(UUID_RE);
+  });
+
+  it("words an applied import and singulars", () => {
+    const p = importPreview({ kind: "submittal", dryRun: false, rows: 1, joined: 1, changed: 1, companiesNamed: 1, rolesNamed: 0, peopleNamed: 1 });
+    expect(p.line).toBe("Named 1 company, 0 roles and 1 person.");
+    expect(p.detail).toBe("Matched 1 of 1 submittal in the export to this project. 1 submittal changed in ACC since the export: only its creator was read.");
+    expect(p.fieldsLine).toBe("");
+    expect(importPreview({ kind: "submittal", dryRun: true }).line).toBe("This export names 0 companies, 0 roles and 0 people; no conflicts.");
+  });
+
+  it("keeps the RFI words for an RFI summary", () => {
+    const p = importPreview({ dryRun: true, fieldsNamed: 1, optionsNamed: 2, conflicts: [] });
+    expect(p.line).toBe("This export names 1 field and 2 options; no conflicts.");
+    expect(p.fieldNotes).toEqual([]);
+    expect(p.keepNote).toBe("Names you gave by hand are never replaced.");
+  });
+
+  it("tells where each kind's export is and what an empty submittal list means", () => {
+    expect(importInstructions()).toBe(IMPORT_INSTRUCTIONS);
+    expect(importInstructions("rfi")).toBe(IMPORT_INSTRUCTIONS);
+    expect(importInstructions("submittal")).toBe(SUBMITTAL_IMPORT_INSTRUCTIONS);
+    expect(SUBMITTAL_IMPORT_INSTRUCTIONS).toMatch(/Submittals → Export/);
+    expect(emptyCustomText("rfi")).toMatch(/^No custom fields yet/);
+    expect(emptyCustomText("submittal")).toMatch(/ACC sends submittal custom fields with their names/);
+  });
+
+  it("words a running submittal sync", () => {
+    expect(errorText(new ConflictError(null, { error: "sync_running" }))).toMatch(/submittal sync is running/);
   });
 });

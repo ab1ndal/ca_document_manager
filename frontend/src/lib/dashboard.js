@@ -8,6 +8,9 @@ export { dashboardUrl } from "./api.js";
 export const WEEK_CHOICES = [13, 26, 52, 104];
 export const DEFAULT_WEEKS = 26;
 export const DASH = "—";
+/** The dashboard counts RFIs: a project with RFIs turned off gets this note instead. */
+export const RFIS_OFF_TEXT =
+  "RFIs are turned off for this project, so there is no response dashboard. An Admin can turn them on in Project setup.";
 export const PROJECT_SCOPE_NAME = "All RFIs NYA took part in";
 export const SCOPE_GONE_NOTICE = "That view is not available; showing all RFIs NYA took part in.";
 // "Open RFIs per engineer" (people-directory Task 9c): a project-wide Person column's teams

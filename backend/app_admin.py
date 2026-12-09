@@ -35,7 +35,7 @@ from backend.catalog import load_catalog
 from backend.errors import Forbidden, NotFound
 from backend.settings import RETIRED_CATALOG_SOURCE
 from backend.store import (SYNC_KINDS, SYNC_TZ_NAME, AuditQuery, is_syncable,
-                           split_generation, sync_run_limit)
+                           primary_sync_health, split_generation, sync_run_limit)
 from backend.version import APP_VERSION
 
 log = logging.getLogger(__name__)
@@ -159,7 +159,9 @@ def add_admin_routes(app: FastAPI) -> None:
         store = request.app.state.store
         projects = [{"id": p["id"], "name": p["name"], "status": p["status"],
                      "syncable": syncable, "connected": bool((ident or {}).get("connected")),
-                     "sync": store.sync_health(p["id"]),
+                     # the landing kind's (RFIs while on); a kind switched off never alerts
+                     "sync": primary_sync_health(store, p),
+                     "itemKinds": list(item_kinds.enabled_kinds(p)),
                      # a row still on a retired mode / highlight source stays visible
                      # here (served as conditions / rules; fix: projects_cli
                      # set-conditions-mode, highlights_cli set-source rules)
@@ -311,17 +313,30 @@ def _sched_snapshot(app) -> dict | None:
 
 
 def _coord_snapshot(registry, pid: str) -> dict:
-    """The RFI coordinator's snapshot (keys unchanged); each other enabled kind's under
-    `kinds[kind]` (with `firstReadRunning`)."""
+    """The landing kind's coordinator snapshot (RFIs while on, keys unchanged); each other
+    enabled non-RFI kind's under `kinds[kind]` (with `firstReadRunning`)."""
     rt = registry.peek(pid)
     if rt is None:  # no runtime built in this process: idle
         return {"running": False, "mode": None, "since": None, "last": None, "idle": True}
-    out = rt.sync.snapshot()
+    kinds = getattr(rt, "kinds", None) or {}
+    landing = item_kinds.landing_kind(rt.project)
+    out = (kinds[landing].sync if landing in kinds else rt.sync).snapshot()
     others = {k: kr.sync.snapshot() for k, kr in (getattr(rt, "kinds", None) or {}).items()
               if k != "rfi"}
     if others:
         out = {**out, "kinds": others}
     return out
+
+
+def _primary_sched(entry: dict | None, project: dict) -> dict | None:
+    """The scheduler snapshot entry of the project's landing kind: `entry` itself while RFIs
+    are on (today's shape); RFIs off: that kind's entry (`entry.kinds[kind]`) with `kinds`
+    kept, so the badge reads the back-off of a kind that syncs; None when it has none."""
+    landing = item_kinds.landing_kind(project)
+    if landing == item_kinds.RFI or not entry:
+        return entry
+    sub = (entry.get("kinds") or {}).get(landing)
+    return {**sub, "kinds": entry.get("kinds")} if sub else None
 
 
 def _kind_rows(store, p: dict, coord: dict, sched_entry: dict | None) -> dict:
@@ -680,12 +695,15 @@ def add_portal_routes(app: FastAPI) -> None:  # noqa: C901 - one route table
                 continue
             pid = p["id"]
             ident = store.get_acc_identity(pid)
-            health = store.sync_health(pid)
+            # the landing kind's (RFIs while on): a kind switched off never goes stale here
+            health = primary_sync_health(store, p)
             coord = _part("coordinator", lambda pid=pid: _coord_snapshot(registry, pid))
-            entry = (sched.get("projects") or {}).get(pid) if _ok(sched) else None
+            entry = (_primary_sched((sched.get("projects") or {}).get(pid), p)
+                     if _ok(sched) else None)
             badge = ap.classify_health(p, ident, health, entry, bool(coord.get("running")),
                                        now=now, incremental_hours=hours)
             row = {"id": pid, "name": p.get("name"), "status": p.get("status"),
+                   "itemKinds": list(item_kinds.enabled_kinds(p)),
                    "health": badge, "connected": bool((ident or {}).get("connected")),
                    "running": bool(coord.get("running") or health.get("running")),
                    "lastIncrementalSuccessAt": health.get("lastIncrementalSuccessAt"),
@@ -736,12 +754,15 @@ def add_portal_routes(app: FastAPI) -> None:  # noqa: C901 - one route table
         sched = _part("scheduler", lambda: _sched_snapshot(request.app))
         prewarm = st.registry.prewarm
         coord = _part("coordinator", lambda: _coord_snapshot(st.registry, pid))
-        entry = (sched.get("projects") or {}).get(pid) if _ok(sched) else sched
+        entry = (_primary_sched((sched.get("projects") or {}).get(pid), project)
+                 if _ok(sched) else sched)
         out = {
             "project": {"id": pid, "name": project.get("name"),
                         "status": project.get("status")},
+            "itemKinds": list(item_kinds.enabled_kinds(project)),
             "sync": {k: _state_json(store.get_sync_state(pid, k)) for k in SYNC_KINDS},
-            "health": store.sync_health(pid),
+            # the landing kind's (RFIs while on); a kind switched off never goes stale here
+            "health": primary_sync_health(store, project),
             "coordinator": coord,
             "scheduler": entry,
             "prewarm": _part("prewarm", lambda: (

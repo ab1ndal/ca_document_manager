@@ -29,7 +29,8 @@ vi.mock("../lib/api", async (orig) => {
     return new Promise(() => {});
   };
   const api = { get, post: async () => ({}), postNoContent: async () => {} };
-  api.forProject = () => ({ get: () => new Promise(() => {}) });
+  // the project detail (its kinds: none listed = RFIs); a first visit waits for it
+  api.forProject = () => ({ get: async (path) => (path === "" ? {} : new Promise(() => {})) });
   return { ...real, createApi: () => api };
 });
 vi.mock("../pages/AdminPage", () => ({

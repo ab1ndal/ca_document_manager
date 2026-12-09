@@ -1,4 +1,5 @@
-// The document kinds a project can show (RFIs always, Submittals when turned on): the words,
+// The document kinds a project can show (each can be turned off per project; at least one stays
+// on, see `enabledKinds` / `landingKind` in lib/kindLocation.js): the words,
 // number key, export file prefix, URL parameter and table bits of each. Every noun a shared
 // screen shows comes from here (through `useItemKind()`), never a hard-coded "RFI".
 // A leaf module (no imports), so any lib file can read it without an import cycle.
@@ -10,6 +11,8 @@ export const BACK_TO_LOG = "Back to CA Log";
 
 export const RFI = "rfi";
 export const SUBMITTAL = "submittal";
+// The default *parameter* of kind-neutral code (RFI URLs carry no `?kind=`), not the
+// kind a project opens on: that is `landingKind(project)` (its first enabled kind).
 export const DEFAULT_KIND = RFI;
 
 export const KIND_UI = freeze({

@@ -257,6 +257,7 @@ PROTECTED = [
     ("PATCH", f"{BASE}/fields/status", {"hidden": True, "version": 0}, "edit_settings"),
     ("PATCH", f"{BASE}/fields/status/options/open", {"hidden": True, "version": 0}, "edit_settings"),
     ("POST", f"{BASE}/fields/import", None, "edit_settings"),
+    ("GET", f"{BASE}/fields/import/last", None, "view"),
     ("GET", f"{BASE}/views", None, "view"),
     ("POST", f"{BASE}/views", {"name": "Mine", "visibility": "private"}, "view"),
     ("PUT", f"{BASE}/views/order", {"ids": []}, "edit_settings"),
@@ -330,6 +331,7 @@ PROTECTED = [
     ("GET", f"{BASE}/log-review-days", None, "view"),
     ("PUT", f"{BASE}/log-review-days", {"x": 1}, "edit_settings"),
     ("PUT", f"{BASE}/item-kinds", {"kinds": ["rfi"]}, "manage_project"),
+    ("POST", f"{BASE}/item-kinds/check?kind=rfi", None, "manage_project"),
     ("GET", f"{BASE}/submittals/find?number=1", None, "view"),
     ("GET", f"{BASE}/submittals/sub-x", None, "view"),
     # people (backend/app_people.py): the directory is read by every viewer (pickers), the
@@ -460,7 +462,8 @@ def test_projects_list_member_sees_only_own(env):
     assert r.json() == {"projects": [{"id": P, "name": "Test project", "status": "active",
                                       "role": "staff",
                                       "permissions": ["view", "export", "decide",
-                                                      "edit_rules", "edit_internal"]}]}
+                                                      "edit_rules", "edit_internal"],
+                                      "itemKinds": ["rfi"]}]}
     assert env.http.get("/api/projects", headers=OUTSIDER_AUTH).json() == {"projects": []}
     principal = env.http.get("/api/projects", headers=PRINCIPAL_AUTH).json()["projects"]
     assert sorted(p["id"] for p in principal) == sorted([P, "other-1"])
@@ -1061,7 +1064,8 @@ def test_create_project_keeps_the_project_when_the_starter_view_fails(env, monke
     monkeypatch.setattr(env.store, "create_views_atomic", boom)
     r = env.http.post("/api/projects", headers=ADMIN_AUTH, json={"id": "new-2", "name": "N"})
     assert r.status_code == 201, r.text
-    assert r.json()["notices"] == [app_module.STARTER_VIEW_FAILED]
+    assert r.json()["notices"] == [app_module.STARTER_VIEW_FAILED,
+                                   app_module.STARTER_SUBMITTALS_VIEW_FAILED]
     assert env.store.get_project("new-2") is not None
 
 
@@ -1398,6 +1402,19 @@ def test_project_detail_platform_project_locked_flag(env):
     r = env.http.put(f"{url}/platform-project", headers=ADMIN_AUTH,
                      json={**PLATFORM, "projectId": "plat-c"})
     assert r.status_code == 409  # the flag and the store's refusal agree
+
+
+def test_project_detail_platform_project_locked_by_submittals(env):
+    """A project that synced only submittals is locked too (flag and store agree)."""
+    pid = _fresh(env)
+    url = f"/api/projects/{pid}"
+    assert env.http.put(f"{url}/platform-project", headers=ADMIN_AUTH,
+                        json=PLATFORM).status_code == 200
+    env.store.start_sync(pid, "incremental", item_kind="submittal")
+    assert env.http.get(url, headers=ADMIN_AUTH).json()["platformProjectLocked"] is True
+    r = env.http.put(f"{url}/platform-project", headers=ADMIN_AUTH,
+                     json={**PLATFORM, "projectId": "plat-c"})
+    assert r.status_code == 409
 
 
 def test_platform_project_change_clears_lookups_when_unlocked(env):

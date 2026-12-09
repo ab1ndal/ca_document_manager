@@ -1,11 +1,14 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import * as Excel from "../excel.js";
 import {
+  INC3_DUE_COLUMN,
   INC3_LOG_COLUMNS,
   blankColumnsMessage,
   blankInc3LogColumns,
   buildInc3LogRows,
   buildInc3LogWorkbook,
+  exportInc3Log,
+  inc3DueHeader,
   roundsHeaderNote,
   roundsSummary,
   roundsToastText,
@@ -175,5 +178,48 @@ describe("INC 3 log rounds (one row per RFI)", () => {
     expect(numberCell(wb, 2).note).toContain("Back with NYA since 03/14/2026; a new round is open.");
     expect(numberCell(wb, 1).note).toContain("Back with NYA (round open): 316.1");
     expect(roundsToastText(rounds)).toBe("1 RFI is back with NYA for a new round.");
+  });
+});
+
+describe("INC 3 log due column follows the project's RFI review time", () => {
+  const BUSINESS5 = { days: 5, unit: "business", saved: true, header: "Due (+5 business days)" };
+  const dueAt = INC3_LOG_COLUMNS.indexOf("Due (+7 days)") + 1;
+
+  it("the header comes from the rows' meta.reviewTime; today's header otherwise", () => {
+    expect(INC3_DUE_COLUMN).toBe("Due (+7 days)");
+    expect(inc3DueHeader(BUSINESS5)).toBe("Due (+5 business days)");
+    expect(inc3DueHeader({ days: 7, unit: "calendar", saved: false, header: "Due (+7 days)" })).toBe("Due (+7 days)");
+    // an older server (no meta) or a malformed answer: today's header
+    for (const bad of [undefined, null, {}, { header: "" }, { header: 7 }, "Due"]) {
+      expect(inc3DueHeader(bad)).toBe(INC3_DUE_COLUMN);
+    }
+  });
+
+  it("the workbook writes the due header; dates still read from the row's due slot", async () => {
+    const rows = buildInc3LogRows([{ inc3Log: log() }]);
+    const wb = buildInc3LogWorkbook(Excel, rows, new Date("2026-03-20T00:00:00Z"), { dueHeader: "Due (+5 business days)" });
+    const back = new Excel.Workbook();
+    await back.xlsx.load(await wb.xlsx.writeBuffer());
+    const ws = back.getWorksheet("RFIs");
+    expect(ws.getRow(1).getCell(dueAt).value).toBe("Due (+5 business days)");
+    const due = ws.getRow(2).getCell(dueAt);
+    expect(due.value.toISOString().slice(0, 10)).toBe("2026-03-09");
+    expect(due.numFmt).toBe("mm/dd/yyyy");
+    // every other header is the master sheet's
+    const others = ws.getRow(1).values.slice(1).filter((_, j) => j !== dueAt - 1);
+    expect(others).toEqual(INC3_LOG_COLUMNS.filter((h) => h !== "Due (+7 days)"));
+  });
+
+  it("exportInc3Log writes the answer's review time into the header", async () => {
+    const headerOf = async (answer) => {
+      const save = vi.fn();
+      await exportInc3Log({ api: { get: async () => answer }, meta: { viewId: "v1", view: "INC 3" }, loadExcel: async () => Excel, save });
+      const wb = new Excel.Workbook();
+      await wb.xlsx.load(save.mock.calls[0][0]);
+      return wb.getWorksheet("RFIs").getRow(1).getCell(dueAt).value;
+    };
+    expect(await headerOf({ items: [{ inc3Log: log() }], meta: { reviewTime: BUSINESS5 } })).toBe("Due (+5 business days)");
+    // no meta (older server): today's header
+    expect(await headerOf({ items: [{ inc3Log: log() }] })).toBe("Due (+7 days)");
   });
 });
