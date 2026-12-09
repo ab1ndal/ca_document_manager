@@ -32,6 +32,7 @@ Status legend: `open` Â· `answered` (question, no build needed beyond wording) Â
 | 18 | Views: "Review rules" button looks clickable but isn't | bug | 1b | in progress |
 | 19 | "Edit views" panel looks too detailed and maybe unnecessary (e.g. the INC 3 view's rules) | UI | 2 (proposal first) | open |
 | 20 | Own custom filters inside a view: define, save, pick between them quickly (different from views) | feature | 4 (plan) | open |
+| 21 | An attached Excel log = ask what to do: map its columns to (new) app columns with types, preview, then one informed backfill; reorganize UCSF's 12-07 import the same way, never delete | feature | plan now | open |
 
 ## Answers
 
