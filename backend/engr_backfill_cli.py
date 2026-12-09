@@ -13,9 +13,10 @@ but with spaces, "SJ YH", is retried split on the spaces). A cell is all-or-noth
 unmatched / ambiguous, or over 8 people, and nothing is written for that RFI.
 
 Only EMPTY cells are filled. An RFI whose stored value differs is a conflict (listed, never
-written). Several log rows of one RFI are its review rounds: their teams are merged (everyone
-named in any round, in order of first appearance; the log has no lead, so the order only keeps
-the log's), listed under `roundsMerged`. `--alias FROM=TO` (repeatable) rewrites a whole token
+written). Several log rows of one RFI are its review rounds: rounds with different teams are
+listed under `conflictsDuplicateRows` and not written (they wait for per-round RFI rows), unless
+`--merge-rounds` merges them (everyone named in any round, first-appearance order; the log has no
+lead), listed under `roundsMerged`. `--alias FROM=TO` (repeatable) rewrites a whole token
 before matching: a misspelling ("AMa=AM"), a second name of one company ("SIDEPLATE=SP"), or a
 joined pair ("HBW-CDC=HBW, CDC"); case folded.
 
@@ -161,6 +162,12 @@ def apply_aliases(text: str, aliases: dict[str, str]) -> str:
     """Each whole token (between spaces / , ; /) found in `aliases` (case folded) replaced."""
     if not aliases:
         return text
+    tokens = _TOKEN.findall(text)
+    if (not _SEPARATORS.search(text) and len(tokens) > 1
+            and any(_SEPARATORS.search(aliases.get(t.upper(), "")) for t in tokens)):
+        # a space-only cell ("AG-YH AM") whose alias brings commas: keep every token boundary
+        # a separator, else the inserted comma would stop the space split of the rest
+        return ", ".join(aliases.get(t.upper(), t) for t in tokens)
     return _TOKEN.sub(lambda m: aliases.get(m.group(0).upper(), m.group(0)), text)
 
 
@@ -169,7 +176,8 @@ def _team_label(ids, labels: dict[str, str]) -> str:
 
 
 def plan(rows: list[LogRow], marks: list[dict], people: list[dict],
-         stored: dict[str, object], aliases: dict[str, str] | None = None) -> dict:
+         stored: dict[str, object], aliases: dict[str, str] | None = None,
+         merge_rounds: bool = False) -> dict:
     """The backfill plan. `marks` = `store.rfi_marks` (id, number, deleted, ignored);
     `people` = `store.list_directory`; `stored` = {rfi id: stored non-null value} of the
     target column. -> {"writes": {rfi id: [person ids]}, "numbers": {rfi id: number},
@@ -241,6 +249,11 @@ def plan(rows: list[LogRow], marks: list[dict], people: list[dict],
             blank += 1
             continue
         team = list(dict.fromkeys(pid for t in teams for pid in t))
+        if any(t != teams[0] for t in teams[1:]) and not merge_rounds:
+            # review rounds with different teams: they wait for per-round RFI rows
+            dup_conflicts.append({"rfi": number, "engr": texts,
+                                  "rows": [r.row for r in group if r.engr.strip()]})
+            continue
         if any(t != teams[0] for t in teams[1:]):
             if len(team) > pd.MAX_PERSONS_PER_VALUE:
                 cell_failed["too_many"].append({"rfi": number, "engr": "; ".join(texts),
@@ -414,7 +427,8 @@ def _err(text: str) -> None:
 
 
 def run(store, settings, *, project: str, xlsx: str, sheet: str, column_name: str,
-        confirm: bool, by: str | None, aliases: dict[str, str] | None = None) -> int:
+        confirm: bool, by: str | None, aliases: dict[str, str] | None = None,
+        merge_rounds: bool = False) -> int:
     path = Path(xlsx)
     if not path.is_file():
         raise Refused(f"no file {xlsx!r}")
@@ -427,7 +441,7 @@ def run(store, settings, *, project: str, xlsx: str, sheet: str, column_name: st
     column = find_column(store, project, column_name)
     people = store.list_directory(project)
     stored = {c["rfiId"]: c["value"] for c in store.internal_column_values(project, column["id"])}
-    the_plan = plan(rows, store.rfi_marks(project), people, stored, aliases)
+    the_plan = plan(rows, store.rfi_marks(project), people, stored, aliases, merge_rounds)
     report = {"column": column["name"], "sheet": sheet, **the_plan["report"]}
     if not confirm:
         report["dryRun"] = True
@@ -461,6 +475,9 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--by", help="who acts (audit log; required with --confirm)")
     p.add_argument("--alias", action="append", default=[], metavar="FROM=TO",
                    help="rewrite a whole Engr token before matching (repeatable), e.g. AMa=AM")
+    p.add_argument("--merge-rounds", action="store_true",
+                   help="merge the teams of an RFI's review rounds into one cell (default: list"
+                        " them, unwritten)")
     return p
 
 
@@ -479,7 +496,8 @@ def main(argv: list[str] | None = None) -> int:
         store, pool, settings = _store_from_env()
         return run(store, settings, project=args.project, xlsx=args.xlsx, sheet=args.sheet,
                    column_name=args.column, confirm=args.confirm,
-                   by=(args.by or "").strip() or None, aliases=aliases)
+                   by=(args.by or "").strip() or None, aliases=aliases,
+                   merge_rounds=args.merge_rounds)
     except Refused as e:
         _err(str(e))
         return 2

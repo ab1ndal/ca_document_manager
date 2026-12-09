@@ -116,7 +116,7 @@ def test_dry_run_plans_and_writes_nothing(store, tmp_path, monkeypatch, capsys):
     ])
     before = _ids(rfis, people, store, col)
     code, body, text, _err = _run(monkeypatch, store,
-                                  ["--project", P, "--xlsx", path], capsys)
+                                  ["--project", P, "--xlsx", path, "--merge-rounds"], capsys)
     assert code == 1 and body["dryRun"] is True
     c = body["counts"]
     assert body["rowsRead"] == 13
@@ -284,3 +284,12 @@ def test_bad_alias_exits_2(monkeypatch, capsys):
 def test_apply_aliases_whole_tokens_only():
     assert eb.apply_aliases("AM, AMa/SIDEPLATE", {"AMA": "AM", "SIDEPLATE": "SP"}) == "AM, AM/SP"
     assert eb.apply_aliases("AMAX", {"AMA": "AM"}) == "AMAX"
+    assert eb.apply_aliases("AG-YH AM", {"AG-YH": "AG, YH"}) == "AG, YH, AM"
+
+
+def test_rounds_listed_unless_merged(store, tmp_path, monkeypatch, capsys):
+    rfis, people, col = setup(store)
+    path = write_log(tmp_path / "l.xlsx", [("01010", "AM"), ("01010", "AG")])
+    code, body, _text, _err = _run(monkeypatch, store, ["--project", P, "--xlsx", path], capsys)
+    assert code == 1 and body["counts"]["conflictsDuplicateRows"] == 1
+    assert body["counts"]["cellsToWrite"] == 0 and body["counts"]["roundsMerged"] == 0
