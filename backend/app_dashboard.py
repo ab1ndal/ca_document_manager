@@ -26,6 +26,7 @@ def add_dashboard_routes(app: FastAPI) -> None:
         `invalid_weeks`, `invalid_person_column` (unknown, archived, view-scope or not a
         Person column); 404 unknown or another user's private view."""
         rt = ctx.runtime
+        ctx.require_rfis()  # RFI only: 404 kind_not_enabled while RFIs are off
         service = rt.dashboard or DashboardService(rt.views)
         try:
             data = service.summary(view or None, ctx.user, weeks=weeks,

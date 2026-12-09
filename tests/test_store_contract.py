@@ -1579,6 +1579,23 @@ def test_prewarm_recents_config_keeps_view_generation(store, clock):
     assert store.view_generation(P) != g
 
 
+def test_item_kind_check_config_keeps_view_generation(store, clock):
+    """The document-type read checks (`item_kind_check:<kind>`) are no view input: writing
+    them moves neither the RFI nor the submittal generation."""
+    from backend.store import VIEW_GENERATION_SKIP_CONFIG
+
+    for key in ("item_kind_check:rfi", "item_kind_check:submittal"):
+        assert key in VIEW_GENERATION_SKIP_CONFIG
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    g_rfi = store.view_generation(P)
+    g_sub = store.view_generation(P, "submittal")
+    store.set_config(P, "item_kind_check:rfi", {"ok": True, "code": None, "at": "t1"})
+    store.set_config(P, "item_kind_check:submittal",
+                     {"ok": False, "code": "submittals_forbidden", "at": "t2"})
+    assert store.view_generation(P) == g_rfi
+    assert store.view_generation(P, "submittal") == g_sub
+
+
 def test_token_refresh_keeps_view_generation(store, clock):
     """The hourly ACC token refresh is no view input (the views read the identity, not the
     tokens): it leaves view_generation unchanged, so built views and memos stay warm. A

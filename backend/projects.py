@@ -53,12 +53,24 @@ class ProjectRuntime:
     # DashboardService(views) (never None from the registry)
     dashboard: DashboardService | None = None
     # the enabled kinds (`item_kinds.enabled_kinds`); `kinds["rfi"]` is `views` / `sync`
-    # (filled in when not given, so 4-argument runtimes still have it)
+    # (filled in when not given, so 4-argument runtimes still have it). RFIs switched off:
+    # no "rfi" entry; `views` / `sync` are still built (code that reads them keeps working;
+    # routes, scheduler and pre-warm go through `kinds`, so nothing serves or syncs RFIs)
     kinds: dict[str, KindRuntime] = field(default=None)  # type: ignore[assignment]
 
     def __post_init__(self):
         if self.kinds is None:
             self.kinds = {"rfi": KindRuntime("rfi", self.views, self.sync, None)}
+
+    @property
+    def rfi_enabled(self) -> bool:
+        """RFIs are switched on for the project (an "rfi" entry in `kinds`)."""
+        return item_kinds.RFI in self.kinds
+
+    def coordinators(self) -> list[RefreshCoordinator]:
+        """Every sync coordinator of the runtime, the RFI one also while RFIs are off (a
+        running RFI job finishes; its client is still swapped once idle)."""
+        return [self.sync, *(kr.sync for kr in self.kinds.values() if kr.sync is not self.sync)]
 
 
 class ProjectRegistry:
@@ -112,9 +124,9 @@ class ProjectRegistry:
                     and (item_kinds.enabled_kinds(cur.project)
                          == item_kinds.enabled_kinds(project))):
                 # retry a swap deferred because a job (or a first crawl) was running
-                for kr in cur.kinds.values():
-                    if kr.sync.client is not cur.client:
-                        kr.sync.replace_client_if_idle(cur.client, _platform_id(cur.project))
+                for coord in cur.coordinators():
+                    if coord.client is not cur.client:
+                        coord.replace_client_if_idle(cur.client, _platform_id(cur.project))
                 return cur
             rt = self._build(project, cur)
             self._runtimes[project_id] = rt
@@ -144,10 +156,16 @@ class ProjectRegistry:
             # Never two coordinators for one project. An idle one is repointed at the new
             # client; a running one keeps its old client; get() retries the swap later.
             sync.replace_client_if_idle(client, platform_id)
+        enabled = item_kinds.enabled_kinds(project)
         if self.prewarm is not None:
-            self.prewarm.register(views)  # its entry point is warmed even with no recents
-        kinds = {"rfi": KindRuntime("rfi", views, sync, None)}
-        for kind in item_kinds.enabled_kinds(project):
+            # a kind switched off: its services, landing group and recents are dropped (no
+            # group of it is built); the entry point is then the first enabled kind's
+            self.prewarm.retire_kinds(pid, enabled)
+            if item_kinds.RFI in enabled:
+                self.prewarm.register(views)  # its entry point is warmed even with no recents
+        kinds = ({"rfi": KindRuntime("rfi", views, sync, None)} if item_kinds.RFI in enabled
+                 else {})
+        for kind in enabled:
             if kind != "rfi":
                 kind_views = ViewService(self.store, pid, now=self.now, prewarm=self.prewarm,
                                          prewarm_store=self.prewarm_store,

@@ -489,6 +489,7 @@ export const fetchResponses = (api, { signal } = {}) => api.get("/api/admin/resp
 
 const NOT_AVAILABLE_WORDS = {
   archived: "Not available: archived",
+  rfis_off: "Not available: RFIs turned off",
   no_platform_project: "Not available: no ACC project chosen",
   never_connected: "Not available: ACC never connected",
 };

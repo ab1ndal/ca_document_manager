@@ -233,6 +233,26 @@ def is_syncable(project: dict | None, identity: dict | None) -> bool:
             and bool(identity.get("user_id")))
 
 
+def kind_sync_health(store, project_id: str, kind: str) -> dict:
+    """`store.sync_health` of one kind (RFI called without `item_kind`, as before kinds)."""
+    if kind == item_kinds.RFI:
+        return store.sync_health(project_id)
+    return store.sync_health(project_id, item_kind=kind)
+
+
+def enabled_sync_healths(store, project: dict) -> dict[str, dict]:
+    """The sync health of every kind the project has switched on (`ALL_KINDS` order). A
+    switched-off kind is left out: its sync state is kept but never goes stale or alerts."""
+    return {k: kind_sync_health(store, project["id"], k)
+            for k in item_kinds.enabled_kinds(project)}
+
+
+def primary_sync_health(store, project: dict) -> dict:
+    """The sync health shown for a project as a whole (admin health / overview / status, the
+    connection's last sync): its landing kind's (RFIs while they are on, as before)."""
+    return kind_sync_health(store, project["id"], item_kinds.landing_kind(project))
+
+
 def normalize_platform_project_id(value) -> str:
     """The ACC project id without the Data Management "b." prefix."""
     pid = str(value or "").strip()
@@ -1597,7 +1617,9 @@ def split_generation(gen: str) -> tuple[str, str]:
 PREWARM_RECENT_KEY = "view_prewarm_recent"
 VIEW_GENERATION_SKIP_CONFIG = ("rfi_types_at", "locations_at", "open_detail_cursor",
                                "shadow:conditions", PREWARM_RECENT_KEY,
-                               "log_layouts", "log_review_days")
+                               "log_layouts", "log_review_days",
+                               # the document-type read checks (`app.item_kind_check_key`)
+                               "item_kind_check:rfi", "item_kind_check:submittal")
 
 
 # ---------------------------------------------------------------- cross-project audit search
