@@ -8,7 +8,17 @@ Deploy branch: `main` (PR -> merge = deploy).
 
 Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs the user
 
-## RESUME HERE (2026-12-09 midday) - 2.4.0 live, Azure upgraded; open decisions
+## RESUME HERE (2026-12-09 afternoon) - 2.5.0 live
+
+**Live:** 2.5.0 (PR #47, tag `v2.5.0`): "Only new and updated (N)" toggle above the table (per user + view, follows the highlight chips; Find / `?rfi=` unaffected) + Edit views follow-ups (out-of-range stored label shows "INC 8 (not in the label set)", "Advanced: groups" resets per view, Table columns pinned to the shown view, leave prompt before Edit views closes). Codex: no findings; Claude: minor only (below). PR #46: Excel import plan with the 2026-12-09 answers (migration 29), awaits the user's review. Local branches / worktrees pruned (only `main`).
+
+2.5.0 minor follow-ups (not fixed):
+- [ ] "Only new" covers table rows only: new rows in Needs review / Rejected aren't counted or filtered (an INC view whose new rows are all in Needs review shows no toggle). Filter the review lists too, or say "in the table".
+- [ ] Export ignores the "Only new" toggle (highlight chips do narrow it).
+- [ ] With both "Back with NYA" and "Only new" on, the Back count is before the new filter (5 shown, 2 rows).
+- [ ] With "Only new" on, its empty message replaces the search / needs-review empty messages.
+
+## 2026-12-09 midday - 2.4.0 live, Azure upgraded; open decisions
 
 **Live:** 2.4.0 (`/api/health` ok, `main` = `v2.4.0` + docs). 2.4.0 = PR #43 Edit views (plain label rules, label form, "How views work" guide; Claude release review: no blocker/major, minor follow-ups listed in the PR body). PR #42 = Excel import plan doc (on `main`; the 2026-12-09 answers are folded in, migration 29; awaits review). **`presets adopt` not run anywhere**: the user said keep presets as they are for now; stored views keep their long rules and work as before.
 
