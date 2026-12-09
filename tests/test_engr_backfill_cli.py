@@ -110,7 +110,7 @@ def test_dry_run_plans_and_writes_nothing(store, tmp_path, monkeypatch, capsys):
         ("01007", "AG"),               # stored AM: conflict
         ("05323.2", "cb"),             # case folded
         ("01009", "MP, AMa"),          # AMA is nobody: never folded into AM
-        ("01010", "AM"), ("01010", "AG"),  # duplicate rows disagree
+        ("01010", "AM"), ("01010", "AG"),  # review rounds: teams merged
         ("09999", "AM"),               # not in ACC
         ("01001", "am"),               # duplicate row, same team
     ])
@@ -120,9 +120,12 @@ def test_dry_run_plans_and_writes_nothing(store, tmp_path, monkeypatch, capsys):
     assert code == 1 and body["dryRun"] is True
     c = body["counts"]
     assert body["rowsRead"] == 13
-    assert c["cellsToWrite"] == 5  # 1001, 1002, 1003, 1004, 5323.2
+    assert c["cellsToWrite"] == 6  # 1001, 1002, 1003, 1004, 5323.2, 1010 (merged)
     assert c["alreadySame"] == 1 and c["conflictsStored"] == 1
-    assert c["conflictsDuplicateRows"] == 1 and c["notFound"] == 1
+    assert c["conflictsDuplicateRows"] == 0 and c["notFound"] == 1
+    assert c["roundsMerged"] == 1
+    assert body["roundsMerged"][0]["rfi"] == "01010"
+    assert body["roundsMerged"][0]["team"] == "Ann Moss (AM); Al Green (AG)"
     assert c["unmatched"] == 2 and c["rfisMatched"] == 10
     tokens = {t["token"]: t for t in body["unmatchedTokens"]}
     assert set(tokens) == {"SJ", "AMA"} and tokens["AMA"]["examples"] == ["01009"]
@@ -260,3 +263,24 @@ def test_same_value_written_meanwhile_counts_as_already_same(store, tmp_path, mo
                                    ["--project", P, "--xlsx", path, "--confirm", "--by", BY],
                                    capsys)
     assert body["written"] == 0 and body["alreadySameAtWrite"] == 1
+
+
+def test_aliases_rewrite_tokens(store, tmp_path, monkeypatch, capsys):
+    rfis, people, col = setup(store)
+    path = write_log(tmp_path / "l.xlsx", [("01001", "MP, AMa"), ("01002", "ag-yh")])
+    code, body, _text, _err = _run(monkeypatch, store,
+                                   ["--project", P, "--xlsx", path, "--confirm", "--by", BY,
+                                    "--alias", "AMa=AM", "--alias", "AG-YH=AG, YH"], capsys)
+    assert code == 0 and body["written"] == 2
+    got = _ids(rfis, people, store, col)
+    assert got[rfis["01001"]["id"]] == [people["MP"], people["AM"]]
+    assert got[rfis["01002"]["id"]] == [people["AG"], people["YH"]]
+
+
+def test_bad_alias_exits_2(monkeypatch, capsys):
+    assert eb.main(["--project", P, "--xlsx", "x.xlsx", "--alias", "AMa"]) == 2
+
+
+def test_apply_aliases_whole_tokens_only():
+    assert eb.apply_aliases("AM, AMa/SIDEPLATE", {"AMA": "AM", "SIDEPLATE": "SP"}) == "AM, AM/SP"
+    assert eb.apply_aliases("AMAX", {"AMA": "AM"}) == "AMAX"

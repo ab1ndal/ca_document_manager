@@ -12,8 +12,12 @@ or reserved, then the full name; case folded, "AMa" is "AMA", never "AM"; a cell
 but with spaces, "SJ YH", is retried split on the spaces). A cell is all-or-nothing: any part
 unmatched / ambiguous, or over 8 people, and nothing is written for that RFI.
 
-Only EMPTY cells are filled. An RFI whose stored value differs is a conflict; log rows of one
-RFI that resolve to different teams are a conflict; both are listed, never written.
+Only EMPTY cells are filled. An RFI whose stored value differs is a conflict (listed, never
+written). Several log rows of one RFI are its review rounds: their teams are merged (everyone
+named in any round, in order of first appearance; the log has no lead, so the order only keeps
+the log's), listed under `roundsMerged`. `--alias FROM=TO` (repeatable) rewrites a whole token
+before matching: a misspelling ("AMa=AM"), a second name of one company ("SIDEPLATE=SP"), or a
+joined pair ("HBW-CDC=HBW, CDC"); case folded.
 
 Without `--confirm` nothing is written (dry run). With it (and `--by`) every planned cell goes
 through `Store.set_internal_value` (the NYA cell write: compare-and-set from empty, live
@@ -139,12 +143,33 @@ def match_engr(people: list[dict], text: str) -> pd.CellMatch:
     return m
 
 
+def parse_aliases(pairs) -> dict[str, str]:
+    """["AMa=AM", ...] -> {"AMA": "AM"} (keys upper-cased; ValueError on a bad pair)."""
+    out: dict[str, str] = {}
+    for pair in pairs or ():
+        src, sep, dst = str(pair).partition("=")
+        if not sep or not src.strip() or not dst.strip():
+            raise ValueError(f"bad --alias {pair!r} (want FROM=TO)")
+        out[src.strip().upper()] = dst.strip()
+    return out
+
+
+_TOKEN = re.compile(r"[^\s,;/]+")
+
+
+def apply_aliases(text: str, aliases: dict[str, str]) -> str:
+    """Each whole token (between spaces / , ; /) found in `aliases` (case folded) replaced."""
+    if not aliases:
+        return text
+    return _TOKEN.sub(lambda m: aliases.get(m.group(0).upper(), m.group(0)), text)
+
+
 def _team_label(ids, labels: dict[str, str]) -> str:
     return "; ".join(labels.get(i, "Unknown person") for i in ids or [])
 
 
 def plan(rows: list[LogRow], marks: list[dict], people: list[dict],
-         stored: dict[str, object]) -> dict:
+         stored: dict[str, object], aliases: dict[str, str] | None = None) -> dict:
     """The backfill plan. `marks` = `store.rfi_marks` (id, number, deleted, ignored);
     `people` = `store.list_directory`; `stored` = {rfi id: stored non-null value} of the
     target column. -> {"writes": {rfi id: [person ids]}, "numbers": {rfi id: number},
@@ -165,7 +190,8 @@ def plan(rows: list[LogRow], marks: list[dict], people: list[dict],
     blank = 0
     cell_failed: dict[str, list[dict]] = {k: [] for k in FAILED}
     tokens: dict[str, dict] = {}
-    dup_conflicts: list[dict] = []
+    dup_conflicts: list[dict] = []  # kept for the report's shape; rounds are merged now
+    merged: list[dict] = []
     conflicts: list[dict] = []
     same = 0
     writes: dict[str, list[str]] = {}
@@ -183,7 +209,8 @@ def plan(rows: list[LogRow], marks: list[dict], people: list[dict],
             continue
         rfi = live[0]
         number = rfi["number"] or shown
-        texts = list(dict.fromkeys(r.engr for r in group if r.engr.strip()))
+        texts = list(dict.fromkeys(apply_aliases(r.engr, aliases or {})
+                                   for r in group if r.engr.strip()))
         if not texts:
             blank += 1
             continue
@@ -213,11 +240,15 @@ def plan(rows: list[LogRow], marks: list[dict], people: list[dict],
         if not teams:
             blank += 1
             continue
+        team = list(dict.fromkeys(pid for t in teams for pid in t))
         if any(t != teams[0] for t in teams[1:]):
-            dup_conflicts.append({"rfi": number, "engr": texts,
-                                  "rows": [r.row for r in group if r.engr.strip()]})
-            continue
-        team = teams[0]
+            if len(team) > pd.MAX_PERSONS_PER_VALUE:
+                cell_failed["too_many"].append({"rfi": number, "engr": "; ".join(texts),
+                                                "parts": []})
+                continue
+            merged.append({"rfi": number, "engr": texts,
+                           "rows": [r.row for r in group if r.engr.strip()],
+                           "team": _team_label(team, labels)})
         have = stored.get(rfi["id"])
         if have is not None:
             have_ids = have if isinstance(have, list) else [have]
@@ -247,6 +278,7 @@ def plan(rows: list[LogRow], marks: list[dict], people: list[dict],
             "alreadySame": same,
             "conflictsStored": len(conflicts),
             "conflictsDuplicateRows": len(dup_conflicts),
+            "roundsMerged": len(merged),
             "unmatched": len(cell_failed["unmatched"]),
             "ambiguous": len(cell_failed["ambiguous"]),
             "tooMany": len(cell_failed["too_many"]),
@@ -257,6 +289,7 @@ def plan(rows: list[LogRow], marks: list[dict], people: list[dict],
         "numberMatchesSeveralRfis": several,
         "conflictsStored": conflicts,
         "conflictsDuplicateRows": dup_conflicts,
+        "roundsMerged": merged,
         "unmatchedTokens": sorted(tokens.values(), key=lambda t: (-t["count"], t["token"])),
         "unmatched": cell_failed["unmatched"],
         "ambiguous": cell_failed["ambiguous"],
@@ -381,7 +414,7 @@ def _err(text: str) -> None:
 
 
 def run(store, settings, *, project: str, xlsx: str, sheet: str, column_name: str,
-        confirm: bool, by: str | None) -> int:
+        confirm: bool, by: str | None, aliases: dict[str, str] | None = None) -> int:
     path = Path(xlsx)
     if not path.is_file():
         raise Refused(f"no file {xlsx!r}")
@@ -394,7 +427,7 @@ def run(store, settings, *, project: str, xlsx: str, sheet: str, column_name: st
     column = find_column(store, project, column_name)
     people = store.list_directory(project)
     stored = {c["rfiId"]: c["value"] for c in store.internal_column_values(project, column["id"])}
-    the_plan = plan(rows, store.rfi_marks(project), people, stored)
+    the_plan = plan(rows, store.rfi_marks(project), people, stored, aliases)
     report = {"column": column["name"], "sheet": sheet, **the_plan["report"]}
     if not confirm:
         report["dryRun"] = True
@@ -426,6 +459,8 @@ def _parser() -> argparse.ArgumentParser:
                    help="the project Person column (name or id)")
     p.add_argument("--confirm", action="store_true", help="write (default: a dry run)")
     p.add_argument("--by", help="who acts (audit log; required with --confirm)")
+    p.add_argument("--alias", action="append", default=[], metavar="FROM=TO",
+                   help="rewrite a whole Engr token before matching (repeatable), e.g. AMa=AM")
     return p
 
 
@@ -434,12 +469,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.confirm and not (args.by or "").strip():
         _err("--confirm needs --by <upn>")
         return 2
+    try:
+        aliases = parse_aliases(args.alias)
+    except ValueError as e:
+        _err(str(e))
+        return 2
     pool = None
     try:
         store, pool, settings = _store_from_env()
         return run(store, settings, project=args.project, xlsx=args.xlsx, sheet=args.sheet,
                    column_name=args.column, confirm=args.confirm,
-                   by=(args.by or "").strip() or None)
+                   by=(args.by or "").strip() or None, aliases=aliases)
     except Refused as e:
         _err(str(e))
         return 2
