@@ -244,6 +244,7 @@ AUDIT_LABELS: dict[str, str] = {
     "internal_column_restored": "NYA column restored",
     "internal_column_converted": "NYA Text columns converted to Person",
     "internal_value_set": "NYA value set",
+    "engr_backfill": "NYA Person column filled from the Excel log",
     "inactive_person_assigned": "Inactive person assigned",
     "cell_lock_taken_over": "NYA cell edit taken over",
     # Members and access
@@ -355,7 +356,8 @@ AUDIT_GROUPS: dict[str, tuple[str, ...]] = {
         "field_updated", "option_updated", "fields_imported", "internal_column_created",
         "internal_column_updated",
         "internal_column_archived", "internal_column_restored", "internal_column_converted",
-        "internal_value_set", "inactive_person_assigned", "cell_lock_taken_over"),
+        "internal_value_set", "engr_backfill", "inactive_person_assigned",
+        "cell_lock_taken_over"),
     "Members and access": (
         "member_added", "member_removed", "role_changed", "member_initials_set",
         "member_name_filled", "firm_person_imported", "firm_person_added",
@@ -680,6 +682,10 @@ def _summary(action: str, d: dict, names: AuditNames) -> str | None:  # noqa: C9
         number = d.get("itemNumber") if d.get("itemKind") else d.get("rfiNumber")
         return (f"Set NYA column {_quoted(d.get('columnName'))} on "
                 f"{_item(d, names, fallback=number)}{where}")
+    if action == "engr_backfill":
+        n = d.get("written")
+        count = f" ({n} cells)" if isinstance(n, int) else ""
+        return f"Filled NYA column {_quoted(d.get('columnName'))} from the Excel log{count}"
     if action == "inactive_person_assigned":
         where = f" in {_view(d, names)}" if d.get("view") else ""
         number = d.get("itemNumber") if d.get("itemKind") else d.get("rfiNumber")

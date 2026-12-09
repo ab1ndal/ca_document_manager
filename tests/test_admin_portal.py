@@ -367,6 +367,8 @@ SAMPLES = {
                            "viewName": "INC 3", "rfi": "r-uuid", "rfiNumber": "05221",
                            "before": None, "after": "hi", "version": 1},
     "internal_values_read": {"column": SENTINEL, "columnName": "Notes", "count": 4},
+    "engr_backfill": {"column": SENTINEL, "columnName": "Engineer assigned", "file": "log.xlsx",
+                      "written": 12, "locked": ["01002"]},
     "internal_column_converted": {"from": [{"column": SENTINEL, "view": "v-uuid",
                                             "name": "Engr", "viewName": "INC 2"},
                                            {"column": SENTINEL, "view": "v-uuid",
