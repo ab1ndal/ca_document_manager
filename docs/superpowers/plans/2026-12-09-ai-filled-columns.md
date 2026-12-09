@@ -456,6 +456,11 @@ all three. Example (an RFI whose title is followed by a "Reference:" line listin
   Starter "Reference detail" ships with this format and these patterns (example values made up).
 - **Sequence**: filled only when the text states it explicitly; otherwise `not_found` (blank).
   Blank is a correct answer, never a guess (user: "completely fine to be left blank").
+  Example (user): title "INC3 - Seq 41 ..." and "SEQ41" in the text -> `41`. Forms: "Seq 41",
+  "SEQ41", "Sequence 41" (case and space folded) -> a free pattern rule, no model. Value = the
+  number(s) only, several joined with "; " in ascending order ("40; 41"); a range such as
+  "Seq 40-41" lists each number. A shop-drawing name ("Seq 41 Shop Drawing BB") counts as the
+  same sequence, never as a Reference detail. (Example values made up.)
 - **Engineer assigned**: not an extraction rule; see "Engineer suggestion" below.
 
 ## Engineer suggestion (user, 2026-12-09; later phase, after P0-P9)
