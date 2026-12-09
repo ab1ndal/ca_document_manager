@@ -242,6 +242,20 @@ class ProjectRegistry:
             kicked += bool(self.prewarm.kick(rt.project["id"]))
         return kicked
 
+    def forget(self, project_id: str) -> None:
+        """A deleted project: drop its runtime and its pre-warm state in this process (a sync
+        already running finishes; nothing lists the project again, so nothing restarts it).
+        Never raises."""
+        with self._lock:
+            self._runtimes.pop(project_id, None)
+            self._stale.discard(project_id)
+        try:
+            forget_generation(project_id)
+            if self.prewarm is not None:
+                self.prewarm.drop(project_id)
+        except Exception:  # noqa: BLE001 - the delete already happened
+            logger.exception("project %s: pre-warm state not dropped", project_id)
+
     def invalidate(self, project_id: str) -> None:
         """Rebuild the project's runtime (new client from the stored row) on the next `get`,
         keeping its one sync coordinator."""

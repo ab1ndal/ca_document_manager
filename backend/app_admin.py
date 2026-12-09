@@ -201,8 +201,9 @@ def add_admin_routes(app: FastAPI) -> None:
         projects = _projects(store)
         if project is not None and project not in projects:
             raise NotFound()
-        rows = store.list_sync_runs([project] if project is not None else None, mode, limit,
-                                    before, item_kind=item_kind)
+        # a deleted project's runs stay stored but are listed nowhere
+        rows = store.list_sync_runs([project] if project is not None else list(projects),
+                                    mode, limit, before, item_kind=item_kind)
         return {"runs": [{**_run_json(r, projects),
                           **({"itemKind": item_kind} if item_kind != "rfi" else {})}
                          for r in rows],
@@ -244,7 +245,8 @@ def add_admin_routes(app: FastAPI) -> None:
                           "projectName": (projects.get(r["project_id"]) or {}).get("name"),
                           "day": r["day"].isoformat(), "kind": r["kind"], "runs": r["runs"],
                           "errors": r["errors"], "changed": r["changed"],
-                          "p95Ms": r["p95_ms"]} for r in rows]}
+                          "p95Ms": r["p95_ms"]} for r in rows
+                         if r["project_id"] in projects]}  # a deleted project's: none
 
     @app.get("/api/admin/sync-runs/{run_id}")
     def sync_run(request: Request, run_id: int, user: User = Depends(require_admin)):
@@ -253,6 +255,8 @@ def add_admin_routes(app: FastAPI) -> None:
         if row is None:
             raise NotFound()
         projects = _projects(store)
+        if row.get("project_id") not in projects:  # a deleted project's run
+            raise NotFound()
         return {**_run_json(row, projects), "counts": row.get("counts") or {},
                 "warnings": row.get("warnings") or [],
                 "durationsMs": row.get("durations_ms") or {}, "acc": row.get("acc")}
@@ -799,7 +803,9 @@ def add_portal_routes(app: FastAPI) -> None:  # noqa: C901 - one route table
         limit = max(1, min(AUDIT_PAGE_LIMIT, limit))
         store = request.app.state.store
         rows = store.search_audit(q, limit)
-        names = resolve_names(store, ap.audit_ids(rows), _projects(store))
+        # the audit log keeps a deleted project's rows: they still name it
+        names = resolve_names(store, ap.audit_ids(rows),
+                              {p["id"]: p for p in store.list_projects(include_deleted=True)})
         nxt = encode_cursor(rows[-1]["at"], rows[-1]["id"]) if len(rows) == limit else None
         return json_response({"entries": [_entry_json(e, names) for e in rows],
                               "next": nxt})

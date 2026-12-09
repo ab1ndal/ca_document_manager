@@ -1020,6 +1020,20 @@ def _add_routes(app: FastAPI) -> None:
             return _bad_request(str(e))
         return _project_json(project)
 
+    @app.delete("/api/projects/{pid}")
+    def delete_project(request: Request,
+                       ctx: ProjectCtx = Depends(project_access("manage_project"))):
+        """Soft delete (Admins; docs/runbooks/delete-project.md): the row and every data row
+        stay, the project reads as unknown from now on (404 on its routes, left out of every
+        list, the scheduler, the pre-warm and the health checks). Audited `project_deleted`.
+        Restore and purge are by hand."""
+        try:
+            request.app.state.store.delete_project(ctx.pid, ctx.user.upn)
+        except KeyError:
+            raise NotFound() from None
+        request.app.state.registry.forget(ctx.pid)
+        return {"deleted": True}
+
     # ------------------------------------------------------------ ACC connection
 
     @app.get("/api/projects/{pid}/connection")

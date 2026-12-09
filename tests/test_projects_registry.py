@@ -276,3 +276,17 @@ def test_disabled_kind_keeps_its_coordinator_out_of_the_runtime():
     assert set(reg.get("p1").kinds) == {"rfi"}
     store.set_item_kinds("p1", ["rfi", "submittal"], "t")
     assert reg.get("p1").kinds["submittal"].sync is coord  # never two per project and kind
+
+
+def test_syncable_skips_deleted_and_forget_drops_runtime():
+    reg, store, _ = make()
+    add(store, "good")
+    add(store, "gone")
+    assert sorted(r.project["id"] for r in reg.syncable()) == ["gone", "good"]
+    store.delete_project("gone", "t")
+    reg.forget("gone")
+    assert [r.project["id"] for r in reg.syncable()] == ["good"]
+    assert reg.peek("gone") is None
+    with pytest.raises(NotFound):
+        reg.get("gone")
+    reg.forget("never-built")  # no runtime: nothing to drop, never raises

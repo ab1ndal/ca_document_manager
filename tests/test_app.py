@@ -240,6 +240,7 @@ PROTECTED = [
     ("POST", f"{BASE}/rfis/{fx.RFI_05887['id']}/attachments/file", {"ref": "x"}, "export"),
     ("POST", "/api/projects", {"id": "new-1", "name": "New"}, "create_project"),
     ("PATCH", BASE, {"name": "Renamed"}, "manage_project"),
+    ("DELETE", BASE, None, "manage_project"),
     ("GET", f"{BASE}/connection", None, "manage_members"),
     ("GET", f"{BASE}/platform/hubs", None, "connect"),
     ("GET", f"{BASE}/platform/hubs/b.hub-1/projects", None, "connect"),

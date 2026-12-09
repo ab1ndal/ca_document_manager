@@ -2840,11 +2840,20 @@ class Store(Protocol):
 
     def get_project(self, project_id: str) -> dict | None:
         """The project row, incl. `scope_version`, `scope_hash`, `involvement_hash`,
-        `conditions_mode` and `highlight_source`."""
+        `conditions_mode` and `highlight_source`. A deleted project -> None (as unknown)."""
         ...
 
-    def list_projects(self) -> list[dict]:
-        """Every project, by name."""
+    def list_projects(self, *, include_deleted: bool = False) -> list[dict]:
+        """Every project, by name; deleted ones only with `include_deleted` (naming audit
+        rows, never a listing)."""
+        ...
+
+    def delete_project(self, project_id: str, by: str) -> None:
+        """Soft delete (migration 28): sets `deleted_at` / `deleted_by`, nothing else changes
+        (data, members, tokens and views stay; the id stays taken). From then on the project
+        reads as unknown (`get_project` None, left out of `list_projects` and a firm
+        person's projects). Audited `project_deleted` {name, status}. Unknown or already
+        deleted -> KeyError."""
         ...
 
     def update_project(self, project_id: str, changes: dict, by: str) -> dict:

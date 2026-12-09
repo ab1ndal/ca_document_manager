@@ -1224,6 +1224,21 @@ class GroupPrewarmer:
             else:
                 self._kind_services[(service.project_id, kind)] = service
 
+    def drop(self, project_id: str) -> None:
+        """A deleted project: forget its services, recents, landing groups, pending kick and
+        stats (a pass already running ends with its current pass). Never raises."""
+        with self._mu:
+            self._services.pop(project_id, None)
+            self._landing.pop(project_id, None)
+            self._kicked.pop(project_id, None)
+            self._pass_stats.pop(project_id, None)
+            for k in [k for k in self._kind_services if k[0] == project_id]:
+                del self._kind_services[k]
+            for k in [k for k in self._kind_landing if k[0] == project_id]:
+                del self._kind_landing[k]
+            for k in [k for k in self._recent if k[0] == project_id]:
+                del self._recent[k]
+
     def _set_landing(self, pid: str, kind: str, value: tuple[tuple, _Recent]) -> None:
         """Caller holds `_mu`."""
         if kind == RFI:

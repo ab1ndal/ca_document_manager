@@ -15,6 +15,7 @@ import LogLayoutsSection from "@/components/setup/LogLayoutsSection";
 import ViewsSection from "@/components/setup/ViewsSection";
 import SyncHistorySection from "@/components/setup/SyncHistorySection";
 import ProjectStatusSection from "@/components/setup/ProjectStatusSection";
+import DeleteProjectSection from "@/components/setup/DeleteProjectSection";
 import SetupChecklist from "@/components/setup/SetupChecklist";
 import DocumentTypesSection from "@/components/setup/DocumentTypesSection";
 import KindSwitch from "@/components/KindSwitch";
@@ -391,6 +392,11 @@ export default function ProjectSetupPage({
             onSaved={onProjectChanged}
             onToast={toast}
           />
+
+          {can(project, "manage_project") ? (
+            // Admins only; once deleted, re-reading the project list leaves the project
+            <DeleteProjectSection key={`delete-${project.id}`} api={api} project={project} onDeleted={onProjectChanged} />
+          ) : null}
         </main>
       </div>
       <Toaster toasts={toasts} onDismiss={dismissToast} onHold={holdToast} />

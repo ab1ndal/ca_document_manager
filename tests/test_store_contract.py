@@ -1936,6 +1936,31 @@ def test_update_project_allowed_keys(store, clock):
     assert store.list_audit("ucsf-1")[0]["action"] == "project_updated"
 
 
+def test_delete_project_hides_it_and_keeps_data(store, clock):
+    """Soft delete (migration 28): unknown to every project read, data and audit kept, the id
+    stays taken; a second delete or an unknown id -> KeyError."""
+    store.create_project("ucsf-1", "UCSF", "acc", "a@nyase.com")
+    store.create_project("abc-2", "Alpha", "acc", "a@nyase.com")
+    store.set_config("ucsf-1", "some_key", {"kept": True})
+    clock.advance(minutes=1)
+    assert store.delete_project("ucsf-1", "admin@nyase.com") is None
+    assert store.get_project("ucsf-1") is None
+    assert [p["id"] for p in store.list_projects()] == ["abc-2"]
+    assert [p["id"] for p in store.list_projects(include_deleted=True)] == ["abc-2", "ucsf-1"]
+    assert store.get_config("ucsf-1", "some_key") == {"kept": True}
+    audit = store.list_audit("ucsf-1")
+    assert audit[0]["action"] == "project_deleted" and audit[0]["by"] == "admin@nyase.com"
+    assert audit[0]["detail"] == {"name": "UCSF", "status": "setup"}
+    assert [a["action"] for a in audit] == ["project_deleted", "project_created"]
+    with pytest.raises(KeyError):
+        store.delete_project("ucsf-1", "admin@nyase.com")
+    with pytest.raises(KeyError):
+        store.delete_project("nope-1", "admin@nyase.com")
+    with pytest.raises(ValueError, match="already exists"):
+        store.create_project("ucsf-1", "UCSF again", "acc", "a@nyase.com")
+    assert store.get_project("abc-2")["name"] == "Alpha"
+
+
 def test_unknown_project_raises_keyerror(store):
     with pytest.raises(KeyError):
         store.upsert_member("nope-1", "a@nyase.com", "pm", "x@nyase.com", create_firm_person=True)
@@ -3962,7 +3987,7 @@ def test_migration_11_attachment_files_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[10] == (11, db._MIGRATION_ATTACHMENT_FILES)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28]
     sql = db._MIGRATION_ATTACHMENT_FILES
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "NOT NULL"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -3990,7 +4015,7 @@ def test_migration_14_history_inaccessible_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[13] == (14, db._MIGRATION_HISTORY_INACCESSIBLE)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28]
     sql = db._MIGRATION_HISTORY_INACCESSIBLE
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -4003,7 +4028,7 @@ def test_migration_16_history_attempts_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[15] == (16, db._MIGRATION_HISTORY_ATTEMPTS)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28]
     sql = db._MIGRATION_HISTORY_ATTEMPTS
     # older code still running during a deploy keeps writing rfi_derived.history_attempted_at
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER"):
@@ -4022,7 +4047,7 @@ def test_migration_17_audit_append_only_shape():
 
     sql = db._MIGRATION_AUDIT_APPEND_ONLY
     assert db.MIGRATIONS[16] == (17, sql)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28]
     assert problems(sql) == []
     for part in ("BEFORE UPDATE OR DELETE ON audit_log", "FOR EACH ROW",
                  "BEFORE TRUNCATE ON audit_log", "FOR EACH STATEMENT",
@@ -4046,7 +4071,7 @@ def test_migration_12_closed_rfis_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[11] == (12, db._MIGRATION_CLOSED_RFIS)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28]
     sql = db._MIGRATION_CLOSED_RFIS
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -6463,7 +6488,7 @@ def test_migrations_list_includes_sync_runs():
     from backend import db
     from tests.test_migrations_lint import problems
     assert db.MIGRATIONS[18] == (19, db._MIGRATION_SYNC_RUNS)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28]
     assert problems(db._MIGRATION_SYNC_RUNS) == []
     from backend.pg_store import _VIEW_GENERATION_SQL
     assert "sync_runs" not in _VIEW_GENERATION_SQL
@@ -6729,7 +6754,7 @@ def test_migration_20_audit_search_shape():
 
     sql = db._MIGRATION_AUDIT_SEARCH
     assert dict(db.MIGRATIONS)[20] == sql
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28]
     assert problems(sql) == []
     for name in AUDIT_SEARCH_INDEXES:
         assert f"CREATE INDEX {name} ON audit_log" in sql
@@ -6765,7 +6790,7 @@ def test_migration_20_lock_timeout_fails_fast_and_retries():
             assert holder.execute(
                 "SELECT max(version) FROM schema_migrations").fetchone()[0] == 19
             holder.rollback()
-        assert db.migrate(pool) == [20, 22, 23, 24, 25, 26, 27]
+        assert db.migrate(pool) == [20, 22, 23, 24, 25, 26, 27, 28]
         with pool.connection() as conn:
             assert _audit_indexes(conn) == set(AUDIT_SEARCH_INDEXES)
 
@@ -6950,7 +6975,7 @@ def test_migration_22_shape():
     sql = dict(db.MIGRATIONS)[22]
     assert sql is db._MIGRATION_SUBMITTALS
     assert sql.startswith("SET LOCAL lock_timeout")
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28]
     assert problems(sql) == []
     assert "REFERENCES" not in sql  # no foreign keys on the new tables
     for t in ("submittals", "submittal_derived", "submittal_crawl", "submittal_lookups",
@@ -6958,6 +6983,17 @@ def test_migration_22_shape():
         assert t in db.DATA_TABLES
     from backend.pg_store import _VIEW_GENERATION_SQL
     assert "submittal_crawl" not in _VIEW_GENERATION_SQL
+
+
+def test_migration_28_shape():
+    from backend import db
+    from tests.test_migrations_lint import problems
+
+    sql = dict(db.MIGRATIONS)[28]
+    assert sql is db._MIGRATION_PROJECT_DELETED
+    assert sql.startswith("SET LOCAL lock_timeout")
+    assert problems(sql) == []
+    assert "deleted_at" in sql and "deleted_by" in sql
 
 
 def test_migration_23_shape():
@@ -8876,7 +8912,7 @@ def test_migration_25_is_additive():
 
     sql = db._MIGRATION_PEOPLE_DIRECTORY
     assert dict(db.MIGRATIONS)[25] is sql
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28]
     assert problems(sql) == []
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE FROM", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"\b{word}\b", sql, re.I) is None, word
@@ -9812,6 +9848,15 @@ def test_list_firm_people_projects(store, clock):
         {"projectId": "pb", "name": "Project B", "role": "staff", "projectStatus": "active"}]
     unnamed = next(p for p in people if p["upn"] == "dave@nyase.com" and p["name"] == "Dave New")
     assert [x["projectId"] for x in unnamed["projects"]] == ["pb", "pc"]
+
+
+def test_list_firm_people_projects_leave_out_deleted(store, clock):
+    _backfill_world(store, clock)
+    _migrate_25(store)
+    store.delete_project("pa", FP_BY)
+    paul = next(p for p in store.list_firm_people() if p["name"] == "Paul Quist")
+    assert [x["projectId"] for x in paul["projects"]] == ["pb"]
+    assert [x["projectId"] for x in store.firm_person(paul["id"])["projects"]] == ["pb"]
 
 
 @pytest.mark.db

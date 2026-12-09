@@ -502,3 +502,9 @@ export const firmPersonAudit = (api, id, opts) =>
  * `{error: "not_found"}` (an unknown project or person).
  */
 export const isMissingRoute = (e) => isNotFound(e) && !e?.body?.error;
+
+/**
+ * Delete the project the scoped `api` points at (Admins; soft delete: hidden for everyone, the
+ * data kept, restored by hand only) -> {deleted: true}. A second delete is a 404.
+ */
+export const deleteProject = (api, opts) => api.del("", { timeoutMs: 15000, ...opts });
