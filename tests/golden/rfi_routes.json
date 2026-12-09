@@ -4828,6 +4828,7 @@
        "v": 1
       }
      },
+     "baseSummary": "Included: Any of (All of (Increment field says INC 1; Any of (Title has no INC tag; All of (Title tag INC 1; Increment field says INC 1); All of (Title tag INC 2; Increment field says INC 2); All of (Title tag INC 3; Increment field says INC 3); All of (Title tag INC 4; Increment field says INC 4); All of (Title tag INC 5; Increment field says INC 5); All of (Title tag INC 6; Increment field says INC 6)); Any of (RFI Type has no INC tag; All of (Type names INC 1; Increment field says INC 1); All of (Type names INC 2; Increment field says INC 2); All of (Type names INC 3; Increment field says INC 3); All of (Type names INC 4; Increment field says INC 4); All of (Type names INC 5; Increment field says INC 5); All of (Type names INC 6; Increment field says INC 6))); All of (Unnamed field has no INC tag; Type names INC 1; Any of (Title has no INC tag; All of (Title tag INC 1; Type names INC 1); All of (Title tag INC 2; Type names INC 2); All of (Title tag INC 3; Type names INC 3); All of (Title tag INC 4; Type names INC 4); All of (Title tag INC 5; Type names INC 5); All of (Title tag INC 6; Type names INC 6))); All of (Unnamed field has no INC tag; RFI Type has no INC tag; Title tag INC 1)) Needs review: Any of (Type names INC 1; Increment field says INC 1; Title tag INC 1; All of (Question mentions INC 1; None of (All of (Title tag INC 1; Type names INC 1); All of (Title tag INC 1; Increment field says INC 1); All of (Title tag INC 2; Type names INC 2); All of (Title tag INC 2; Increment field says INC 2); All of (Title tag INC 3; Type names INC 3); All of (Title tag INC 3; Increment field says INC 3); All of (Title tag INC 4; Type names INC 4); All of (Title tag INC 4; Increment field says INC 4); All of (Title tag INC 5; Type names INC 5); All of (Title tag INC 5; Increment field says INC 5); All of (Title tag INC 6; Type names INC 6); All of (Title tag INC 6; Increment field says INC 6))))",
      "canEdit": false,
      "canEditBase": false,
      "columns": [
@@ -4898,6 +4899,7 @@
      "name": "INC 1",
      "position": 1,
      "query": "",
+     "rulePreset": null,
      "rulesWithoutIncrementField": false,
      "version": 1,
      "visibility": "shared"
@@ -5779,6 +5781,7 @@
        "v": 1
       }
      },
+     "baseSummary": "Included: Any of (All of (Increment field says INC 2; Any of (Title has no INC tag; All of (Title tag INC 1; Increment field says INC 1); All of (Title tag INC 2; Increment field says INC 2); All of (Title tag INC 3; Increment field says INC 3); All of (Title tag INC 4; Increment field says INC 4); All of (Title tag INC 5; Increment field says INC 5); All of (Title tag INC 6; Increment field says INC 6)); Any of (RFI Type has no INC tag; All of (Type names INC 1; Increment field says INC 1); All of (Type names INC 2; Increment field says INC 2); All of (Type names INC 3; Increment field says INC 3); All of (Type names INC 4; Increment field says INC 4); All of (Type names INC 5; Increment field says INC 5); All of (Type names INC 6; Increment field says INC 6))); All of (Unnamed field has no INC tag; Type names INC 2; Any of (Title has no INC tag; All of (Title tag INC 1; Type names INC 1); All of (Title tag INC 2; Type names INC 2); All of (Title tag INC 3; Type names INC 3); All of (Title tag INC 4; Type names INC 4); All of (Title tag INC 5; Type names INC 5); All of (Title tag INC 6; Type names INC 6))); All of (Unnamed field has no INC tag; RFI Type has no INC tag; Title tag INC 2)) Needs review: Any of (Type names INC 2; Increment field says INC 2; Title tag INC 2; All of (Question mentions INC 2; None of (All of (Title tag INC 1; Type names INC 1); All of (Title tag INC 1; Increment field says INC 1); All of (Title tag INC 2; Type names INC 2); All of (Title tag INC 2; Increment field says INC 2); All of (Title tag INC 3; Type names INC 3); All of (Title tag INC 3; Increment field says INC 3); All of (Title tag INC 4; Type names INC 4); All of (Title tag INC 4; Increment field says INC 4); All of (Title tag INC 5; Type names INC 5); All of (Title tag INC 5; Increment field says INC 5); All of (Title tag INC 6; Type names INC 6); All of (Title tag INC 6; Increment field says INC 6))))",
      "canEdit": false,
      "canEditBase": false,
      "columns": [
@@ -5849,6 +5852,7 @@
      "name": "INC 2",
      "position": 2,
      "query": "",
+     "rulePreset": null,
      "rulesWithoutIncrementField": false,
      "version": 1,
      "visibility": "shared"
@@ -6730,6 +6734,7 @@
        "v": 1
       }
      },
+     "baseSummary": "Included: Any of (All of (Increment field says INC 3; Any of (Title has no INC tag; All of (Title tag INC 1; Increment field says INC 1); All of (Title tag INC 2; Increment field says INC 2); All of (Title tag INC 3; Increment field says INC 3); All of (Title tag INC 4; Increment field says INC 4); All of (Title tag INC 5; Increment field says INC 5); All of (Title tag INC 6; Increment field says INC 6)); Any of (RFI Type has no INC tag; All of (Type names INC 1; Increment field says INC 1); All of (Type names INC 2; Increment field says INC 2); All of (Type names INC 3; Increment field says INC 3); All of (Type names INC 4; Increment field says INC 4); All of (Type names INC 5; Increment field says INC 5); All of (Type names INC 6; Increment field says INC 6))); All of (Unnamed field has no INC tag; Type names INC 3; Any of (Title has no INC tag; All of (Title tag INC 1; Type names INC 1); All of (Title tag INC 2; Type names INC 2); All of (Title tag INC 3; Type names INC 3); All of (Title tag INC 4; Type names INC 4); All of (Title tag INC 5; Type names INC 5); All of (Title tag INC 6; Type names INC 6))); All of (Unnamed field has no INC tag; RFI Type has no INC tag; Title tag INC 3)) Needs review: Any of (Type names INC 3; Increment field says INC 3; Title tag INC 3; All of (Question mentions INC 3; None of (All of (Title tag INC 1; Type names INC 1); All of (Title tag INC 1; Increment field says INC 1); All of (Title tag INC 2; Type names INC 2); All of (Title tag INC 2; Increment field says INC 2); All of (Title tag INC 3; Type names INC 3); All of (Title tag INC 3; Increment field says INC 3); All of (Title tag INC 4; Type names INC 4); All of (Title tag INC 4; Increment field says INC 4); All of (Title tag INC 5; Type names INC 5); All of (Title tag INC 5; Increment field says INC 5); All of (Title tag INC 6; Type names INC 6); All of (Title tag INC 6; Increment field says INC 6))))",
      "canEdit": false,
      "canEditBase": false,
      "columns": [
@@ -6807,6 +6812,7 @@
      "name": "INC 3",
      "position": 3,
      "query": "",
+     "rulePreset": null,
      "rulesWithoutIncrementField": false,
      "version": 2,
      "visibility": "shared"
@@ -7688,6 +7694,7 @@
        "v": 1
       }
      },
+     "baseSummary": "Included: Any of (All of (Increment field says INC 4; Any of (Title has no INC tag; All of (Title tag INC 1; Increment field says INC 1); All of (Title tag INC 2; Increment field says INC 2); All of (Title tag INC 3; Increment field says INC 3); All of (Title tag INC 4; Increment field says INC 4); All of (Title tag INC 5; Increment field says INC 5); All of (Title tag INC 6; Increment field says INC 6)); Any of (RFI Type has no INC tag; All of (Type names INC 1; Increment field says INC 1); All of (Type names INC 2; Increment field says INC 2); All of (Type names INC 3; Increment field says INC 3); All of (Type names INC 4; Increment field says INC 4); All of (Type names INC 5; Increment field says INC 5); All of (Type names INC 6; Increment field says INC 6))); All of (Unnamed field has no INC tag; Type names INC 4; Any of (Title has no INC tag; All of (Title tag INC 1; Type names INC 1); All of (Title tag INC 2; Type names INC 2); All of (Title tag INC 3; Type names INC 3); All of (Title tag INC 4; Type names INC 4); All of (Title tag INC 5; Type names INC 5); All of (Title tag INC 6; Type names INC 6))); All of (Unnamed field has no INC tag; RFI Type has no INC tag; Title tag INC 4)) Needs review: Any of (Type names INC 4; Increment field says INC 4; Title tag INC 4; All of (Question mentions INC 4; None of (All of (Title tag INC 1; Type names INC 1); All of (Title tag INC 1; Increment field says INC 1); All of (Title tag INC 2; Type names INC 2); All of (Title tag INC 2; Increment field says INC 2); All of (Title tag INC 3; Type names INC 3); All of (Title tag INC 3; Increment field says INC 3); All of (Title tag INC 4; Type names INC 4); All of (Title tag INC 4; Increment field says INC 4); All of (Title tag INC 5; Type names INC 5); All of (Title tag INC 5; Increment field says INC 5); All of (Title tag INC 6; Type names INC 6); All of (Title tag INC 6; Increment field says INC 6))))",
      "canEdit": false,
      "canEditBase": false,
      "columns": [
@@ -7758,6 +7765,7 @@
      "name": "INC 4",
      "position": 4,
      "query": "",
+     "rulePreset": null,
      "rulesWithoutIncrementField": false,
      "version": 1,
      "visibility": "shared"
@@ -8639,6 +8647,7 @@
        "v": 1
       }
      },
+     "baseSummary": "Included: Any of (All of (Increment field says INC 5; Any of (Title has no INC tag; All of (Title tag INC 1; Increment field says INC 1); All of (Title tag INC 2; Increment field says INC 2); All of (Title tag INC 3; Increment field says INC 3); All of (Title tag INC 4; Increment field says INC 4); All of (Title tag INC 5; Increment field says INC 5); All of (Title tag INC 6; Increment field says INC 6)); Any of (RFI Type has no INC tag; All of (Type names INC 1; Increment field says INC 1); All of (Type names INC 2; Increment field says INC 2); All of (Type names INC 3; Increment field says INC 3); All of (Type names INC 4; Increment field says INC 4); All of (Type names INC 5; Increment field says INC 5); All of (Type names INC 6; Increment field says INC 6))); All of (Unnamed field has no INC tag; Type names INC 5; Any of (Title has no INC tag; All of (Title tag INC 1; Type names INC 1); All of (Title tag INC 2; Type names INC 2); All of (Title tag INC 3; Type names INC 3); All of (Title tag INC 4; Type names INC 4); All of (Title tag INC 5; Type names INC 5); All of (Title tag INC 6; Type names INC 6))); All of (Unnamed field has no INC tag; RFI Type has no INC tag; Title tag INC 5)) Needs review: Any of (Type names INC 5; Increment field says INC 5; Title tag INC 5; All of (Question mentions INC 5; None of (All of (Title tag INC 1; Type names INC 1); All of (Title tag INC 1; Increment field says INC 1); All of (Title tag INC 2; Type names INC 2); All of (Title tag INC 2; Increment field says INC 2); All of (Title tag INC 3; Type names INC 3); All of (Title tag INC 3; Increment field says INC 3); All of (Title tag INC 4; Type names INC 4); All of (Title tag INC 4; Increment field says INC 4); All of (Title tag INC 5; Type names INC 5); All of (Title tag INC 5; Increment field says INC 5); All of (Title tag INC 6; Type names INC 6); All of (Title tag INC 6; Increment field says INC 6))))",
      "canEdit": false,
      "canEditBase": false,
      "columns": [
@@ -8709,6 +8718,7 @@
      "name": "INC 5",
      "position": 5,
      "query": "",
+     "rulePreset": null,
      "rulesWithoutIncrementField": false,
      "version": 1,
      "visibility": "shared"
@@ -9590,6 +9600,7 @@
        "v": 1
       }
      },
+     "baseSummary": "Included: Any of (All of (Increment field says INC 6; Any of (Title has no INC tag; All of (Title tag INC 1; Increment field says INC 1); All of (Title tag INC 2; Increment field says INC 2); All of (Title tag INC 3; Increment field says INC 3); All of (Title tag INC 4; Increment field says INC 4); All of (Title tag INC 5; Increment field says INC 5); All of (Title tag INC 6; Increment field says INC 6)); Any of (RFI Type has no INC tag; All of (Type names INC 1; Increment field says INC 1); All of (Type names INC 2; Increment field says INC 2); All of (Type names INC 3; Increment field says INC 3); All of (Type names INC 4; Increment field says INC 4); All of (Type names INC 5; Increment field says INC 5); All of (Type names INC 6; Increment field says INC 6))); All of (Unnamed field has no INC tag; Type names INC 6; Any of (Title has no INC tag; All of (Title tag INC 1; Type names INC 1); All of (Title tag INC 2; Type names INC 2); All of (Title tag INC 3; Type names INC 3); All of (Title tag INC 4; Type names INC 4); All of (Title tag INC 5; Type names INC 5); All of (Title tag INC 6; Type names INC 6))); All of (Unnamed field has no INC tag; RFI Type has no INC tag; Title tag INC 6)) Needs review: Any of (Type names INC 6; Increment field says INC 6; Title tag INC 6; All of (Question mentions INC 6; None of (All of (Title tag INC 1; Type names INC 1); All of (Title tag INC 1; Increment field says INC 1); All of (Title tag INC 2; Type names INC 2); All of (Title tag INC 2; Increment field says INC 2); All of (Title tag INC 3; Type names INC 3); All of (Title tag INC 3; Increment field says INC 3); All of (Title tag INC 4; Type names INC 4); All of (Title tag INC 4; Increment field says INC 4); All of (Title tag INC 5; Type names INC 5); All of (Title tag INC 5; Increment field says INC 5); All of (Title tag INC 6; Type names INC 6); All of (Title tag INC 6; Increment field says INC 6))))",
      "canEdit": false,
      "canEditBase": false,
      "columns": [
@@ -9660,6 +9671,7 @@
      "name": "INC 6",
      "position": 6,
      "query": "",
+     "rulePreset": null,
      "rulesWithoutIncrementField": false,
      "version": 1,
      "visibility": "shared"

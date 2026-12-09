@@ -276,6 +276,39 @@ def _summary(cond, cctx: ConditionContext) -> str:
         return ""
 
 
+def _rule_preset(base, cctx: ConditionContext | None) -> dict | None:
+    """The view's base rule as a label preset: the stored preset, or a setup-built raw rule
+    that is exactly a preset's expansion (`presets.match_label`, not yet adopted); else None
+    (no rule, or a custom one)."""
+    if presets.is_label_rule(base):
+        return base
+    if not isinstance(base, dict) or cctx is None or cctx.kind not in (KIND, "submittal"):
+        return None
+    try:
+        key = increment_field(cctx.catalog).key             if cctx.kind == KIND and cctx.catalog is not None else None
+        return presets.match_label(base, [ts.to_json() for ts in cctx.tag_sets.values()],
+                                   key, cctx.kind)
+    except Exception:  # noqa: BLE001 - never breaks the list
+        logger.warning("view rule preset match failed", exc_info=True)
+        return None
+
+
+def _base_summary(base, cctx: ConditionContext | None) -> str | None:
+    """Plain words of the base rule: a preset's one sentence, else "Included: ... Needs
+    review: ..." from its conditions; None without a rule."""
+    if base is None or cctx is None:
+        return None
+    if presets.is_label_rule(base):
+        return _summary(base, cctx)
+    conds = presets.base_conditions(base)
+    if not conds:
+        return None
+    parts = [f"Included: {_summary(conds[0], cctx)}"]
+    if len(conds) > 1 and conds[1]:
+        parts.append(f"Needs review: {_summary(conds[1], cctx)}")
+    return " ".join(parts)
+
+
 def _view_json(view: dict, ctx: ProjectCtx, cctx: ConditionContext,
                flagged: bool = False, recheck: int = 0, too_many: bool = False) -> dict:
     me = _me(ctx)
@@ -292,6 +325,8 @@ def _view_json(view: dict, ctx: ProjectCtx, cctx: ConditionContext,
         "canEditBase": shared and allowed(ctx.access, "edit_settings"),
         "filter": view["filter"], "baseFilter": view.get("base_filter"),
         "filterSummary": _summary(view["filter"], cctx),
+        "rulePreset": (preset := _rule_preset(view.get("base_filter"), cctx)),
+        "baseSummary": _base_summary(preset or view.get("base_filter"), cctx),
         "query": view.get("query") or "", "columns": view_columns(
             view.get("columns"), cctx.catalog if cctx is not None else None),
         "rulesWithoutIncrementField": flagged,
@@ -392,7 +427,12 @@ def _view_changes(body: dict, *, skip_null: tuple[str, ...] = ()) -> dict | JSON
     for api_key, (store_key, check, message) in _VIEW_KEYS.items():
         if api_key not in body or (api_key in skip_null and body[api_key] is None):
             continue
-        if not check(body[api_key]):
+        if store_key == "base_filter" and presets.is_label_rule(body[api_key]):
+            try:  # a label preset: its shape here (400 + code), its tag set when compiled
+                presets.LabelRule.from_json(body[api_key])
+            except presets.LabelRuleError as e:
+                return _err(e.code, 400, message=e.message)
+        elif not check(body[api_key]):
             return _bad(message)
         if too_deep(body[api_key]):
             return _invalid([TOO_DEEP])
@@ -1271,6 +1311,9 @@ def _starter(store, ctx: ProjectCtx, body) -> JSONResponse:
                                                 tag_set["id"]: TagSet.from_json(tag_set)})
         views = presets.increment_views(tag_set, field.key, columns, names,
                                         append=bool(existing))
+        for v in views:  # stored as label presets (same meaning, `presets.expand_label`)
+            v["base_filter"] = presets.match_label(v["base_filter"], [tag_set],
+                                                   field.key) or v["base_filter"]
         if with_all and not any(_fold(v["name"]) == _fold(presets.ALL_RFIS) for v in existing):
             views.append(presets.all_rfis_view(columns, position=len(views)))
             if existing:
@@ -1343,7 +1386,8 @@ def _rebuild_increment_rules(store, ctx: ProjectCtx, body) -> JSONResponse:
                 return _err("view_changed", 409)
             ts, n = flagged[item["id"]]
             try:  # capacity first: one view that can't take the field never blocks the rest
-                rule = presets.increment_base_filter(n, key, ts)
+                presets.increment_base_filter(n, key, ts)
+                rule = presets.LabelRule(ts["id"], n, presets.LABEL_PLACES).to_json()
             except ValueError:
                 skipped.append({"id": view["id"], "name": view["name"]})
                 continue
