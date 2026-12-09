@@ -65,11 +65,59 @@ const TextCell = ({ value, valueFormatted, clamp, tooltip, data, colDef }) => {
  * A submittal revision row adds a quiet " rev N" (same face, muted, tabular numerals) and, on
  * an earlier revision, a muted second line naming the current one.
  */
+const TAG = "inline-flex min-w-0 max-w-full items-center gap-1 rounded-full border px-1.5 py-px text-[11px] font-semibold leading-4 whitespace-nowrap";
+const STATE_TAG = {
+  new: { text: "New", className: "border-sky-200 bg-sky-50 text-sky-800" },
+  updated: { text: "Updated", className: "border-violet-200 bg-violet-50 text-violet-800" },
+};
+
+/**
+ * One compact line of tags under the item number (#22: no pinned "New?" / "Highlights"
+ * columns widening the frozen pane): New / Updated since the last "Mark all seen", the top
+ * highlight (its name cut to fit, "+N" for more, every name on hover and for screen readers)
+ * and "Back with NYA". `row` is null when the number cell does not carry the state and the
+ * highlights (the separate columns then show them); `back` is shown either way.
+ */
+export function RowMarks({ row, flagDefs, back }) {
+  const state = STATE_TAG[row?.newState] || null;
+  const flags = row ? rowFlagDefs(row, flagDefs).map(flagChip) : [];
+  if (!state && !flags.length && !back) return null;
+  const [top, ...rest] = flags;
+  const highlights = flags.length ? `Highlight${flags.length > 1 ? "s" : ""}: ${flags.map((f) => f.name).join(", ")}` : "";
+  return (
+    <div className="mt-1 flex min-w-0 flex-wrap items-center gap-1">
+      {state ? (
+        <span className={`${TAG} ${state.className}`} title={`${state.text} since you last marked all seen`}>
+          {state.text}
+        </span>
+      ) : null}
+      {top ? (
+        <span
+          className={TAG}
+          style={{ background: top.color.chip.bg, color: top.color.chip.text, borderColor: top.color.chip.border }}
+          title={highlights}
+        >
+          <span aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: top.color.marker }} />
+          <span aria-hidden="true" className="min-w-0 truncate">{top.name}</span>
+          {rest.length ? <span aria-hidden="true" className="shrink-0 tabular-nums">+{rest.length}</span> : null}
+          <span className="sr-only">{highlights}</span>
+        </span>
+      ) : null}
+      {back ? (
+        <span className={`${TAG} border-violet-300 bg-violet-50 text-violet-900`} title={backTip(formatDate(back))}>
+          {BACK_PILL}
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
 export const RfiNumberCell = (props) => {
   const ui = useItemKind();
   const back = props.data?._backWithNya;
   const unnumbered = ui.kind !== DEFAULT_KIND && isEmpty(props.value);
   const rev = ui.kind !== DEFAULT_KIND ? props.data?.revision : null;
+  const marks = props.marks ? props.data : null;
   if (Number.isInteger(rev)) {
     const current = props.data?.currentRevision;
     return (
@@ -83,20 +131,14 @@ export const RfiNumberCell = (props) => {
             {Number.isInteger(current) ? `Superseded by rev ${current}` : "Superseded"}
           </div>
         ) : null}
+        <RowMarks row={marks} flagDefs={props.flagDefs} />
       </div>
     );
   }
   return (
     <div>
       {unnumbered ? <div className="text-slate-500">{ui.noNumber}</div> : <TextCell {...props} />}
-      {back ? (
-        <span
-          className="mt-1 inline-block whitespace-nowrap rounded-full border border-violet-300 bg-violet-50 px-1.5 py-px text-[11px] font-semibold leading-4 text-violet-900"
-          title={backTip(formatDate(back))}
-        >
-          {BACK_PILL}
-        </span>
-      ) : null}
+      <RowMarks row={marks} flagDefs={props.flagDefs} back={back} />
     </div>
   );
 };
@@ -490,6 +532,29 @@ const RFITable = ({
   const getPeople = peopleReader.get;
 
   const colDefs = useMemo(() => {
+    const fieldCols = enabledFields.map((f) => fieldColumn(f, lookups, canEditInternal, ui.kind, getPeople));
+    const topFlagBorder = (p) => {
+      const top = topFlagDef(p.data, flagDefs);
+      return top ? { borderLeft: "4px solid " + paletteEntry(top.color).marker } : null;
+    };
+    // #22: New / Updated and the highlights are compact tags under the number (RowMarks), so
+    // the frozen pane is just the number column. The "New?" / "Highlights" columns stay defined
+    // but hidden: their sort / filter models keep working by column id, and the highlight
+    // chips above the table filter by highlight. A view without its number column shows them
+    // as pinned columns, as before.
+    const numberAt = fieldCols.findIndex((c) => c.field === ui.numberKey && c.pinned === "left");
+    const merged = numberAt >= 0;
+    if (merged) {
+      const col = fieldCols[numberAt];
+      fieldCols[numberAt] = {
+        ...col,
+        width: 140,
+        cellRendererParams: { ...col.cellRendererParams, marks: true, flagDefs },
+        // a colDef cellStyle replaces the default one: keep its padding and wrapping
+        cellStyle: (p) => ({ ...DEFAULT_COL_DEF.cellStyle, ...topFlagBorder(p) }),
+      };
+    }
+    const placed = merged ? { hide: true } : { pinned: "left" };
     const flagCol = {
       colId: "__newState",
       field: "newState",
@@ -500,13 +565,10 @@ const RFITable = ({
       comparator: makeTextComparator(newStateText),
       width: 100,
       flex: 0,
-      pinned: "left",
       autoHeight: false,
       wrapText: false,
-      cellStyle: (p) => {
-        const top = topFlagDef(p.data, flagDefs);
-        return top ? { borderLeft: "4px solid " + paletteEntry(top.color).marker } : null;
-      },
+      ...placed,
+      ...(merged ? {} : { cellStyle: topFlagBorder }),
     };
     const cols = [flagCol];
     if (showFlags) {
@@ -518,12 +580,12 @@ const RFITable = ({
         cellRenderer: FlagsCell,
         width: 190,
         flex: 0,
-        pinned: "left",
+        ...placed,
       });
     }
-    cols.push(...enabledFields.map((f) => fieldColumn(f, lookups, canEditInternal, ui.kind, getPeople)));
+    cols.push(...fieldCols);
     return cols;
-  }, [enabledFields, lookups, showFlags, flagDefs, canEditInternal, ui.kind, getPeople]);
+  }, [enabledFields, lookups, showFlags, flagDefs, canEditInternal, ui.kind, ui.numberKey, getPeople]);
 
   // Open the editor of this RFI's cell, found by id (sort / filter may have moved its row).
   // These read the grid from a ref set as it becomes ready: a key handled (or a take over
