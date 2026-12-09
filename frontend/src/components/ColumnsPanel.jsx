@@ -9,7 +9,7 @@ import NyaColumnsSection from "@/components/columns/NyaColumnsSection";
 import { canManageColumn } from "@/lib/internalColumnsPanel";
 import { viewPath } from "@/lib/api";
 import { columnsDirty, lockedKeys, panelSubtitle, saveScopeText, savedToastText } from "@/lib/columnsPanel";
-import { draftFromView, putBody, saveOutcome } from "@/lib/viewsConfig";
+import { WHAT_TITLE, draftFromView, putBody, ruleSentence, saveOutcome } from "@/lib/viewsConfig";
 import { cn } from "@/lib/utils";
 import { useItemKind } from "@/hooks/useItemKind";
 import { kindParam } from "@/lib/itemKinds";
@@ -144,7 +144,9 @@ function ColumnsSheet({
   }, []);
 
   // Locks follow the saved copy: a required column saved as hidden keeps its switch.
-  const kindNow = useItemKind().kind;
+  const kindUi = useItemKind();
+  const kindNow = kindUi.kind;
+  const rule = target.base ? ruleSentence(target.base, kindUi) : "";
   const locked = useMemo(() => lockedKeys(saved, kindNow), [saved, kindNow]);
   const dirty = columnsDirty(draft, saved);
   const editable = canEdit && !!scope;
@@ -196,6 +198,12 @@ function ColumnsSheet({
           <SheetHeader>
             <SheetTitle>Columns</SheetTitle>
             <SheetDescription>{scope ? panelSubtitle(scope) : NO_VIEW}</SheetDescription>
+            {rule ? (
+              <div className="mt-2 rounded-md border border-slate-200 bg-slate-50 px-3 py-2" data-testid="columns-rule">
+                <p className="text-xs font-medium text-slate-500">{WHAT_TITLE}</p>
+                <p className="mt-0.5 text-sm leading-snug text-slate-700">{rule}</p>
+              </div>
+            ) : null}
           </SheetHeader>
 
           <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-6 py-5">
