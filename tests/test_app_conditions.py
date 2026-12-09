@@ -308,7 +308,7 @@ def test_view_columns_are_the_field_objects(cenv):
     assert r.status_code == 201, r.text
     assert r.json()["columns"] == [
         {"key": "title", "type": "string", "label": "Title", "order": 1, "enabled": True},
-        {"key": "dueDate", "type": "date", "label": "Due (per ACC)", "order": 2,
+        {"key": "dueDate", "type": "date", "label": "Due (ACC)", "order": 2,
          "enabled": True}]
 
 def test_put_view_409_stale_with_current(cenv):

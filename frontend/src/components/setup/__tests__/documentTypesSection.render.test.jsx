@@ -293,6 +293,7 @@ describe("DocumentTypesSection: NYA review time per document type", () => {
     apiWith({
       get: (path) => {
         const m = /^\/settings\/review-days\?kind=(\w+)/.exec(path);
+        if (path === "/settings/overdue-by") return Promise.resolve({ overdueBy: "acc", saved: false });
         return m ? Promise.resolve(times[m[1]]) : Promise.resolve(PARTIES);
       },
       put,
@@ -377,7 +378,10 @@ describe("DocumentTypesSection: NYA review time per document type", () => {
 
   it("a failed load says so with Try again and reports it", async () => {
     const api = apiWith({
-      get: (path) => (path.startsWith("/settings/review-days") ? Promise.reject(new Error("down")) : Promise.resolve(PARTIES)),
+      get: (path) =>
+        path.startsWith("/settings/review-days")
+          ? Promise.reject(new Error("down"))
+          : Promise.resolve(path === "/settings/overdue-by" ? { overdueBy: "acc", saved: false } : PARTIES),
     });
     const onReviewTime = vi.fn();
     show(OFF, api, { onReviewTime });
@@ -447,5 +451,33 @@ describe("NyaPartiesPicker: the filter", () => {
     fireEvent.click(screen.getByRole("button", { name: "Named only" }));
     expect(listed(container)).toEqual(["Unnamed role 1", "Ann Lee"]); // the pinned choice on top
     expect(screen.getByText("Selected, outside this filter")).toBeTruthy();
+  });
+});
+
+describe("OverdueBy: which due date counts as overdue", () => {
+  const overdueApi = (put) =>
+    apiWith({
+      get: (path) => Promise.resolve(path === "/settings/overdue-by" ? { overdueBy: "acc", saved: false } : { days: 7, unit: "calendar", saved: false }),
+      put,
+    });
+  const ours = () => screen.findByRole("radio", { name: /NYA due \(calculated\)/ });
+  const acc = () => screen.findByRole("radio", { name: /^Due \(ACC\)/ });
+
+  it("shows the stored choice and saves another on click", async () => {
+    const api = overdueApi(() => Promise.resolve({ overdueBy: "review_time", saved: true }));
+    const { onToast } = show(OFF, api);
+    expect((await acc()).getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(await ours());
+    await waitFor(() => expect(api.put).toHaveBeenCalledWith("/settings/overdue-by", { overdueBy: "review_time" }, expect.anything()));
+    await waitFor(() => expect(onToast).toHaveBeenCalledWith(expect.stringContaining("NYA due (calculated)"), "success"));
+    expect((await ours()).getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("a failed save puts the choice back and says so", async () => {
+    const api = overdueApi(() => Promise.reject(new Error("down")));
+    show(OFF, api);
+    fireEvent.click(await ours());
+    expect(await screen.findByText("Couldn't save the overdue setting. Try again.")).toBeTruthy();
+    expect((await acc()).getAttribute("aria-checked")).toBe("true");
   });
 });

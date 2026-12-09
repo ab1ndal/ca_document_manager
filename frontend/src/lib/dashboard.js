@@ -21,8 +21,16 @@ export const ENGINEER_FOOTNOTE = "An RFI with two engineers counts for both.";
 export const ENGINEER_NO_SHEET = "Open RFIs per engineer: not exported (this project has no project-wide Person column).";
 export const personGoneNotice = (first) =>
   first ? `That Person column is no longer available; showing ${first}.` : "That Person column is no longer available.";
-export const CAVEAT =
-  "Business days: Monday to Friday; holidays not excluded. Due dates are ACC's current due date.";
+export const CAVEAT_BASE =
+  "Business days: Monday to Friday; holidays not excluded.";
+/** The due date the dashboard counts against (`overdueBy` of the payload; the project's "Overdue by"). */
+export const dueColumnName = (overdueBy) => (overdueBy === "review_time" ? "NYA due (calculated)" : "Due (ACC)");
+export const caveat = (overdueBy) =>
+  overdueBy === "review_time"
+    ? `${CAVEAT_BASE} Due dates are NYA due (calculated): Received by NYA + the NYA review time.`
+    : `${CAVEAT_BASE} Due dates are ACC's current due date.`;
+// today's words (no `overdueBy`: an older server counted by ACC's due date)
+export const CAVEAT = caveat("acc");
 export const WAITING_CAVEAT =
   "Waiting time starts when the RFI last came to NYA, as first seen by a sync (no syncs 8 pm to 6 am Pacific), " +
   "or at the received date when no such change was seen since the RFI was first synced; a re-assignment back " +
@@ -198,7 +206,7 @@ export function buildDashboardSheets(data, meta = {}) {
     ...dataQualityLines(data?.dataQuality).map((l) => ["Data quality", `${l.text}: ${l.count}`]),
     ...(data?.byEngineer && !data.byEngineer.column ? [["Note", ENGINEER_NO_SHEET]] : []),
     ...(engineerRows(data?.byEngineer).length ? [["Note", ENGINEER_FOOTNOTE]] : []),
-    ["Note", CAVEAT],
+    ["Note", caveat(data?.overdueBy)],
   ];
   const sheets = [{ name: "Summary", columns: SUMMARY_COLS, rows: summary.map(([item, value]) => ({ item, value })) }];
   sheets.push({
@@ -226,7 +234,7 @@ export function buildDashboardSheets(data, meta = {}) {
       { key: "role", header: "NYA role", type: "string" },
       { key: "waitingSince", header: "Waiting since", type: "date" },
       { key: "ageDays", header: "Business days waiting", type: "int" },
-      { key: "due", header: "Due (per ACC)", type: "date" },
+      { key: "due", header: dueColumnName(data?.overdueBy), type: "date" },
       { key: "overdue", header: "Overdue", type: "string" },
       { key: "assignees", header: "Who holds it in ACC", type: "string" },
     ],
@@ -294,7 +302,7 @@ export function buildDashboardSheets(data, meta = {}) {
       { key: "answered", header: "Responded by NYA", type: "datetime" },
       { key: "businessDays", header: "Business days", type: "int" },
       { key: "calendarDays", header: "Calendar days", type: "int" },
-      { key: "due", header: "Due (per ACC)", type: "date" },
+      { key: "due", header: dueColumnName(data?.overdueBy), type: "date" },
       { key: "overdue", header: "Overdue", type: "string" },
       { key: "onTime", header: "On time", type: "string" },
       { key: "assignees", header: "Who holds it in ACC", type: "string" },

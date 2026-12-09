@@ -142,7 +142,7 @@ describe("buildDashboardSheets", () => {
     const data = { ...PAYLOAD, rfis: [{ number: "0101", title: "Beam", status: "Open", group: "With NYA now", received: "2026-11-01T10:00:00+00:00", receivedReason: null, answered: null, businessDays: null, calendarDays: null, due: "2026-11-20", overdue: true, onTime: null, assignees: ["Acme"] }] };
     const s = buildDashboardSheets(data, meta).find((x) => x.name === "RFIs");
     const headers = s.columns.map((c) => c.header);
-    for (const h of ["Received by NYA", "Received date source", "Responded by NYA", "Business days", "Calendar days", "Due (per ACC)"]) expect(headers).toContain(h);
+    for (const h of ["Received by NYA", "Received date source", "Responded by NYA", "Business days", "Calendar days", "Due (ACC)"]) expect(headers).toContain(h);
     const bd = s.columns.find((c) => c.key === "businessDays");
     expect(bd.type).toBe("int");
     expect(dashboardCell(s.rows[0].businessDays, "int")).toBeNull();

@@ -99,7 +99,7 @@ export function submittalDetailRows(row, detail) {
     ["Priority", r.priority],
     ["Manager", r.manager],
     ["Subcontractor", r.subcontractor],
-    ["Due date", date(r.dueDate)],
+    ["Submittal due date", date(r.dueDate)],
     ["Required on site", date(r.requiredOnSiteDate)],
     ["Required approval date", date(r.requiredApprovalDate)],
     ["Source status", detail?.statusLabel],

@@ -146,7 +146,7 @@ describe("Submittals log per revision", () => {
     delete old.nyaReviewDue;
     const [r] = buildSubmittalLogRows([old], { layout: LAYOUT, columns: COLUMNS, today: "2026-12-06" });
     expect(col(r, DUE)).toBeNull();
-    expect(r._blank[DUE]).toBe("the server sent no NYA review due date; update the app");
+    expect(r._blank[DUE]).toBe("the server sent no NYA due (calculated) date; update the app");
     // no Rec'd: blank for the usual reason, no note
     const [none] = buildSubmittalLogRows([row({ receivedByNyaAt: null, nyaReviewDue: null })], { layout: LAYOUT, columns: COLUMNS, today: "2026-12-06" });
     expect(none._blank[DUE]).toBeUndefined();

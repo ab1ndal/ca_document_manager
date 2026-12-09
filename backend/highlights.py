@@ -135,6 +135,12 @@ class HighlightEval:
     rules: list[CompiledRule] = field(default_factory=list)
     unreadable: bool = False  # the rules could not be compiled at all
 
+    @property
+    def reads(self) -> frozenset[str]:
+        """The field keys the active rules read (the view adds `HIGHLIGHT_KEYS` values to the
+        data only when one is read)."""
+        return frozenset().union(*(r.compiled.reads for r in self.rules if r.active))
+
 
 def _conditions(rules: list[dict]) -> list:
     return [r.get("condition") for r in rules]

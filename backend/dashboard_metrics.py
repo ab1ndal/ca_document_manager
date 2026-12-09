@@ -139,9 +139,12 @@ def build_fact(data: dict, *, received_at: datetime | None, received_reason: str
                view_group: int, became_candidate_at: datetime | None, first_seen_at: datetime,
                conditions_since: datetime | None = None, user_id: str | None,
                people: dict[str, str],
-               earlier_accounts: frozenset[str] = frozenset()) -> RfiFact:
+               earlier_accounts: frozenset[str] = frozenset(),
+               overdue_by: str = "acc", review_time=None) -> RfiFact:
     """One RFI's facts. `responded_at` is exactly the "Responded by NYA" column (NYA's first
-    response at/after "Received by NYA"; blank without a received date); `earlier_accounts`
+    response at/after "Received by NYA"; blank without a received date); `due_day` is the due
+    date "overdue" counts against (`overdue_by`: "acc" = ACC's, "review_time" = "NYA due
+    (calculated)" with the project's RFI `review_time`, `nya_ball.overdue_day`); `earlier_accounts`
     are the project's NYA accounts other than `user_id`: their responses are NYA's too (an
     answered RFI is never "awaiting" / "moved_on"), flagged by `earlier_account_response` so
     per-person numbers stay unattributed."""
@@ -180,7 +183,7 @@ def build_fact(data: dict, *, received_at: datetime | None, received_reason: str
         waiting_since_estimated=with_nya and nya_ball.waiting_since_estimated(
             became_candidate_at, first_seen_at, conditions_since, received_at),
         last_nya_response_at=_ts(mine[-1].get("createdAt")) if mine else None,
-        due_day=nya_ball.due_day(data),
+        due_day=nya_ball.overdue_day(data, received_at, overdue_by, review_time),
         assignees=assignee_labels(data.get("assignedTo"), people, user_id=user_id),
         responder_initials=initials,
         earlier_account_response=bool(earlier) and any(

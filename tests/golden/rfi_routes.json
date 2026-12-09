@@ -140,7 +140,7 @@
     },
     {
      "key": "dueDate",
-     "name": "Due (per ACC)",
+     "name": "Due (ACC)",
      "operators": [
       "overdue",
       "within_next_days",
@@ -694,6 +694,7 @@
     "since": "2026-11-25T12:00:00+00:00",
     "source": "current"
    },
+   "nyaReviewDue": "2026-11-08",
    "receivedByNyaAt": "2026-11-01T12:01:00+00:00",
    "rfi": {
     "assignedTo": [
@@ -926,8 +927,8 @@
      "category": "dates",
      "hidden": false,
      "key": "dueDate",
-     "label": "Due (per ACC)",
-     "name": "Due (per ACC)",
+     "label": "Due (ACC)",
+     "name": "Due (ACC)",
      "nameSource": "builtin",
      "options": [],
      "origin": "builtin",
@@ -1043,8 +1044,8 @@
      "category": "dates",
      "hidden": false,
      "key": "nyaReviewDue",
-     "label": "NYA review due",
-     "name": "NYA review due",
+     "label": "NYA due (calculated)",
+     "name": "NYA due (calculated)",
      "nameSource": "builtin",
      "options": [],
      "origin": "builtin",
@@ -1796,8 +1797,8 @@
      "category": "dates",
      "hidden": false,
      "key": "dueDate",
-     "label": "Due (per ACC)",
-     "name": "Due (per ACC)",
+     "label": "Due (ACC)",
+     "name": "Due (ACC)",
      "nameSource": "builtin",
      "options": [],
      "origin": "builtin",
@@ -1958,8 +1959,8 @@
      "category": "dates",
      "hidden": false,
      "key": "nyaReviewDue",
-     "label": "NYA review due",
-     "name": "NYA review due",
+     "label": "NYA due (calculated)",
+     "name": "NYA due (calculated)",
      "nameSource": "builtin",
      "options": [],
      "origin": "builtin",
@@ -4864,23 +4865,30 @@
       },
       {
        "enabled": true,
-       "key": "respondedByNyaAt",
-       "label": "Responded by NYA",
+       "key": "nyaReviewDue",
+       "label": "NYA due (calculated)",
        "order": 5,
-       "type": "datetime"
+       "type": "date"
       },
       {
        "enabled": true,
        "key": "dueDate",
-       "label": "Due (per ACC)",
+       "label": "Due (ACC)",
        "order": 6,
        "type": "date"
       },
       {
        "enabled": true,
+       "key": "respondedByNyaAt",
+       "label": "Responded by NYA",
+       "order": 7,
+       "type": "datetime"
+      },
+      {
+       "enabled": true,
        "key": "status",
        "label": "Status",
-       "order": 7,
+       "order": 8,
        "type": "string"
       }
      ],
@@ -5818,23 +5826,30 @@
       },
       {
        "enabled": true,
-       "key": "respondedByNyaAt",
-       "label": "Responded by NYA",
+       "key": "nyaReviewDue",
+       "label": "NYA due (calculated)",
        "order": 5,
-       "type": "datetime"
+       "type": "date"
       },
       {
        "enabled": true,
        "key": "dueDate",
-       "label": "Due (per ACC)",
+       "label": "Due (ACC)",
        "order": 6,
        "type": "date"
       },
       {
        "enabled": true,
+       "key": "respondedByNyaAt",
+       "label": "Responded by NYA",
+       "order": 7,
+       "type": "datetime"
+      },
+      {
+       "enabled": true,
        "key": "status",
        "label": "Status",
-       "order": 7,
+       "order": 8,
        "type": "string"
       }
      ],
@@ -6772,30 +6787,37 @@
       },
       {
        "enabled": true,
-       "key": "respondedByNyaAt",
-       "label": "Responded by NYA",
+       "key": "nyaReviewDue",
+       "label": "NYA due (calculated)",
        "order": 5,
-       "type": "datetime"
+       "type": "date"
       },
       {
        "enabled": true,
        "key": "dueDate",
-       "label": "Due (per ACC)",
+       "label": "Due (ACC)",
        "order": 6,
        "type": "date"
       },
       {
        "enabled": true,
+       "key": "respondedByNyaAt",
+       "label": "Responded by NYA",
+       "order": 7,
+       "type": "datetime"
+      },
+      {
+       "enabled": true,
        "key": "status",
        "label": "Status",
-       "order": 7,
+       "order": 8,
        "type": "string"
       },
       {
        "enabled": true,
        "key": "nya:hot",
        "label": "Unnamed field",
-       "order": 8,
+       "order": 9,
        "type": "string"
       }
      ],
@@ -7733,23 +7755,30 @@
       },
       {
        "enabled": true,
-       "key": "respondedByNyaAt",
-       "label": "Responded by NYA",
+       "key": "nyaReviewDue",
+       "label": "NYA due (calculated)",
        "order": 5,
-       "type": "datetime"
+       "type": "date"
       },
       {
        "enabled": true,
        "key": "dueDate",
-       "label": "Due (per ACC)",
+       "label": "Due (ACC)",
        "order": 6,
        "type": "date"
       },
       {
        "enabled": true,
+       "key": "respondedByNyaAt",
+       "label": "Responded by NYA",
+       "order": 7,
+       "type": "datetime"
+      },
+      {
+       "enabled": true,
        "key": "status",
        "label": "Status",
-       "order": 7,
+       "order": 8,
        "type": "string"
       }
      ],
@@ -8687,23 +8716,30 @@
       },
       {
        "enabled": true,
-       "key": "respondedByNyaAt",
-       "label": "Responded by NYA",
+       "key": "nyaReviewDue",
+       "label": "NYA due (calculated)",
        "order": 5,
-       "type": "datetime"
+       "type": "date"
       },
       {
        "enabled": true,
        "key": "dueDate",
-       "label": "Due (per ACC)",
+       "label": "Due (ACC)",
        "order": 6,
        "type": "date"
       },
       {
        "enabled": true,
+       "key": "respondedByNyaAt",
+       "label": "Responded by NYA",
+       "order": 7,
+       "type": "datetime"
+      },
+      {
+       "enabled": true,
        "key": "status",
        "label": "Status",
-       "order": 7,
+       "order": 8,
        "type": "string"
       }
      ],
@@ -9641,23 +9677,30 @@
       },
       {
        "enabled": true,
-       "key": "respondedByNyaAt",
-       "label": "Responded by NYA",
+       "key": "nyaReviewDue",
+       "label": "NYA due (calculated)",
        "order": 5,
-       "type": "datetime"
+       "type": "date"
       },
       {
        "enabled": true,
        "key": "dueDate",
-       "label": "Due (per ACC)",
+       "label": "Due (ACC)",
        "order": 6,
        "type": "date"
       },
       {
        "enabled": true,
+       "key": "respondedByNyaAt",
+       "label": "Responded by NYA",
+       "order": 7,
+       "type": "datetime"
+      },
+      {
+       "enabled": true,
        "key": "status",
        "label": "Status",
-       "order": 7,
+       "order": 8,
        "type": "string"
       }
      ],

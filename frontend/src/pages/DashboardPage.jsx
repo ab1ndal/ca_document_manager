@@ -22,7 +22,7 @@ import { loadExcel } from "@/lib/loadExcel";
 import { isDisconnectedWarning } from "@/lib/notices";
 import { can } from "@/lib/projects";
 import {
-  CAVEAT,
+  caveat,
   ENGINEER_NONE,
   ENGINEER_PROMPT,
   PROJECT_SCOPE_NAME,
@@ -426,13 +426,13 @@ function Dashboard({
               {data.byInitials ? <AssigneeTable block={data.byInitials} kind="responses" /> : null}
               <DataQuality dataQuality={data.dataQuality} projectId={project.id} onShowAll={showAll} />
               <p className="text-xs text-slate-500">
-                {CAVEAT} {WAITING_CAVEAT}
+                {caveat(data.overdueBy)} {WAITING_CAVEAT}
               </p>
             </div>
           )}
         </main>
       </div>
-      <RfiListSheet list={sheet} projectId={project.id} onClose={() => setSheet(null)} />
+      <RfiListSheet list={sheet} projectId={project.id} onClose={() => setSheet(null)} overdueBy={data?.overdueBy} />
       {canAddColumn ? (
         <InternalColumnDialog
           open={addingColumn}

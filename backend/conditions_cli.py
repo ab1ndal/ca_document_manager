@@ -7,6 +7,7 @@ CLI (run from the repo root):
   python -m backend.conditions_cli rules --project <id> switch --from <file> [--confirm]
       [--by <upn>] [--backup backups/rules-<id>-<UTC stamp>.json]
   python -m backend.conditions_cli add-columns --project <id> [--confirm] [--by <upn>]
+  python -m backend.conditions_cli add-due-columns --project <id> [--confirm] [--by <upn>]
   python -m backend.conditions_cli seed-submittal-views --project <id> [--confirm] [--by <upn>]
 
 The legacy migration commands (`migrate-legacy`, `mode`, `inc-rule`) are retired with the
@@ -323,6 +324,78 @@ def add_columns(store, pid: str, *, confirm: bool = False, by: str = ADD_COLUMNS
     return 0, {**out, "changed": True}
 
 
+# ---------------------------------------------------------------- add-due-columns
+
+ADD_DUE_COLUMNS_BY = "conditions_cli add-due-columns"
+# The two due dates per kind, in this order: ours ("NYA due (calculated)") then ACC's.
+DUE_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
+    "rfi": (("nyaReviewDue", "NYA due (calculated)"), ("dueDate", "Due (ACC)")),
+    "submittal": (("nyaReviewDue", "NYA due (calculated)"), ("nyaDueDate", "Due (ACC)")),
+}
+_DUE_ANCHOR = "receivedByNyaAt"
+
+
+def _with_due_columns(columns, kind: str) -> tuple[list[dict], list[str]]:
+    """The view's columns with both due dates of `kind` listed and shown: a missing one is
+    inserted after "Received by NYA" (else after the last column), each after the one before
+    it; one saved hidden is switched on. Returns (columns, what changed)."""
+    from backend.store import normalize_view_columns
+
+    cols = normalize_view_columns(columns)
+    changed: list[str] = []
+    pair = DUE_COLUMNS[kind]
+    for n, (key, label) in enumerate(pair):
+        at = next((i for i, c in enumerate(cols) if c["key"] == key), None)
+        if at is not None:
+            if not cols[at]["enabled"]:
+                cols[at] = {**cols[at], "enabled": True}
+                changed.append(f"shown: {label}")
+            continue
+        anchors = {_DUE_ANCHOR, *(k for k, _ in pair[:n])}
+        after = [i for i, c in enumerate(cols) if c["key"] in anchors]
+        pos = max(after) + 1 if after else len(cols)
+        cols.insert(pos, {"key": key, "label": label, "type": "date", "enabled": True})
+        changed.append(f"added: {label}")
+    for i, c in enumerate(cols, start=1):
+        c["order"] = i
+    return cols, changed
+
+
+def add_due_columns(store, pid: str, *, confirm: bool = False, by: str = ADD_DUE_COLUMNS_BY
+                    ) -> tuple[int, dict]:
+    """List both due dates ("NYA due (calculated)" and "Due (ACC)", shown, after "Received
+    by NYA") in every saved RFI and submittal view of the project, shared and private. As
+    `add_columns`: without `confirm` nothing is written (per view what would change); with
+    it, all due views in ONE transaction (`update_views`); a view changed meanwhile -> exit
+    1, nothing written. Idempotent. Unknown project -> KeyError."""
+    from backend.errors import StaleView
+
+    _need_project(store, pid)
+    out: dict = {"projectId": pid, "views": {}}
+    due: list[tuple[str, dict, int]] = []
+    seen = 0
+    for kind in DUE_COLUMNS:
+        for v in store.list_all_views(pid, kind):
+            seen += 1
+            cols, changed = _with_due_columns(v.get("columns"), kind)
+            out["views"][f"{kind}: {_view_label(v)}"] = changed or "current"
+            if changed:
+                due.append((v["id"], {"columns": cols}, v["version"]))
+    out["due"] = len(due)
+    if not seen:
+        return 0, {**out, "changed": False, "note": "no saved views"}
+    if not confirm or not due:
+        note = ("nothing to change" if not due
+                else "not changed; add --confirm to update the views")
+        return 0, {**out, "changed": False, "note": note}
+    try:
+        store.update_views(pid, due, by)
+    except StaleView:
+        return 1, {**out, "changed": False, "error": "view_changed",
+                   "note": "a view changed meanwhile; nothing written; run it again"}
+    return 0, {**out, "changed": True}
+
+
 # ---------------------------------------------------------------- seed-submittal-views
 
 SEED_BY = "conditions_cli"
@@ -548,6 +621,17 @@ def main(argv: list[str] | None = None) -> int:
     addc.add_argument("--project", required=True, help="the project id")
     addc.add_argument("--confirm", action="store_true", help="really update the views")
     addc.add_argument("--by", default=ADD_COLUMNS_BY, help="audit name (e.g. your upn)")
+    addd = sub.add_parser(
+        "add-due-columns",
+        help="list NYA due (calculated) + Due (ACC) in every saved RFI and submittal view",
+        description="Show (default) or, with --confirm, add both due dates (NYA due "
+                    "(calculated), Due (ACC)) after Received by NYA to every saved RFI and "
+                    "submittal view, shared and private (one saved hidden is shown), in one "
+                    "transaction. Idempotent; shared views audited. Exit 1: a view changed "
+                    "meanwhile (run again). Exit 2: unknown project.")
+    addd.add_argument("--project", required=True, help="the project id")
+    addd.add_argument("--confirm", action="store_true", help="really update the views")
+    addd.add_argument("--by", default=ADD_DUE_COLUMNS_BY, help="audit name (e.g. your upn)")
     seed = sub.add_parser(
         "seed-submittal-views", help="create the submittal views sub-inc-N + All submittals",
         description="Show (default) or, with --confirm, create one shared submittal view per "
@@ -580,6 +664,8 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         if args.cmd == "add-columns":
             code, out = add_columns(store, args.project, confirm=args.confirm, by=args.by)
+        elif args.cmd == "add-due-columns":
+            code, out = add_due_columns(store, args.project, confirm=args.confirm, by=args.by)
         elif args.cmd == "seed-submittal-views":
             code, out = seed_submittal_views(store, args.project, confirm=args.confirm,
                                              by=args.by)

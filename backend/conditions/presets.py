@@ -184,10 +184,13 @@ DEFAULT_FIELDS: tuple[dict, ...] = (
     {"key": "question", "label": "Question", "order": 3, "enabled": True, "type": "string"},
     {"key": "receivedByNyaAt", "label": "Received by NYA", "order": 4, "enabled": True,
      "type": "datetime"},
-    {"key": "respondedByNyaAt", "label": "Responded by NYA", "order": 5, "enabled": True,
+    # the two due dates side by side: ours (Received by NYA + the review time) and ACC's
+    {"key": "nyaReviewDue", "label": "NYA due (calculated)", "order": 5, "enabled": True,
+     "type": "date"},
+    {"key": "dueDate", "label": "Due (ACC)", "order": 6, "enabled": True, "type": "date"},
+    {"key": "respondedByNyaAt", "label": "Responded by NYA", "order": 7, "enabled": True,
      "type": "datetime"},
-    {"key": "dueDate", "label": "Due (per ACC)", "order": 6, "enabled": True, "type": "date"},
-    {"key": "status", "label": "Status", "order": 7, "enabled": True, "type": "string"},
+    {"key": "status", "label": "Status", "order": 8, "enabled": True, "type": "string"},
 )
 
 

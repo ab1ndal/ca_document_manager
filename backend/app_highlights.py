@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import logging
 import unicodedata
+from dataclasses import replace
 from typing import Any
 
 from fastapi import Body, Depends, FastAPI, Query, Request
@@ -106,11 +107,13 @@ def _route_kind(kind, project) -> str | JSONResponse:
 
 def _context(ctx: ProjectCtx, kind: str, conds: list) -> ConditionContext:
     """The kind's condition context for `conds` (RFI: the views service's, which reads every
-    stored RFI only when a rule uses a value-list field)."""
+    stored RFI only when a rule uses a value-list field). Marked `highlight` (may read
+    `model.HIGHLIGHT_KEYS`)."""
     if kind == KIND:
-        return ctx.runtime.views.rules_context(conds)
+        return replace(ctx.runtime.views.rules_context(conds), highlight=True)
     from backend.conditions import project as cproject
-    return cproject.context(ctx.runtime.views.store, ctx.pid, kind=kind)
+    return replace(cproject.context(ctx.runtime.views.store, ctx.pid, kind=kind),
+                   highlight=True)
 
 
 def _condition_messages(cond, cctx: ConditionContext) -> list[str]:
