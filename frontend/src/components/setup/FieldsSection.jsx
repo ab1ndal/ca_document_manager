@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import { AlertTriangle, ChevronRight, FileUp } from "lucide-react";
-import { DEFAULT_KIND, kindParam, normalizeKind } from "@/lib/itemKinds";
+import { DEFAULT_KIND, kindParam } from "@/lib/itemKinds";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Input } from "@/components/ui/input";
@@ -14,7 +14,8 @@ import { FIELDS_UNAVAILABLE } from "@/lib/setupChecklist";
 import { cn } from "@/lib/utils";
 import {
   IMPORT_ACCEPT,
-  IMPORT_INSTRUCTIONS,
+  importInstructions,
+  emptyCustomText,
   MAX_NAME_LENGTH,
   NEEDS_NAME,
   NOT_AVAILABLE,
@@ -257,6 +258,18 @@ function ImportPreview({ fileName, preview, busy, onApply, onCancel }) {
           </ul>
         </Note>
       ) : null}
+      {words.fieldsLine || words.fieldNotes.length ? (
+        <div className="text-sm text-slate-700">
+          {words.fieldsLine ? <p>{words.fieldsLine}</p> : null}
+          {words.fieldNotes.length ? (
+            <ul className="mt-1 list-disc space-y-0.5 pl-5 text-slate-600" aria-label="Custom field checks">
+              {words.fieldNotes.map((n, i) => (
+                <li key={i}>{n}</li>
+              ))}
+            </ul>
+          ) : null}
+        </div>
+      ) : null}
       <div className="flex flex-wrap items-center gap-2">
         <Button onClick={onApply} disabled={busy} aria-busy={busy || undefined}>
           {busy ? "Applying…" : "Apply names"}
@@ -264,22 +277,22 @@ function ImportPreview({ fileName, preview, busy, onApply, onCancel }) {
         <Button variant="outline" onClick={onCancel} disabled={busy}>
           Cancel
         </Button>
-        <span className="text-xs text-slate-500">Names you gave by hand are never replaced.</span>
+        <span className="text-xs text-slate-500">{words.keepNote}</span>
       </div>
     </div>
   );
 }
 
 /**
- * The project's RFI fields: name custom fields and their options, choose which show, and import
- * names from an ACC export. Editable with `edit_settings`; others with setup access read the
+ * The project's fields of one document kind: name custom fields and their options, choose which
+ * show, and import names from that kind's ACC export (RFI log: field / option / people names;
+ * Submittals log: company / role / people names, custom columns checked). Editable with `edit_settings`; others with setup access read the
  * visible list. Before the fields API is on the server (404) it shows a neutral note.
  * `onMissingNames(n)` reports how many fields hold values but have no name (the "Fields missing
  * names" list; the setup checklist) after a successful read; undefined while (re)reading, null
  * when the last read failed, FIELDS_UNAVAILABLE on a server without the fields API.
  */
 export default function FieldsSection({ api, canEdit, onToast, onMissingNames, kind = DEFAULT_KIND }) {
-  const isRfi = normalizeKind(kind) === DEFAULT_KIND;
   const fileRef = useRef(null);
   const [catalog, setCatalog] = useState(null);
   const [loadState, setLoadState] = useState("loading"); // loading | ready | error | unavailable
@@ -383,7 +396,7 @@ export default function FieldsSection({ api, canEdit, onToast, onMissingNames, k
       const form = new FormData();
       form.append("file", file);
       form.append("dryRun", "true");
-      const preview = await api.postForm("/fields/import", form, { timeoutMs: IMPORT_TIMEOUT_MS });
+      const preview = await api.postForm(`/fields/import?${kindParam(kind)}`, form, { timeoutMs: IMPORT_TIMEOUT_MS });
       setUpload({ file, preview: { ...preview, dryRun: true }, busy: false, error: "" });
     } catch (err) {
       setUpload({ file, preview: null, busy: false, error: errorText(err, "Couldn't read that file — please try again.") });
@@ -397,7 +410,7 @@ export default function FieldsSection({ api, canEdit, onToast, onMissingNames, k
       const form = new FormData();
       form.append("file", file);
       form.append("dryRun", "false");
-      const result = await api.postForm("/fields/import", form, { timeoutMs: IMPORT_TIMEOUT_MS });
+      const result = await api.postForm(`/fields/import?${kindParam(kind)}`, form, { timeoutMs: IMPORT_TIMEOUT_MS });
       setUpload(null);
       onToast(importPreview({ ...result, dryRun: false }).line, "success");
       await load();
@@ -437,7 +450,7 @@ export default function FieldsSection({ api, canEdit, onToast, onMissingNames, k
       title="Fields"
       description={description}
       actions={
-        canEdit && catalog && isRfi ? (
+        canEdit && catalog ? (
           <>
             <input ref={fileRef} type="file" accept={IMPORT_ACCEPT} className="sr-only" tabIndex={-1} aria-hidden="true" onChange={pickFile} />
             <Button variant="outline" onClick={() => fileRef.current?.click()} disabled={!!upload?.busy}>
@@ -452,7 +465,7 @@ export default function FieldsSection({ api, canEdit, onToast, onMissingNames, k
         {catalog ? (
           <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
             <p className="text-sm font-medium text-slate-700 tabular-nums">{fieldsHeader(catalog)}</p>
-            {canEdit ? <p className="text-xs text-slate-500">{IMPORT_INSTRUCTIONS}</p> : null}
+            {canEdit ? <p className="text-xs text-slate-500">{importInstructions(kind)}</p> : null}
           </div>
         ) : null}
 
@@ -509,7 +522,7 @@ export default function FieldsSection({ api, canEdit, onToast, onMissingNames, k
         {catalog && rows.length === 0 && missing.length === 0 ? (
           <p className="rounded-xl border border-dashed border-slate-200 px-4 py-6 text-center text-sm text-slate-500">
             {canEdit
-              ? "No custom fields yet. They appear here once a sync finds them on RFIs, or when you import an ACC export."
+              ? emptyCustomText(kind)
               : "No custom fields to show."}
           </p>
         ) : null}

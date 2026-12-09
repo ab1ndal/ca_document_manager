@@ -231,6 +231,7 @@ AUDIT_LABELS: dict[str, str] = {
     "review_time_set": "NYA review time changed",
     # Fields
     "field_updated": "Field changed",
+    "fields_imported": "ACC export imported",
     "option_updated": "Field option changed",
     "internal_column_created": "NYA column created",
     "internal_column_updated": "NYA column changed",
@@ -343,7 +344,8 @@ AUDIT_GROUPS: dict[str, tuple[str, ...]] = {
         "highlight_source_set", "log_layouts_set", "submittal_scope_updated",
         "nya_parties_updated", "log_review_days_set", "review_business_days_set", "review_time_set"),
     "Fields": (
-        "field_updated", "option_updated", "internal_column_created", "internal_column_updated",
+        "field_updated", "option_updated", "fields_imported", "internal_column_created",
+        "internal_column_updated",
         "internal_column_archived", "internal_column_restored", "internal_column_converted",
         "internal_value_set", "inactive_person_assigned", "cell_lock_taken_over"),
     "Members and access": (
