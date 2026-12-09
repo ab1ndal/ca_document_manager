@@ -190,9 +190,9 @@ export default function ProjectSetupPage({
   const sectionKindList = useMemo(() => projectKinds(project), [project]);
   const [sectionKinds, setSectionKinds] = useState({});
   const logKind = ui.kind;
-  const chosenViewsKind = sectionKinds.views;
-  // a choice is only ever one of the turned-on kinds (the section's switch lists only those)
-  const viewsKind = chosenViewsKind || logKind;
+  // the same fallback as the section's switch (perKind): a choice whose kind was turned off
+  // since falls back to an enabled one, so the listing and the actions use one kind
+  const viewsKind = pickSectionKind(sectionKinds.views, sectionKindList, logKind);
   const [notice, setNotice] = useState(initialNotice || null);
   // a toast with Undo stays long enough to use it, and stops while hovered or focused
   const { toasts, toast, dismissToast, holdToast } = useToast({ durationMs: toastMsByKind });
@@ -543,9 +543,12 @@ export default function ProjectSetupPage({
           {conditionSettings && rfiOn ? (
             // one link target for the three sections ("On this page")
             <div id="rules" tabIndex={-1} className="flex scroll-mt-16 flex-col gap-4 focus:outline-none lg:scroll-mt-4">
-              <React.Suspense fallback={null}>
-                <ConditionSettings key={`conditions-${project.id}`} api={api} canEdit={can(project, "edit_settings")} onToast={toast} />
-              </React.Suspense>
+              {/* RFI-only: their words (Try it) are the RFIs' even when the page is on Submittals */}
+              <ItemKindProvider kind={DEFAULT_KIND}>
+                <React.Suspense fallback={null}>
+                  <ConditionSettings key={`conditions-${project.id}`} api={api} canEdit={can(project, "edit_settings")} onToast={toast} />
+                </React.Suspense>
+              </ItemKindProvider>
             </div>
           ) : null}
 
