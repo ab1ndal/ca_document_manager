@@ -437,7 +437,11 @@ def test_enable_submittals_checks_read(clock, monkeypatch):
     r = put_kinds(env, ["rfi", "submittal"])
     assert r.status_code == 409 and r.json() == {"error": "submittals_forbidden"}
     assert env.store.get_project(P).get("item_kinds") in (None, ["rfi"])
-    assert len(env.store.list_audit(P)) == audit_before
+    # only the two read checks are audited (setup flow Task 3); nothing switched on
+    actions = [a["action"] for a in env.store.list_audit(P)]  # newest first
+    assert len(actions) == audit_before + 2
+    assert actions[:2] == ["item_kind_checked", "item_kind_checked"]
+    assert env.store.get_config(P, "item_kind_check:submittal")["code"] == "submittals_forbidden"
     assert env.store.list_views(P, "submittal", None) == []
 
     env.src.list_error = None
@@ -458,11 +462,13 @@ def test_enable_submittals_checks_read(clock, monkeypatch):
     wait_idle(sub_coord_of(env))
 
 
-def test_enable_refuses_when_not_syncable(clock):
+def test_enable_when_not_syncable_stores_unchecked(clock):
+    """Setup flow Task 3: stored without a read check (`checkPending`), no sync."""
     env = enable_env(clock, enable=False)
     assert env.http.post(f"{BASE}/connection/disconnect", headers=ADMIN_AUTH).status_code == 200
     r = put_kinds(env, ["rfi", "submittal"])
-    assert r.status_code == 409 and r.json() == {"error": "not_syncable"}
+    assert r.status_code == 200 and r.json()["checkPending"] is True
+    assert r.json()["syncStarted"] is False
     assert env.src.calls == 0
 
 

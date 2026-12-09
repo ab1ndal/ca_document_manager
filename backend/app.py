@@ -126,7 +126,9 @@ from backend.settings import Settings
 from backend.store import (
     CONNECTION_CHANGED,
     LEGACY_CONNECTION_ID,
+    NO_KIND_ON,
     PLATFORM_PROJECT_LOCKED,
+    PROJECT_CONNECTORS,
     PersonConflict,
     SYNCABLE_STATUSES,
     check_project_name,
@@ -165,6 +167,8 @@ from backend.version import _BUILD_FILE, _SHA_RE, APP_VERSION, _app_version  # n
 logger = logging.getLogger(__name__)
 STARTER_VIEW_FAILED = ("The \"All RFIs\" view couldn't be created. Create it in Project setup "
                        "→ Views.")
+STARTER_SUBMITTALS_VIEW_FAILED = ("The \"All submittals\" view couldn't be created. Create it in "
+                                  "Project setup → Views.")
 
 UTC = timezone.utc
 
@@ -269,6 +273,9 @@ class ItemKindsBody(BaseModel):
 class CreateProjectBody(BaseModel):
     id: str = ""
     name: str = ""
+    # where the project's documents come from (`projects.connector`); only "acc" today, any
+    # other value -> 400 `source_not_available`. Never changeable after creation.
+    source: str | None = None
 
 
 class PatchProjectBody(BaseModel):
@@ -741,6 +748,7 @@ def _project_json(p: dict) -> dict:
     return {
         "id": p["id"], "name": p["name"], "status": p["status"],
         "connector": p.get("connector"),
+        "source": p.get("connector"),  # the same value; the setup UI reads `source`
         "platformProject": {"name": cs.get("name")} if cs.get("project_id") else None,
         "scope": p.get("scope"),
         "createdAt": _iso(p.get("created_at")), "updatedAt": _iso(p.get("updated_at")),
@@ -881,44 +889,153 @@ def _ensure_all_submittals(store, pid: str, by: str) -> bool:
         return False
 
 
-def _set_item_kinds(st, ctx: ProjectCtx, kinds: list[str]):
-    """`PUT /item-kinds` (see the route)."""
+# the RFI read check's ACC refusals (403 / 404) as codes; anything else is a transient failure
+_RFI_REFUSALS = {403: "rfis_forbidden", 404: "rfis_unavailable"}
+# a kind's read check got no usable answer (502, nothing stored)
+_CHECK_FAILED = {"rfi": "rfis_check_failed", "submittal": "submittals_check_failed"}
+
+
+def item_kind_check_key(kind: str) -> str:
+    """The app_config key of a kind's last read-check answer `{ok, code, at}` (`at` = since
+    when this answer holds: a repeat with the same answer writes nothing)."""
+    return f"item_kind_check:{kind}"
+
+
+class _CheckUnavailable(Exception):
+    """The read check got no usable answer (transient ACC failure, expired sign-in): carries
+    the response to send; nothing stored."""
+
+    def __init__(self, response: JSONResponse):
+        super().__init__(response.status_code)
+        self.response = response
+
+
+def _read_check(st, ctx: ProjectCtx, kind: str) -> dict:
+    """One kind's read check against the project's ACC connection (the project must be
+    syncable): RFI = the account + one search page (`identify`); submittal = the account + the
+    first list page (+ `companyKnown`). Returns `{ok, code}` (a refusal: ok False with its
+    code); a transient failure -> `_CheckUnavailable`."""
     from backend.sources.submittals import SourceError
 
-    if any(k not in item_kinds.ALL_KINDS for k in kinds):
-        return _error("invalid_kind", 400)
-    store, registry = st.store, st.registry
-    wanted = [k for k in item_kinds.ALL_KINDS if k == "rfi" or k in kinds]
-    before = item_kinds.enabled_kinds(ctx.project or ctx.runtime.project)
-    if "submittal" not in wanted or "submittal" in before:
-        project = store.set_item_kinds(ctx.pid, wanted, ctx.user.upn)
-        registry.invalidate(ctx.pid)
-        return {"kinds": list(item_kinds.enabled_kinds(project)), "syncStarted": False}
-    if not is_syncable(ctx.project or ctx.runtime.project, store.get_acc_identity(ctx.pid)):
-        return _error("not_syncable", 409)
-    source = registry.source_factory(ctx.runtime.client)
-    try:  # read check: the account and the first list page, nothing stored
+    if kind == item_kinds.RFI:
+        try:
+            ctx.runtime.client.identify()
+        except AccAuthExpired:
+            raise _CheckUnavailable(_error("acc_disconnected", 409)) from None
+        except AccError as e:
+            code = _RFI_REFUSALS.get(e.status)
+            if code is None:
+                logger.warning("project %s: RFI read check failed: ACC %s", ctx.pid, e.status)
+                raise _CheckUnavailable(_error(_CHECK_FAILED[kind], 502)) from None
+            return {"ok": False, "code": code}
+        return {"ok": True, "code": None}
+    source = st.registry.source_factory(ctx.runtime.client)
+    try:  # the account and the first list page, nothing stored
         account = source.account()
         first = source.list_items(updated_from=None, offset=0)
     except SourceError as e:
         code = _SOURCE_REFUSALS.get(e.code)
         if code is None:
             logger.warning("project %s: submittals read check failed: %s", ctx.pid, e)
-            return _error("submittals_check_failed", 502)
-        return _error(code, 409)
-    project = store.set_item_kinds(ctx.pid, wanted, ctx.user.upn)
-    preset = _ensure_all_submittals(store, ctx.pid, ctx.user.upn)
+            raise _CheckUnavailable(_error(_CHECK_FAILED[kind], 502)) from None
+        return {"ok": False, "code": code}
+    return {"ok": True, "code": None,
+            "companyKnown": bool(account.company_role_known) or _persons_only(first)}
+
+
+def _keep_check(store, pid: str, kind: str, result: dict, by: str, now) -> dict:
+    """Stores a check answer (only when ok / code changed, so a repeat never moves the view
+    generation) and audits it (`item_kind_checked`). Returns the stored `{ok, code, at}`."""
+    key = item_kind_check_key(kind)
+    prev = store.get_config(pid, key)
+    if (isinstance(prev, dict) and prev.get("ok") is result["ok"]
+            and prev.get("code") == result["code"]):
+        kept = prev
+    else:
+        kept = {"ok": result["ok"], "code": result["code"], "at": now().isoformat()}
+        store.set_config(pid, key, kept)
+    store.add_audit(pid, by, "item_kind_checked",
+                    {"itemKind": kind, "ok": result["ok"], "code": result["code"]})
+    return kept
+
+
+def _item_kind_checks(store, pid: str, project: dict) -> dict:
+    """Per enabled kind its last stored read-check answer (None = never checked)."""
+    out = {}
+    for kind in item_kinds.enabled_kinds(project):
+        v = store.get_config(pid, item_kind_check_key(kind))
+        out[kind] = v if isinstance(v, dict) else None
+    return out
+
+
+def _check_item_kind(st, ctx: ProjectCtx, kind: str | None):
+    """`POST /item-kinds/check` (see the route)."""
+    if kind not in item_kinds.ALL_KINDS:
+        return _error("invalid_kind", 400)
+    store = st.store
+    project = ctx.project or ctx.runtime.project
+    if not is_syncable(project, store.get_acc_identity(ctx.pid)):
+        return _error("not_syncable", 409)
+    try:
+        result = _read_check(st, ctx, kind)
+    except _CheckUnavailable as e:
+        return e.response
+    kept = _keep_check(store, ctx.pid, kind, result, ctx.user.upn, store.now)
+    enabled = item_kinds.enabled_kinds(project)
+    out = {"kind": kind, "ok": kept["ok"], "code": kept["code"], "at": kept["at"],
+           "enabled": kind in enabled,
+           # a refusal's prompt offers "Turn off ..." only while another kind stays on
+           "canTurnOff": kind in enabled and len(enabled) > 1}
+    if "companyKnown" in result:
+        out["companyKnown"] = result["companyKnown"]
+    return out
+
+
+def _set_item_kinds(st, ctx: ProjectCtx, kinds: list[str]):
+    """`PUT /item-kinds` (see the route)."""
+    if any(k not in item_kinds.ALL_KINDS for k in kinds):
+        return _error("invalid_kind", 400)
+    wanted = [k for k in item_kinds.ALL_KINDS if k in kinds]
+    if not wanted:
+        return _error(NO_KIND_ON, 400)
+    store, registry = st.store, st.registry
+    project = ctx.project or ctx.runtime.project
+    before = item_kinds.enabled_kinds(project)
+    added = [k for k in wanted if k not in before]
+    if not added:  # only switching off (or nothing): every stored item is kept
+        stored = store.set_item_kinds(ctx.pid, wanted, ctx.user.upn)
+        registry.invalidate(ctx.pid)
+        return {"kinds": list(item_kinds.enabled_kinds(stored)), "syncStarted": False}
+    out: dict[str, Any] = {}
+    syncable = is_syncable(project, store.get_acc_identity(ctx.pid))
+    if syncable:  # a read check per kind switched on; a refusal switches nothing on
+        for kind in added:
+            try:
+                result = _read_check(st, ctx, kind)
+            except _CheckUnavailable as e:
+                return e.response
+            _keep_check(store, ctx.pid, kind, result, ctx.user.upn, store.now)
+            if not result["ok"]:
+                return _error(result["code"], 409)
+            if "companyKnown" in result:
+                out["companyKnown"] = result["companyKnown"]
+    stored = store.set_item_kinds(ctx.pid, wanted, ctx.user.upn)
+    if item_kinds.SUBMITTAL in added:
+        out["presetCreated"] = _ensure_all_submittals(store, ctx.pid, ctx.user.upn)
     registry.invalidate(ctx.pid)
+    after = list(item_kinds.enabled_kinds(stored))
+    if not syncable:  # checked and first synced once the project can sync
+        return {"kinds": after, "syncStarted": False, "checkPending": True, **out}
     rt = registry.get(ctx.pid)
-    coord = rt.kinds["submittal"].sync
-    job = coord.start_soon("full", trigger="manual")
-    coord.store.add_audit(ctx.pid, ctx.user.upn, "sync_requested",
-                          {"mode": "full", "started": job is not None,
-                           "itemKind": "submittal"})
-    return {"kinds": list(item_kinds.enabled_kinds(project)), "syncStarted": job is not None,
-            "syncQueued": job is None,
-            "companyKnown": bool(account.company_role_known) or _persons_only(first),
-            "presetCreated": preset}
+    started = queued = False
+    for kind in added:  # a full read: after a long off period it is the honest catch-up
+        coord = rt.kinds[kind].sync
+        job = coord.start_soon("full", trigger="manual")
+        coord.store.add_audit(ctx.pid, ctx.user.upn, "sync_requested",
+                              {"mode": "full", "started": job is not None, "itemKind": kind})
+        started = started or job is not None
+        queued = queued or job is None
+    return {"kinds": after, "syncStarted": started, "syncQueued": queued, **out}
 
 
 # ====================================================================== routes
@@ -959,17 +1076,34 @@ def _add_routes(app: FastAPI) -> None:
             out["kinds"] = kinds
         if allowed(ctx.access, "connect"):  # only those who can change the platform project
             out["platformProjectLocked"] = _platform_project_locked(store, ctx.pid)
+        if allowed(ctx.access, "manage_members"):  # the setup page's Document types step
+            out["itemKindChecks"] = _item_kind_checks(store, ctx.pid, ctx.runtime.project)
         return out
 
     @app.put("/api/projects/{pid}/item-kinds")
     def put_item_kinds(request: Request, body: ItemKindsBody,
                        ctx: ProjectCtx = Depends(project_access("manage_project"))):
-        """Switch document kinds on / off (Admins). Switching submittals on first checks the
-        project can sync and the source answers (account + first list page; nothing stored
-        on a refusal), then stores the kinds (audited `item_kinds_set`), ensures the "All
-        submittals" view and starts a full submittal sync on the runtime that stays.
-        Switching off keeps every stored item; the sync and the switch stop."""
+        """Switch document kinds on / off (Admins; any kind, at least one stays on: an empty
+        list -> 400 `no_kind_on`). A kind switched on in a syncable project is read-checked
+        first (RFI: account + one search page; submittal: account + first list page; a
+        refusal -> 409 with its code, nothing switched on; the answer is kept like
+        `POST /item-kinds/check`), then the kinds are stored (audited `item_kinds_set`), the
+        "All submittals" view ensured and a full sync of each kind switched on queued. In a
+        project that can't sync yet the kinds are stored unchecked (`checkPending`). Switching
+        off keeps every stored item; the sync and the switch stop."""
         return _set_item_kinds(request.app.state, ctx, body.kinds)
+
+    @app.post("/api/projects/{pid}/item-kinds/check")
+    def check_item_kind(request: Request, kind: str | None = None,
+                        ctx: ProjectCtx = Depends(project_access("manage_project"))):
+        """One kind's ACC read check (Admins; the project must be syncable, else 409
+        `not_syncable`): `{kind, ok, code, at, enabled, canTurnOff[, companyKnown]}`; a
+        refusal is ok False with `rfis_forbidden|rfis_unavailable|submittals_forbidden|
+        submittals_unavailable` (the kind stays on; the UI offers "Turn off" when
+        `canTurnOff`). The answer is kept in app_config `item_kind_check:<kind>` (written only
+        when it changed) and audited `item_kind_checked`. No usable answer: 502
+        `<kind>s_check_failed` / 409 `acc_disconnected`, nothing kept."""
+        return _check_item_kind(request.app.state, ctx, kind)
 
     def _starter_all_view(store, pid: str, by: str) -> bool:
         """A new project's one shared view, "All RFIs" (every RFI NYA took part in; no
@@ -990,11 +1124,17 @@ def _add_routes(app: FastAPI) -> None:
                        user: User = Depends(require_admin)):  # create_project: Admin only
         store = request.app.state.store
         pid = body.id.strip()
+        source = "acc" if body.source is None else body.source
+        if source not in PROJECT_CONNECTORS:  # only ACC can be picked today
+            return _error("source_not_available", 400)
         try:
             name = check_project_name(body.name)
             if store.get_project(pid) is not None:
                 return _error("project_exists")
-            project = store.create_project(pid, name, "acc", user.upn)
+            # RFIs and submittals are equal: both on for a new project (each can be turned
+            # off in setup; a refused submittal read check prompts to turn them off)
+            project = store.create_project(pid, name, source, user.upn,
+                                           item_kinds=list(item_kinds.NEW_PROJECT_KINDS))
             # a new project offers no log layout until a PM turns one on (setup page);
             # projects without the setting keep the INC 3 log (`log_layouts.project_layouts`)
             store.set_config(pid, LOG_LAYOUTS_KEY, [])
@@ -1003,8 +1143,14 @@ def _add_routes(app: FastAPI) -> None:
                 return _error("project_exists")
             return _bad_request(str(e))
         out = _project_json(project)
+        notices = []
         if not _starter_all_view(store, pid, user.upn):
-            out["notices"] = [STARTER_VIEW_FAILED]
+            notices.append(STARTER_VIEW_FAILED)
+        if (item_kinds.SUBMITTAL in item_kinds.enabled_kinds(project)
+                and not _ensure_all_submittals(store, pid, user.upn)):
+            notices.append(STARTER_SUBMITTALS_VIEW_FAILED)
+        if notices:
+            out["notices"] = notices
         return out
 
     @app.patch("/api/projects/{pid}")

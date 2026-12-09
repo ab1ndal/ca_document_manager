@@ -259,6 +259,7 @@ AUDIT_LABELS: dict[str, str] = {
     "project_unregistered": "Project unregistered",
     "project_deleted": "Project deleted",
     "item_kinds_set": "Document types changed",
+    "item_kind_checked": "Document type read check",
     # the NYA list (migration 25)
     "firm_person_imported": "Added to the NYA list from Microsoft Entra",
     "firm_person_added": "Added to the NYA list",
@@ -358,7 +359,7 @@ AUDIT_GROUPS: dict[str, tuple[str, ...]] = {
     "Connection and sync": (
         "connected", "disconnected", "connect_failed", "connection_user_set",
         "connection_user_cleared", "platform_project_set", "sync_requested",
-        "sync_backoff_cleared"),
+        "sync_backoff_cleared", "item_kind_checked"),
     "Exports and downloads": (
         "rfis_exported", "attachments_downloaded", "internal_values_read", "audit_exported"),
     "Other": ("project_created", "project_updated", "project_registered",
