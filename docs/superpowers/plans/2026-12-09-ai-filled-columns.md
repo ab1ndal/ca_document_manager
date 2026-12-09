@@ -441,8 +441,34 @@ a fixed fake RFI; checks schema adherence and usage numbers.
 
 INC 3's NYA columns "Reference detail", "Sequence" and "Engineer assigned" are the first target:
 one RFI rule each on the INC 3 view's columns, all on one deployment, so one call per RFI fills
-all three (Engineer assigned = Person column: always "Check"). Details of "Sequence" to be
-confirmed with the user before P2's starters are written.
+all three. Example RFI (UCSF, Travsafe L8 support; text kept out of this repo):
+
+- **Reference detail**: the "Reference:" line lists sheets / details -> a plain pattern rule
+  (free) gives `FM6.0.B08; A2.08A; A3.5.15; A8.01-66; A8.03-35` (non-sheet words such as "PNA CAD
+  and screenshot" dropped); the model only when the references sit inside the prose.
+- **Sequence**: filled only when the text states it explicitly; otherwise `not_found` (blank).
+  Blank is a correct answer, never a guess (user: "completely fine to be left blank").
+- **Engineer assigned**: not an extraction rule; see "Engineer suggestion" below.
+
+## Engineer suggestion (user, 2026-12-09; later phase, after P0-P9)
+
+A separate kind of rule for a Person column, running on its own for every new RFI and submittal:
+
+1. **One-time backfill** of "Engineer assigned" (from the Excel log import / existing values), so
+   there is history to learn from.
+2. **Similar items**: find the 10-15 most similar earlier items by topic (embeddings of title +
+   question from a Foundry embedding deployment, stored per item; similarity computed in the app
+   or with pgvector, which needs the Azure extension allow-listed: Azure change, user's OK).
+3. **Availability**: each candidate engineer's current load (open items "With NYA now" they hold,
+   from the people tally) and active status on the project.
+4. **Suggest**: the model (or a plain scoring rule) picks an engineer from active project people
+   given who handled the similar items and current load, with a short reason ("handled 6 of 10
+   similar; 4 open now"). Always "Check"; the user overrides.
+5. **Learn from overrides**: manual corrections are kept as examples and weigh more in the next
+   suggestions (no model training; the corrections feed the similar-items step).
+
+Open: how much load should count against expertise; whether a suggestion waits for a PM's
+confirm before it shows as the cell value or shows as a suggestion beside an empty cell.
 
 ## Tasks (phased)
 
