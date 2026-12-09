@@ -11,7 +11,7 @@ import TryItPanel from "@/components/conditions/TryItPanel";
 import { ColumnsEditor } from "@/components/columns/ColumnList";
 import { lockedKeys } from "@/lib/columnsPanel";
 import { useItemKind } from "@/hooks/useItemKind";
-import { kindParam } from "@/lib/itemKinds";
+import { BACK_TO_LOG, kindParam } from "@/lib/itemKinds";
 import { normalizeViews } from "@/lib/views";
 import { describeSetupError } from "@/lib/setup";
 import {
@@ -384,16 +384,15 @@ export default function ViewsConfig({ api, initialListing, initialViewId = null,
   );
 }
 
-// "Back to RFIs" only while nothing is unsaved; otherwise the save bar's Cancel / Save.
+// "Back to CA Log" only while nothing is unsaved; otherwise the save bar's Cancel / Save.
 function Header({ onCancel, showBack }) {
-  const ui = useItemKind();
   return (
     <div className="flex flex-wrap items-center justify-between gap-4">
       <div>
         <h2 className="text-2xl font-semibold tracking-tight text-slate-900">Edit views</h2>
         <p className="mt-1 text-sm text-slate-500">Name, who sees it, filter, search text and columns of each view you can edit.</p>
       </div>
-      {showBack ? <Button variant="outline" onClick={onCancel}>Back to {ui.nounPlural}</Button> : null}
+      {showBack ? <Button variant="outline" onClick={onCancel}>{BACK_TO_LOG}</Button> : null}
     </div>
   );
 }

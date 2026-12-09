@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Plus } from "lucide-react";
-import { DEFAULT_KIND, kindParam, kindUi } from "@/lib/itemKinds";
+import { BACK_TO_LOG, DEFAULT_KIND, kindParam, kindUi } from "@/lib/itemKinds";
 import { Button } from "@/components/ui/button";
 import ProjectSwitcher from "@/components/ProjectSwitcher";
 import { AppTitle } from "@/components/BrandMark";
@@ -404,7 +404,7 @@ export default function HighlightsPage({
       <div className="flex flex-wrap items-center justify-end gap-3">
         <Button variant="outline" onClick={() => guard(onBack)}>
           <ArrowLeft aria-hidden="true" />
-          Back to {ui.nounPlural}
+          {BACK_TO_LOG}
         </Button>
         {me?.name ? <span className="hidden text-sm text-slate-500 md:inline">{me.name}</span> : null}
         <Button variant="outline" onClick={onLogout} className="shadow-sm">

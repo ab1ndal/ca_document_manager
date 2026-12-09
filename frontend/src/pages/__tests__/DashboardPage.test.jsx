@@ -213,9 +213,9 @@ describe("DashboardPage", () => {
     expect(await screen.findByText("72%")).toBeTruthy();
   });
 
-  it("Back to RFIs calls onBack", async () => {
+  it("Back to CA Log calls onBack", async () => {
     const { onBack } = renderPage();
-    fireEvent.click((await screen.findAllByRole("button", { name: /Back to RFIs/ }))[0]);
+    fireEvent.click((await screen.findAllByRole("button", { name: /Back to CA Log/ }))[0]);
     expect(onBack).toHaveBeenCalled();
   });
 

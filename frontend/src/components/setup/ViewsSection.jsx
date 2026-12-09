@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useId, useState } from "react";
-import { ArrowRight, ListChecks, Plus } from "lucide-react";
+import { ArrowRight, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Note, Section } from "@/components/setup/parts";
@@ -8,6 +8,7 @@ import {
   DEFAULT_FORM,
   NEW_TAG_SET,
   NO_VIEWS_TEXT,
+  REVIEW_PILE_TEXT,
   VIEWS_DESCRIPTION,
   VIEWS_TITLE,
   createdToast,
@@ -191,7 +192,7 @@ function StarterCard({ card, busy, otherBusy, error, onCreate, onConfirmWithout,
 
 /**
  * Setup page "Views": the project's shared views with "Edit views" (`edit_rules`) and "Add
- * increment views" (`edit_settings`), or, while there are none, the two starter presets
+ * project views" (`edit_settings`), or, while there are none, the two starter presets
  * (`edit_settings`; POST /views/starter). `listing`:
  * {state: "loading" | "error" | "ready", listing}. `onChanged` re-reads the listing (resolves
  * when it is back); `onEditViews` opens the RFI page with the views editor.
@@ -201,7 +202,7 @@ export default function ViewsSection({ api, project, listingState, canEditSettin
   const rows = sharedViewRows(listing);
   const legacyNote = legacyModeNote(listing);
   const ready = listingState?.state === "ready" && !legacyNote;
-  const [adding, setAdding] = useState(false); // the "Add increment views" form is open
+  const [adding, setAdding] = useState(false); // the "Add project views" form is open
   // `starters` false (another kind than RFIs): no presets here (their views come with the kind)
   const showStarters = starters && ready && (rows.length === 0 || adding);
   const hasAllView = rows.some((v) => String(v.name || "").trim().toLowerCase() === "all rfis");
@@ -350,12 +351,8 @@ export default function ViewsSection({ api, project, listingState, canEditSettin
             {rows.map((v) => (
               <li key={v.id} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-4 py-2.5">
                 <span className="min-w-0 truncate text-sm font-medium text-slate-800">{v.name}</span>
-                {v.hasReview ? (
-                  <span className="inline-flex items-center gap-1 rounded-full border border-sky-200 bg-sky-50 px-2 py-0.5 text-[11px] font-semibold leading-4 text-sky-800">
-                    <ListChecks className="h-3 w-3" aria-hidden="true" />
-                    Review rules
-                  </span>
-                ) : null}
+                {/* a fact about the view, not an action: plain text, never a pill that reads as a button */}
+                {v.hasReview ? <span className="text-xs text-slate-500">{REVIEW_PILE_TEXT}</span> : null}
               </li>
             ))}
           </ul>

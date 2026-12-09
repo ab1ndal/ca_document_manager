@@ -695,3 +695,60 @@ def test_review_days_put_keeps_rfi_generation(senv):
     assert _put_review_days(senv, 10).status_code == 200
     assert senv.store.view_generation(P) == gen
     assert senv.store.view_generation(P, "submittal") != sgen
+
+
+# ====================================================================== picker options cache
+
+def _count_builds(monkeypatch) -> list:
+    calls: list = []
+    real = ac._build_party_names
+
+    def counting(store, pid):
+        calls.append(pid)
+        return real(store, pid)
+    monkeypatch.setattr(ac, "_build_party_names", counting)
+    return calls
+
+
+def test_nya_parties_options_cached_per_generation(senv, monkeypatch):
+    from backend.views import forget_generation
+    seed(senv, [rec("1", ball=[("company", "C1")])])
+    builds = _count_builds(monkeypatch)
+    first = parties_doc(senv)
+    assert parties_doc(senv) == first and len(builds) == 1  # hit: no second full read
+    # a sync stored a new party: the generation moved (this process forgets it after a run)
+    seed(senv, [rec("1", ball=[("company", "C1")]), rec("2", ball=[("company", "C2")])])
+    forget_generation(P)
+    doc = parties_doc(senv)
+    assert len(builds) == 2 and len(doc["options"]) == len(first["options"]) + 1
+    assert parties_doc(senv) == doc and len(builds) == 2
+
+
+def test_nya_parties_options_cache_follows_save(senv, monkeypatch):
+    seed(senv, [rec("1", ball=[("company", "C1")]), rec("2", ball=[("company", "C2")])])
+    builds = _count_builds(monkeypatch)
+    doc = parties_doc(senv)
+    r = put_parties(senv, [ref_of(doc, "Company One")], doc["version"])
+    assert r.status_code == 200, r.text
+    assert [p["name"] for p in r.json()["parties"]] == ["Company One"]
+    after = parties_doc(senv)  # no forget by hand: the save is never served stale
+    assert after["version"] == doc["version"] + 1
+    assert [p["name"] for p in after["parties"]] == ["Company One"]
+    assert len(builds) >= 2  # the save's config write moved the generation
+
+
+def test_nya_parties_options_cache_follows_names(senv, monkeypatch):
+    from backend.sources.submittals import SubmittalLookups
+    from backend.views import forget_generation
+    senv.store.merge_people(P, {"UA": "Person Old"}, "seed")
+    seed(senv, [rec("1", ball=[("company", "CA"), ("user", "UA")])],
+         lookups=SubmittalLookups())
+    builds = _count_builds(monkeypatch)
+    company = next(o for o in parties_doc(senv)["options"]
+                   if o["name"].startswith("Unnamed company"))
+    assert company["seenWith"] == ["Person Old"]
+    senv.store.merge_people(P, {"UA": "Person New"}, "seed")
+    forget_generation(P)
+    company = next(o for o in parties_doc(senv)["options"]
+                   if o["name"].startswith("Unnamed company"))
+    assert company["seenWith"] == ["Person New"] and len(builds) == 2

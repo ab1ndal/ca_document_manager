@@ -12,7 +12,7 @@ import {
 } from "@/components/ui/dialog";
 import { Note } from "@/components/setup/parts";
 import { useReturnFocus } from "@/hooks/useReturnFocus";
-import { describeSetupError, suggestProjectId, validateProjectId } from "@/lib/setup";
+import { PROJECT_ID_HINT, describeSetupError, suggestProjectId, validateProjectId } from "@/lib/setup";
 
 const TIMEOUT_MS = 8000;
 
@@ -107,7 +107,7 @@ export default function NewProjectDialog({ api, open, onOpenChange, onCreated })
               className="font-mono text-[13px]"
             />
             <p id={`${idId}-help`} className={`text-xs ${(touched || idEdited) && idError ? "text-rose-700" : "text-slate-500"}`}>
-              {(touched || idEdited) && idError ? idError : "Appears in links to the project. Lowercase letters, numbers and hyphens; it can't be changed later."}
+              {(touched || idEdited) && idError ? idError : PROJECT_ID_HINT}
             </p>
           </div>
           {error ? <Note tone="error">{error}</Note> : null}

@@ -18,7 +18,7 @@ import ProjectStatusSection from "@/components/setup/ProjectStatusSection";
 import SetupChecklist from "@/components/setup/SetupChecklist";
 import DocumentTypesSection from "@/components/setup/DocumentTypesSection";
 import KindSwitch from "@/components/KindSwitch";
-import { DEFAULT_KIND, kindParam, kindUi } from "@/lib/itemKinds";
+import { BACK_TO_LOG, DEFAULT_KIND, kindParam, kindUi } from "@/lib/itemKinds";
 import { enabledKinds, kindHref, switchKinds } from "@/lib/kindLocation";
 // Loaded on demand: keeps the condition editor out of the first-paint bundle.
 const ConditionSettings = React.lazy(() => import("@/components/setup/ConditionSettings"));
@@ -241,7 +241,7 @@ export default function ProjectSetupPage({
           <div className="flex flex-wrap items-center justify-end gap-3">
             <Button variant="outline" onClick={onBack}>
               <ArrowLeft aria-hidden="true" />
-              Back to {ui.nounPlural}
+              {BACK_TO_LOG}
             </Button>
             {me?.name ? <span className="hidden text-sm text-slate-500 md:inline">{me.name}</span> : null}
             <Button variant="outline" onClick={onLogout} className="shadow-sm">

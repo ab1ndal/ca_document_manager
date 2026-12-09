@@ -158,7 +158,7 @@ describe("ProjectSetupPage views", () => {
     const buttons = await within(region).findAllByRole("button", { name: "Create this" });
     expect(buttons).toHaveLength(2);
     expect(buttons[1].disabled).toBe(true); // no first sync yet
-    expect(region.textContent).toMatch(/Run the first sync before creating increment views/);
+    expect(region.textContent).toMatch(/Run the first sync before creating project views/);
     buttons[0].click();
     await waitFor(() => expect(post).toHaveBeenCalledWith("/views/starter", { preset: "all" }, expect.anything()));
     await waitFor(() => expect(within(region).queryByRole("button", { name: "Create this" })).toBeNull());

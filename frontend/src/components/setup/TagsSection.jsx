@@ -151,7 +151,7 @@ export default function TagsSection({ api, canEdit, context, onToast }) {
   return (
     <SettingsFrame
       title="Tags"
-      description="How tags such as “INC 3” are found in titles and fields. Filters that look for a tag use these sets."
+      description="A tag set teaches the app to read a label such as “INC 3” (a word, a number range and common misspellings) in titles and fields. View rules use it, e.g. “title has tag INC 3”; views are the saved lists people open. A project without such labels needs no tag set."
       context={context}
       settings={settings}
       canEdit={canEdit}

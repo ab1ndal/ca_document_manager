@@ -37,28 +37,28 @@ describe("starterCards", () => {
   it("offers All RFIs and increment views with their words", () => {
     const [all, inc] = starterCards({ canEditSettings: true, syncDone: true });
     expect([all.title, all.text, all.button]).toEqual(["One list: All RFIs", "One list of every RFI NYA took part in.", "Create this"]);
-    expect(inc.title).toBe("Increment views");
+    expect(inc.title).toBe("Project views");
     expect(inc.text).not.toMatch(/\bINC\b/); // INC is one project's word, not a default
-    expect(inc.allLabel).toBe('Also create "All RFIs" (every RFI, increment or not)');
+    expect(inc.allLabel).toBe('Also create "All RFIs" (every RFI, in a phase or not)');
     expect(inc.form).toBe("inline");
     const withSets = starterCards({ canEditSettings: true, syncDone: true, tagSets: [{ id: "phase", name: "Phase" }] })[1];
     expect(withSets.form).toBe("select");
     expect(withSets.tagSetOptions).toEqual([{ value: "phase", label: "Phase" }, { value: "", label: "A new tag word…" }]);
   });
 
-  it("a project with views is offered only Add increment views, and no second All RFIs", () => {
+  it("a project with views is offered only Add project views, and no second All RFIs", () => {
     const cards = starterCards({ canEditSettings: true, syncDone: true, hasViews: true, hasAllView: true, withAll: false });
-    expect(cards.map((c) => [c.key, c.title, c.button])).toEqual([["increments", "Add increment views", "Add increment views"]]);
+    expect(cards.map((c) => [c.key, c.title, c.button])).toEqual([["increments", "Add project views", "Add project views"]]);
     expect([cards[0].allLabel, cards[0].warning]).toEqual([null, null]);
     const noAll = starterCards({ canEditSettings: true, syncDone: true, hasViews: true, hasAllView: false })[0];
-    expect(noAll.allLabel).toBe('Also create "All RFIs" (every RFI, increment or not)');
+    expect(noAll.allLabel).toBe('Also create "All RFIs" (every RFI, in a phase or not)');
   });
 
   it("starterCards disables the increments card until the first sync", () => {
     const [all, inc] = starterCards({ canEditSettings: true, syncDone: false });
     expect(all.disabled).toBe(false);
     expect([inc.disabled, inc.disabledText]).toEqual([true, NOT_SYNCED_TEXT]);
-    expect(NOT_SYNCED_TEXT).toBe("Run the first sync before creating increment views.");
+    expect(NOT_SYNCED_TEXT).toBe("Run the first sync before creating project views.");
     expect(firstSyncDone({ sync: { lastFullSuccessAt: "2026-12-01T00:00:00Z" } })).toBe(true);
     expect(firstSyncDone({ sync: {} })).toBe(false);
   });
