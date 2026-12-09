@@ -8,7 +8,15 @@ Deploy branch: `main` (PR -> merge = deploy).
 
 Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs the user
 
-## RESUME HERE (2026-12-09 morning) - shipped overnight; open decisions; next session on another machine
+## RESUME HERE (2026-12-09 midday) - 2.4.0 live, Azure upgraded; open decisions
+
+**Live:** 2.4.0 (`/api/health` ok, `main` = `v2.4.0` + docs). 2.4.0 = PR #43 Edit views (plain label rules, label form, "How views work" guide; Claude release review: no blocker/major, minor follow-ups listed in the PR body). PR #42 = Excel import plan doc (on `main`, still needs the 2026-12-09 answers below folded in). **`presets adopt` not run anywhere**: the user said keep presets as they are for now; stored views keep their long rules and work as before.
+
+**Azure (user-approved 2026-12-09, ~09:45-10:00 PT, ~+$55/mo):** app plan `cadocmgr-plan` B1 -> **B2**; Postgres `nya-codesearch-cus` B1ms -> **B2s**, `max_connections` set to **429** (user-override; scaling kept 50); alerts: failed connections > 5 / 15 min (was > 0), connections max > 300 (was 40). ~7 min DB downtime total (codesearch too), syncs recovered on their own. Next step if memory alerts continue: app P0v3 (+$49/mo, declined for now).
+
+**Edit views examples (`PENDING_USER_SIGNOFF`, `tests/test_conditions_presets.py`):** user signed off 1-3 (title only: clean tag, misspelled tag, "INC 2/3" -> both). On #4 (title-only view, title INC 3, type INC 4, field INC 5) the user said **"file to all 3 increments"** (bucket not settled). Rest (5-15) not asked. User: **keep presets as they are; changes later as needed.** Resume the one-by-one sign-off from #4 when the user asks.
+
+## 2026-12-09 morning - shipped overnight; open decisions; next session on another machine
 
 **Live:** 2.3.0 (`/api/health` ok, `main` = `v2.3.0` + docs). Shipped 2026-12-08 evening / night; each reviewed, CI green, merged, tagged, deploy-checked:
 
@@ -35,7 +43,7 @@ Ops: App Setting `MALLOC_ARENA_MAX=2` on `nya-cadocmgr-api` (2026-12-08 ~20:05 P
 - **INC 8:** **widen UCSF's label set to 1-8 and add an INC 8 view** (use the Tags save preview; check moves before confirming).
 - **Golden test file** (`tests/golden/view_presets_rfis.json.gz`): **OK to commit**.
 - **RFI-access limit:** **fix now** - prove the ACC account through whichever document type is on (identify via the landing kind), keeping the compare-and-set.
-- Still to ask: sign-off of `PENDING_USER_SIGNOFF` examples (after reading `docs/guides/views.md`), and OK for `presets adopt` on the live DB (after 2.4.0 deploys).
+- Sign-off of `PENDING_USER_SIGNOFF`: partly done (see the midday section); `presets adopt` on live: not now (keep presets as they are).
 
 ### Waiting on the user (one at a time)
 - [ ] **(you)** Tick off comments #1-#22 in `docs/feedback/2026-12-08-setup-review.md` (statuses there: built / pending sign-off).
@@ -45,12 +53,11 @@ Ops: App Setting `MALLOC_ARENA_MAX=2` on `nya-cadocmgr-api` (2026-12-08 ~20:05 P
 - [ ] **(you)** Edit views (branch `feat/edit-views`): read `docs/guides/views.md`; sign off `PENDING_USER_SIGNOFF` in `tests/test_conditions_presets.py` (title only / field only / field + title); labels are word + number only ("Package A" isn't read): keep or add letters?; UCSF data carries **INC 8** (Increment field 56, types 26, titles 35) outside the 1-6 tag set: widen?; OK to run `presets adopt` on the live DB (runbook `docs/runbooks/view-presets.md`)?; OK to commit `tests/golden/view_presets_rfis.json.gz` (1.9 MB, built from the local UCSF copy, every word replaced by a fake word, leak scan clean)?
 - [ ] **(you)** Known limit in 2.3.0: an ACC account that can't read RFIs can't be identified even with RFIs off. Fix later?
 
-### Built, not merged: Edit views simplify (`feat/edit-views`, 2.4.0; plan `docs/superpowers/plans/2026-12-08-edit-views-simplify.md`, feedback #8 / #10 / #19)
+### Shipped as 2.4.0 (PR #43): Edit views simplify ( plan `docs/superpowers/plans/2026-12-08-edit-views-simplify.md`, feedback #8 / #10 / #19)
 - [x] Tasks 1-13 code + docs: label rule evaluator / matcher (`conditions/presets.py`), wired through `compile_base` with a one-release shadow (`label_rule_mismatch`), golden equivalence over all 6,615 local RFIs (0 differences), `conditions_cli presets adopt|expand` (local proof: compare identical, no moves), Tags save preview (409 `moves_pending` -> confirm), routes write presets (`rulePreset`, `baseSummary`, `ruleConditions`, `hasLabelField`), sentence + small label form in Edit views, sentence in Table columns, flat custom editor, "label" words, Columns card removed, "How views work" panel + guide, CLAUDE.md + runbook.
 - [x] Codex review + one fix round (455d47f: presets store the label field key; preview counts scope changes; fixture script refuses a remote DB; "Edit as custom conditions" needs the label change saved first). Backend fast suite green (5071).
-- [ ] Claude review (release tier) + fix round if blocker/major.
-- [ ] Full Postgres suite (local, ~40 min) and full frontend vitest (load-flaky render files: rerun alone).
-- [ ] User sign-offs above, then PR -> merge (2.4.0) -> deploy -> `presets adopt` per project (dry run, snapshots, compare / moves) -> watch the shadow one release -> remove it.
+- [x] Claude review (no blocker/major; minor follow-ups in PR #43 body), full Postgres suite (5825 passed), vitest 1837, lint, build; merged, tagged `v2.4.0`, deployed.
+- [ ] Later, with the user: finish the example sign-off, then `presets adopt` per project (dry run, snapshots, compare / moves) -> watch the shadow one release -> remove it.
 
 ### Later
 - [ ] #20 saved filters within views: plan (personal vs shared, conditions, default per person).
