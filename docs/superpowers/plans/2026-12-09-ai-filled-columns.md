@@ -453,6 +453,11 @@ all three. Example (an RFI whose title is followed by a "Reference:" line listin
   shop drawings left out. So the rule is two steps: a free pattern pass collects candidates from
   title, reference lines and question in every form (`11B/S5.400`, `11B-S5.400`, bare sheets);
   the model is asked only to normalise / drop non-references when the pattern pass is unsure.
+  Third example (user): "Reference: S5.162 and the attached sketch SK1", question cites the shop
+  drawing sheet "21456A.2" and "SK#01" -> `S5.162` only. Design sheets have a discipline letter
+  prefix (`S5.162`, `A2.08A`); fabricator / shop sheet numbers (`21456A.2`) and sketches (`SK1`,
+  `SK#01`; sketches belong to the INC 3 log's SSK# column) are left out. The pattern pass accepts
+  only letter-prefixed sheets, so this case needs no model.
   Starter "Reference detail" ships with this format and these patterns (example values made up).
 - **Sequence**: filled only when the text states it explicitly; otherwise `not_found` (blank).
   Blank is a correct answer, never a guess (user: "completely fine to be left blank").
