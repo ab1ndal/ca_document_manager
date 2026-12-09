@@ -84,6 +84,7 @@ export const DOCUMENT_TYPE_WORDS = {
   checkNow: "Check ACC access",
   checkAgain: "Check again",
   turningOff: "Turning off...",
+  turningOn: "Turning on...",
   adminOnly: "Only an Admin can turn document types on or off.",
   lastOn: "At least one document type stays on.",
   on: (kind = SUBMITTAL) => `${nounOf(kind)} are on. The first read from ACC has started.`,
@@ -119,6 +120,7 @@ const ITEM_KINDS_CODES = {
   submittals_check_failed: "ACC didn't answer the submittals check. Try again in a minute.",
   not_syncable: "Connect ACC and pick the ACC project first, then try again.",
   no_kind_on: "At least one document type stays on.",
+  kinds_changed: "Someone else changed the document types. The page has been refreshed; try again.",
 };
 
 // A kept check answer's refusal, said under its type (the code itself is never shown).
@@ -130,6 +132,20 @@ const CHECK_REFUSALS = {
 /** A refused read check (`{ok: false, code}`) of `kind` in words. */
 export function checkRefusalText(kind, code) {
   return CHECK_REFUSALS[code] || `ACC doesn't allow the connected account to read ${lowerOf(kind)} on this project.`;
+}
+
+/** A 409 `kinds_changed` of PUT /item-kinds: someone else changed the types (re-read the project). */
+export const isKindsChanged = (err) => err?.body?.error === "kinds_changed";
+
+/**
+ * Whether turning a type on runs the server's ACC read check first: only when the project can
+ * sync (setup / active, ACC connected with a confirmed account, an ACC project picked); else the
+ * type is turned on and checked later.
+ */
+export function canCheckAcc(project) {
+  if (!project || !["setup", "active"].includes(project.status)) return false;
+  const conn = project.connection || {};
+  return !!conn.connected && !!(conn.accountName || conn.accountEmail) && !!project.platformProject;
 }
 
 /** A failed document-type switch in words. */

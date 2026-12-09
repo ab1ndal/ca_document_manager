@@ -185,4 +185,66 @@ describe("SetupRail on narrow screens", () => {
     renderRail({ steps: null });
     expect(screen.getByRole("button", { name: "On this page" })).toBeTruthy();
   });
+
+  describe("the rail's link target (#setup-checklist)", () => {
+    const narrow = (matches) => {
+      window.matchMedia = vi.fn(() => ({ matches, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+    };
+    afterEach(() => {
+      delete window.matchMedia;
+      window.history.replaceState({}, "", "/");
+    });
+
+    it("lg and wider: the rail's heading carries it", () => {
+      narrow(true);
+      renderRail();
+      expect(document.getElementById("setup-checklist").tagName).toBe("H2");
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+
+    it("below lg: the bar's button carries it, and a link to it opens the sheet", async () => {
+      narrow(false);
+      renderRail();
+      const target = document.getElementById("setup-checklist");
+      expect(target).toBe(screen.getByRole("button", { name: "Steps" }));
+      expect(screen.queryByRole("dialog")).toBeNull();
+      act(() => {
+        window.history.replaceState({}, "", "/#setup-checklist");
+        window.dispatchEvent(new HashChangeEvent("hashchange"));
+      });
+      expect(await screen.findByRole("dialog", { name: "Set up this project" })).toBeTruthy();
+    });
+
+    it("below lg, opened with #setup-checklist: the sheet opens at once", async () => {
+      narrow(false);
+      window.history.replaceState({}, "", "/#setup-checklist");
+      // (not renderRail: the open sheet hides the rest of the page from the accessibility tree)
+      render(
+        <Page>
+          <SetupRail api={{ patch: vi.fn() }} steps={stepsFor()} sections={SECTIONS} />
+        </Page>
+      );
+      expect(await screen.findByRole("dialog", { name: "Set up this project" })).toBeTruthy();
+    });
+  });
+});
+
+describe("SetupRail scroll-spy", () => {
+  it("observes again when the list of sections changes", () => {
+    const api = { patch: vi.fn() };
+    const { rerender } = render(
+      <Page>
+        <SetupRail api={api} steps={null} sections={pageSections(["details", "acc"])} />
+      </Page>
+    );
+    const first = observers.at(-1);
+    expect(first.els.map((e) => e.id)).toEqual(["details", "acc"]);
+    rerender(
+      <Page>
+        <SetupRail api={api} steps={null} sections={pageSections(["details", "acc", "fields"])} />
+      </Page>
+    );
+    expect(observers.at(-1)).not.toBe(first);
+    expect(observers.at(-1).els.map((e) => e.id)).toEqual(["details", "acc", "fields"]);
+  });
 });

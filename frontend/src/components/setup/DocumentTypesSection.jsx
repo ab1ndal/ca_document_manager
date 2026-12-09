@@ -10,12 +10,14 @@ import {
   DOCUMENT_TYPE_WORDS,
   ITEM_KINDS_TIMEOUT_MS,
   SUBMITTAL_SETTINGS_TIMEOUT_MS,
+  canCheckAcc,
   checkItemKind,
   checkRefusalText,
   describeItemKindCheckError,
   describeItemKindsError,
   describeNyaPartiesError,
   describeReviewTimeError,
+  isKindsChanged,
   normalizeReviewTime,
   nyaPartiesConfirmText,
   nyaPartiesSavedText,
@@ -383,7 +385,7 @@ const STATUS_TONE = { ok: "emerald", refused: "amber", pending: "slate", off: "s
  * `check`: the last read check (`{ok, code, at}`), null = never checked, undefined = the server
  * doesn't keep checks (no check line).
  */
-function KindRow({ kind, on, check, reading, sourceName, canManage, lastOn, busy, checking, checkError, onSwitch, onCheck, children }) {
+function KindRow({ kind, on, check, reading, sourceName, canManage, lastOn, busy, willCheck, checking, checkError, onSwitch, onCheck, children }) {
   const ui = kindUi(kind);
   const switchId = useId();
   const statusId = useId();
@@ -429,7 +431,7 @@ function KindRow({ kind, on, check, reading, sourceName, canManage, lastOn, busy
           {busy ? (
             <span className="flex items-center gap-1.5 text-sm text-slate-500" role="status">
               <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
-              {on ? DOCUMENT_TYPE_WORDS.turningOff : DOCUMENT_TYPE_WORDS.checking}
+              {on ? DOCUMENT_TYPE_WORDS.turningOff : willCheck ? DOCUMENT_TYPE_WORDS.checking : DOCUMENT_TYPE_WORDS.turningOn}
             </span>
           ) : null}
           <Switch
@@ -510,6 +512,14 @@ export default function DocumentTypesSection({ api, project, canManage, canEditS
       return true;
     } catch (err) {
       setError({ kind, text: describeItemKindsError(err) });
+      // someone else changed the types meanwhile: show theirs (the words say so)
+      if (isKindsChanged(err)) {
+        try {
+          await onChanged?.();
+        } catch {
+          // the words still ask to try again
+        }
+      }
       return false;
     } finally {
       setBusy(null);
@@ -555,6 +565,7 @@ export default function DocumentTypesSection({ api, project, canManage, canEditS
               canManage={canManage}
               lastOn={on && kinds.length === 1}
               busy={busy === kind}
+              willCheck={canCheckAcc(project)}
               checking={checking === kind}
               checkError={checkError?.kind === kind ? checkError.text : ""}
               onSwitch={(next) => change(kind, next)}

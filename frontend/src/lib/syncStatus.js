@@ -191,10 +191,11 @@ export function kindStatuses(project, now = new Date()) {
 /**
  * Since when a kind's syncs fail, from its runs (newest first): the oldest failed run after the
  * newest finished one (`ok` / `warning`); stopped, skipped and running runs are neutral.
- * `{since, count, more}` (`more`: no finished run on the page, so it fails for longer), or null
- * when the newest finished run is no failure.
+ * `{since, count, more}` (`more`: no finished run on a full page (`limit` runs, the fetch's
+ * limit), so it may fail for longer; a shorter page is the whole history), or null when the
+ * newest finished run is no failure.
  */
-export function failingSince(runs) {
+export function failingSince(runs, limit = FAILING_RUNS_LIMIT) {
   let since = null;
   let count = 0;
   for (const r of runs || []) {
@@ -205,7 +206,7 @@ export function failingSince(runs) {
       count += 1;
     }
   }
-  return since ? { since, count, more: true } : null;
+  return since ? { since, count, more: (runs?.length || 0) >= limit } : null;
 }
 
 /** "Failing since 8:10 AM PT." / "Failing for the last 20 syncs or more." */

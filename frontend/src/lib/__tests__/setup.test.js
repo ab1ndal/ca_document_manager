@@ -5,6 +5,8 @@ import {
   checkRefusalText,
   describeItemKindCheckError,
   describeItemKindsError,
+  canCheckAcc,
+  isKindsChanged,
   normalizeReviewTime,
   projectKinds,
   reviewTimeSavedText,
@@ -316,6 +318,22 @@ describe("document types and review times (setup flow Task 7)", () => {
     expect(describeItemKindCheckError(new ConflictError(null, { error: "not_syncable" }))).toBe(
       "Connect ACC and pick the ACC project first, then check again."
     );
+    const changed = new ConflictError(null, { error: "kinds_changed" });
+    expect(describeItemKindsError(changed)).toBe(
+      "Someone else changed the document types. The page has been refreshed; try again."
+    );
+    expect(isKindsChanged(changed)).toBe(true);
+    expect(isKindsChanged(new ConflictError(null, { error: "no_kind_on" }))).toBe(false);
+  });
+
+  it("turning a type on checks ACC only when the project can sync", () => {
+    const can = { status: "setup", connection: { connected: true, accountEmail: "jo@example.com" }, platformProject: { name: "X" } };
+    expect(canCheckAcc(can)).toBe(true);
+    expect(canCheckAcc({ ...can, status: "archived" })).toBe(false);
+    expect(canCheckAcc({ ...can, platformProject: null })).toBe(false);
+    expect(canCheckAcc({ ...can, connection: { connected: true } })).toBe(false); // account not confirmed
+    expect(canCheckAcc({ ...can, connection: { connected: false, accountEmail: "jo@example.com" } })).toBe(false);
+    expect(canCheckAcc(null)).toBe(false);
   });
 
   it("a kept refusal in words per type", () => {

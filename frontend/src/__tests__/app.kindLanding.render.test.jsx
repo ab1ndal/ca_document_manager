@@ -36,7 +36,7 @@ vi.mock("../lib/api", async (orig) => {
 });
 vi.mock("../pages/MainPage", () => ({
   default: ({ kind, initialNotice }) => (
-    <div data-testid="main-page" data-kind={kind}>
+    <div data-testid="main-page" data-kind={kind} data-rfi-at-render={new URL(window.location.href).searchParams.get("rfi") ?? ""}>
       {initialNotice?.message || ""}
     </div>
   ),
@@ -91,6 +91,8 @@ describe("the kind a project opens on", () => {
     );
     await waitFor(() => expect(kindParam()).toBe("submittal"));
     expect(new URL(window.location.href).searchParams.get("rfi")).toBeNull();
+    // the URL is cleaned in an effect, before the page renders: it never sees the RFI number
+    expect(screen.getByTestId("main-page").dataset.rfiAtRender).toBe("");
   });
 
   it("a project with both kinds opens on RFIs", async () => {

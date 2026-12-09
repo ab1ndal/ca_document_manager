@@ -5,7 +5,7 @@ import React from "react";
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import FieldsSection from "../FieldsSection.jsx";
-import { NotFoundError } from "@/lib/api";
+import { ConflictError, NotFoundError } from "@/lib/api";
 import { FIELDS_UNAVAILABLE } from "@/lib/setupChecklist";
 
 afterEach(cleanup);
@@ -184,5 +184,14 @@ describe("FieldsSection ACC export import per kind", () => {
     await screen.findByText("This export names 1 field and 0 options; no conflicts.");
     expect(api.postForm.mock.calls[0][0]).toBe("/fields/import?kind=rfi");
     expect(screen.getByText("Names you gave by hand are never replaced.")).toBeTruthy();
+  });
+
+  it("a running sync (409 sync_running) is said in words, the import keeps its 60 s budget", async () => {
+    const api = { ...stubApi(), postForm: vi.fn().mockRejectedValue(new ConflictError(null, { error: "sync_running" })) };
+    const { container } = render(<FieldsSection api={api} canEdit onToast={() => {}} />);
+    await screen.findByRole("button", { name: "Import ACC export" });
+    fireEvent.change(container.querySelector('input[type="file"]'), { target: { files: [new File(["x"], "log.xlsx")] } });
+    await screen.findByText("A sync is running; try again in a minute.");
+    expect(api.postForm.mock.calls[0][2]).toEqual({ timeoutMs: 60000 });
   });
 });

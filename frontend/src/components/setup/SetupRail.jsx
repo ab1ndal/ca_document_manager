@@ -19,6 +19,34 @@ import { ON_THIS_PAGE, activeSection } from "@/lib/setupRail";
 import { UNKNOWN_SOURCE_TEXT } from "@/lib/sources";
 import { cn } from "@/lib/utils";
 
+// The rail's link target (`?page=setup#setup-checklist`): the rail's heading at lg and wider;
+// below lg the bar's button carries it, and a link to it opens the sheet.
+export const RAIL_TARGET = "setup-checklist";
+const WIDE_QUERY = "(min-width: 1024px)"; // Tailwind's lg
+
+function readHash() {
+  try {
+    return decodeURIComponent(window.location.hash.slice(1));
+  } catch {
+    return "";
+  }
+}
+
+/** Whether the screen is lg or wider (the rail shows); true without matchMedia (old browser, tests). */
+function useWide() {
+  const query = () => (typeof window.matchMedia === "function" ? window.matchMedia(WIDE_QUERY) : null);
+  const [wide, setWide] = useState(() => query()?.matches ?? true);
+  useEffect(() => {
+    const mq = query();
+    if (!mq) return undefined;
+    const onChange = () => setWide(mq.matches);
+    onChange();
+    mq.addEventListener?.("change", onChange);
+    return () => mq.removeEventListener?.("change", onChange);
+  }, []);
+  return wide;
+}
+
 const STATE_WORDS = { done: "done", todo: "to do", checking: "checking", unknown: "couldn't check" };
 // The spy's band: the top 40% of the viewport (a section counts as "in view" once its top
 // part is there).
@@ -249,6 +277,20 @@ export default function SetupRail({ api, steps, sections = [], warning = null, u
   const returnFocus = useReturnFocus();
   const active = useScrollSpy(sections.map((s) => s.id), settled);
   const ready = !!steps && readyToActivate(steps);
+  const wide = useWide();
+
+  // Below lg, a link to the rail (opened with `#setup-checklist`, or an in-page link to it)
+  // opens the sheet: the rail itself is hidden there. Read on mount, before the page drops the
+  // hash, and on every hash change.
+  useEffect(() => {
+    if (wide) return undefined;
+    const openIfTargeted = () => {
+      if (readHash() === RAIL_TARGET) setOpen(true);
+    };
+    openIfTargeted();
+    window.addEventListener("hashchange", openIfTargeted);
+    return () => window.removeEventListener("hashchange", openIfTargeted);
+  }, [wide]);
 
   const activate = useCallback(async () => {
     if (!ready || busy) return;
@@ -285,7 +327,14 @@ export default function SetupRail({ api, steps, sections = [], warning = null, u
         ) : (
           <span className="min-w-0 flex-1 truncate text-sm font-medium text-slate-800">Project setup</span>
         )}
-        <Button variant="outline" size="sm" onClick={() => setOpen(true)} aria-haspopup="dialog" aria-expanded={open}>
+        <Button
+          id={wide ? undefined : RAIL_TARGET}
+          variant="outline"
+          size="sm"
+          onClick={() => setOpen(true)}
+          aria-haspopup="dialog"
+          aria-expanded={open}
+        >
           <ListChecks aria-hidden="true" />
           {label}
         </Button>
@@ -323,7 +372,7 @@ export default function SetupRail({ api, steps, sections = [], warning = null, u
           aria-label="Project setup"
           className="sticky top-4 max-h-[calc(100vh-2rem)] overflow-y-auto rounded-2xl border border-slate-200 bg-white/80 p-4 shadow-sm"
         >
-          <RailBody {...body} onGo={(target) => goToSection(target)} headingProps={{ id: "setup-checklist", tabIndex: -1 }} />
+          <RailBody {...body} onGo={(target) => goToSection(target)} headingProps={wide ? { id: RAIL_TARGET, tabIndex: -1 } : undefined} />
         </nav>
       </aside>
     </>

@@ -296,6 +296,15 @@ const ERROR_TEXT = {
   sync_running: "A submittal sync is running — try again in a minute. Nothing was changed.",
 };
 
+// The ACC export import waits for no sync: a running one (any kind) answers 409 `sync_running`.
+export const IMPORT_SYNC_RUNNING = "A sync is running; try again in a minute.";
+
+/** User-facing text for a failed ACC export import (preview or apply). */
+export function importErrorText(err, fallback) {
+  if (err?.body?.error === "sync_running") return IMPORT_SYNC_RUNNING;
+  return errorText(err, fallback);
+}
+
 /** User-facing text for a Fields failure; `fallback` for anything unrecognised. */
 export function errorText(err, fallback = "Couldn't save that change — please try again.") {
   const body = err?.body;

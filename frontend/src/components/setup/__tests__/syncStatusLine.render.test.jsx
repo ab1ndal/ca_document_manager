@@ -4,7 +4,7 @@
 // the "See recent syncs" link for Admins only.
 import React from "react";
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import SyncStatusLine from "../SyncStatusLine.jsx";
 
 afterEach(cleanup);
@@ -63,5 +63,62 @@ describe("SyncStatusLine", () => {
     expect(screen.getByRole("alert").textContent).toBe("The last sync didn't finish. It will try again.");
     expect(api.get).not.toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: "See recent syncs" })).toBeNull();
+  });
+});
+
+describe("SyncStatusLine polling", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
+  });
+  const setHidden = (value) => {
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => value });
+    document.dispatchEvent(new Event("visibilitychange"));
+  };
+  const base = (sync) => ({ status: "active", connection: { connected: true }, itemKinds: ["rfi"], sync });
+
+  it("re-reads the project every minute; paused while hidden; stops on unmount", async () => {
+    vi.useFakeTimers();
+    const onRefresh = vi.fn().mockResolvedValue(null);
+    const { unmount } = render(<SyncStatusLine api={{ get: vi.fn() }} project={base(ok())} onRefresh={onRefresh} />);
+    await act(async () => vi.advanceTimersByTime(59_000));
+    expect(onRefresh).not.toHaveBeenCalled();
+    await act(async () => vi.advanceTimersByTime(1_000));
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    act(() => setHidden(true));
+    await act(async () => vi.advanceTimersByTime(5 * 60_000));
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    // back after more than a minute: at once
+    act(() => setHidden(false));
+    await act(async () => vi.advanceTimersByTime(0));
+    expect(onRefresh).toHaveBeenCalledTimes(2);
+    unmount();
+    await act(async () => vi.advanceTimersByTime(10 * 60_000));
+    expect(onRefresh).toHaveBeenCalledTimes(2);
+  });
+
+  it("while a sync runs: every 15 s until it is no longer running; never two at a time", async () => {
+    vi.useFakeTimers();
+    let release;
+    const onRefresh = vi.fn(() => new Promise((r) => (release = r)));
+    const api = { get: vi.fn() };
+    const { rerender } = render(<SyncStatusLine api={api} project={base({ ...ok(), running: true })} onRefresh={onRefresh} />);
+    expect(screen.getByText("Syncing now…")).toBeTruthy();
+    await act(async () => vi.advanceTimersByTime(15_000));
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    // the first re-read hangs: no second one starts
+    await act(async () => vi.advanceTimersByTime(60_000));
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    await act(async () => release(null));
+    await act(async () => vi.advanceTimersByTime(15_000));
+    expect(onRefresh).toHaveBeenCalledTimes(2);
+    await act(async () => release(null));
+    // the detail now says the run ended: the line updates, back to once a minute
+    rerender(<SyncStatusLine api={api} project={base(ok())} onRefresh={onRefresh} />);
+    expect(screen.queryByText("Syncing now…")).toBeNull();
+    await act(async () => vi.advanceTimersByTime(59_000));
+    expect(onRefresh).toHaveBeenCalledTimes(2);
+    await act(async () => vi.advanceTimersByTime(1_000));
+    expect(onRefresh).toHaveBeenCalledTimes(3);
   });
 });
