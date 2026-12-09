@@ -49,6 +49,7 @@ AUDIT_LIST_MAX = 200
 AUDIT_ACTION = "engr_backfill"
 FAILED = ("unmatched", "ambiguous", "too_many")
 _SPACES = re.compile(r"\s+")
+_SEPARATORS = re.compile(r"[,;/]")
 
 
 class Refused(Exception):
@@ -127,7 +128,10 @@ def match_engr(people: list[dict], text: str) -> pd.CellMatch:
     too ("SJ YH" missing its comma): the split answer is kept when it matched, or when it
     names the parts more finely (so the report names "SJ", not "SJ YH")."""
     m = pd.match_person_cell(people, text)
-    if m.result != "unmatched" or not _SPACES.search(text.strip()):
+    # only a cell with no separator at all: a mixed one ("Ann Moss, AG YH") keeps its resolved
+    # names (splitting "Ann Moss" could pick other people holding "ANN" / "MOSS")
+    if (m.result != "unmatched" or not _SPACES.search(text.strip())
+            or _SEPARATORS.search(text)):
         return m
     alt = pd.match_person_cell(people, _SPACES.sub(",", text.strip()))
     if alt.result == "matched" or len(alt.parts) > len(m.parts):
@@ -315,7 +319,7 @@ def write(store, project_id: str, column: dict, the_plan: dict, *, by: str,
                     cell = store.set_internal_value(
                         project_id, column_id=column["id"], rfi_id=rfi_id, value=team,
                         expected_version=expected, by=by, by_name=None, audit=audit,
-                        allow_inactive=allow)
+                        allow_inactive=allow, strict=True)
                 except InternalValueConflict as e:
                     current = e.current or {}
                     if current.get("value") is None and expected is None \

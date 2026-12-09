@@ -228,3 +228,35 @@ def test_ambiguous_number_listed(memory_store, tmp_path, monkeypatch, capsys):
     code, body, _text, _err = _run(monkeypatch, store, ["--project", P, "--xlsx", path],
                                    capsys)
     assert code == 1 and body["numberMatchesSeveralRfis"] == ["1001"]
+
+
+def test_mixed_cell_keeps_resolved_name(store, tmp_path, monkeypatch, capsys):
+    # "Ann Moss, AG YH": the separator means no space split, so "Ann Moss" is never split into
+    # other people's initials; the unspaced part stays unmatched (listed, nothing written)
+    rfis, people, col = setup(store)
+    path = write_log(tmp_path / "l.xlsx", [("01001", "Ann Moss, AG YH")])
+    code, body, _text, _err = _run(monkeypatch, store,
+                                   ["--project", P, "--xlsx", path, "--confirm", "--by", BY],
+                                   capsys)
+    assert code == 1 and body["written"] == 0
+    assert _ids(rfis, people, store, col) == {}
+
+
+def test_same_value_written_meanwhile_counts_as_already_same(store, tmp_path, monkeypatch,
+                                                              capsys):
+    rfis, people, col = setup(store)
+    path = write_log(tmp_path / "l.xlsx", [("01001", "AM")])
+    real = eb.plan
+
+    def plan_then_someone_writes(*a, **k):
+        out = real(*a, **k)
+        store.set_internal_value(P, column_id=col["id"], rfi_id=rfis["01001"]["id"],
+                                 value=[people["AM"]], expected_version=None, by="x@nya.com",
+                                 by_name=None, audit={"rfi": rfis["01001"]["id"]})
+        return out
+
+    monkeypatch.setattr(eb, "plan", plan_then_someone_writes)
+    code, body, _text, _err = _run(monkeypatch, store,
+                                   ["--project", P, "--xlsx", path, "--confirm", "--by", BY],
+                                   capsys)
+    assert body["written"] == 0 and body["alreadySameAtWrite"] == 1
