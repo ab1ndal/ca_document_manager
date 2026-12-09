@@ -485,8 +485,9 @@ A separate kind of rule for a Person column, running on its own for every new RF
 5. **Learn from overrides**: manual corrections are kept as examples and weigh more in the next
    suggestions (no model training; the corrections feed the similar-items step).
 
-Open: how much load should count against expertise; whether a suggestion waits for a PM's
-confirm before it shows as the cell value or shows as a suggestion beside an empty cell.
+Answers (user, 2026-12-09): experience first, load breaks ties between close candidates; the
+suggestion shows beside the empty cell ("Suggested: ... (6 of 10 similar)") until a PM accepts it.
+Reference detail: shop-drawing sheet numbers and sketches are left out (confirmed).
 
 ## Tasks (phased)
 
