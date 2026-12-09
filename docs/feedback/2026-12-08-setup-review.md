@@ -123,7 +123,11 @@ rule itself is too complicated (~300 condition rows): setup-built increment view
 simple preset rule edited as a small form (increment number + where to look); the raw builder
 stays for custom views; placement results must stay identical (golden test). User: **all views**
 are too complicated, not just INC 3: every view kind (INC 1-6, All, other starters, custom) gets a
-simple form or a flatter editor with a plain sentence first.
+simple form or a flatter editor with a plain sentence first. User (Q-A): use general words, not
+"increment" (labels / tags such as Phase 3, Package B, INC 3); the user picks only which label and
+where it may appear; the conflict check (why the rule scans INC 1-6: other labels in the title /
+field send an RFI to Needs review) is built in, never shown as conditions. Needs a user guide to
+defining views (docs + in-app "How views work").
 
 ## Waves
 
