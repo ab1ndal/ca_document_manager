@@ -282,6 +282,21 @@ frontend `npm test` / `npm run lint` in `frontend/`. Backend tasks own `app_cond
    --confirm` -> `take` -> `compare` (exit 0) and `moves` (none); stale decision count
    unchanged. `tests/test_rfi_golden.py` / `tests/test_rfi_golden_with_submittals.py` stay
    byte-identical, unedited.
+
+   **Proof (local copy), 2026-12-08** (`cadocmgr_dev`, never the live database). Golden test:
+   6,615 anonymised RFIs (`scripts/make_view_presets_fixture.py`; 0 RFIs refused for changed
+   label findings, 0 leaks), 6 stored INC views (all matched the field + type + title preset)
+   and 6 built submittal views: 0 differences in (bucket, signature, decision state), 0
+   `label_rule_mismatch` lines. Labels outside the `inc` set's range 1-6, read with a 1-999
+   range: INC 8 in the field (56 RFIs), the type (26) and titles (35), questions (8), plus
+   7 and 9-56 from wide ranges / sheet-like numbers in titles and questions; settled: no view
+   lists them and every INC view agrees RFI by RFI; INC 8 is a tag set setting for 3b (pinned
+   in the test). Operator run: `presets adopt` dry run = 6 views due ("All submittals" has no
+   rule); `--confirm` = 6 written, one transaction; `snapshot_cli compare` before / after:
+   identical (exit 0); `moves`: none (exit 0). With NYA now per INC 1-6 (included / review):
+   0/0, 2/0, 56/0, 3/1, 22/0, 1/0, before and after; 3 decisions (INC 5), 0 stale before and
+   after. Rolled back with `presets expand --confirm` (6 written): compare with the before
+   snapshot identical (exit 0).
 3b. **Tag set save preview.** Tags settings save (range / word / misspellings) returns a dry
    run "N RFIs would move in M views" and needs `confirm` when N > 0. Files:
    `backend/app_conditions.py` (tag set route), `conditions/project.py`; frontend Tags section.

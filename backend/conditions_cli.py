@@ -26,6 +26,13 @@ the received definition (audited, `--by`), applies them (re-derive every receive
 regroup, rescope) and prints the counts. Rollback = `switch --from <backup> --confirm` (NYA
 marks stay). Refused (exit 2): unknown project, mode not `conditions`, invalid file.
 
+`presets adopt|expand` (DB only; edit-views plan, Task 4): `adopt` stores every view whose rule
+is exactly a setup-built increment rule as its label preset (`presets.match_label`; hand-edited
+rules stay), `expand` writes presets back as condition data byte-identical to before (rollback
+before an older build). Dry run without `--confirm`; with it under the project's sync lock, all
+in one `update_views` (versioned) + one audit. Exit 1: lock never free, a view changed meanwhile,
+a preset that can't be expanded. Exit 2: unknown project.
+
 `seed-submittal-views` (DB only; submittals switched on or not): copies the RFI `inc` tag set
 to the submittal tag sets when they lack it, and creates one shared submittal view `sub-inc-N`
 per RFI view `inc-N` (same name, the submittal increment rule of
@@ -382,6 +389,110 @@ def seed_submittal_views(store, pid: str, *, confirm: bool = False, by: str = SE
     return 0, {**out, "changed": True}
 
 
+# ---------------------------------------------------------------- presets (edit-views Task 4)
+
+PRESETS_BY = "conditions_cli presets"
+PRESET_KINDS = ("rfi", "submittal")
+
+
+def _view_label(v: dict) -> str:
+    return f"{v.get('name')} ({v['id']}, {v.get('visibility')})"
+
+
+def _preset_plan(store, pid: str, action: str) -> tuple[dict, list, list]:
+    """Per view what `action` would do, the due updates [(id, {"base_filter": ...}, version)]
+    and the views that can't be expanded. `adopt`: a setup-built rule (exact match,
+    `presets.match_label`) -> its label rule; anything else stays as it is. `expand`: a label
+    rule -> its condition data (`presets.expand_label`, byte-identical to the builders)."""
+    from backend.conditions import presets
+    from backend.conditions.engine import _label_field_key
+    from backend.named_fields import increment_field
+
+    views: dict = {}
+    due: list = []
+    failed: list = []
+    for kind in PRESET_KINDS:
+        ctx = cp.context(store, pid, kind=kind, only_for=())
+        tag_sets = store.get_settings_doc(pid, f"tag_sets:{kind}")["value"] or []
+        key = increment_field(ctx.catalog).key if kind == KIND else None
+        for v in store.list_all_views(pid, kind):
+            base = v.get("base_filter")
+            name = _view_label(v)
+            if not base:
+                views[name] = "no rule (lists every item in scope)"
+                continue
+            if action == "adopt":
+                if presets.is_label_rule(base):
+                    views[name] = "already a preset"
+                    continue
+                rule = presets.match_label(base, tag_sets, key, kind)
+                if rule is None:
+                    views[name] = "stays custom (edited by hand)"
+                    continue
+                new = rule
+            else:
+                if not presets.is_label_rule(base):
+                    views[name] = "custom conditions (nothing to expand)"
+                    continue
+                try:
+                    rule = presets.LabelRule.from_json(base)
+                    new = presets.expand_label(rule, ctx, _label_field_key(rule, ctx))
+                except presets.LabelRuleError as e:
+                    views[name] = f"can't expand: {e.message}"
+                    failed.append(name)
+                    continue
+            try:
+                words = presets.describe_label(rule, ctx)
+            except presets.LabelRuleError:
+                words = json.dumps(rule if action == "adopt" else base)
+            views[name] = f"-> preset: {words}" if action == "adopt" else \
+                f"-> custom conditions (from the preset: {words})"
+            due.append((v["id"], {"base_filter": new}, v["version"]))
+    return views, due, failed
+
+
+def presets_cmd(store, pid: str, action: str, *, confirm: bool = False, by: str = PRESETS_BY,
+                sleep=time.sleep) -> tuple[int, dict]:
+    """`adopt`: store the setup-built view rules as label presets; `expand`: write presets
+    back as today's condition data (the rollback before an older build). Without `confirm`
+    nothing is written: per view what would change. With it, under the project's sync lock
+    (as the settings routes; waits up to RULES_LOCK_WAIT, never free -> exit 1, nothing
+    written), re-planned under the lock, all due views in ONE `update_views` (versioned, shared
+    ones audited `view_updated`) plus one `view_rules_to_presets` / `view_rules_expanded`
+    audit. A view changed meanwhile -> exit 1, nothing written. A preset that can't be
+    expanded -> exit 1 (the others are still written). Unknown project -> KeyError."""
+    from backend.errors import StaleView
+    from backend.sync import waiting_sync_lock
+
+    _need_project(store, pid)
+    views, due, failed = _preset_plan(store, pid, action)
+    out: dict = {"projectId": pid, "action": action, "views": views, "due": len(due)}
+    if failed:
+        out["failed"] = failed
+    code = 1 if failed else 0
+    if not confirm or not due:
+        note = ("nothing to change" if not due
+                else f"not changed; add --confirm to {action} the views")
+        return code, {**out, "changed": False, "note": note}
+    with waiting_sync_lock(store, pid, sleep, RULES_LOCK_WAIT, RULES_LOCK_RETRY) as held:
+        if held is None:
+            return 1, {**out, "changed": False, "error": "sync_running",
+                       "note": "a sync held the lock the whole time; run it again"}
+        views, due, failed = _preset_plan(store, pid, action)  # re-read under the lock
+        out.update(views=views, due=len(due))
+        if not due:
+            return code, {**out, "changed": False, "note": "nothing to change"}
+        try:
+            store.update_views(pid, due, by)
+        except StaleView:
+            return 1, {**out, "changed": False, "error": "view_changed",
+                       "note": "a view changed meanwhile; nothing written; run it again"}
+        store.add_audit(pid, by, "view_rules_to_presets" if action == "adopt"
+                        else "view_rules_expanded",
+                        {"count": len(due), "views": [vid for vid, _c, _v in due]})
+    return code, {**out, "changed": True}
+
+
 # ---------------------------------------------------------------- CLI
 
 def _rules_cmd(store, args) -> tuple[int, dict]:
@@ -445,6 +556,19 @@ def main(argv: list[str] | None = None) -> int:
     seed.add_argument("--project", required=True, help="the project id")
     seed.add_argument("--confirm", action="store_true", help="really create the views")
     seed.add_argument("--by", default=SEED_BY, help="audit name (e.g. your upn)")
+    pre = sub.add_parser(
+        "presets", help="store setup-built view rules as label presets, or expand them back",
+        description="adopt: every view whose rule is exactly a setup-built increment rule "
+                    "(RFI or submittal) is stored as its label preset; hand-edited rules stay "
+                    "as they are. expand: presets are written back as condition data, "
+                    "byte-identical to before (rollback before deploying an older build). "
+                    "Dry run without --confirm. With it: under the project's sync lock, one "
+                    "transaction. Exit 1: the sync lock never came free, a view changed "
+                    "meanwhile, or a preset can't be expanded. Exit 2: unknown project.")
+    pre.add_argument("action", choices=("adopt", "expand"))
+    pre.add_argument("--project", required=True, help="the project id")
+    pre.add_argument("--confirm", action="store_true", help="really update the views")
+    pre.add_argument("--by", default=PRESETS_BY, help="audit name (e.g. your upn)")
     args = parser.parse_args(argv)
 
     pool = None
@@ -459,6 +583,9 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "seed-submittal-views":
             code, out = seed_submittal_views(store, args.project, confirm=args.confirm,
                                              by=args.by)
+        elif args.cmd == "presets":
+            code, out = presets_cmd(store, args.project, args.action, confirm=args.confirm,
+                                    by=args.by)
         elif args.cmd == "rules":
             code, out = _rules_cmd(store, args)
         else:
