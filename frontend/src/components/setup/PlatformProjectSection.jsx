@@ -141,7 +141,7 @@ export default function PlatformProjectSection({ api, project, canEdit: canEditR
     }
   };
 
-  const description = "The ACC project whose RFIs this project shows.";
+  const description = "The ACC project this project's CA log comes from.";
 
   let actions = null;
   if (canEdit && !locked && !editing) {

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // ACC connection panel: the one "App to allow in ACC" note (with the client id and Copy), shown
-// only while connecting is still to do, and a "Sync problems" row that never reads "None".
+// while connecting is still to do or the account is not confirmed (integration_required), and a "Sync problems" row that never reads "None".
 import React from "react";
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
@@ -37,7 +37,7 @@ describe("ConnectionSection", () => {
     expect(screen.getAllByDisplayValue(CID).length).toBe(1);
     expect(screen.getByDisplayValue(CID).readOnly).toBe(true);
     expect(screen.getByRole("button", { name: /copy/i })).toBeTruthy();
-    expect(screen.getByText(/ask the project owner's ACC account admin/)).toBeTruthy();
+    expect(screen.getByText(/[Aa]sk the project owner's ACC account admin/)).toBeTruthy();
     expect(screen.getByText(/Account Admin → Custom Integrations/)).toBeTruthy();
   });
 
@@ -50,6 +50,18 @@ describe("ConnectionSection", () => {
 
   it("connected but no ACC project picked yet: the note stays", async () => {
     show(base, { project: { status: "setup", platformProject: null } });
+    expect(await screen.findByText("App to allow in ACC")).toBeTruthy();
+    expect(screen.getAllByDisplayValue(CID).length).toBe(1);
+  });
+
+  it("connected and picked, but the account isn't confirmed: the note shows", async () => {
+    show({ ...base, accountName: null, accountEmail: null });
+    expect(await screen.findByText("App to allow in ACC")).toBeTruthy();
+    expect(screen.getAllByDisplayValue(CID).length).toBe(1);
+  });
+
+  it("connected and picked, last error integration_required: the note shows", async () => {
+    show({ ...base, lastError: "integration_required" });
     expect(await screen.findByText("App to allow in ACC")).toBeTruthy();
     expect(screen.getAllByDisplayValue(CID).length).toBe(1);
   });
@@ -77,7 +89,7 @@ describe("ConnectionSection", () => {
 
   it("no client id from an older server: the note's text stays, no Copy field", async () => {
     show({ ...fresh, apsClientId: undefined });
-    expect(await screen.findByText(/ask the project owner's ACC account admin/)).toBeTruthy();
+    expect(await screen.findByText(/[Aa]sk the project owner's ACC account admin/)).toBeTruthy();
     expect(screen.queryByRole("button", { name: /copy/i })).toBeNull();
   });
 

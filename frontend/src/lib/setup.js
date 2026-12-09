@@ -27,7 +27,7 @@ export const PROJECT_ID_HINT =
   "This app's short name for the project, used in its links; filled in from the name. It isn't the ACC project (you pick that later). Lowercase letters, numbers and hyphens; it can't be changed later.";
 /** The one "allow our app in ACC" note (Connection step) and the `integration_required` error. */
 export const INTEGRATION_REMINDER =
-  "Before connecting, ask the project owner's ACC account admin to add our app under Account Admin → Custom Integrations.";
+  "Ask the project owner's ACC account admin to add our app under Account Admin → Custom Integrations. Until then ACC can't confirm the account for the ACC project.";
 /** Platform project step: the connection sees no ACC account (usually the app isn't allowed yet). */
 export const NO_HUBS_NOTE =
   "This connection can't see any ACC account. Check that the ACC account admin has added our app (see Connection).";

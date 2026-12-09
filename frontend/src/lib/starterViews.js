@@ -6,7 +6,9 @@
 import { describeSetupError } from "./setup.js";
 
 export const VIEWS_TITLE = "Views";
-export const VIEWS_DESCRIPTION = "The lists people pick from on the RFI page.";
+/** Next to a listed view with a review pile (its base filter's review rule): what that does. */
+export const REVIEW_PILE_TEXT = "Doubts go to Needs review";
+export const VIEWS_DESCRIPTION ="The lists people pick from in the CA log.";
 export const LEGACY_MODE_NOTE = "This project still uses the old increment setup. Ask an admin to switch it.";
 export const NOT_SYNCED_TEXT = "Run the first sync before creating project views.";
 export const WITH_ALL_LABEL = 'Also create "All RFIs" (every RFI, in a phase or not)';

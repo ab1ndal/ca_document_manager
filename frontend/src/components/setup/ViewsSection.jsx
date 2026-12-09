@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useId, useState } from "react";
-import { ArrowRight, ListChecks, Plus } from "lucide-react";
+import { ArrowRight, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Note, Section } from "@/components/setup/parts";
@@ -8,6 +8,7 @@ import {
   DEFAULT_FORM,
   NEW_TAG_SET,
   NO_VIEWS_TEXT,
+  REVIEW_PILE_TEXT,
   VIEWS_DESCRIPTION,
   VIEWS_TITLE,
   createdToast,
@@ -350,12 +351,8 @@ export default function ViewsSection({ api, project, listingState, canEditSettin
             {rows.map((v) => (
               <li key={v.id} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-4 py-2.5">
                 <span className="min-w-0 truncate text-sm font-medium text-slate-800">{v.name}</span>
-                {v.hasReview ? (
-                  <span className="inline-flex items-center gap-1 rounded-full border border-sky-200 bg-sky-50 px-2 py-0.5 text-[11px] font-semibold leading-4 text-sky-800">
-                    <ListChecks className="h-3 w-3" aria-hidden="true" />
-                    Review rules
-                  </span>
-                ) : null}
+                {/* a fact about the view, not an action: plain text, never a pill that reads as a button */}
+                {v.hasReview ? <span className="text-xs text-slate-500">{REVIEW_PILE_TEXT}</span> : null}
               </li>
             ))}
           </ul>

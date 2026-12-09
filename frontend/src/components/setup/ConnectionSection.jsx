@@ -104,9 +104,12 @@ export default function ConnectionSection({ api, project, canConnect: canConnect
   // older servers send no id: the Copy field is hidden, the reminder text stays
   const clientId = typeof conn?.apsClientId === "string" && conn.apsClientId ? conn.apsClientId : "";
   const copyId = clientId ? <CopyValue value={clientId} name="Client id" label="App client id to allow in ACC" onToast={onToast} /> : null;
-  // The one "allow our app in ACC" note: only while connecting is still to do (not connected,
-  // or connected but no ACC project picked yet, which also needs the app allowed).
-  const showAllowNote = canConnect && (!connected || !hasPlatformProject);
+  // The one "allow our app in ACC" note: while connecting is still to do (not connected, or
+  // connected but no ACC project picked yet), and whenever the account is not confirmed for the
+  // picked ACC project or the last error says the app isn't allowed (`integration_required`).
+  const identified = !!(conn?.accountName || conn?.accountEmail);
+  const integrationError = String(conn?.lastError ?? "").includes("integration_required");
+  const showAllowNote = canConnect && (!connected || !hasPlatformProject || !identified || integrationError);
 
   // Archived projects can still be disconnected (clean-up), never connected.
   const actions = canConnectRole && conn ? (
