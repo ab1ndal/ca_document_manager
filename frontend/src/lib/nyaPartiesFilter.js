@@ -12,9 +12,9 @@ export const PARTY_KIND_CHIPS = [
 ];
 
 const UNNAMED = [
-  ["company", /^unnamed company \d+$/i],
-  ["role", /^unnamed role \d+$/i],
-  ["user", /^unnamed person \d+$/i],
+  ["company", /^unnamed company( \d+)?$/i],
+  ["role", /^unnamed role( \d+)?$/i],
+  ["user", /^unnamed person( \d+)?$/i],
 ];
 
 /** Lowercase, without any whitespace (so "Jane  Doe" and "janedoe" match). */

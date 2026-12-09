@@ -82,3 +82,13 @@ describe("nyaPartiesFilter", () => {
     expect(resultCountText({ matching: 4, total: 4 }, false)).toBe("4");
   });
 });
+
+describe("server fallback names without a number", () => {
+  it("counts them as unnamed and reads their kind", () => {
+    for (const [name, kind] of [["Unnamed company", "company"], ["Unnamed role", "role"], ["Unnamed person", "user"]]) {
+      expect(isUnnamed({ name })).toBe(true);
+      expect(partyKind({ name })).toBe(kind);
+    }
+    expect(isUnnamed({ name: "Unnamed companyX" })).toBe(false);
+  });
+});

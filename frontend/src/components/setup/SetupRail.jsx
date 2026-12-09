@@ -167,11 +167,44 @@ function useScrollSpy(ids, settled) {
       },
       { rootMargin: SPY_MARGIN }
     );
-    for (const id of order) {
-      const el = document.getElementById(id);
-      if (el) observer.observe(el);
-    }
-    return () => observer.disconnect();
+    // Sections remount (per-kind tabs, loading -> ready): re-observe the element now holding
+    // each id, so the mark never follows a detached node.
+    const watched = new Map();
+    const sync = () => {
+      for (const id of order) {
+        const el = document.getElementById(id);
+        const was = watched.get(id);
+        if (el === was) continue;
+        if (was) {
+          observer.unobserve(was);
+          visible.delete(id);
+        }
+        if (el) {
+          observer.observe(el);
+          watched.set(id, el);
+        } else {
+          watched.delete(id);
+        }
+      }
+    };
+    sync();
+    let frame = 0;
+    const mutations =
+      typeof MutationObserver === "undefined"
+        ? null
+        : new MutationObserver(() => {
+            if (frame) return;
+            frame = requestAnimationFrame(() => {
+              frame = 0;
+              sync();
+            });
+          });
+    mutations?.observe(document.body, { childList: true, subtree: true });
+    return () => {
+      mutations?.disconnect();
+      if (frame) cancelAnimationFrame(frame);
+      observer.disconnect();
+    };
   }, [key, settled]);
   return active;
 }
