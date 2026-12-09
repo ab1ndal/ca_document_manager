@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
-import { Loader2 } from "lucide-react";
+import { Loader2, Search, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
@@ -27,9 +27,82 @@ import {
   reviewTimeSavedText,
 } from "@/lib/setup";
 import { parseReviewDays } from "@/lib/logLayouts";
+import { PARTY_KIND_CHIPS, filterParties, isFiltering, isUnnamed, kindCounts, kindsKnown, resultCountText } from "@/lib/nyaPartiesFilter";
 
 const PARTIES_PATH = `/settings/nya-parties?kind=${SUBMITTAL}`;
 const LOAD_TIMEOUT_MS = 15000;
+// the filter bar shows from this many options (a short list needs none)
+const FILTER_FROM = 8;
+const NO_FILTER = { query: "", kind: "all", selectedOnly: false, hideUnnamed: false };
+
+const chipClass = (on) =>
+  `rounded-full border px-3 py-0.5 text-xs font-medium focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-sky-600 ${
+    on ? "border-nya-ink bg-nya-wash text-nya-ink" : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+  }`;
+
+const emptyText = (f) => {
+  const q = String(f.query ?? "").trim();
+  if (f.selectedOnly && !q) return "Nothing selected yet.";
+  return q ? `Nothing matches \u201c${q}\u201d.` : "Nothing matches this filter.";
+};
+
+/** Search box, kind chips (only when every option's kind is known), Selected / Named only, the count. */
+function PartiesFilterBar({ options, chosen, filter, setFilter, view, filtering }) {
+  const set = (patch) => setFilter((f) => ({ ...f, ...patch }));
+  const counts = kindCounts(options, filter.query);
+  const showKinds = kindsKnown(options);
+  const countId = useId();
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="relative min-w-[14rem] flex-1 sm:max-w-sm">
+          <Search aria-hidden="true" className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
+          <Input
+            type="search"
+            value={filter.query}
+            onChange={(e) => set({ query: e.target.value })}
+            onKeyDown={(e) => {
+              if (e.key === "Escape" && filter.query) {
+                e.preventDefault();
+                e.stopPropagation();
+                set({ query: "" });
+              }
+            }}
+            placeholder="Name, person seen with it, or a number"
+            aria-label="Filter the companies, roles and people"
+            aria-describedby={countId}
+            className="h-8 bg-white pl-7"
+          />
+        </div>
+        <span id={countId} role="status" className="text-xs tabular-nums text-slate-500">
+          {resultCountText(view, filtering)}
+          {chosen.size ? ` \u00b7 ${chosen.size} selected` : ""}
+        </span>
+        {filtering ? (
+          <Button size="sm" variant="ghost" onClick={() => setFilter(NO_FILTER)}>
+            <X aria-hidden="true" />
+            Clear filter
+          </Button>
+        ) : null}
+      </div>
+      <div role="group" aria-label="Show" className="flex flex-wrap items-center gap-1.5">
+        {showKinds
+          ? PARTY_KIND_CHIPS.map((c) => (
+              <button key={c.value} type="button" aria-pressed={filter.kind === c.value} onClick={() => set({ kind: c.value })} className={chipClass(filter.kind === c.value)}>
+                {c.label} <span className="tabular-nums text-slate-500">{counts[c.value]}</span>
+              </button>
+            ))
+          : null}
+        <button type="button" aria-pressed={filter.selectedOnly} onClick={() => set({ selectedOnly: !filter.selectedOnly })} className={chipClass(filter.selectedOnly)}>
+          Selected <span className="tabular-nums text-slate-500">{chosen.size}</span>
+        </button>
+        <button type="button" aria-pressed={filter.hideUnnamed} onClick={() => set({ hideUnnamed: !filter.hideUnnamed })} className={chipClass(filter.hideUnnamed)}>
+          Named only
+        </button>
+      </div>
+    </div>
+  );
+}
 
 /**
  * "NYA's company or role" (PM, Admin): which companies / roles of the submittal workflow are
@@ -44,6 +117,7 @@ export function NyaPartiesPicker({ api, companyKnown: knownFromEnable = null, on
   const [busy, setBusy] = useState(null); // "preview" | "save" | null
   const [message, setMessage] = useState(null); // {tone, text}
   const [confirm, setConfirm] = useState(null); // preview counts awaiting OK
+  const [filter, setFilter] = useState(NO_FILTER);
   const reqRef = useRef(0);
   const legendId = useId();
 
@@ -130,6 +204,30 @@ export function NyaPartiesPicker({ api, companyKnown: knownFromEnable = null, on
     }
   };
 
+  const filtering = isFiltering(filter);
+  const view = filterParties(doc?.options, chosen, doc && doc.options.length >= FILTER_FROM ? filter : NO_FILTER);
+  const clearFilter = () => setFilter(NO_FILTER);
+  const partyRow = (o) => {
+    const context = partyContext(o);
+    return (
+      <li key={o.ref}>
+        <label className="flex cursor-pointer items-start gap-3 px-3.5 py-2.5 hover:bg-slate-50">
+          <input
+            type="checkbox"
+            className="mt-0.5 h-4 w-4 shrink-0 accent-sky-600"
+            checked={chosen.has(o.ref)}
+            disabled={!!busy}
+            onChange={() => toggle(o.ref)}
+          />
+          <span className="min-w-0">
+            <span className={`block text-sm font-medium ${isUnnamed(o) ? "text-slate-600" : "text-slate-800"}`}>{o.name}</span>
+            {context ? <span className="block text-xs text-pretty text-slate-500">{context}</span> : null}
+          </span>
+        </label>
+      </li>
+    );
+  };
+
   return (
     <Block
       title="NYA's company or role"
@@ -153,31 +251,33 @@ export function NyaPartiesPicker({ api, companyKnown: knownFromEnable = null, on
         ) : doc.options.length === 0 ? (
           <p className="text-sm text-slate-500">No companies or roles yet. They are listed once submittals are read.</p>
         ) : (
-          <fieldset aria-labelledby={legendId} className="flex flex-col gap-1">
+          <fieldset aria-labelledby={legendId} className="flex flex-col gap-2">
             <legend id={legendId} className="sr-only">
               NYA&apos;s company or role
             </legend>
-            <ul className="flex max-h-72 flex-col divide-y divide-slate-100 overflow-y-auto rounded-xl border border-slate-200">
-              {doc.options.map((o) => {
-                const context = partyContext(o);
-                return (
-                  <li key={o.ref}>
-                    <label className="flex cursor-pointer items-start gap-3 px-3.5 py-2.5 hover:bg-slate-50">
-                      <input
-                        type="checkbox"
-                        className="mt-0.5 h-4 w-4 shrink-0 accent-sky-600"
-                        checked={chosen.has(o.ref)}
-                        disabled={!!busy}
-                        onChange={() => toggle(o.ref)}
-                      />
-                      <span className="min-w-0">
-                        <span className="block text-sm font-medium text-slate-800">{o.name}</span>
-                        {context ? <span className="block text-xs text-pretty text-slate-500">{context}</span> : null}
-                      </span>
-                    </label>
-                  </li>
-                );
-              })}
+            {doc.options.length >= FILTER_FROM ? (
+              <PartiesFilterBar options={doc.options} chosen={chosen} filter={filter} setFilter={setFilter} view={view} filtering={filtering} />
+            ) : null}
+            <ul
+              aria-label="Companies, roles and people"
+              className="flex max-h-72 flex-col divide-y divide-slate-100 overflow-y-auto rounded-xl border border-slate-200"
+            >
+              {view.pinned.length ? (
+                <li className="bg-slate-50 px-3.5 py-1.5 text-xs font-medium text-slate-600">Selected, outside this filter</li>
+              ) : null}
+              {view.pinned.map(partyRow)}
+              {view.pinned.length && view.shown.length ? (
+                <li className="bg-slate-50 px-3.5 py-1.5 text-xs font-medium text-slate-600">Matching the filter</li>
+              ) : null}
+              {view.shown.map(partyRow)}
+              {!view.shown.length ? (
+                <li className="flex flex-col items-start gap-1 px-3.5 py-4 text-sm text-slate-600">
+                  <span>{emptyText(filter)}</span>
+                  <button type="button" className="font-medium text-sky-700 underline underline-offset-2" onClick={clearFilter}>
+                    Clear filter
+                  </button>
+                </li>
+              ) : null}
             </ul>
           </fieldset>
         )}

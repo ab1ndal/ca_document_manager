@@ -4,21 +4,71 @@
 import { kindUi } from "./itemKinds.js";
 import { kindStatuses } from "./syncStatus.js";
 
-/** Every section the setup page can show, in page order: {id, label}. */
+/**
+ * Every section the setup page can show, in page order: {id, label, group}. `group` puts the
+ * rail's "On this page" list under short headings (see `SECTION_GROUPS`).
+ */
 export const PAGE_SECTIONS = Object.freeze([
-  { id: "details", label: "Details" },
-  { id: "acc", label: "ACC" },
-  { id: "document-types", label: "Document types" },
-  { id: "people", label: "People" },
-  { id: "fields", label: "Fields" },
-  { id: "archived-columns", label: "Archived NYA columns" },
-  { id: "log-formats", label: "Log formats" },
-  { id: "views", label: "Views" },
-  { id: "rules", label: "Scope, Received by NYA, Tags" },
-  { id: "highlights", label: "Highlight rules" },
-  { id: "project-status", label: "Project status" },
-  { id: "delete-project", label: "Delete project" },
+  { id: "details", label: "Details", group: "connect" },
+  { id: "acc", label: "ACC", group: "connect" },
+  { id: "document-types", label: "Document types", group: "connect" },
+  { id: "people", label: "People", group: "team" },
+  { id: "fields", label: "Fields", group: "data" },
+  { id: "archived-columns", label: "Archived NYA columns", group: "data" },
+  { id: "log-formats", label: "Log formats", group: "data" },
+  { id: "views", label: "Views", group: "views" },
+  { id: "rules", label: "Scope, received, tags", group: "views" },
+  { id: "highlights", label: "Highlight rules", group: "views" },
+  { id: "project-status", label: "Project status", group: "project" },
+  { id: "delete-project", label: "Delete project", group: "project", danger: true },
 ]);
+
+/** The rail's headings, in page order. */
+export const SECTION_GROUPS = Object.freeze([
+  { id: "connect", label: "Connect" },
+  { id: "team", label: "Team" },
+  { id: "data", label: "Data" },
+  { id: "views", label: "Views and rules" },
+  { id: "project", label: "Project" },
+]);
+
+/** `sections` ({id, label, group?}) under their headings: [{id, label, sections}], empty groups left out. */
+export function groupSections(sections) {
+  const list = Array.isArray(sections) ? sections : [];
+  const groupOf = (s) => s.group || PAGE_SECTIONS.find((p) => p.id === s.id)?.group || "other";
+  const out = SECTION_GROUPS.map((g) => ({ ...g, sections: list.filter((s) => groupOf(s) === g.id) }));
+  const other = list.filter((s) => !SECTION_GROUPS.some((g) => g.id === groupOf(s)));
+  if (other.length) out.push({ id: "other", label: "More", sections: other });
+  return out.filter((g) => g.sections.length);
+}
+
+// checklist step targets inside a listed section (the step links to a part of it)
+const TARGET_SECTION = { connection: "acc", "acc-project": "acc" };
+
+/**
+ * Each section's setup status from the checklist steps (null = none): "attention" when a
+ * step there couldn't be checked, else "todo" when a required step there is open, else "done"
+ * when every step there is done; a section with a step still checking gets none yet.
+ */
+export function sectionStatuses(steps) {
+  const by = {};
+  for (const s of Array.isArray(steps) ? steps : []) {
+    const id = TARGET_SECTION[s?.target] || s?.target;
+    if (!id) continue;
+    (by[id] ||= []).push(s);
+  }
+  const out = {};
+  for (const [id, list] of Object.entries(by)) {
+    if (list.some((s) => s.state === "unknown")) out[id] = "attention";
+    else if (list.some((s) => s.state === "checking")) continue;
+    else if (list.some((s) => s.state === "todo" && !s.optional)) out[id] = "todo";
+    else if (list.every((s) => s.state === "done")) out[id] = "done";
+  }
+  return out;
+}
+
+/** Words for a section status (screen readers; never colour alone). */
+export const SECTION_STATUS_WORDS = Object.freeze({ done: "done", todo: "to do", attention: "needs attention" });
 
 export const ON_THIS_PAGE = "On this page";
 
