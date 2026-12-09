@@ -22,6 +22,7 @@ Status legend: `open` Â· `answered` (question, no build needed beyond wording) Â
 | 8 | "Add increment views" is UCSF wording: "Add project views" | wording | 1 | planned |
 | 9 | Scope vs "Received by NYA": is the second just the definition? How are specific NYA people assigned? | question + wording | 1 (wording) / 4 (people) | answered |
 | 10 | Tags "may or may not apply to a new project": what are they, how do they differ from views? | question + wording | 1 | answered |
+| 11 | Like the RFI export used for field mapping, prompt users for an ACC submittal export too so submittal fields get mapped | feature | 2 | planned |
 
 ## Answers
 
@@ -55,6 +56,12 @@ people open. A project that has no such labels in its RFIs needs no tag set; its
 use "has tag" rules. Fix (wave 1): say that on the Tags section, with an example, and hide or
 collapse Tags until a view needs one.
 
+**11. Submittal export for mapping.** Today "Import ACC export" (Project setup -> Fields) learns
+custom field and option names from an ACC **RFI** log export only; the Submittals field list
+exists but nothing fills it from an export. Wave 2: the same import for an ACC submittal log
+export (preview, then apply), and the setup steps prompt for both exports (one per document type
+that is on).
+
 ## Waves
 
 **Wave 1: words only (small; frontend; no review beyond one Codex pass).** #1 Project ID hint,
@@ -65,7 +72,8 @@ connection step), #8 "Add project views", #9 and #10 section help text.
 2026-12-08: a dropdown of sources (ACC, Procore, Email, ...); only ACC can be picked for now, the
 others are listed but inactive ("coming later"). The chosen source decides which setup steps show; #4 steps in a
 sticky side rail with progress; #5 / #6 RFIs and Submittals both standard, both on for a new
-project, each can be turned off per project (what "off" hides: views, sync, exports; data kept).
+project, each can be turned off per project (what "off" hides: views, sync, exports; data kept); #11 the
+ACC export import for submittals too, and a setup step asking for each type's export.
 
 **Wave 3: delete a project (feature).** #2. Decided 2026-12-08: **soft delete**. "Delete" hides the
 project on the portal for everyone (Admins included: gone from the switcher, the overview, the
