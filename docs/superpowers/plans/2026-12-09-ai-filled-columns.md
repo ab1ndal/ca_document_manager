@@ -426,17 +426,23 @@ a fixed fake RFI; checks schema adherence and usage numbers.
 5. Runbook `docs/runbooks/ai-columns.md` (written in P8): secrets rotation (new key in Key Vault,
    restart), price updates, reading spend, the levers above.
 
-## Open questions (for the user)
+## Decisions on the open questions (user, 2026-12-09)
 
-1. Prices: the Admin types each deployment's USD per 1M tokens (recommended: Foundry has no price
-   read with an API key), or a fixed firm price table in code?
-2. Carry-forward on a new submittal revision: should it replace **untouched auto** cells of the new
-   revision with the previous revision's values (recommended: the person's explicit act wins), or
-   keep "empty cells only"?
-3. "Check" threshold: one per rule (planned, default 0.7) or one per project?
-4. Person columns: allow AI to pick people at all (planned: enum of active project people), or keep
-   Person columns manual-only in the first release?
-5. Spend cap scope: per project only (planned) or also a firm-wide monthly ceiling?
+1. Prices: the Admin types each deployment's USD per 1M tokens (input / output) when registering it.
+2. Carry-forward on a new submittal revision: AI values copy forward like any other value; no
+   re-fill from the new revision unless someone asks for it.
+3. "Check" threshold: per rule, with a default (0.7); PM / Admin change it per column.
+4. Person columns: AI may fill them (enum of active project people), but every AI-filled Person
+   cell is always marked "Check" until a person confirms it.
+5. Spend caps: $10 / month per project (default) **and** a firm-wide $100 / month ceiling (Admin);
+   at either cap filling pauses and setup says which cap was reached.
+
+## Worked example (user): the INC 3 log
+
+INC 3's NYA columns "Reference detail", "Sequence" and "Engineer assigned" are the first target:
+one RFI rule each on the INC 3 view's columns, all on one deployment, so one call per RFI fills
+all three (Engineer assigned = Person column: always "Check"). Details of "Sequence" to be
+confirmed with the user before P2's starters are written.
 
 ## Tasks (phased)
 
