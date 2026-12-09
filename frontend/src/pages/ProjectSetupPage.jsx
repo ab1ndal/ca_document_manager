@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import ProjectSwitcher from "@/components/ProjectSwitcher";
@@ -20,6 +20,9 @@ import SetupRail from "@/components/setup/SetupRail";
 import DocumentTypesSection from "@/components/setup/DocumentTypesSection";
 import { BACK_TO_LOG, DEFAULT_KIND, kindParam, kindUi } from "@/lib/itemKinds";
 import { enabledKinds } from "@/lib/kindLocation";
+import SectionKindTabs from "@/components/setup/SectionKindTabs";
+import { SectionTabsContext } from "@/components/setup/sectionTabs";
+import { ItemKindProvider } from "@/hooks/useItemKind";
 // Loaded on demand: keeps the condition editor out of the first-paint bundle.
 const ConditionSettings = React.lazy(() => import("@/components/setup/ConditionSettings"));
 import { Note, Section } from "@/components/setup/parts";
@@ -146,6 +149,12 @@ const STATUS_TONE = {
  * re-reads the project (list + detail) and resolves to the fresh detail. The connection and
  * ACC project sections need the detail (`detailState` "loading" | "ready" | "error").
  */
+/** A per-kind section's kind: its own choice while that kind is on, else the log's, else the first on. */
+function pickSectionKind(chosen, enabled, logKind) {
+  if (chosen && enabled.includes(chosen)) return chosen;
+  return enabled.includes(logKind) || !enabled.length ? logKind : enabled[0];
+}
+
 export default function ProjectSetupPage({
   api,
   me,
@@ -173,7 +182,17 @@ export default function ProjectSetupPage({
   // starter views) show only while RFIs are on (the page is never on a kind that is off once the
   // detail is in; before it, the list entry's kinds are unknown).
   const ui = kindUi(kind);
-  const isRfi = ui.kind === DEFAULT_KIND && (detailState !== "ready" || enabledKinds(project).includes(DEFAULT_KIND));
+  // RFIs on (before the detail is in, the list entry's kinds are unknown): the RFI-only sections
+  const rfiOn = detailState !== "ready" || enabledKinds(project).includes(DEFAULT_KIND);
+  // Per-kind sections (Fields, NYA columns, Log formats, Views, Highlight rules) each have their
+  // own RFIs / Submittals switch (no page-wide one; 2026-12-09 feedback), starting on the kind
+  // last chosen on the CA log; a choice here changes that section only.
+  const sectionKindList = useMemo(() => projectKinds(project), [project]);
+  const [sectionKinds, setSectionKinds] = useState({});
+  const logKind = ui.kind;
+  const chosenViewsKind = sectionKinds.views;
+  // a choice is only ever one of the turned-on kinds (the section's switch lists only those)
+  const viewsKind = chosenViewsKind || logKind;
   const [notice, setNotice] = useState(initialNotice || null);
   // a toast with Undo stays long enough to use it, and stops while hovered or focused
   const { toasts, toast, dismissToast, holdToast } = useToast({ durationMs: toastMsByKind });
@@ -203,29 +222,30 @@ export default function ProjectSetupPage({
   const settled = `${detailState}|${members ? "m" : ""}|${missingNames ?? ""}|${viewsListing?.state ?? ""}`;
   useScrollToHash(settled);
 
+  /* eslint-disable react-hooks/preserve-manual-memoization -- the deps follow the Views section's own kind (state); the compiler only skips optimising these callbacks */
   const viewsReq = useRef(0);
   // Fetch only (no state change before the reply), so the mount effect sets state only in callbacks.
   const fetchViews = useCallback(() => {
     const req = ++viewsReq.current;
-    return api.get(`/views?${kindParam(ui.kind)}`, { timeoutMs: VIEWS_TIMEOUT_MS }).then(
+    return api.get(`/views?${kindParam(viewsKind)}`, { timeoutMs: VIEWS_TIMEOUT_MS }).then(
       (raw) => {
         if (req !== viewsReq.current) return;
         const listing = normalizeViews(raw);
-        setViewsListing({ projectId, kind: ui.kind, state: listing ? "ready" : "error", listing });
+        setViewsListing({ projectId, kind: viewsKind, state: listing ? "ready" : "error", listing });
       },
       () => {
         // the Views section says so
-        if (req === viewsReq.current) setViewsListing({ projectId, kind: ui.kind, state: "error", listing: null });
+        if (req === viewsReq.current) setViewsListing({ projectId, kind: viewsKind, state: "error", listing: null });
       }
     );
-  }, [api, projectId, ui.kind]);
+  }, [api, projectId, viewsKind]);
   // A retry / reload after a change: a failed listing shows "loading" again; a ready one stays.
   const loadViews = useCallback(() => {
     setViewsListing((cur) =>
-      cur?.projectId === projectId && cur.kind === ui.kind && cur.state === "ready" ? cur : { projectId, kind: ui.kind, state: "loading", listing: null }
+      cur?.projectId === projectId && cur.kind === viewsKind && cur.state === "ready" ? cur : { projectId, kind: viewsKind, state: "loading", listing: null }
     );
     return fetchViews();
-  }, [fetchViews, projectId, ui.kind]);
+  }, [fetchViews, projectId, viewsKind]);
   useEffect(() => {
     if (!canManageMembers) return undefined;
     fetchViews();
@@ -233,8 +253,9 @@ export default function ProjectSetupPage({
       viewsReq.current += 1; // drop a reply that lands after unmount
     };
   }, [fetchViews, canManageMembers]);
+  /* eslint-enable react-hooks/preserve-manual-memoization */
   const viewsState =
-    viewsListing?.projectId === project.id && viewsListing.kind === ui.kind ? viewsListing : { state: "loading", listing: null };
+    viewsListing?.projectId === project.id && viewsListing.kind === viewsKind ? viewsListing : { state: "loading", listing: null };
   const conditionSettings = showConditionSettings(canManageMembers);
   // The checklist's "Create the views" step: the shared views (null loading, false failed).
   const sharedViews =
@@ -249,8 +270,8 @@ export default function ProjectSetupPage({
   // from the Views section's listing, the others are read here (only while the steps show).
   const checklistOn = showChecklist(project);
   // the stored document types (RFIs can be off; the steps follow what is on)
-  const kinds = projectKinds(project);
-  const otherKindsKey = checklistOn ? kinds.filter((k) => k !== ui.kind).join(",") : "";
+  const kinds = sectionKindList;
+  const otherKindsKey = checklistOn ? kinds.filter((k) => k !== viewsKind).join(",") : "";
   const [otherViews, setOtherViews] = useState(null); // {projectId, byKind: {<kind>: array | false}}
   useEffect(() => {
     if (!otherKindsKey) return undefined;
@@ -277,7 +298,7 @@ export default function ProjectSetupPage({
   }, [api, projectId, otherKindsKey]);
   const viewsByKind = {
     ...(otherViews?.projectId === projectId ? otherViews.byKind : {}),
-    [ui.kind]: sharedViews,
+    [viewsKind]: sharedViews,
   };
 
   // A platform-project save can clear (or confirm) the ACC account: re-read the connection too.
@@ -337,12 +358,25 @@ export default function ProjectSetupPage({
     can(project, "edit_settings") && "archived-columns",
     can(project, "edit_settings") && "log-formats",
     canManageMembers && "views",
-    conditionSettings && isRfi && "rules",
+    conditionSettings && rfiOn && "rules",
     onOpenHighlights && "highlights",
     "project-status",
     can(project, "manage_project") && "delete-project",
   ].filter(Boolean);
   const [renderedSections, mainRef] = useRenderedSections(shownSections);
+  const kindOf = (section) => pickSectionKind(sectionKinds[section], sectionKindList, ui.kind);
+  const perKind = (section, node) => {
+    const k = kindOf(section);
+    const tabs =
+      sectionKindList.length > 1 ? (
+        <SectionKindTabs kinds={sectionKindList} value={k} onChange={(next) => setSectionKinds((cur) => ({ ...cur, [section]: next }))} />
+      ) : null;
+    return (
+      <ItemKindProvider kind={k}>
+        <SectionTabsContext.Provider value={tabs}>{node(k)}</SectionTabsContext.Provider>
+      </ItemKindProvider>
+    );
+  };
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-white via-slate-50 to-sky-50 text-slate-900">
@@ -361,8 +395,8 @@ export default function ProjectSetupPage({
               onOpenAdmin={onOpenAdmin}
             />
           </div>
-          {/* no RFIs / Submittals switcher here (2026-12-09 feedback): it lives on the CA log only;
-              the page follows the kind chosen there (remembered by App) */}
+          {/* no page-wide RFIs / Submittals switcher (2026-12-09 feedback): each per-kind
+              section has its own (perKind) */}
           <div className="flex flex-wrap items-center justify-end gap-3">
             <Button variant="outline" onClick={onBack}>
               <ArrowLeft aria-hidden="true" />
@@ -469,38 +503,44 @@ export default function ProjectSetupPage({
             onMembers={reportMembers}
             onOpenFirmList={onOpenFirmList}
           />
-          {can(project, "manage_members") ? (
-            <FieldsSection
-              key={`fields-${project.id}-${ui.kind}`}
-              kind={ui.kind}
-              api={api}
-              canEdit={can(project, "edit_settings")}
-              onToast={toast}
-              onMissingNames={reportMissing}
-            />
-          ) : null}
-          {can(project, "edit_settings") ? (
-            <ArchivedColumnsSection key={`archived-${project.id}-${ui.kind}`} kind={ui.kind} api={api} projectId={project.id} onToast={toast} />
-          ) : null}
-          {can(project, "edit_settings") ? (
-            <LogLayoutsSection key={`log-formats-${project.id}-${ui.kind}`} kind={ui.kind} api={api} onToast={toast} />
-          ) : null}
-          {canManageMembers ? (
-            <ViewsSection
-              key={`views-${project.id}-${ui.kind}`}
-              starters={isRfi}
-              api={api}
-              project={project}
-              listingState={viewsState}
-              canEditSettings={can(project, "edit_settings")}
-              canEditRules={can(project, "edit_rules")}
-              onChanged={loadViews}
-              onEditViews={onEditViews}
-              onToast={toast}
-            />
-          ) : null}
+          {can(project, "manage_members")
+            ? perKind("fields", (k) => (
+                <FieldsSection
+                  key={`fields-${project.id}-${k}`}
+                  kind={k}
+                  api={api}
+                  canEdit={can(project, "edit_settings")}
+                  onToast={toast}
+                  onMissingNames={reportMissing}
+                />
+              ))
+            : null}
+          {can(project, "edit_settings")
+            ? perKind("archived", (k) => (
+                <ArchivedColumnsSection key={`archived-${project.id}-${k}`} kind={k} api={api} projectId={project.id} onToast={toast} />
+              ))
+            : null}
+          {can(project, "edit_settings")
+            ? perKind("log-formats", (k) => <LogLayoutsSection key={`log-formats-${project.id}-${k}`} kind={k} api={api} onToast={toast} />)
+            : null}
+          {canManageMembers
+            ? perKind("views", (k) => (
+                <ViewsSection
+                  key={`views-${project.id}-${k}`}
+                  starters={k === DEFAULT_KIND && rfiOn}
+                  api={api}
+                  project={project}
+                  listingState={viewsState}
+                  canEditSettings={can(project, "edit_settings")}
+                  canEditRules={can(project, "edit_rules")}
+                  onChanged={loadViews}
+                  onEditViews={onEditViews ? () => onEditViews(k) : undefined}
+                  onToast={toast}
+                />
+              ))
+            : null}
           {/* scope / received / tags: the RFI settings (another kind's come with its views) */}
-          {conditionSettings && isRfi ? (
+          {conditionSettings && rfiOn ? (
             // one link target for the three sections ("On this page")
             <div id="rules" tabIndex={-1} className="flex scroll-mt-16 flex-col gap-4 focus:outline-none lg:scroll-mt-4">
               <React.Suspense fallback={null}>
@@ -509,19 +549,21 @@ export default function ProjectSetupPage({
             </div>
           ) : null}
 
-          {onOpenHighlights ? (
-            <Section
-              id="highlights"
-              title="Highlight rules"
-              description={`Which ${ui.countMany} get marked for attention, with a named color, in the table and the export.`}
-              actions={
-                <Button variant="outline" onClick={onOpenHighlights}>
-                  Manage highlights
-                  <ArrowRight aria-hidden="true" />
-                </Button>
-              }
-            />
-          ) : null}
+          {onOpenHighlights
+            ? perKind("highlights", (k) => (
+                <Section
+                  id="highlights"
+                  title="Highlight rules"
+                  description={`Which ${kindUi(k).countMany} get marked for attention, with a named color, in the table and the export.`}
+                  actions={
+                    <Button variant="outline" onClick={() => onOpenHighlights(k)}>
+                      Manage highlights
+                      <ArrowRight aria-hidden="true" />
+                    </Button>
+                  }
+                />
+              ))
+            : null}
 
           <ProjectStatusSection
             // re-seed the select whenever the server's status changes

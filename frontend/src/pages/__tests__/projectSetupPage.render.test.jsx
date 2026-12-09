@@ -201,6 +201,22 @@ describe("ProjectSetupPage setup rail", () => {
     expect(screen.queryByRole("link", { name: "Submittals" })).toBeNull();
   });
 
+  it("per-kind sections carry their own RFIs / Submittals switch; one kind on = none", async () => {
+    const api = stubApi();
+    renderPage({ api, project: project({ itemKinds: ["rfi", "submittal"] }) });
+    const views = document.getElementById("views");
+    const group = within(views).getByRole("group", { name: "Document type" });
+    expect(within(group).getByRole("button", { name: "RFIs" }).getAttribute("aria-pressed")).toBe("true");
+    act(() => within(group).getByRole("button", { name: "Submittals" }).click());
+    await waitFor(() => expect(api.get).toHaveBeenCalledWith("/views?kind=submittal", expect.anything()));
+    // the other sections keep their own kind
+    const fields = document.getElementById("fields");
+    if (fields) expect(within(fields).getByRole("button", { name: "RFIs" }).getAttribute("aria-pressed")).toBe("true");
+    cleanup();
+    renderPage({ project: project({ itemKinds: ["rfi"] }) });
+    expect(screen.queryByRole("group", { name: "Document type" })).toBeNull();
+  });
+
   it("an unknown source: no ACC section, said in words", () => {
     renderPage({ project: project({ source: "procore" }) });
     const region = screen.getByRole("region", { name: "Source" });
