@@ -67,6 +67,12 @@ export function settingsErrorText(err) {
         : "This tag set";
       return `${name} is used by a view or setting and can't be removed.`;
     }
+    case "invalid_tag_set": {
+      const lines = (Array.isArray(body.messages) ? body.messages : []).filter((m) => typeof m === "string" && m.trim());
+      return lines.length
+        ? `These tag sets don't fit a view's rule: ${lines.join("; ")}`
+        : "These tag sets don't fit a view's rule. Check the word and the range.";
+    }
     case "conditions_not_enabled":
       return "These settings become editable when this project switches to the new filters.";
     default:
