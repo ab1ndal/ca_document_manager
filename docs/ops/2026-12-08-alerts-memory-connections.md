@@ -128,6 +128,22 @@ Budget after C1-C3: app 5 + 5 + 2 + 2 + 1 = 15 max, ~5 idle; with azure 9 + code
 ~2 + projectfinder / reviewhub ~4 = ~30 daytime worst case without a deploy, ~35 during a
 deploy without C3, ~30 with it.
 
+## Done in code (branch `fix/memory-connections`, 2.1.5)
+
+- C1-C2 (connections): `a589fc4` (sync pool max 5, idle close).
+- M3 caps: `LIVE_ROWS_MAX_PROJECTS` 2 -> 1 (so `ROW_SNAPSHOTS` / `PARTY_FACTS` 4 -> 2),
+  `GROUP_CACHE_MAX` 12 -> 6 per kind (24 -> 12), `ROW_MEMO_MAX` 6 -> 3 per kind (12 -> 6),
+  `sync.SAME_SHAPE_MAX` 20,000 -> 5,000; `lru_cache`s to 8,192: `tags._find_cached` (50,000),
+  `tags._normalize_text` (16,384), `business_days.business_days` / `add_business_days`
+  (65,536), `dashboard_metrics._pt_day_of` (65,536), `submittal_rows.nya_review_due` (16,384).
+- M2: `backend/memtrim.py` `trim()` = `gc.collect()` + glibc `malloc_trim(0)` (Linux only,
+  never raises), at most once per 60 s process-wide; called after every sync run (after its
+  waiters are released) and after every pre-warm pass that had groups to build.
+- Counters: the hourly `metrics snapshot` line carries `caches` = entries per cache
+  (`views.GROUP_CACHE`, `views.ROW_MEMOS`, `views.LIVE_ROWS`, `sync._SAME_SHAPE`, the
+  `lru_cache`s, ...; `len()` only, no bytes). Use them to tune further before M5.
+- Still Azure-side: M1 (`MALLOC_ARENA_MAX=2`), M4 / C4 (alert thresholds).
+
 ## Not verified
 
 - Per-cache byte sizes (estimates above): add counters before tuning M3.

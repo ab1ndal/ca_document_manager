@@ -38,7 +38,7 @@ def _pt_day(at: datetime | None) -> date | None:
     return _pt_day_of(at) if at is not None else None
 
 
-@lru_cache(maxsize=1 << 16)
+@lru_cache(maxsize=8192)
 def _pt_day_of(at: datetime) -> date:
     # memoised: a warm dashboard request re-reads every fact's days (~6.5k distinct times)
     return at.astimezone(PT).date()

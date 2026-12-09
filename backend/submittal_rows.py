@@ -219,7 +219,7 @@ def nya_due_date(revisions, current: int | None, nya: NyaParties) -> str | None:
     return min(dues).isoformat() if dues else None
 
 
-@functools.lru_cache(maxsize=1 << 14)
+@functools.lru_cache(maxsize=8192)
 def nya_review_due(received, n: int) -> str | None:
     """Received by NYA (Pacific date) + `n` business days (Mon-Fri, no holidays), ISO date;
     None without Received."""

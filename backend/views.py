@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
-from backend import (highlights, inc3_log, item_kinds, nya_ball, obs, people_tally,
+from backend import (highlights, inc3_log, item_kinds, memtrim, nya_ball, obs, people_tally,
                      submittal_parties, submittal_revisions, submittal_rows, submittal_rules)
 from backend.internal_columns import NOTES_PREVIEW, parse_key, split_fields
 from backend.internal_overlay import overlay
@@ -196,7 +196,7 @@ class LiveRowsCache:
             self._loading.clear()
 
 
-LIVE_ROWS_MAX_PROJECTS = 2
+LIVE_ROWS_MAX_PROJECTS = 1  # was 2: one large project dominates memory (2026-12-08 alerts)
 LIVE_ROWS = LiveRowsCache(LIVE_ROWS_MAX_PROJECTS)  # process-wide, shared by every ViewService
 
 
@@ -576,7 +576,8 @@ class RowMemoCache:
 
 # per-RFI results of the most recently built views (rows mostly shared with GROUP_CACHE's
 # built groups; a big project's view is a few MB of rows)
-ROW_MEMO_MAX = 6 * _KINDS  # per (project, kind) views: a kind never evicts the other's
+# per (project, kind) views: a kind never evicts the other's; was 6 per kind (memory, 2026-12-08)
+ROW_MEMO_MAX = 3 * _KINDS
 ROW_MEMOS = RowMemoCache(ROW_MEMO_MAX)
 
 
@@ -1012,7 +1013,7 @@ GC_PAUSE = _GcPause()
 
 # a closed group of a big project is a few MB of rows; per kind, so one kind's groups never
 # push the other's out
-GROUP_CACHE_MAX = 12 * _KINDS
+GROUP_CACHE_MAX = 6 * _KINDS  # was 12 per kind (memory, 2026-12-08)
 GROUP_CACHE = GroupResultCache(GROUP_CACHE_MAX)  # process-wide, shared by every ViewService
 # A request whose group another thread (a pre-warm or another request) is building waits up
 # to this long for it (a request budget: most builds are well under it; a big closed group
@@ -1547,6 +1548,7 @@ class GroupPrewarmer:
             log.info("project %s: view pre-warm built %d of %d groups in %.0f ms", pid, built,
                      len(todo), (time.perf_counter() - t0) * 1000.0)
             self._persist_soon(pid, todo[0][1].service)  # the one writer per project
+            memtrim.trim("pre-warm")  # never raises
 
 
 def cache_stats(prewarm: GroupPrewarmer | None = None) -> dict:

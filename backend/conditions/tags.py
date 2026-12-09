@@ -38,7 +38,7 @@ def _normalize(text: str) -> str:
 
 
 NORMALIZE_CACHE_MAX_LEN = 256
-_normalize_text = functools.lru_cache(maxsize=16384)(_normalize)
+_normalize_text = functools.lru_cache(maxsize=8192)(_normalize)
 
 
 # --------------------------------------------------------------------------- tag sets
@@ -207,7 +207,7 @@ def _find_text(tagset: TagSet, text: str) -> tuple[Finding, ...]:
     return tuple(out)
 
 
-_find_cached = lru_cache(maxsize=50_000)(_find_text)
+_find_cached = lru_cache(maxsize=8192)(_find_text)
 
 
 def find(text, tagset: TagSet) -> list[Finding]:
