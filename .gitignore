@@ -235,3 +235,6 @@ backend/BUILD
 
 test_assignment.py
 tests_assignment.py
+# Local design-tool state and UX review workbooks (never committed)
+.impeccable/
+docs/ux-review/
