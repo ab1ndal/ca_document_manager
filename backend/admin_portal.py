@@ -217,6 +217,8 @@ AUDIT_LABELS: dict[str, str] = {
     "submittal_scope_updated": "Submittal scope changed",
     "nya_parties_updated": "NYA submittal parties changed",
     "increment_rules_rebuilt": "Increment rules rebuilt",
+    "view_rules_to_presets": "View rules stored as presets",
+    "view_rules_expanded": "View presets written as conditions",
     "conditions_mode_set": "Increment rules mode changed",
     "highlight_rule_created": "Highlight rule created",
     "highlight_rule_updated": "Highlight rule changed",
@@ -339,7 +341,8 @@ AUDIT_GROUPS: dict[str, tuple[str, ...]] = {
     "Views and rules": (
         "view_created", "view_updated", "view_deleted", "views_reordered",
         "views_created_from_starter", "scope_updated", "received_updated", "tag_sets_updated",
-        "increment_rules_rebuilt", "conditions_mode_set", "highlight_rule_created",
+        "increment_rules_rebuilt", "view_rules_to_presets", "view_rules_expanded",
+        "conditions_mode_set", "highlight_rule_created",
         "highlight_rule_updated", "highlight_rule_enabled", "highlight_rule_disabled",
         "highlight_rule_deleted", "highlight_rule_reordered", "highlight_rules_migrated",
         "highlight_source_set", "log_layouts_set", "submittal_scope_updated",
@@ -620,6 +623,10 @@ def _summary(action: str, d: dict, names: AuditNames) -> str | None:  # noqa: C9
         if "submittal" in before - after:
             return "Turned off Submittals"
         return "Changed the document types"
+    if action in ("view_rules_to_presets", "view_rules_expanded"):
+        n = d.get("count")
+        what = "as presets" if action == "view_rules_to_presets" else "as conditions"
+        return f"Stored the rules of {n} views {what}" if isinstance(n, int)             else f"Stored view rules {what}"
     if action == "increment_rules_rebuilt":
         n = d.get("count")
         return f"Rebuilt the increment rules of {n} views" if isinstance(n, int) \
