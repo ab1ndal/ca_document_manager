@@ -8,6 +8,13 @@ Deploy branch: `main` (PR -> merge = deploy).
 
 Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs the user
 
+## User review in progress (2026-12-08)
+
+Setup walkthrough comments, answers and waves: `docs/feedback/2026-12-08-setup-review.md`
+(append new comments there). Wave 1 = wording, wave 2 = setup flow (source picker, side rail,
+RFIs + Submittals both standard), wave 3 = delete a project (decisions first), wave 4 = later.
+2.1.2 live 2026-12-08: exceljs replaced by excelts (PR #32).
+
 ## RESUME HERE (2026-12-07 ~19:30 PT)
 
 Live: everything built (PRs #4-#28; migrations up to 27; build `cc2542a`). Submittals **enabled for UCSF**

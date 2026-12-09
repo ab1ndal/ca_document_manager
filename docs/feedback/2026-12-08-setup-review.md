@@ -1,0 +1,78 @@
+# User review: project setup (started 2026-12-08)
+
+The user's comments while walking through a new project, as given, with answers to the questions
+and the planned wave for each. New comments are appended with the next number. Waves are the
+order of work, not a promise of dates; each wave becomes a plan in `docs/superpowers/plans/`
+before any build (CLAUDE.md working rule 7).
+
+Status legend: `open` · `answered` (question, no build needed beyond wording) · `planned (wave N)`
+· `done (PR #)`.
+
+## Comments
+
+| # | Comment (short) | Kind | Wave | Status |
+|---|---|---|---|---|
+| 1 | "New project" asks for a Project ID: what is it? Not ACC; projects not on ACC? Add hints | wording + question | 1 | planned |
+| 2 | Admins can delete a project, with confirmation and a long press on Delete | feature | 3 | planned |
+| 3 | Two near-duplicate "App to allow in ACC" messages; only for ACC projects; pick the source (dropdown) on the first screen and show only that source's setup steps | wording + feature | 1 (duplicate) / 2 (source picker) | planned |
+| 4 | Setup steps always visible in a side rail (not scrolled away) | UI | 2 | planned |
+| 5 | Submittals are first-class like RFIs, not an optional add-on | feature | 2 | planned |
+| 6 | Either document type can be turned off; both on at the start | feature | 2 | planned |
+| 7 | Later: a library of standard log formats to pick from, with a preview of each | feature | 4 | planned |
+| 8 | "Add increment views" is UCSF wording: "Add project views" | wording | 1 | planned |
+| 9 | Scope vs "Received by NYA": is the second just the definition? How are specific NYA people assigned? | question + wording | 1 (wording) / 4 (people) | answered |
+| 10 | Tags "may or may not apply to a new project": what are they, how do they differ from views? | question + wording | 1 | answered |
+
+## Answers
+
+**1. Project ID.** It is the app's own short name for the project: the key in our database and in
+links (`?project=ucsf-inc3`). It is not an ACC id; it is filled in from the name and can't change
+later. The ACC project is chosen in a later step ("ACC project"). Today every project syncs from
+ACC; a project with another source (Procore, email/PDF, an Excel log; see memory "RFI sources")
+would keep the same kind of ID. Fix (wave 1): label "Link name" (or keep "Project ID" with a hint),
+help text "Used in links to this project. Not the ACC project; you pick that later."
+
+**9. Scope vs "Received by NYA".**
+- *Scope* = which RFIs belong to this project's log at all (e.g. only the INC 3 RFI types). Every
+  view starts from it.
+- *Received by NYA* = the rule for "NYA took part" and its date: the first time in an RFI's ACC
+  history it matched the rule. Default: NYA's connected ACC account is the assignee or a
+  co-reviewer. That date is the "Received by NYA" column, and the mark puts the RFI in the views.
+- So yes: the second defines what "received by NYA" means, and the first decides which RFIs are
+  even considered. An RFI shows when it is in scope AND NYA received it.
+- *Specific NYA people:* in ACC the ball is with NYA's shared account, so ACC doesn't say which
+  engineer. The engineer is NYA's own Person column ("Engineer assigned") in the app: team chips,
+  the Engr tally, the dashboard's "Open RFIs per engineer", the INC 3 log's Engr. If a project's
+  ACC assigns individual NYA people (their own ACC logins), the received rule can name those ACC
+  people as well (its "people" conditions). Possible later (wave 4): suggest the Person column
+  value from the ACC assignee when it is an NYA person.
+- Fix (wave 1): one sentence on each section saying how they combine.
+
+**10. Tags vs views.** A *tag set* teaches the app to read a label in titles and fields, e.g. the
+word "INC" + numbers 1-6 + misspellings ("INC3", "Increment 3", "INC 2-4"). It is only a building
+block: a view's rule can say "title has tag INC 3". A *view* is a saved list (rules + columns) that
+people open. A project that has no such labels in its RFIs needs no tag set; its views just don't
+use "has tag" rules. Fix (wave 1): say that on the Tags section, with an example, and hide or
+collapse Tags until a view needs one.
+
+## Waves
+
+**Wave 1: words only (small; frontend; no review beyond one Codex pass).** #1 Project ID hint,
+#3 duplicate ACC message removed (one "App to allow in ACC" note, shown only on the ACC
+connection step), #8 "Add project views", #9 and #10 section help text.
+
+**Wave 2: setup flow (feature; spec first).** #3 source picker on the New project dialog (ACC now;
+others listed as "coming later" or hidden) that decides which setup steps show; #4 steps in a
+sticky side rail with progress; #5 / #6 RFIs and Submittals both standard, both on for a new
+project, each can be turned off per project (what "off" hides: views, sync, exports; data kept).
+
+**Wave 3: delete a project (feature; needs decisions).** #2. Today a project can only be
+archived (hidden from non-admins, data kept). Open questions before the spec:
+- Delete = remove the project's data (RFIs, views, NYA values, people assignments) or only hide it
+  for good? The audit log is append-only by design (migration 17); its rows for the project stay
+  either way.
+- Allowed only for archived projects, or any? Typing the project name + a long press (e.g. 2 s
+  hold with a fill) on Delete; audited.
+
+**Wave 4: later.** #7 log-format library with preview (today: Project setup -> Log formats lists
+only the INC 3 log and Submittals log). #9 suggesting the engineer from ACC assignees.
