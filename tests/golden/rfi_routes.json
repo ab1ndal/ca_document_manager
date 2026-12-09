@@ -534,6 +534,7 @@
      "valueKind": "text"
     }
    ],
+   "hasLabelField": false,
    "people": [],
    "statusGroups": [
     {
@@ -3948,6 +3949,7 @@
  "views list": {
   "body": {
    "canCreateShared": true,
+   "hasLabelField": false,
    "mode": "conditions",
    "notices": [],
    "views": [
@@ -4899,6 +4901,7 @@
      "name": "INC 1",
      "position": 1,
      "query": "",
+     "ruleConditions": null,
      "rulePreset": null,
      "rulesWithoutIncrementField": false,
      "version": 1,
@@ -5852,6 +5855,7 @@
      "name": "INC 2",
      "position": 2,
      "query": "",
+     "ruleConditions": null,
      "rulePreset": null,
      "rulesWithoutIncrementField": false,
      "version": 1,
@@ -6812,6 +6816,7 @@
      "name": "INC 3",
      "position": 3,
      "query": "",
+     "ruleConditions": null,
      "rulePreset": null,
      "rulesWithoutIncrementField": false,
      "version": 2,
@@ -7765,6 +7770,7 @@
      "name": "INC 4",
      "position": 4,
      "query": "",
+     "ruleConditions": null,
      "rulePreset": null,
      "rulesWithoutIncrementField": false,
      "version": 1,
@@ -8718,6 +8724,7 @@
      "name": "INC 5",
      "position": 5,
      "query": "",
+     "ruleConditions": null,
      "rulePreset": null,
      "rulesWithoutIncrementField": false,
      "version": 1,
@@ -9671,6 +9678,7 @@
      "name": "INC 6",
      "position": 6,
      "query": "",
+     "ruleConditions": null,
      "rulePreset": null,
      "rulesWithoutIncrementField": false,
      "version": 1,

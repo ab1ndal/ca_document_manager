@@ -233,13 +233,13 @@ def test_views_list_mode_follows_column_not_views(env):
 
 def test_views_list_shape(cenv):
     out = listed(cenv)
-    assert set(out) == {"mode", "canCreateShared", "views", "notices"}
+    assert set(out) == {"mode", "canCreateShared", "hasLabelField", "views", "notices"}
     assert out["notices"] == []
     v = out["views"][2]
     assert set(v) == {"id", "name", "visibility", "mine", "hasReview", "position", "version",
                       "canEdit", "canEditBase", "createdAt", "filter", "baseFilter", "filterSummary",
                       "query", "columns", "rulesWithoutIncrementField",
-                      "decisionsToRecheck", "incrementFieldTooMany", "rulePreset",
+                      "decisionsToRecheck", "incrementFieldTooMany", "rulePreset", "ruleConditions",
                       "baseSummary"}
     assert v["rulesWithoutIncrementField"] is False and v["decisionsToRecheck"] == 0
     assert v["incrementFieldTooMany"] is False
@@ -641,7 +641,8 @@ def test_schema_names_and_ids(cenv):
     r = cenv.http.get(f"{BASE}/conditions/schema?kind=rfi", headers=AUTH)
     assert r.status_code == 200
     s = r.json()
-    assert set(s) == {"fields", "statusGroups", "tagSets", "people", "connection"}
+    assert set(s) == {"fields", "statusGroups", "tagSets", "people", "connection",
+                      "hasLabelField"}
     by_key = {f["key"]: f for f in s["fields"]}
     assert by_key["status"]["operators"] == ["in"]
     assert by_key["dueDate"]["operators"][0] == "overdue"

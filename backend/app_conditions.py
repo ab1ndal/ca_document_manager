@@ -82,6 +82,7 @@ from backend.conditions import presets
 from backend.conditions.presets import view_columns
 from backend.errors import (DuplicateName, Forbidden, NotFound, StaleSettings, StaleView,
                             ViewHasInternalColumns, ViewIdUsed, ViewsExist)
+from backend.catalog import load_catalog
 from backend.named_fields import increment_field
 from backend.rfi_rules import IGNORED_STATUSES, STATUS_GROUPS
 from backend.store import (TOO_MANY_PRIVATE_VIEWS, check_catalog_name, plan_new_views,
@@ -309,6 +310,40 @@ def _base_summary(base, cctx: ConditionContext | None) -> str | None:
     return " ".join(parts)
 
 
+def _rule_conditions(preset, cctx: ConditionContext | None) -> dict | None:
+    """A label rule's raw expansion (`{include, review}`, what "Edit as custom conditions"
+    opens), with the label field's key as the engine finds it; None without a preset or when
+    it can't be expanded (field gone, range too wide)."""
+    if preset is None or cctx is None:
+        return None
+    try:
+        where = preset.get("where") or ()
+        key = increment_field(cctx.catalog).key             if "field" in where and cctx.catalog is not None else None
+        return presets.expand_label(preset, cctx, key)
+    except Exception:  # noqa: BLE001 - never breaks the list (LabelRuleError: null)
+        return None
+
+
+def _has_label_field(cctx: ConditionContext | None) -> bool:
+    """The project's catalog has the label field (`named_fields.increment_field`; RFIs only)."""
+    if cctx is None or cctx.kind != KIND or cctx.catalog is None:
+        return False
+    try:
+        return increment_field(cctx.catalog).key is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _catalog_has_label_field(store, ctx: ProjectCtx) -> bool:
+    """`_has_label_field` from the RFI catalog alone (no RFI read: the views list of a
+    project without views builds no condition context)."""
+    try:
+        return increment_field(load_catalog(store, ctx.pid)).key is not None
+    except Exception:  # noqa: BLE001 - a flag never breaks the list
+        logger.warning("label field lookup failed", exc_info=True)
+        return False
+
+
 def _view_json(view: dict, ctx: ProjectCtx, cctx: ConditionContext,
                flagged: bool = False, recheck: int = 0, too_many: bool = False) -> dict:
     me = _me(ctx)
@@ -327,6 +362,7 @@ def _view_json(view: dict, ctx: ProjectCtx, cctx: ConditionContext,
         "filterSummary": _summary(view["filter"], cctx),
         "rulePreset": (preset := _rule_preset(view.get("base_filter"), cctx)),
         "baseSummary": _base_summary(preset or view.get("base_filter"), cctx),
+        "ruleConditions": _rule_conditions(preset, cctx),
         "query": view.get("query") or "", "columns": view_columns(
             view.get("columns"), cctx.catalog if cctx is not None else None),
         "rulesWithoutIncrementField": flagged,
@@ -729,6 +765,7 @@ def _kind_schema(cctx: ConditionContext) -> dict:
                           for pid_, name in (cctx.people_names or {}).items() if name),
                          key=lambda p: (p["name"].casefold(), p["id"])),
         "connection": {"ref": "connection", "name": CONNECTION_PERSON},
+        "hasLabelField": _has_label_field(cctx),
     }
 
 
@@ -781,6 +818,7 @@ def schema_json(store, pid: str, cctx: ConditionContext) -> dict:
                           for pid_, name in (cctx.people_names or {}).items() if name),
                          key=lambda p: (p["name"].casefold(), p["id"])),
         "connection": {"ref": "connection", "name": CONNECTION_PERSON},
+        "hasLabelField": _has_label_field(cctx),
     }
 
 
@@ -926,6 +964,7 @@ def add_condition_routes(app: FastAPI) -> None:
         views = _views_json(store, ctx, None, notices, kind)
         return _json({"mode": _mode(store, ctx.pid, ctx.project),
                       "canCreateShared": allowed(ctx.access, "edit_rules"),
+                      "hasLabelField": kind == KIND and _catalog_has_label_field(store, ctx),
                       "views": views, "notices": notices})
 
     # declared before /views/{view}

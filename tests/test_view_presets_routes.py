@@ -43,3 +43,44 @@ def test_put_view_label_rule(senv):
     r = senv.http.put(url, headers=PM_AUTH,
                       json={"version": v["version"] + 1, "baseFilter": out_of_range})
     assert r.status_code == 422, r.text
+
+
+def test_rule_conditions_is_the_expansion(senv):
+    assert _starter(senv, INC_BODY).status_code == 201
+    views = {v["name"]: v for v in listed(senv, PM_AUTH)["views"]}
+    inc3 = views["INC 3"]
+    raw = inc3["ruleConditions"]
+    assert set(raw) == {"include", "review"}
+    assert views["All RFIs"]["ruleConditions"] is None
+    # saved as a custom rule, the expansion is a raw rule the preset matcher recognises
+    url = f"{BASE}/views/{inc3['id']}"
+    r = senv.http.put(url, headers=PM_AUTH, json={"version": inc3["version"],
+                                                    "baseFilter": raw})
+    assert r.status_code == 200, r.text
+    assert r.json()["baseFilter"] == raw
+    assert r.json()["rulePreset"] == inc3["rulePreset"]
+    assert r.json()["ruleConditions"] == raw
+
+
+def test_rule_conditions_null_when_expansion_fails(senv, monkeypatch):
+    from backend.conditions import presets
+    assert _starter(senv, INC_BODY).status_code == 201
+
+    def boom(*a, **k):
+        raise presets.LabelRuleError("too_many_labels", "too wide")
+    monkeypatch.setattr(presets, "expand_label", boom)
+    inc3 = next(v for v in listed(senv, PM_AUTH)["views"] if v["name"] == "INC 3")
+    assert inc3["rulePreset"] is not None and inc3["ruleConditions"] is None
+
+
+def test_has_label_field_true(senv):
+    assert listed(senv, PM_AUTH)["hasLabelField"] is True
+    r = senv.http.get(f"{BASE}/conditions/schema?kind=rfi", headers=PM_AUTH)
+    assert r.status_code == 200 and r.json()["hasLabelField"] is True
+
+
+def test_has_label_field_false(clock):
+    env = make(clock, views=False)
+    assert listed(env, PM_AUTH)["hasLabelField"] is False
+    r = env.http.get(f"{BASE}/conditions/schema?kind=rfi", headers=PM_AUTH)
+    assert r.status_code == 200 and r.json()["hasLabelField"] is False
