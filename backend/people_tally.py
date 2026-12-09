@@ -43,6 +43,9 @@ class Ball:
     user_id: str | None
     conditions_since: datetime | None = None
     earlier_accounts: frozenset = field(default_factory=frozenset)
+    # the project's "Overdue by" (`review_time.overdue_by`) and its RFI review time
+    overdue_by: str = "acc"
+    review_time: object = None
 
 
 def item_state(item: TallyItem, ball: Ball) -> str:
@@ -119,8 +122,9 @@ def counts(items: list[TallyItem], values: dict[str, object], people: dict[str, 
     for item in items:
         rid = _rid(item)
         state = item_state(item, ball)
-        overdue = nya_ball.is_overdue(state, nya_ball.due_day(item.rfi.data), today,
-                                      item.rfi.data.get("status"))
+        due = nya_ball.overdue_day(item.rfi.data, item.received_at, ball.overdue_by,
+                                   ball.review_time)
+        overdue = nya_ball.is_overdue(state, due, today, item.rfi.data.get("status"))
         if state != "awaiting":
             answered_all.append(rid)
         team, bad = _team(values.get(rid))

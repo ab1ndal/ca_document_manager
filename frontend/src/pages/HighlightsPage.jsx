@@ -141,7 +141,7 @@ export default function HighlightsPage({
   useEffect(() => {
     if (!canEdit) return undefined;
     let live = true;
-    api.get(`/conditions/schema?${kindQs}`, { timeoutMs: TIMEOUT_MS }).then(
+    api.get(`/conditions/schema?${kindQs}&use=highlight`, { timeoutMs: TIMEOUT_MS }).then(
       (s) => live && setSchema(s),
       (err) => live && setSchemaError(settingsErrorText(err))
     );

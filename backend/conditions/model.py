@@ -47,6 +47,12 @@ PSEUDO_FIELDS_BY_KIND: dict[str, dict[str, tuple[str, str]]] = {
 # The key holding the item's state per kind (operator kind "status").
 STATE_KEYS = {"rfi": "status", "submittal": "state"}
 DUE_DATE_KEY = "dueDate"
+# Due dates "is overdue" may test: ACC's (RFI `dueDate`, submittal `nyaDueDate` = NYA's task,
+# `dueDate` = the submittal's) and ours (`nyaReviewDue`: Received by NYA + the review time).
+DUE_DATE_KEYS = frozenset({DUE_DATE_KEY, "nyaDueDate", "nyaReviewDue"})
+# RFI view-only keys a highlight rule may read anyway: the view puts their value on the data
+# it highlights (`views.ViewService._row`); view rules, scope and filters never see one.
+HIGHLIGHT_KEYS = frozenset({"nyaReviewDue"})
 CONDITION_OTHER_KIND = "This condition is for a different kind of item"
 UNKNOWN_FIELD = "A field this condition uses doesn't exist for this kind of item"
 
@@ -88,6 +94,7 @@ class ConditionContext:
     people_names: Mapping[str, str]
     now_pt: datetime
     kind: str = "rfi"  # the document kind the condition reads (`item_kinds.ALL_KINDS`)
+    highlight: bool = False  # a highlight rule's: may read `HIGHLIGHT_KEYS` too
 
 
 @dataclass(frozen=True)
@@ -264,7 +271,7 @@ def _field_name(field_key: str, catalog: Catalog) -> str:
 
 def _allowed_ops(field_key: str, kind: str) -> tuple[str, ...]:
     ops = OPERATORS.get(kind, ())
-    return ops if field_key == DUE_DATE_KEY else tuple(o for o in ops if o != "overdue")
+    return ops if field_key in DUE_DATE_KEYS else tuple(o for o in ops if o != "overdue")
 
 
 def _op_text(op: str) -> str:
@@ -316,7 +323,8 @@ def _valid_value(kind: str, op: str, v) -> bool:
 
 
 def _leaf_message(leaf: Leaf, ctx: ConditionContext) -> str | None:
-    if ctx.kind == "rfi" and leaf.field in VIEW_ONLY_KEYS:
+    if (ctx.kind == "rfi" and leaf.field in VIEW_ONLY_KEYS
+            and not (ctx.highlight and leaf.field in HIGHLIGHT_KEYS)):
         # computed for the RFI table only: no value in conditions
         return f"{_field_name(leaf.field, ctx.catalog)} can't be used in a condition"
     kind = kind_of(leaf.field, ctx.catalog)

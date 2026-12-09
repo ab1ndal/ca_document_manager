@@ -2,7 +2,7 @@
 // (UCSF's INC 3 log, header row 7), in its column order, so the rows paste as they are. One
 // sheet row per table row = per submittal revision ("version"); a submittal's rows are regrouped
 // oldest revision first, as the log has them. The server sends the rows (number, dates,
-// response, NYA columns, the "NYA review due" date = Received + the project's NYA review time in
+// response, NYA columns, the "NYA due (calculated)" date = Received + the project's NYA review time in
 // business days, and that N in `meta.reviewBusinessDays`); this module orders the columns, marks
 // OVERDUE as the sheet's formula does, and says every blank it leaves (header notes + a
 // warning), never filling one from another value.
@@ -30,7 +30,7 @@ export const SUBMITTAL_LOG_FIELDS = Object.freeze([
 const NO_NYA_TASK = "no open NYA review task in ACC";
 const NO_NUMBER = "no number in ACC yet";
 const NEVER_RETURNED = "earlier revision, NYA never returned it";
-const NO_SERVER_DUE = "the server sent no NYA review due date; update the app";
+const NO_SERVER_DUE = "the server sent no NYA due (calculated) date; update the app";
 const OVERDUE = "OVERDUE";
 // the log columns fed by a row key an earlier revision leaves blank (row `_blank`)
 const ROUND_COLUMNS = Object.freeze({ "Approval Response": "response" });

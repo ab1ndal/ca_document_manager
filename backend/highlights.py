@@ -134,6 +134,9 @@ class HighlightEval:
     row: Callable[[dict], list[str]]
     rules: list[CompiledRule] = field(default_factory=list)
     unreadable: bool = False  # the rules could not be compiled at all
+    # the field keys the active rules read, once per request (the view adds the
+    # `HIGHLIGHT_KEYS` values to the data only when one is read)
+    reads: frozenset = frozenset()
 
 
 def _conditions(rules: list[dict]) -> list:
@@ -153,7 +156,9 @@ def for_view(store, project_id: str, cond_ctx_factory: Callable[[list], Any], *,
     logged: set = set()
     return HighlightEval(defs=[r.definition() for r in compiled],
                          row=lambda data: row_highlights(data, compiled, logged),
-                         rules=compiled, unreadable=unreadable)
+                         rules=compiled, unreadable=unreadable,
+                         reads=frozenset().union(*(r.compiled.reads for r in compiled
+                                                   if r.active)))
 
 
 def _compile_for_view(project_id: str, enabled: list[dict],

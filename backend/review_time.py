@@ -116,3 +116,27 @@ def to_json(kind: str, rt: ReviewTime) -> dict:
 def to_meta(rt: ReviewTime) -> dict:
     """RFI view rows' `meta.reviewTime` (the INC 3 log export's due header)."""
     return {"days": rt.days, "unit": rt.unit, "saved": rt.saved, "header": due_header(rt)}
+
+
+# ---------------------------------------------------------------- "Overdue by"
+#
+# Which of the two due dates counts for "overdue" (the response dashboard and the "Engr"
+# tally): "NYA due (calculated)" (`REVIEW` = Received by NYA + the review time above) or
+# "Due (ACC)" (`ACC` = what the portal says). One project setting in app_config
+# `overdue_by` (an RFI view context input). Unset = `ACC`, today's behaviour for every
+# existing project; a new project is created with `REVIEW` (`app.create_project`).
+
+OVERDUE_BY_KEY = "overdue_by"
+REVIEW, ACC = "review_time", "acc"
+OVERDUE_BY = (REVIEW, ACC)
+OVERDUE_BY_DEFAULT = ACC
+NEW_PROJECT_OVERDUE_BY = REVIEW
+
+
+def overdue_by(value) -> str:
+    """A stored `overdue_by` value -> `REVIEW` | `ACC` (unset / invalid = `ACC`)."""
+    return value if value in OVERDUE_BY else OVERDUE_BY_DEFAULT
+
+
+def read_overdue_by(store, project_id: str) -> str:
+    return overdue_by(store.get_config(project_id, OVERDUE_BY_KEY))

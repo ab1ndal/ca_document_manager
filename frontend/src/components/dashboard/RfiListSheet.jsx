@@ -1,13 +1,15 @@
 import React from "react";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { formatCalendarDate, formatDate } from "@/lib/dates";
-import { DASH, rfiLink } from "@/lib/dashboard";
+import { DASH, dueColumnName, rfiLink } from "@/lib/dashboard";
 
 const cell = (v) => (v ? v : <span aria-label="none">{DASH}</span>);
 
 /** Side sheet listing RFIs (rows of the payload's `open`, or `{number}` only), oldest first, no cap. */
-export default function RfiListSheet({ list, projectId, onClose }) {
+export default function RfiListSheet({ list, projectId, onClose, overdueBy }) {
   const rows = list?.rows || [];
+  // the due date "overdue" counts against (project setting), named as the table names it
+  const dueHeader = overdueBy === undefined ? "Due" : dueColumnName(overdueBy);
   return (
     <Sheet open={!!list} onOpenChange={(o) => !o && onClose()}>
       <SheetContent className="w-full overflow-y-auto p-0 sm:max-w-2xl">
@@ -25,7 +27,7 @@ export default function RfiListSheet({ list, projectId, onClose }) {
                 <th className="py-1 pr-3 font-medium">RFI</th>
                 <th className="py-1 pr-3 font-medium">Title</th>
                 <th className="py-1 pr-3 font-medium">{list?.answered ? "NYA answered" : "Waiting since"}</th>
-                <th className="py-1 pr-3 font-medium">Due</th>
+                <th className="py-1 pr-3 font-medium">{dueHeader}</th>
                 <th className="py-1 font-medium">In ACC</th>
               </tr>
             </thead>

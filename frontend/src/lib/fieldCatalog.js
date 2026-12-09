@@ -147,6 +147,19 @@ export function pickerFields(catalog) {
  * typed (only a saved copy of the catalog's own name is shown in sentence case).
  * Without a catalog, UUID-keyed (custom) fields are skipped.
  */
+// Built-in column names retired by the two due dates (2.7.0), per kind (`key` -> old default
+// name); mirrors backend `conditions.presets.RETIRED_LABELS`. A saved label equal to one was
+// never typed by anyone: it shows the catalog's current name.
+export const RETIRED_LABELS = {
+  rfi: { dueDate: "Due (per ACC)", nyaReviewDue: "NYA review due" },
+  submittal: { nyaReviewDue: "NYA review due (business days)", dueDate: "Due date" },
+};
+
+export function isRetiredLabel(kind, key, label) {
+  const old = RETIRED_LABELS[kind || "rfi"]?.[key];
+  return typeof label === "string" && old !== undefined && label.trim() === old;
+}
+
 export function resolveColumns(savedFields, catalog) {
   // NYA (`nya:`) columns are resolved by sourceColumns against the project's NYA columns.
   const saved = (Array.isArray(savedFields) ? savedFields : []).filter((f) => !isNyaKey(f?.key));
@@ -164,8 +177,11 @@ export function resolveColumns(savedFields, catalog) {
     const custom = field.origin === "custom";
     const saved = shown(f.label);
     // the catalog's own name is shown in sentence case; a label the user typed (differs from
-    // it) stays exactly as typed, in the table and the export
-    const own = saved !== null && (saved === shown(field.name) || saved === shown(field.label));
+    // it) stays exactly as typed, in the table and the export; a retired default name
+    // ("Due (per ACC)") is the catalog's own too
+    const own =
+      saved !== null &&
+      (saved === shown(field.name) || saved === shown(field.label) || isRetiredLabel(catalog.itemKind, f.key, saved));
     const label = custom || saved === null || own ? fieldLabel(field) : saved;
     const col = { ...f, label, type: field.type || f.type || inferType(f.key) };
     if (custom && isUnnamed(field)) col.unnamed = true;

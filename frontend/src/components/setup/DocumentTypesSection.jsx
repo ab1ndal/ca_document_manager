@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Loader2, Search, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Switch } from "@/components/ui/switch";
 import { Block, ConfirmDialog, Note, Section, StatusDot } from "@/components/setup/parts";
 import { ALL_KINDS, SUBMITTAL, kindUi } from "@/lib/itemKinds";
@@ -20,6 +21,9 @@ import {
   isKindsChanged,
   normalizeReviewTime,
   nyaPartiesConfirmText,
+  OVERDUE_BY_PATH,
+  OVERDUE_BY_WORDS,
+  overdueByOffered,
   nyaPartiesSavedText,
   partyContext,
   projectKinds,
@@ -306,6 +310,103 @@ export function NyaPartiesPicker({ api, companyKnown: knownFromEnable = null, on
       >
         <p>{confirm ? nyaPartiesConfirmText(confirm) : ""}</p>
       </ConfirmDialog>
+    </Block>
+  );
+}
+
+/**
+ * "Overdue by" (PM, Admin; project-wide): which due date the dashboard and the "Engr" tally
+ * count overdue against. Saves on choice (two options, nothing to type); a failed save puts
+ * the previous choice back and says so.
+ */
+export function OverdueBy({ api, onToast }) {
+  const [value, setValue] = useState(null);
+  const [loadError, setLoadError] = useState("");
+  const [saveError, setSaveError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const reqRef = useRef(0);
+
+  // the request and its reply only (state set in the continuation); "Try again" clears first
+  const fetchDoc = useCallback(() => {
+    const req = ++reqRef.current;
+    return api.get(OVERDUE_BY_PATH, { timeoutMs: LOAD_TIMEOUT_MS }).then(
+      (res) => {
+        if (req !== reqRef.current) return;
+        if (res?.overdueBy === "acc" || res?.overdueBy === "review_time") setValue(res.overdueBy);
+        else setLoadError(OVERDUE_BY_WORDS.loadFailed);
+      },
+      () => {
+        if (req === reqRef.current) setLoadError(OVERDUE_BY_WORDS.loadFailed);
+      }
+    );
+  }, [api]);
+  const load = useCallback(() => {
+    setLoadError("");
+    return fetchDoc();
+  }, [fetchDoc]);
+  useEffect(() => {
+    fetchDoc();
+    return () => {
+      reqRef.current += 1;
+    };
+  }, [fetchDoc]);
+
+  const choose = async (next) => {
+    if (next === value || busy) return;
+    const before = value;
+    setValue(next);
+    setBusy(true);
+    setSaveError("");
+    try {
+      const out = await api.put(OVERDUE_BY_PATH, { overdueBy: next }, { timeoutMs: LOAD_TIMEOUT_MS });
+      const got = out?.overdueBy === "acc" || out?.overdueBy === "review_time" ? out.overdueBy : next;
+      setValue(got);
+      onToast?.(OVERDUE_BY_WORDS.saved(got), "success");
+    } catch {
+      setValue(before);
+      setSaveError(OVERDUE_BY_WORDS.saveFailed);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Block title={OVERDUE_BY_WORDS.title} description={OVERDUE_BY_WORDS.description}>
+      {loadError ? (
+        <Note tone="error">
+          {loadError}{" "}
+          <button type="button" className="font-medium underline underline-offset-2" onClick={load}>
+            Try again
+          </button>
+        </Note>
+      ) : !value ? (
+        <div className="h-8 w-64 animate-pulse rounded bg-slate-100 motion-reduce:animate-none" aria-busy="true" aria-label="Loading the overdue setting" />
+      ) : (
+        <div className="flex flex-col gap-2">
+          <RadioGroup
+            value={value}
+            onValueChange={choose}
+            disabled={busy}
+            aria-label={OVERDUE_BY_WORDS.label}
+            aria-busy={busy || undefined}
+            className="grid grid-cols-1 gap-2 sm:grid-cols-2"
+          >
+            {OVERDUE_BY_WORDS.options.map((o) => (
+              <label
+                key={o.value}
+                className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-slate-200 px-3 py-2.5 text-sm transition-colors hover:border-slate-300 has-[[data-state=checked]]:border-sky-600 has-[[data-state=checked]]:bg-sky-50/60"
+              >
+                <RadioGroupItem value={o.value} className="mt-0.5 border-slate-400 text-sky-700" />
+                <span>
+                  <span className="block font-medium text-slate-900">{o.label}</span>
+                  <span className="block text-xs text-slate-600">{o.hint}</span>
+                </span>
+              </label>
+            ))}
+          </RadioGroup>
+          {saveError ? <Note tone="error">{saveError}</Note> : null}
+        </div>
+      )}
     </Block>
   );
 }
@@ -686,6 +787,7 @@ export default function DocumentTypesSection({ api, project, canManage, canEditS
             </KindRow>
           );
         })}
+        {canEditSettings && overdueByOffered(kinds) ? <OverdueBy api={api} onToast={onToast} /> : null}
       </div>
       <ConfirmDialog
         open={!!confirmOff}

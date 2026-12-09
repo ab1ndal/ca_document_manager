@@ -239,7 +239,7 @@ describe("pickerFields", () => {
 
 describe("resolveColumns", () => {
   const saved = () => [
-    { key: "dueDate", label: "Due (per ACC)", type: "string", order: 1, enabled: true },
+    { key: "dueDate", label: "Due per contract", type: "string", order: 1, enabled: true },
     { key: INC, label: "Old increment name", order: 2, enabled: false },
     { key: ZONE, label: "Zone", order: 3, enabled: true },
     { key: SECRET, label: "Mystery", order: 4, enabled: true },
@@ -253,7 +253,7 @@ describe("resolveColumns", () => {
     const copy = JSON.parse(JSON.stringify(input));
     const out = resolveColumns(input, normalizeCatalog(rawCatalog()));
     expect(out.map((f) => f.key)).toEqual(["dueDate", INC, SECRET, "status"]);
-    expect(out[0]).toEqual({ key: "dueDate", label: "Due (per ACC)", type: "date", order: 1, enabled: true });
+    expect(out[0]).toEqual({ key: "dueDate", label: "Due per contract", type: "date", order: 1, enabled: true });
     expect(out[1]).toMatchObject({ label: "Increment", order: 2, enabled: false, type: "string" });
     expect(out[1].unnamed).toBeUndefined();
     // an unnamed field keeps its column, under the catalog's neutral label, marked unnamed
@@ -272,7 +272,7 @@ describe("resolveColumns", () => {
   it("without a catalog drops UUID-keyed fields and keeps built-ins with saved labels", () => {
     const out = resolveColumns(saved(), null);
     expect(out.map((f) => f.key)).toEqual(["dueDate", "gone", "createdAt", "status"]);
-    expect(out[0]).toMatchObject({ label: "Due (per ACC)", type: "string" });
+    expect(out[0]).toMatchObject({ label: "Due per contract", type: "string" });
     expect(out[2]).toMatchObject({ label: "Created", type: "datetime" });
     for (const f of out) {
       expect(f.key).not.toMatch(UUID_RE);

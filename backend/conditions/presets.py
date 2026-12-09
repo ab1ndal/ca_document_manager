@@ -184,10 +184,13 @@ DEFAULT_FIELDS: tuple[dict, ...] = (
     {"key": "question", "label": "Question", "order": 3, "enabled": True, "type": "string"},
     {"key": "receivedByNyaAt", "label": "Received by NYA", "order": 4, "enabled": True,
      "type": "datetime"},
-    {"key": "respondedByNyaAt", "label": "Responded by NYA", "order": 5, "enabled": True,
+    # the two due dates side by side: ours (Received by NYA + the review time) and ACC's
+    {"key": "nyaReviewDue", "label": "NYA due (calculated)", "order": 5, "enabled": True,
+     "type": "date"},
+    {"key": "dueDate", "label": "Due (ACC)", "order": 6, "enabled": True, "type": "date"},
+    {"key": "respondedByNyaAt", "label": "Responded by NYA", "order": 7, "enabled": True,
      "type": "datetime"},
-    {"key": "dueDate", "label": "Due (per ACC)", "order": 6, "enabled": True, "type": "date"},
-    {"key": "status", "label": "Status", "order": 7, "enabled": True, "type": "string"},
+    {"key": "status", "label": "Status", "order": 8, "enabled": True, "type": "string"},
 )
 
 
@@ -205,16 +208,39 @@ def _is_label(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip()) and not _UUID.match(value.strip())
 
 
-def view_columns(fields: object, catalog=None) -> list[dict]:
+# Built-in column names retired by the two due dates (2.7.0), per kind: a saved label equal to
+# one is the old default name, never one someone typed. Read as the current name
+# (`view_columns`, frontend `fieldCatalog.resolveColumns`) and rewritten by
+# `conditions_cli add-due-columns`. Mirrored in frontend/src/lib/fieldCatalog.js.
+RETIRED_LABELS: dict[str, dict[tuple[str, str], str]] = {
+    "rfi": {("dueDate", "Due (per ACC)"): "Due (ACC)",
+            ("nyaReviewDue", "NYA review due"): "NYA due (calculated)"},
+    "submittal": {("nyaReviewDue", "NYA review due (business days)"): "NYA due (calculated)",
+                  ("dueDate", "Due date"): "Submittal due date"},
+}
+
+
+def current_label(kind: str, key: str, label: object) -> str | None:
+    """The current built-in name when `label` is a retired default name of `key` (in
+    `kind`), else None (a typed label stays)."""
+    if not isinstance(label, str):
+        return None
+    return RETIRED_LABELS.get(kind, {}).get((key, label.strip()))
+
+
+def view_columns(fields: object, catalog=None, kind: str = "rfi") -> list[dict]:
     """ConfigTab's `{key, type, label, order, enabled}` column objects from a saved `fields`
     list (also view `columns`), normalised as views store them (`normalize_view_columns`:
     in order, renumbered, one per key, junk skipped, plain keys enabled), with a missing label
-    / type (or a raw id as the label) from `catalog` / the built-ins."""
+    / type (or a raw id as the label) from `catalog` / the built-ins, and a retired default
+    name (`RETIRED_LABELS` of `kind`) as the current one."""
     out = []
     for col in normalize_view_columns(fields):
         label, type_ = _field_meta(col["key"], catalog)
+        saved = col.get("label")
+        saved = current_label(kind, col["key"], saved) or saved
         out.append({"key": col["key"], "type": col.get("type") or type_,
-                    "label": col["label"] if _is_label(col.get("label")) else label,
+                    "label": saved if _is_label(saved) else label,
                     "order": col["order"], "enabled": col["enabled"],
                     **({"category": col["category"]} if "category" in col else {})})
     return out

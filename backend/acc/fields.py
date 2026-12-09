@@ -51,7 +51,7 @@ BUILTIN_RFI_FIELDS: tuple[dict, ...] = (
     _f("id", "RFI ID", "string", "core"),
     _f("createdAt", "Created At", "datetime", "dates"),
     _f("updatedAt", "Updated At", "datetime", "dates"),
-    _f("dueDate", "Due (per ACC)", "date", "dates"),
+    _f("dueDate", "Due (ACC)", "date", "dates"),
     _f("answeredAt", "Answered At", "datetime", "dates"),
     _f("answeredAtV2", "Answered At (V2)", "datetime", "dates"),
     _f("respondedAt", "Responded At", "datetime", "dates"),
@@ -60,8 +60,9 @@ BUILTIN_RFI_FIELDS: tuple[dict, ...] = (
     _f("receivedByNyaAt", "Received by NYA", "datetime", "dates"),
     _f("respondedByNyaAt", "Responded by NYA", "datetime", "dates"),
     _f("backWithNyaSince", "Back with NYA since", "datetime", "dates"),
-    # Received by NYA + the project's RFI review time (`review_time`), computed on read
-    _f("nyaReviewDue", "NYA review due", "date", "dates"),
+    # Received by NYA + the project's RFI review time (`review_time`), computed on read; the
+    # pair of `dueDate` ("Due (ACC)", what the portal says)
+    _f("nyaReviewDue", "NYA due (calculated)", "date", "dates"),
     _f("createdBy", "Created By", "userId", "people"),
     _f("updatedBy", "Updated By", "userId", "people"),
     _f("closedBy", "Closed By", "userId", "people"),

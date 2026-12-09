@@ -9,14 +9,15 @@ directory), so every surface says the same thing:
   conditions mode the stamp meant "entered the legacy scope": neither is an arrival.
 - `with_nya_since`: the later of the observed entry and "Received by NYA".
 - `ball_state`: a group-1 RFI is "awaiting" NYA unless NYA answered at/after `with_nya_since`.
-- `is_overdue` / `due_day`: ACC's date-only due date as its UTC calendar day (as the UI shows).
+- `is_overdue` / `due_day`: ACC's date-only due date as its UTC calendar day (as the UI shows);
+  `overdue_day`: that, or "NYA due (calculated)", per the project's "Overdue by".
 """
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 from typing import Literal
 
-from backend import inc3_log
+from backend import inc3_log, review_time
 from backend.rfi_rules import is_terminal
 
 STAMP_TOLERANCE = timedelta(seconds=1)
@@ -106,6 +107,18 @@ def is_overdue(state: str, due_day: date | None, today: date, status: str | None
 def due_day(data: dict) -> date | None:
     """ACC's current due date as its UTC calendar day (never a Pacific conversion)."""
     return inc3_log.calendar_date(data.get("dueDate"))
+
+
+def overdue_day(data: dict, received_at: datetime | None, by: str = review_time.ACC,
+                rt: review_time.ReviewTime | None = None) -> date | None:
+    """The due day "overdue" is measured against (the project's "Overdue by",
+    `review_time.overdue_by`): `review_time.REVIEW` = "NYA due (calculated)" (the Pacific
+    date of `received_at` + `rt`, None = the RFI default; None without a received date),
+    else ACC's due date (`due_day`)."""
+    if by == review_time.REVIEW:
+        return review_time.due_date(inc3_log.pt_date(received_at),
+                                    rt or review_time.DEFAULTS["rfi"])
+    return due_day(data)
 
 
 def back_with_nya_since(data: dict, *, view_group: int | None, became: datetime | None,

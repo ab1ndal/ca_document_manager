@@ -80,7 +80,7 @@ describe("revisions and files", () => {
     expect(byLabel.Type).toBe("Shop drawings");
     expect(byLabel.Manager).toBe("Raj Patel");
     expect(byLabel.Priority).toBe("High");
-    expect(byLabel["Due date"]).toBe("12/20/2026");
+    expect(byLabel["Submittal due date"]).toBe("12/20/2026");
     expect(byLabel["Source status"]).toBe("Open - In review");
     expect("Subcontractor" in byLabel).toBe(false);
   });
