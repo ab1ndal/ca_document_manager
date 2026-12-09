@@ -174,6 +174,8 @@ NONCE_MAX_AGE = 600
 REQUEST_CHECKOUT_TIMEOUT = 3.0  # seconds; request-path pool checkout
 # the view pre-warm's own pool: one build at a time process-wide (`views.PREWARM_BUILD_SLOT`)
 PREWARM_POOL_SIZE = 2
+# Seconds an idle connection above min_size stays open in the sync / pre-warm / live pools.
+IDLE_POOL_MAX_IDLE = 120.0
 REQUEST_STATEMENT_TIMEOUT_MS = 5000  # request pool: statement_timeout of each connection
 # live updates (backend/live.py): the hub's own pool (enrichment, catch-ups, hello snapshots,
 # sweeps, access rechecks), so a reconnect wave never takes request connections
@@ -421,20 +423,22 @@ def create_app(settings: Settings | None = None, store=None, client_factory=None
             access.addFilter(RedactOAuthQuery())
         pool = sync_pool = prewarm_pool = live_pool = None
         if app.state.store is None:
-            # 3 warm connections: opening one from cold (Entra token + TLS) can exceed the 3 s request
+            # 2 warm connections: opening one from cold (Entra token + TLS) can exceed the 3 s request
             # checkout timeout during a sync, which would show users a needless 503.
             # Its connections carry the request statement timeout from connect (no SET LOCAL
             # round trip per transaction); migrations lift it for their own run.
-            pool = db.make_pool(settings, min_size=3,
+            pool = db.make_pool(settings, min_size=2,
                                 statement_timeout_ms=REQUEST_STATEMENT_TIMEOUT_MS)
             # Syncs get their own pool so they never starve requests: each running sync holds 2
             # connections (its sync lock + work), plus one spare. Sized for RFI syncs; grown
-            # to SYNC_POOL_SIZE_ALL_KINDS (7) once a project reads submittals (`_grow_pool`).
+            # to SYNC_POOL_SIZE_ALL_KINDS (max 5) once a project reads submittals (`_grow_pool`).
+            # Idle connections above the minimum close after 2 min (sync, pre-warm, live).
             sync_pool = db.make_pool(settings, max_size=db.sync_pool_size(MAX_CONCURRENT_SYNCS),
-                                     min_size=1)
+                                     min_size=1, max_idle=IDLE_POOL_MAX_IDLE)
             # The view pre-warm (one build at a time, process-wide) gets its own pool too, so
             # it never takes one of the request connections.
-            prewarm_pool = db.make_pool(settings, max_size=PREWARM_POOL_SIZE, min_size=1)
+            prewarm_pool = db.make_pool(settings, max_size=PREWARM_POOL_SIZE, min_size=0,
+                                        max_idle=IDLE_POOL_MAX_IDLE)
             app.state.pools = {"request": pool, "sync": sync_pool, "prewarm": prewarm_pool}
             pool.open()  # wait=False: an unreachable DB does not block startup here
             sync_pool.open()
@@ -447,8 +451,9 @@ def create_app(settings: Settings | None = None, store=None, client_factory=None
                   prewarm_store=PostgresStore(prewarm_pool, box=box),
                   grow_sync_pool=_grow_pool(sync_pool))
             if settings.live_updates:
-                live_pool = db.make_pool(settings, max_size=LIVE_POOL_SIZE, min_size=1,
-                                         statement_timeout_ms=LIVE_STATEMENT_TIMEOUT_MS)
+                live_pool = db.make_pool(settings, max_size=LIVE_POOL_SIZE, min_size=0,
+                                         statement_timeout_ms=LIVE_STATEMENT_TIMEOUT_MS,
+                                         max_idle=IDLE_POOL_MAX_IDLE)
                 app.state.pools["live"] = live_pool
                 live_pool.open()
         hub, listener = _start_live(app, settings, live_pool, box, now)

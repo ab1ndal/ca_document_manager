@@ -24,6 +24,7 @@ import gc
 import logging
 import math
 import re
+import sys
 import threading
 import time
 import uuid
@@ -456,9 +457,54 @@ def metrics() -> dict:
             "streams": stream_metrics()}
 
 
+# Process caches counted in the hourly snapshot: (module, attribute) of objects with an
+# `_items` mapping (the view / dashboard caches), plain dicts, or `functools.lru_cache`
+# functions. Read from `sys.modules` only (a module not imported yet is skipped, never imported
+# here), entry counts by `len()` without locks: approximate, cheap, never raises.
+SNAPSHOT_CACHES = (
+    ("backend.views", ("LIVE_ROWS", "ROW_SNAPSHOTS", "PARTY_FACTS", "ROW_MEMOS", "GROUP_CACHE",
+                       "HEALTH_CACHE", "UNLISTED_CACHE", "UNLISTED_MEMOS", "GENERATIONS",
+                       "INTERNAL_STAMPS")),
+    ("backend.dashboard", ("DASHBOARD_MEMOS", "DASHBOARD_FACTS")),
+    ("backend.sync", ("_SAME_SHAPE",)),
+    ("backend.conditions.tags", ("_normalize_text", "_find_cached")),
+    ("backend.business_days", ("business_days", "add_business_days")),
+    ("backend.dashboard_metrics", ("_pt_day_of",)),
+    ("backend.submittal_rows", ("nya_review_due",)),
+)
+
+
+def _entries(obj) -> int | None:
+    info = getattr(obj, "cache_info", None)
+    if callable(info):
+        return info().currsize
+    items = getattr(obj, "_items", None)
+    if items is not None:
+        return len(items)
+    return len(obj)
+
+
+def cache_sizes() -> dict:
+    """`{"<module tail>.<name>": entries}` of `SNAPSHOT_CACHES`; an unreadable one is left out."""
+    out: dict[str, int] = {}
+    for mod_name, names in SNAPSHOT_CACHES:
+        mod = sys.modules.get(mod_name)
+        if mod is None:
+            continue
+        tail = mod_name.rsplit(".", 1)[-1]
+        for name in names:
+            try:
+                n = _entries(getattr(mod, name))
+            except Exception:  # noqa: BLE001 - a count never breaks the snapshot
+                continue
+            if n is not None:
+                out[f"{tail}.{name}"] = n
+    return out
+
+
 def snapshot_line() -> dict:
     """The hourly `metrics snapshot` payload: top routes by count with their percentiles,
-    view-build and browser counts (a few KB)."""
+    view-build and browser counts and the process caches' entry counts (a few KB)."""
     m = metrics()
     top = sorted(m["routes"], key=lambda r: -r["n"])[:SNAPSHOT_ROUTES]
     c = m["client"]
@@ -467,7 +513,15 @@ def snapshot_line() -> dict:
                         "slow": r["slow"], "p50": r["p50_ms"], "p95": r["p95_ms"]} for r in top],
             "views": m["views"],
             "client": {"errors": c["errors"], "dropped": c["dropped"],
-                       "view_load": {k: c["view_load"][k] for k in ("n", "p50_ms", "p95_ms")}}}
+                       "view_load": {k: c["view_load"][k] for k in ("n", "p50_ms", "p95_ms")}},
+            "caches": _safe_cache_sizes()}
+
+
+def _safe_cache_sizes() -> dict:
+    try:
+        return cache_sizes()
+    except Exception:  # noqa: BLE001 - the snapshot goes on without the counts
+        return {}
 
 
 def start_snapshot_logger(every_s: float = 3600) -> Callable[[], None]:

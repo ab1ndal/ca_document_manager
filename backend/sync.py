@@ -112,7 +112,7 @@ OPEN_CHANGED_MAX = 100
 # each such RFI costs one detail read again. Cleared when it grows past the cap.
 _SAME_SHAPE: dict[tuple[str, str], tuple[str, str]] = {}
 _SAME_SHAPE_MU = threading.Lock()
-SAME_SHAPE_MAX = 20000
+SAME_SHAPE_MAX = 5000  # was 20000 (memory, 2026-12-08)
 
 
 def _fingerprint(value) -> str:

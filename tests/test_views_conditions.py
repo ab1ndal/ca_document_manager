@@ -476,7 +476,7 @@ def test_live_rows_cache_lru_bound_across_projects():
     assert stores[1].calls == 2
     get(1, "v2")  # a new data version reloads
     assert stores[1].calls == 3
-    assert views_mod.LIVE_ROWS.max_projects == views_mod.LIVE_ROWS_MAX_PROJECTS == 2
+    assert views_mod.LIVE_ROWS.max_projects == views_mod.LIVE_ROWS_MAX_PROJECTS == 1
 
 
 def test_live_rows_cache_concurrent_misses_load_once():

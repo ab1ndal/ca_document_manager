@@ -103,6 +103,11 @@ def test_make_pool_sets_statement_timeout_per_connection():
     assert "statement_timeout" not in plain.conninfo and "TimeZone=UTC" in plain.conninfo
 
 
+def test_make_pool_max_idle_default_and_override():
+    assert db.make_pool(_settings()).max_idle == 600.0
+    assert db.make_pool(_settings(), max_idle=120.0).max_idle == 120.0
+
+
 class _MigrateConn:
     def __init__(self):
         self.executed: list[str] = []

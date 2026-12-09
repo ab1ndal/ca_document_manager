@@ -6,7 +6,7 @@ from datetime import date, timedelta
 from functools import lru_cache
 
 
-@lru_cache(maxsize=1 << 16)
+@lru_cache(maxsize=8192)
 def business_days(start: date, end: date) -> int:
     """Mon-Fri days in (`start`, `end`] (same day = 0; Fri -> Mon = 1; never negative).
     No holidays (phase 1)."""
@@ -17,7 +17,7 @@ def business_days(start: date, end: date) -> int:
     return weeks * 5 + sum(1 for i in range(1, rest + 1) if (wd + i) % 7 < 5)
 
 
-@lru_cache(maxsize=1 << 16)
+@lru_cache(maxsize=8192)
 def add_business_days(d: date, n: int) -> date:
     """The `n`-th Mon-Fri day after `d`."""
     while n > 0:

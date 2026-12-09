@@ -16,7 +16,7 @@ from typing import Any, Callable
 
 from starlette.middleware.gzip import GZipMiddleware
 
-from backend import db, obs
+from backend import db, memtrim, obs
 from backend.acc import stats as acc_stats
 from backend.api_deps import DB_ERRORS, iso
 from backend.errors import AccAuthExpired
@@ -50,7 +50,11 @@ MAX_CONCURRENT_SYNCS = SYNC_SLOTS["rfi"]
 # held outside the submittal sync slot, its batches take and release the submittal lock).
 FIRST_CRAWL_SLOTS_N = 1
 FIRST_CRAWL_SLOTS = threading.BoundedSemaphore(FIRST_CRAWL_SLOTS_N)
-SYNC_POOL_SIZE_ALL_KINDS = db.sync_pool_size(sum(SYNC_SLOTS.values()) + FIRST_CRAWL_SLOTS_N)
+# Capped: the Postgres server is shared (max 50 connections); 5 still covers an RFI and a
+# submittal run at once (2 each), the first crawl waits for a free connection.
+SYNC_POOL_MAX = 5
+SYNC_POOL_SIZE_ALL_KINDS = min(SYNC_POOL_MAX,
+                               db.sync_pool_size(sum(SYNC_SLOTS.values()) + FIRST_CRAWL_SLOTS_N))
 RECONNECT_SYNC_DELAY = 2.0
 
 
@@ -338,6 +342,7 @@ class RefreshCoordinator:
                     except Exception:  # noqa: BLE001
                         logger.exception("sync %s: after-sync hook failed", mode)
                 job.done.set()
+                memtrim.trim("sync")  # after done: waiters never wait for it; never raises
             # lock, slot and `_job` released: the first detail crawl (non-RFI full runs)
             self._maybe_first_crawl(job, source, platform_id)
 

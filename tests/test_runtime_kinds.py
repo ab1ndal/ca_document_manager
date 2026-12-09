@@ -139,8 +139,9 @@ def test_sync_pool_sized_for_all_kinds(clock):
     from backend import db
 
     assert app_mod.MAX_CONCURRENT_SYNCS == runtime_mod.MAX_CONCURRENT_SYNCS == SYNC_SLOTS["rfi"]
-    assert app_mod.SYNC_POOL_SIZE_ALL_KINDS == db.sync_pool_size(
-        sum(SYNC_SLOTS.values()) + FIRST_CRAWL_SLOTS_N) == 7
+    # 2*3+1 = 7 uncapped, capped at SYNC_POOL_MAX (shared Postgres server)
+    assert db.sync_pool_size(sum(SYNC_SLOTS.values()) + FIRST_CRAWL_SLOTS_N) == 7
+    assert app_mod.SYNC_POOL_SIZE_ALL_KINDS == runtime_mod.SYNC_POOL_MAX == 5
 
     class Pool:
         min_size, max_size = 1, db.sync_pool_size(app_mod.MAX_CONCURRENT_SYNCS)
@@ -163,7 +164,7 @@ def test_sync_pool_sized_for_all_kinds(clock):
     reg.get("subs")
     reg.invalidate("subs")
     reg.get("subs")
-    assert pool.resized == [(1, 7)] and pool.max_size == 7
+    assert pool.resized == [(1, 5)] and pool.max_size == 5
 
 
 def test_coordinator_reads_kind_state(clock):
