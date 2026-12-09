@@ -605,19 +605,21 @@ class AccSubmittalSource:
     # -------------------------------------------------------- SubmittalSource
 
     def list_items(self, *, updated_from: date | None, offset: int,
-                   state: str | None = None) -> ItemPage:
+                   state: str | tuple[str, ...] | None = None) -> ItemPage:
         """One page of the items list, sorted by id (`LIST_SORT`, check 6). `state` (a
-        neutral state) lists only that state's items (`filter[stateId]`; `void` lists the void
-        items the plain list leaves out, S2)."""
+        neutral state, or a tuple of them) lists only those states' items (`filter[stateId]`,
+        a tuple comma-separated: proved live 2026-12-09, see `sync_submittals` S1; `void`
+        lists the void items the plain list leaves out, S2)."""
         params: dict = {"limit": PAGE_LIMIT, "offset": int(offset)}
         if updated_from is not None:
             today = self.client.now().astimezone(timezone.utc).date()
             params["filter[updatedAt]"] = f"{updated_from.isoformat()}..{today.isoformat()}"
         if state is not None:
-            acc_state = ACC_STATE_OF.get(state)
-            if acc_state is None:
+            wanted = (state,) if isinstance(state, str) else tuple(state)
+            acc_states = [ACC_STATE_OF.get(s) for s in wanted]
+            if not wanted or None in acc_states:
                 raise SourceError("failed", body=f"no source state for {state!r}")
-            params["filter[stateId]"] = acc_state
+            params["filter[stateId]"] = ",".join(acc_states)
         sort = self._sort
         if sort:
             params["sort"] = sort

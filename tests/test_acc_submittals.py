@@ -259,7 +259,7 @@ def _items_http(n_items: int, *, refuse_sort: bool = False):
             return 400, {"detail": "invalid sort"}
         rows = items
         if "filter[stateId]" in params:
-            rows = [r for r in rows if r["stateId"] == params["filter[stateId]"]]
+            rows = [r for r in rows if r["stateId"] in params["filter[stateId]"].split(",")]
         off, lim = int(params["offset"]), int(params["limit"])
         return 200, page(rows[off:off + lim], len(rows))
     http.route("GET", SUB + "items", handler)
@@ -296,6 +296,14 @@ def test_list_sorted_by_id_and_state_filter():
     assert http.calls[2]["params"]["filter[stateId]"] == "sbc-2"
     with pytest.raises(SourceError):
         src.list_items(updated_from=None, offset=0, state="superseded")
+    # a tuple of states: one comma-separated filter (S1, proved live 2026-12-09)
+    src.list_items(updated_from=None, offset=0,
+                   state=("awaiting_submission", "submitted", "in_review", "reviewed"))
+    assert http.calls[3]["params"]["filter[stateId]"] == "sbc-1,mgr-1,rev,mgr-2"
+    with pytest.raises(SourceError):
+        src.list_items(updated_from=None, offset=0, state=("in_review", "superseded"))
+    with pytest.raises(SourceError):
+        src.list_items(updated_from=None, offset=0, state=())
 
 
 def test_list_sort_refused_falls_back_unsorted():

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import ast
+import threading
+import time
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -103,6 +105,108 @@ def test_page_verified_runaway_guard(monkeypatch):
     monkeypatch.setattr(paging, "MAX_PAGES", 3)
     rows, ok = page_verified(lambda off: ([1] * 50, 10_000), page_size=50)
     assert len(rows) == 150 and ok is False
+
+
+# ---------------------------------------------------------------- parallel paging
+
+class _Source:
+    """A thread-safe offset source over `n` rows: `short` {offset: rows} answers that page
+    short, `fail` {offset: exception}, `totals` {offset: total} overrides the page's total."""
+
+    def __init__(self, n, *, short=None, fail=None, totals=None, delay=0.0):
+        self.n, self.short, self.fail = n, dict(short or {}), dict(fail or {})
+        self.totals = dict(totals or {})
+        self.delay = delay
+        self.calls: list[int] = []
+        self.threads: set[str] = set()
+        self.mu = threading.Lock()
+
+    def __call__(self, offset):
+        with self.mu:
+            self.calls.append(offset)
+            self.threads.add(threading.current_thread().name)
+        if self.delay:
+            time.sleep(self.delay)
+        if offset in self.fail:
+            raise self.fail[offset]
+        size = self.short.get(offset, 50)
+        rows = list(range(offset, min(self.n, offset + size)))
+        return rows, self.totals.get(offset, self.n)
+
+
+@pytest.mark.parametrize("n", [0, 1, 50, 51, 260, 1000])
+def test_parallel_paging_same_rows_in_order(n):
+    seq, par = _Source(n), _Source(n)
+    want = page_verified(seq, page_size=50)
+    pages: list[tuple[int, int | None, str]] = []
+    got = page_verified(par, page_size=50, workers=3,
+                        on_page=lambda k, t: pages.append(
+                            (k, t, threading.current_thread().name)))
+    assert got == want and got[0] == list(range(n)) and got[1] is True
+    assert sorted(par.calls) == sorted(seq.calls)  # no extra reads
+    assert [k for k, _, _ in pages] == list(range(1, len(seq.calls) + 1))
+    assert {name for _, _, name in pages} == {threading.current_thread().name}
+
+
+def test_parallel_paging_runs_pages_concurrently():
+    src = _Source(1000, delay=0.02)
+    rows, ok = page_verified(src, page_size=50, workers=4)
+    assert ok and rows == list(range(1000))
+    assert len(src.threads - {threading.current_thread().name}) >= 2
+
+
+def test_parallel_paging_short_page_mid_list_reads_as_sequential():
+    # offset 50 answers 30 rows: the next page starts at 80, off the grid of pages read ahead
+    seq, par = _Source(300, short={50: 30}), _Source(300, short={50: 30})
+    want = page_verified(seq, page_size=50)
+    got = page_verified(par, page_size=50, workers=3)
+    assert got == want
+    assert got[0] == list(range(300)) and got[1] is True
+    assert seq.calls == [0, 50, 80, 130, 180, 230, 280]
+
+
+def test_parallel_paging_failing_page_raises_in_order():
+    boom = RuntimeError("page 3 failed")
+    src = _Source(1000, fail={150: boom}, delay=0.01)
+    consumed: list[int] = []
+    with pytest.raises(RuntimeError, match="page 3 failed"):
+        page_verified(src, page_size=50, workers=3, on_page=lambda k, t: consumed.append(k))
+    assert consumed == [1, 2, 3]  # pages 0, 50, 100: never one past the failure
+    assert len(src.calls) < 20  # the pages not started are cancelled
+
+
+def test_parallel_paging_failure_past_the_stop_is_ignored():
+    # page 2 is empty (the list shrank): the read ends there, a failing later page is unused
+    src = _Source(1000, short={100: 0}, fail={150: RuntimeError("unused")})
+    rows, ok = page_verified(src, page_size=50, workers=3)
+    assert rows == list(range(100)) and ok is False
+
+
+def test_parallel_paging_budget_stop_propagates():
+    class Stop(Exception):
+        pass
+    spent = []
+    mu = threading.Lock()
+
+    def fetch(offset):
+        with mu:
+            if len(spent) >= 4:
+                raise Stop()
+            spent.append(offset)
+        return list(range(offset, offset + 50)), 1000
+    with pytest.raises(Stop):
+        page_verified(fetch, page_size=50, workers=3)
+    assert len(spent) == 4
+
+
+def test_parallel_paging_grown_total_reads_on():
+    # the first page says 100, the second 160 (items added mid-read): the read goes on past
+    # the pages read ahead, one page at a time, as the sequential read does
+    src, seq = _Source(160, totals={0: 100}), _Source(160, totals={0: 100})
+    got = page_verified(src, page_size=50, workers=3)
+    assert got == page_verified(seq, page_size=50)
+    assert got == (list(range(160)), True)
+    assert sorted(src.calls) == [0, 50, 100, 150]
 
 
 def test_paging_module_is_pure():

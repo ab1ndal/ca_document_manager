@@ -181,15 +181,15 @@ class SourceError(Exception):
 
 @runtime_checkable
 class SubmittalSource(Protocol):
-    """`list_items(state=...)`: only the items in that neutral state (`void` lists the void
-    items a plain list leaves out). `revisions(current=...)`: the stored record JSON of the
+    """`list_items(state=...)`: only the items in that neutral state, or in any of a tuple of
+    them (`void` lists the void items a plain list leaves out). `revisions(current=...)`: the stored record JSON of the
     item (its current revision's number, dates, response and manager), so a source that lists
     only past revisions needs no extra read."""
 
     name: str
 
     def list_items(self, *, updated_from: date | None, offset: int,
-                   state: str | None = None) -> ItemPage: ...
+                   state: str | tuple[str, ...] | None = None) -> ItemPage: ...
 
     def item(self, source_id: str) -> SubmittalRecord | None: ...
 
