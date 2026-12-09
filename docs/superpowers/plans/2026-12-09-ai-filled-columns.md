@@ -446,6 +446,14 @@ all three. Example (an RFI whose title is followed by a "Reference:" line listin
 - **Reference detail**: the "Reference:" line lists sheets / details -> a plain pattern rule
   (free) gives `A2.01; A5.10-3; S3.02` (non-sheet words such as "vendor CAD
   and screenshot" dropped); the model only when the references sit inside the prose.
+- **Reference detail, second example** (user, 2026-12-09): references appear as `11B-S5.400` in
+  the title, a shop-drawing name and a bare sheet `S5.400` in the "Reference:" lines, and
+  `11B/S5.400`, `18/S5.400` inside the question. Value = **details + sheets**: details normalised
+  to `detail/sheet`, deduplicated, plus bare sheets as written (`11B/S5.400; 18/S5.400; S5.400`);
+  shop drawings left out. So the rule is two steps: a free pattern pass collects candidates from
+  title, reference lines and question in every form (`11B/S5.400`, `11B-S5.400`, bare sheets);
+  the model is asked only to normalise / drop non-references when the pattern pass is unsure.
+  Starter "Reference detail" ships with this format and these patterns (example values made up).
 - **Sequence**: filled only when the text states it explicitly; otherwise `not_found` (blank).
   Blank is a correct answer, never a guess (user: "completely fine to be left blank").
 - **Engineer assigned**: not an extraction rule; see "Engineer suggestion" below.
