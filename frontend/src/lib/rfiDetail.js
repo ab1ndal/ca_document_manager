@@ -194,7 +194,7 @@ export function collapse(list, expanded, limit) {
 
 const BUCKETS = ["review", "items", "rejected"];
 
-/** The RFI's current row and bucket in a loaded increment view (rows move after a decision). */
+/** The RFI's current row and bucket in a loaded view (rows move after a decision). */
 export function findPlacement(data, id) {
   if (!data || !id) return null;
   for (const bucket of BUCKETS) {
@@ -205,7 +205,7 @@ export function findPlacement(data, id) {
 }
 
 /**
- * Where the RFI sits in the increment and why, in plain words, plus the decisions on offer:
+ * Where the RFI sits in the view and why, in plain words, plus the decisions on offer:
  * review -> Accept / Reject; accepted or rejected -> Undo; included automatically -> none
  * (the same choices as the Needs review list).
  */
@@ -218,10 +218,10 @@ export function reviewState(placement) {
     place = "Needs review";
     actions = ["accepted", "rejected"];
   } else if (bucket === "rejected") {
-    place = "Rejected from this increment";
+    place = "Rejected from this view";
     actions = ["undo"];
   } else if (row.decision === "accepted") {
-    place = "Accepted into this increment";
+    place = "Accepted into this view";
     actions = ["undo"];
   }
   return {

@@ -28,6 +28,13 @@ def cond(root) -> dict:
     return {"v": 1, "kind": "rfi", "root": root}
 
 
+def _unkeyed(base: dict) -> dict:
+    """A stored label preset with the label field ticked, without its stored field key (which
+    it must carry)."""
+    assert base.get("fieldKey"), base
+    return {k: v for k, v in base.items() if k != "fieldKey"}
+
+
 def title_has(*words) -> dict:
     return cond({"field": "title", "op": "contains", "values": list(words)})
 
@@ -233,13 +240,14 @@ def test_views_list_mode_follows_column_not_views(env):
 
 def test_views_list_shape(cenv):
     out = listed(cenv)
-    assert set(out) == {"mode", "canCreateShared", "views", "notices"}
+    assert set(out) == {"mode", "canCreateShared", "hasLabelField", "views", "notices"}
     assert out["notices"] == []
     v = out["views"][2]
     assert set(v) == {"id", "name", "visibility", "mine", "hasReview", "position", "version",
                       "canEdit", "canEditBase", "createdAt", "filter", "baseFilter", "filterSummary",
                       "query", "columns", "rulesWithoutIncrementField",
-                      "decisionsToRecheck", "incrementFieldTooMany"}
+                      "decisionsToRecheck", "incrementFieldTooMany", "rulePreset", "ruleConditions",
+                      "baseSummary"}
     assert v["rulesWithoutIncrementField"] is False and v["decisionsToRecheck"] == 0
     assert v["incrementFieldTooMany"] is False
     assert (v["id"], v["name"], v["hasReview"], v["mine"]) == ("inc-3", "INC 3", True, False)
@@ -640,7 +648,8 @@ def test_schema_names_and_ids(cenv):
     r = cenv.http.get(f"{BASE}/conditions/schema?kind=rfi", headers=AUTH)
     assert r.status_code == 200
     s = r.json()
-    assert set(s) == {"fields", "statusGroups", "tagSets", "people", "connection"}
+    assert set(s) == {"fields", "statusGroups", "tagSets", "people", "connection",
+                      "hasLabelField"}
     by_key = {f["key"]: f for f in s["fields"]}
     assert by_key["status"]["operators"] == ["in"]
     assert by_key["dueDate"]["operators"][0] == "overdue"
@@ -1285,8 +1294,8 @@ def test_starter_increments_creates_tag_set_then_views(senv):
         "inc", "Increment", "INC", {"from": 1, "to": 6})
     assert ts["misspellings"] == list(PR.INC_MISSPELLINGS)
     views = {v["name"]: v for v in senv.store.list_views(P, "rfi", None)}
-    assert views["INC 3"]["base_filter"] == PR.increment_base_filter(
-        3, fx.INCREMENT_ATTR, ts)
+    # stored as a label preset (Task 5), the same rule as the builder's expansion
+    assert _unkeyed(views["INC 3"]["base_filter"]) == PR.LabelRule(ts["id"], 3, PR.LABEL_PLACES).to_json()
     assert views["INC 3"]["filter"] == EMPTY
     assert not {v["id"] for v in views.values()} & {f"inc-{n}" for n in range(1, 7)}
     audit = [a for a in senv.store.list_audit(P) if a["action"] == "views_created_from_starter"]
@@ -1471,7 +1480,7 @@ def test_starter_missing_increment_field_notice(env, problem):
     assert r.json()["notices"] == [want] and not UUID_RE.search(want)
     v3 = next(v for v in env.store.list_views(P, "rfi", None) if v["name"] == "INC 3")
     ts = env.store.get_settings_doc(P, "tag_sets:rfi")["value"][0]
-    assert v3["base_filter"] == PR.increment_base_filter(3, None, ts)
+    assert v3["base_filter"] == PR.LabelRule(ts["id"], 3, ("type", "title")).to_json()
 
 
 @pytest.mark.parametrize("failure", ["rule", "name"])
@@ -1534,7 +1543,7 @@ def test_views_listing_flags_increment_views_built_without_field(env):
     assert marks == {**{f"INC {n}": True for n in range(1, 7)}, "All RFIs": False}
     assert out["notices"] == ["6 increment views don't use the Increment field yet."]
     edited = views["INC 2"]
-    base = {**edited["baseFilter"], "review": None}
+    base = {**PR.expand_label(edited["baseFilter"], cp.context(env.store, P)), "review": None}
     r = env.http.put(f"{BASE}/views/{edited['id']}", headers=PM_AUTH,
                      json={"version": edited["version"], "baseFilter": base})
     assert r.status_code == 200, r.text
@@ -1600,7 +1609,7 @@ def test_increment_rules_rebuild(env, fast_lock):
     ts = store.get_settings_doc(P, "tag_sets:rfi")["value"][0]
     for n, vid in inc_ids.items():
         row = store.get_view_def(P, vid)
-        assert row["base_filter"] == PR.increment_base_filter(n, fx.INCREMENT_ATTR, ts)
+        assert _unkeyed(row["base_filter"]) == PR.LabelRule(ts["id"], n, PR.LABEL_PLACES).to_json()
         assert row["filter"] == EMPTY and row["version"] == views[f"INC {n}"]["version"] + 1
     actions = [a["action"] for a in store.list_audit(P)[:len(store.list_audit(P)) - n_audit]]
     assert actions.count("view_updated") == 6 and actions[0] == "increment_rules_rebuilt"
@@ -1634,7 +1643,7 @@ def test_increment_rules_rebuild_recognises_admin_named_phases(env, fast_lock):
     assert "skipped" not in r.json()
     ts = env.store.get_settings_doc(P, "tag_sets:rfi")["value"][0]
     row = env.store.get_view_def(P, next(v["id"] for v in flagged if v["name"] == "Structure"))
-    assert row["base_filter"] == PR.increment_base_filter(2, fx.INCREMENT_ATTR, ts)
+    assert _unkeyed(row["base_filter"]) == PR.LabelRule(ts["id"], 2, PR.LABEL_PLACES).to_json()
 
 
 def test_increment_rules_rebuild_with_more_phases_than_the_field_rule_holds(env, fast_lock):

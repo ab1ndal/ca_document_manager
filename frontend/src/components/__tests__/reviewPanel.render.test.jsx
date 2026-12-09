@@ -29,8 +29,8 @@ describe("ReviewPanel", () => {
     const html = renderToStaticMarkup(<ReviewPanel review={REVIEW} open onOpenChange={() => {}} onDecide={() => {}} />);
     expect(html).toContain('aria-expanded="true"');
     expect(html).toContain("Hide");
-    expect(html).toContain("Accept RFI 100 into this increment");
-    expect(html).toContain("Reject RFI 127 from this increment");
+    expect(html).toContain("Accept RFI 100 into this view");
+    expect(html).toContain("Reject RFI 127 from this view");
     expect(html).toMatch(/max-h-64[^"]*overflow-y-auto/);
   });
 
@@ -96,7 +96,7 @@ describe("ReviewPanel with submittal revision rows", () => {
     );
     expect(html).toContain(">03 30 00-12 rev 1<");
     expect(html).toContain(">03 30 00-12 rev 0<");
-    expect(html).toContain("Accept Submittal 03 30 00-12 rev 0 into this increment");
+    expect(html).toContain("Accept Submittal 03 30 00-12 rev 0 into this view");
     expect(html).not.toContain("s1~");
   });
 });

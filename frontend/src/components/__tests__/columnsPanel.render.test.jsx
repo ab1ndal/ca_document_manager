@@ -557,3 +557,22 @@ describe("ColumnsPanel: NYA columns", () => {
     expect(document.body.textContent).not.toMatch(/nya:|\bst2\b|\bo1\b|\bv3\b/);
   });
 });
+
+describe("ColumnsPanel: the view's rule, read-only", () => {
+  const PRESET = { preset: "label", v: 1, tagSet: "inc", value: 3, where: ["field", "type", "title"] };
+  const SENTENCE = "RFIs labelled INC 3 in Increment (the label field), the type or the title.";
+
+  it("a Staff member (no edit rights) sees the open view's sentence, without a Change action", () => {
+    const shared = { ...VIEW, visibility: "shared", canEdit: false, canEditBase: false, baseFilter: PRESET, rulePreset: PRESET, baseSummary: SENTENCE };
+    renderView({ view: shared });
+    const box = screen.getByTestId("columns-rule");
+    expect(box.textContent).toContain("What this view lists");
+    expect(box.textContent).toContain(SENTENCE);
+    expect(screen.queryByRole("button", { name: "Change" })).toBeNull();
+  });
+
+  it("a view with no rule reads 'Every RFI NYA took part in.'", () => {
+    renderView();
+    expect(screen.getByTestId("columns-rule").textContent).toContain("Every RFI NYA took part in.");
+  });
+});

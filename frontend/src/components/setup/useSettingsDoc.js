@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { settingsErrorText, staleOutcome } from "@/lib/conditionsSetup";
+import { MOVES_NOT_SAVED, movesPending } from "@/lib/tagMoves";
 
 const TIMEOUT_MS = 8000;
 // a save waits up to 20 s for a running sync, then applies the rules in the request
@@ -45,12 +46,18 @@ export default function useSettingsDoc(api, kind) {
   }, []);
 
   const save = useCallback(
-    async (value) => {
+    // `confirm` resends a save the server asked to confirm; `onSaved(answer)` sees the reply
+    // (e.g. the tags save's `moved` counts). A 409 `moves_pending` resolves to {pending: body}.
+    async (value, { confirm = false, onSaved } = {}) => {
       try {
-        const next = await api.put(`/settings/${kind}`, { version: doc?.version, value }, { timeoutMs: SAVE_TIMEOUT_MS });
+        const body = { version: doc?.version, value, ...(confirm ? { confirm: true } : {}) };
+        const next = await api.put(`/settings/${kind}`, body, { timeoutMs: SAVE_TIMEOUT_MS });
         if (alive.current) setDoc({ version: next?.version ?? doc?.version, value: next?.value ?? value });
+        onSaved?.(next);
         return null;
       } catch (err) {
+        const pending = movesPending(err);
+        if (pending) return { message: MOVES_NOT_SAVED, stale: false, pending };
         const stale = staleOutcome(err);
         if (stale) {
           if (alive.current && stale.version !== undefined) setDoc({ version: stale.version, value: stale.value });

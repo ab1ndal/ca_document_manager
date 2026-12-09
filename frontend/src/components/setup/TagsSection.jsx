@@ -3,6 +3,8 @@ import { Plus, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import SettingsFrame from "@/components/setup/SettingsFrame";
+import { ConfirmDialog } from "@/components/setup/parts";
+import { MOVES_CONFIRM, MOVES_HELP, moveGroups, movedToastText, movesTitle } from "@/lib/tagMoves";
 import useSettingsDoc from "@/components/setup/useSettingsDoc";
 import {
   MAX_TAG_SETS,
@@ -147,8 +149,58 @@ export default function TagsSection({ api, canEdit, context, onToast }) {
   const problem = useMemo(() => tagSetsProblem(sets), [sets]);
 
   const update = (index, next) => setDraft(sets.map((s, i) => (i === index ? next : s)));
+  const [pending, setPending] = useState(null); // {body, value, error}: a save waiting on its confirm
+  const [confirming, setConfirming] = useState(false);
+
+  const confirmMoves = async () => {
+    if (!pending) return;
+    setConfirming(true);
+    let moved = null;
+    const failure = await settings.save(pending.value, { confirm: true, onSaved: (r) => (moved = r?.moved) });
+    setConfirming(false);
+    if (!failure) {
+      setPending(null);
+      setDraft(null);
+      onToast?.(movedToastText(moved), "success");
+    } else if (failure.pending) {
+      setPending({ ...pending, body: failure.pending, error: "" }); // the moves changed meanwhile
+    } else if (failure.stale) {
+      setPending(null);
+      setDraft(null);
+      onToast?.(failure.message, "error");
+    } else {
+      setPending({ ...pending, error: failure.message });
+    }
+  };
 
   return (
+    <>
+    <ConfirmDialog
+      open={!!pending}
+      onOpenChange={(open) => !open && setPending(null)}
+      title={pending ? movesTitle(pending.body) : ""}
+      confirmLabel={confirming ? "Saving…" : MOVES_CONFIRM}
+      busy={confirming}
+      onConfirm={confirmMoves}
+    >
+      <p>{MOVES_HELP}</p>
+      <div className="max-h-72 space-y-3 overflow-y-auto rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
+        {(pending ? moveGroups(pending.body) : []).map((g) => (
+          <section key={g.view} aria-label={g.view}>
+            <h4 className="text-sm font-semibold text-slate-900">
+              {g.view} <span className="font-normal text-slate-500">({g.count})</span>
+            </h4>
+            <ul className="mt-1 space-y-0.5 text-sm text-slate-700 tabular-nums">
+              {g.lines.map((line) => (
+                <li key={line}>{line}</li>
+              ))}
+              {g.more ? <li className="text-slate-500">and {g.more.toLocaleString("en-US")} more</li> : null}
+            </ul>
+          </section>
+        ))}
+      </div>
+      {pending?.error ? <p role="alert" className="text-rose-700">{pending.error}</p> : null}
+    </ConfirmDialog>
     <SettingsFrame
       title="Tags"
       description="A tag set teaches the app to read a label such as “INC 3” (a word, a number range and common misspellings) in titles and fields. View rules use it, e.g. “title has tag INC 3”; views are the saved lists people open. A project without such labels needs no tag set."
@@ -158,10 +210,17 @@ export default function TagsSection({ api, canEdit, context, onToast }) {
       dirty={dirty}
       problem={problem}
       onSave={async () => {
-        const next = assignTagSetIds(sets, savedSets);
-        const failure = await settings.save(withTagSets(settings.doc?.value, next));
-        if (!failure) setDraft(null);
-        return failure;
+        const value = withTagSets(settings.doc?.value, assignTagSetIds(sets, savedSets));
+        let moved = null;
+        const failure = await settings.save(value, { onSaved: (r) => (moved = r?.moved) });
+        if (failure?.pending) {
+          // the dialog says what would move; nothing is saved until Confirm
+          setPending({ body: failure.pending, value, error: "" });
+          return { message: "", stale: false };
+        }
+        if (failure) return failure;
+        setDraft(null);
+        return { saved: true, toast: movedToastText(moved) };
       }}
       onDiscard={() => setDraft(null)}
       onToast={onToast}
@@ -193,5 +252,6 @@ export default function TagsSection({ api, canEdit, context, onToast }) {
         </>
       )}
     </SettingsFrame>
+    </>
   );
 }

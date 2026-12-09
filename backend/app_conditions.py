@@ -82,6 +82,7 @@ from backend.conditions import presets
 from backend.conditions.presets import view_columns
 from backend.errors import (DuplicateName, Forbidden, NotFound, StaleSettings, StaleView,
                             ViewHasInternalColumns, ViewIdUsed, ViewsExist)
+from backend.catalog import load_catalog
 from backend.named_fields import increment_field
 from backend.rfi_rules import IGNORED_STATUSES, STATUS_GROUPS
 from backend.store import (TOO_MANY_PRIVATE_VIEWS, check_catalog_name, plan_new_views,
@@ -262,16 +263,85 @@ def _can_edit(view: dict, ctx: ProjectCtx) -> bool:
 
 
 def _has_review(view: dict) -> bool:
-    base = view.get("base_filter")
-    return isinstance(base, dict) and base.get("review") is not None
+    return presets.base_has_review(view.get("base_filter"))
 
 
 def _summary(cond, cctx: ConditionContext) -> str:
+    """Plain words of a condition, or of a label preset (its one sentence)."""
     try:
+        if presets.is_label_rule(cond):
+            return presets.describe_label(cond, cctx)
         return describe(cond, cctx)
     except Exception:  # noqa: BLE001 - a summary never breaks the list
         logger.warning("view filter summary failed", exc_info=True)
         return ""
+
+
+def _rule_preset(base, cctx: ConditionContext | None) -> dict | None:
+    """The view's base rule as a label preset: the stored preset, or a setup-built raw rule
+    that is exactly a preset's expansion (`presets.match_label`, not yet adopted); else None
+    (no rule, or a custom one)."""
+    if presets.is_label_rule(base):
+        return base
+    if not isinstance(base, dict) or cctx is None or cctx.kind not in (KIND, "submittal"):
+        return None
+    try:
+        key = increment_field(cctx.catalog).key             if cctx.kind == KIND and cctx.catalog is not None else None
+        return presets.match_label(base, [ts.to_json() for ts in cctx.tag_sets.values()],
+                                   key, cctx.kind)
+    except Exception:  # noqa: BLE001 - never breaks the list
+        logger.warning("view rule preset match failed", exc_info=True)
+        return None
+
+
+def _base_summary(base, cctx: ConditionContext | None) -> str | None:
+    """Plain words of the base rule: a preset's one sentence, else "Included: ... Needs
+    review: ..." from its conditions; None without a rule."""
+    if base is None or cctx is None:
+        return None
+    if presets.is_label_rule(base):
+        return _summary(base, cctx)
+    conds = presets.base_conditions(base)
+    if not conds:
+        return None
+    parts = [f"Included: {_summary(conds[0], cctx)}"]
+    if len(conds) > 1 and conds[1]:
+        parts.append(f"Needs review: {_summary(conds[1], cctx)}")
+    return " ".join(parts)
+
+
+def _rule_conditions(preset, cctx: ConditionContext | None) -> dict | None:
+    """A label rule's raw expansion (`{include, review}`, what "Edit as custom conditions"
+    opens), with the label field's key as the engine finds it; None without a preset or when
+    it can't be expanded (field gone, range too wide)."""
+    if preset is None or cctx is None:
+        return None
+    try:
+        where = preset.get("where") or ()
+        key = increment_field(cctx.catalog).key             if "field" in where and cctx.catalog is not None else None
+        return presets.expand_label(preset, cctx, key)
+    except Exception:  # noqa: BLE001 - never breaks the list (LabelRuleError: null)
+        return None
+
+
+def _has_label_field(cctx: ConditionContext | None) -> bool:
+    """The project's catalog has the label field (`named_fields.increment_field`; RFIs only)."""
+    if cctx is None or cctx.kind != KIND or cctx.catalog is None:
+        return False
+    try:
+        return increment_field(cctx.catalog).key is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _catalog_has_label_field(store, ctx: ProjectCtx) -> bool:
+    """`_has_label_field` from the RFI catalog alone (no RFI read: the views list of a
+    project without views builds no condition context)."""
+    try:
+        return increment_field(load_catalog(store, ctx.pid)).key is not None
+    except Exception:  # noqa: BLE001 - a flag never breaks the list
+        logger.warning("label field lookup failed", exc_info=True)
+        return False
 
 
 def _view_json(view: dict, ctx: ProjectCtx, cctx: ConditionContext,
@@ -290,6 +360,9 @@ def _view_json(view: dict, ctx: ProjectCtx, cctx: ConditionContext,
         "canEditBase": shared and allowed(ctx.access, "edit_settings"),
         "filter": view["filter"], "baseFilter": view.get("base_filter"),
         "filterSummary": _summary(view["filter"], cctx),
+        "rulePreset": (preset := _rule_preset(view.get("base_filter"), cctx)),
+        "baseSummary": _base_summary(preset or view.get("base_filter"), cctx),
+        "ruleConditions": _rule_conditions(preset, cctx),
         "query": view.get("query") or "", "columns": view_columns(
             view.get("columns"), cctx.catalog if cctx is not None else None),
         "rulesWithoutIncrementField": flagged,
@@ -390,7 +463,12 @@ def _view_changes(body: dict, *, skip_null: tuple[str, ...] = ()) -> dict | JSON
     for api_key, (store_key, check, message) in _VIEW_KEYS.items():
         if api_key not in body or (api_key in skip_null and body[api_key] is None):
             continue
-        if not check(body[api_key]):
+        if store_key == "base_filter" and presets.is_label_rule(body[api_key]):
+            try:  # a label preset: its shape here (400 + code), its tag set when compiled
+                presets.LabelRule.from_json(body[api_key])
+            except presets.LabelRuleError as e:
+                return _err(e.code, 400, message=e.message)
+        elif not check(body[api_key]):
             return _bad(message)
         if too_deep(body[api_key]):
             return _invalid([TOO_DEEP])
@@ -399,11 +477,24 @@ def _view_changes(body: dict, *, skip_null: tuple[str, ...] = ()) -> dict | JSON
 
 
 def _view_conditions(changes: dict) -> list:
-    conds = [changes.get("filter")]
-    base = changes.get("base_filter")
-    if isinstance(base, dict):
-        conds += [base.get("include"), base.get("review")]
+    conds = [changes.get("filter"), *presets.base_conditions(changes.get("base_filter"))]
     return [c for c in conds if isinstance(c, dict)]
+
+
+def _stamp_label_key(changes: dict, cctx: ConditionContext) -> None:
+    """A label preset saved with the label field ticked stores the field's key (the Increment
+    field found by name now, unless the rule already carries one): a later rename or a second
+    field of that name never changes what the stored rule means (engine `_label_field_key`)."""
+    base = changes.get("base_filter")
+    if not presets.is_label_rule(base):
+        return
+    rule = presets.LabelRule.from_json(base)  # shape already checked by `_view_changes`
+    if "field" in rule.where and rule.field_key is None and cctx.catalog is not None:
+        try:
+            rule = rule.with_field_key(increment_field(cctx.catalog).key)
+        except Exception:  # noqa: BLE001 - no key: compiled by name, as before
+            logger.warning("label field key lookup failed", exc_info=True)
+    changes["base_filter"] = rule.to_json()
 
 
 def _kind_error(changes: dict, kind: str, cctx: ConditionContext) -> JSONResponse | None:
@@ -690,6 +781,7 @@ def _kind_schema(cctx: ConditionContext) -> dict:
                           for pid_, name in (cctx.people_names or {}).items() if name),
                          key=lambda p: (p["name"].casefold(), p["id"])),
         "connection": {"ref": "connection", "name": CONNECTION_PERSON},
+        "hasLabelField": _has_label_field(cctx),
     }
 
 
@@ -742,6 +834,7 @@ def schema_json(store, pid: str, cctx: ConditionContext) -> dict:
                           for pid_, name in (cctx.people_names or {}).items() if name),
                          key=lambda p: (p["name"].casefold(), p["id"])),
         "connection": {"ref": "connection", "name": CONNECTION_PERSON},
+        "hasLabelField": _has_label_field(cctx),
     }
 
 
@@ -887,6 +980,7 @@ def add_condition_routes(app: FastAPI) -> None:
         views = _views_json(store, ctx, None, notices, kind)
         return _json({"mode": _mode(store, ctx.pid, ctx.project),
                       "canCreateShared": allowed(ctx.access, "edit_rules"),
+                      "hasLabelField": kind == KIND and _catalog_has_label_field(store, ctx),
                       "views": views, "notices": notices})
 
     # declared before /views/{view}
@@ -956,6 +1050,7 @@ def add_condition_routes(app: FastAPI) -> None:
         messages = _condition_messages(changes, cctx)
         if messages:
             return _invalid(messages)
+        _stamp_label_key(changes, cctx)
         try:
             row = store.create_view(ctx.pid, kind, {**changes, "owner_key": _me(ctx) or None},
                                     ctx.user.upn, strip_foreign=src is not None,
@@ -1032,6 +1127,7 @@ def add_condition_routes(app: FastAPI) -> None:
         messages = _condition_messages(changes, cctx)
         if messages:
             return _invalid(messages)
+        _stamp_label_key(changes, cctx)
         if not changes:
             if version != current["version"]:
                 return _err("stale_view", 409, view=_view_json(current, ctx, cctx))
@@ -1272,6 +1368,9 @@ def _starter(store, ctx: ProjectCtx, body) -> JSONResponse:
                                                 tag_set["id"]: TagSet.from_json(tag_set)})
         views = presets.increment_views(tag_set, field.key, columns, names,
                                         append=bool(existing))
+        for v in views:  # stored as label presets (same meaning, `presets.expand_label`)
+            v["base_filter"] = presets.match_label(v["base_filter"], [tag_set],
+                                                   field.key) or v["base_filter"]
         if with_all and not any(_fold(v["name"]) == _fold(presets.ALL_RFIS) for v in existing):
             views.append(presets.all_rfis_view(columns, position=len(views)))
             if existing:
@@ -1344,7 +1443,8 @@ def _rebuild_increment_rules(store, ctx: ProjectCtx, body) -> JSONResponse:
                 return _err("view_changed", 409)
             ts, n = flagged[item["id"]]
             try:  # capacity first: one view that can't take the field never blocks the rest
-                rule = presets.increment_base_filter(n, key, ts)
+                presets.increment_base_filter(n, key, ts)
+                rule = presets.LabelRule(ts["id"], n, presets.LABEL_PLACES, key).to_json()
             except ValueError:
                 skipped.append({"id": view["id"], "name": view["name"]})
                 continue
@@ -1484,6 +1584,34 @@ def _settings_kind(name: str, kind, project) -> str | JSONResponse:
     return got
 
 
+def _tag_moves(store, ctx: ProjectCtx, cctx: ConditionContext, value: list
+               ) -> dict | JSONResponse:
+    """The Tags save preview (`cproject.tag_set_moves`) over the project's shared views and
+    the RFIs in scope NYA took part in; a view that can't use the new tag sets -> 422
+    `invalid_tag_set` naming it (nothing saved). A label outside the old range (e.g. INC 8
+    in a 1-6 set) is read once the range is widened, so such RFIs count as moves."""
+    new_ctx = replace(cctx, tag_sets={ts["id"]: TagSet.from_json(ts) for ts in value or []})
+    views = [v for v in store.list_views(ctx.pid, KIND, None) if v["visibility"] == "shared"]
+    if not views:
+        return {"rfis": 0, "views": 0, "moves": []}
+    old_rows = {r.data["id"]: r.data for r in ctx.runtime.views.try_scope(cctx, ctx.user)[0]}
+    # the scope can name tags too: RFIs entering or leaving it with the new tag sets move
+    new_scope = cproject.scope_predicate(store, ctx.pid, new_ctx)
+    if isinstance(new_scope, CompileError):  # served from the stored rows either way
+        new_rows = old_rows
+    else:
+        new_rows = {r.data["id"]: r.data for r in
+                    cproject.live_scope_rows(store, ctx.pid, new_ctx, scope=new_scope)[0]}
+    rows = list({**new_rows, **old_rows}.values())
+    try:
+        return cproject.tag_set_moves(views, rows, cctx, new_ctx,
+                                      in_old=lambda d: d["id"] in old_rows,
+                                      in_new=lambda d: d["id"] in new_rows)
+    except cproject.TagSetMoveError as e:
+        return _err("invalid_tag_set", 422,
+                    messages=[f"{e.view}: {e.message}" if e.view else e.message])
+
+
 def _add_settings_routes(app: FastAPI, name: str) -> None:
     path = f"/api/projects/{{pid}}/settings/{name}"
 
@@ -1513,8 +1641,21 @@ def _add_settings_routes(app: FastAPI, name: str) -> None:
         value, error = _check_settings(name, copy.deepcopy(body["value"]), store, ctx.pid, cctx)
         if error is not None:
             return error
+        moves = None
+        if name == "tags" and kind == KIND:
+            moves = _tag_moves(store, ctx, cctx, value)
+            if isinstance(moves, JSONResponse):
+                return moves
+            if moves["rfis"] and body.get("confirm") is not True:
+                return _err("moves_pending", 409, **moves)
         out = _save_settings(store, ctx, name, value, body["version"], kind)
-        return out if isinstance(out, JSONResponse) else _json(out)
+        if isinstance(out, JSONResponse):
+            return out
+        if moves is not None and moves["rfis"]:
+            store.add_audit(ctx.pid, ctx.user.upn, "tag_set_moves_confirmed",
+                            {"rfis": moves["rfis"], "views": moves["views"]})
+            out["moved"] = {"rfis": moves["rfis"], "views": moves["views"]}
+        return _json(out)
 
     get_settings.__name__ = f"get_settings_{name}"
     put_settings.__name__ = f"put_settings_{name}"
@@ -1628,10 +1769,9 @@ def _try_kind_condition(body: dict, kind: str, cctx: ConditionContext, target: s
 
 def _try_kind_base(body: dict, kind: str, cctx: ConditionContext, data: list[dict]) -> dict:
     base_def = body.get("baseFilter")
-    if isinstance(base_def, dict):
-        for cond in (base_def.get("include"), base_def.get("review")):
-            if isinstance(cond, dict) and cond.get("kind", kind) != kind:
-                return _failed([CONDITION_OTHER_KIND])
+    for cond in presets.base_conditions(base_def):
+        if cond.get("kind", kind) != kind:
+            return _failed([CONDITION_OTHER_KIND])
     base = compile_base(base_def, cctx)
     if isinstance(base, CompileError):
         return _failed(base.messages)

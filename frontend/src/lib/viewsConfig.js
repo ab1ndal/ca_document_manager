@@ -6,6 +6,9 @@ import { DEFAULT_KIND, normalizeKind } from "./itemKinds.js";
 import { SHARED_REASON, TRY_IT_FAILED, tryItErrorText } from "./views.js";
 import { saveScopeText } from "./columnsPanel.js";
 import { viewHasColumnsText } from "./internalColumnsPanel.js";
+import { labelPreset, presetProblem } from "./viewRule.js";
+
+export * from "./viewRule.js";
 
 export const STALE_VIEW_TEXT = "Someone else changed this view — your edit was not saved.";
 export const NO_EDITABLE_VIEWS = "You can't edit any views in this project yet. Save a view of your own from the RFI list.";
@@ -43,13 +46,16 @@ export function pickView(views, id) {
   return views.find((v) => v.id === id) ?? views[0] ?? null;
 }
 
-/** One row of the view list: {id, name, badge, hint}. */
+/** The list hint of a view built from the label form. */
+export const LABEL_VIEW_HINT = "Label view";
+
+/** One row of the view list: {id, name, badge, hint}; hint "Label view" for a label preset, else none. */
 export function viewListItem(view) {
   return {
     id: view.id,
     name: view.name,
     badge: view.visibility === "shared" ? "Shared" : "Only me",
-    hint: view.hasReview ? "Has a review pile" : "",
+    hint: isObject(view.rulePreset) && view.rulePreset.preset === "label" ? LABEL_VIEW_HINT : "",
   };
 }
 
@@ -76,10 +82,13 @@ export function reconcileListing(current, incoming, selectedId, dirty) {
 
 const hasReviewPile = (view) => isObject(view?.baseFilter) && isObject(view.baseFilter.review);
 
-/** Whether a view has a base filter at all (only then is the Base filter section offered). */
+/** Whether a view has a base filter at all (only then is "The rule" section offered). */
 export const hasBaseFilter = (view) => isObject(view?.baseFilter);
 
-/** The editable copy of a view. Conditions that are missing start empty. */
+/**
+ * The editable copy of a view. Conditions that are missing start empty. Its columns are edited
+ * only by Table columns (ColumnsPanel); Edit views leaves them as loaded, so it never sends them.
+ */
 export function draftFromView(view) {
   return {
     name: view.name ?? "",
@@ -90,6 +99,23 @@ export function draftFromView(view) {
     include: isObject(view.baseFilter?.include) ? view.baseFilter.include : emptyCondition(),
     review: hasReviewPile(view) ? view.baseFilter.review : emptyCondition(),
     usesReview: hasReviewPile(view),
+    // A label view is edited with the small form (`preset`); `custom` = the raw editor.
+    preset: labelPreset(view) ? { ...view.rulePreset, where: [...view.rulePreset.where] } : null,
+    custom: !labelPreset(view),
+  };
+}
+
+/**
+ * The draft turned into custom conditions ("Edit as custom conditions"): the raw editor opens
+ * on `start` ({include, review}); saving then sends them, replacing the label rule.
+ */
+export function draftToCustom(draft, start) {
+  return {
+    ...draft,
+    custom: true,
+    include: start.include,
+    review: start.review ?? draft.review,
+    usesReview: !!start.review,
   };
 }
 
@@ -108,8 +134,14 @@ export function draftChanges(draft, view, { canEditBase = false } = {}) {
   if (draft.query !== was.query) out.query = draft.query;
   if (!sameJson(draft.columns, was.columns)) out.columns = draft.columns;
   if (!sameJson(draft.filter, was.filter)) out.filter = draft.filter;
-  if (canEditBase && hasBaseFilter(view) && !sameJson(draftBaseFilter(draft), draftBaseFilter(was))) {
-    out.baseFilter = draftBaseFilter(draft);
+  if (canEditBase && hasBaseFilter(view)) {
+    if (!draft.custom && draft.preset) {
+      if (!sameJson(draft.preset, was.preset)) out.baseFilter = draft.preset;
+    } else if (!sameJson(draftBaseFilter(draft), draftBaseFilter(was)) || (labelPreset(view) && !isObject(view.baseFilter?.include))) {
+      // A stored preset turned custom always sends its conditions (the stored rule is no
+      // longer them); a recognised raw rule turned custom is already stored as conditions.
+      out.baseFilter = draftBaseFilter(draft);
+    }
   }
   return out;
 }
@@ -119,17 +151,29 @@ export const isDraftDirty = (draft, view, opts) => Object.keys(draftChanges(draf
 /** The PUT body: the version the draft started from plus only what changed. */
 export const putBody = (draft, view, opts) => ({ version: view.version, ...draftChanges(draft, view, opts) });
 
+// Section and editor words of Edit views; `noun` is the kind's plural ("RFIs", "submittals").
+export const NARROW_TITLE = "Narrow this view";
+export const RULE_TITLE = "The rule";
+export const REVIEW_TITLE = "Send to Needs review when";
+export const ADVANCED_TITLE = "Advanced";
+export const COLUMNS_LINE = "Columns are set in Table columns.";
+export const COLUMNS_LINK = "Open Table columns";
+export const listWhenTitle = (noun = "RFIs") => `List ${noun} when`;
+
 /** Problems that stop a save, in words: [] when it can go. */
-export function saveBlockers(draft, view, schema, { canEditBase = false } = {}) {
+export function saveBlockers(draft, view, schema, { canEditBase = false, noun = "RFIs" } = {}) {
   const out = [];
   if (!draft.name.trim()) out.push(NAME_REQUIRED);
   const add = (cond, where, opts) => {
     for (const e of clientErrors(cond, schema, opts)) out.push(`${where}: ${e.message}`);
   };
-  add(draft.filter, "Filter");
-  if (canEditBase && hasBaseFilter(view)) {
-    add(draft.include, "Include", { requireLeaf: true });
-    if (draft.usesReview) add(draft.review, "Send to review", { requireLeaf: true });
+  add(draft.filter, NARROW_TITLE);
+  if (canEditBase && hasBaseFilter(view) && !draft.custom && draft.preset) {
+    const bad = presetProblem(draft.preset);
+    if (bad) out.push(`${RULE_TITLE}: ${bad}`);
+  } else if (canEditBase && hasBaseFilter(view)) {
+    add(draft.include, listWhenTitle(noun), { requireLeaf: true });
+    if (draft.usesReview) add(draft.review, REVIEW_TITLE, { requireLeaf: true });
   }
   return out;
 }

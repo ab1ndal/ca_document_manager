@@ -1,20 +1,40 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Save } from "lucide-react";
+import { ChevronDown, Columns3, Save } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import ConditionEditor from "@/components/conditions/ConditionEditor";
 import TryItPanel from "@/components/conditions/TryItPanel";
-import { ColumnsEditor } from "@/components/columns/ColumnList";
-import { lockedKeys } from "@/lib/columnsPanel";
+import HowViewsWork from "@/components/views/HowViewsWork";
 import { useItemKind } from "@/hooks/useItemKind";
 import { BACK_TO_LOG, kindParam } from "@/lib/itemKinds";
 import { normalizeViews } from "@/lib/views";
 import { describeSetupError } from "@/lib/setup";
 import {
+  ADVANCED_TITLE,
+  COLUMNS_LINE,
+  COLUMNS_LINK,
+  CHANGE_RULE,
+  EDIT_AS_CUSTOM,
+  EDIT_AS_CUSTOM_CONFIRM,
+  NARROW_TITLE,
+  WHAT_TITLE,
+  customStartFor,
+  draftToCustom,
+  labelFormHelp,
+  labelOptions,
+  labelPlaces,
+  placeOffReason,
+  presetSentence,
+  ruleSentence,
+  togglePlace,
+  REVIEW_TITLE,
+  RULE_TITLE,
+  listWhenTitle,
   NO_EDITABLE_VIEWS,
   draftFromView,
   editableViews,
@@ -68,13 +88,15 @@ function ConditionWithTry({ api, label, value, onChange, schema, requireLeaf, em
 /**
  * Edit views (ConfigTab's page behind the Columns panel's "More view
  * settings"). Lists the views the user may edit, opening on `initialViewId` (the view shown in
- * the table) when it is one of them; each has a name, who sees it, its columns, its filter and
- * saved search text, and (with edit_settings) its base filter: "Include" and an optional "Send
- * to review". The save bar says who the save reaches. Saves with `PUT /views/{id}` + version;
- * if someone else saved first the returned view replaces the draft and the edit is dropped.
- * `api` is project-scoped. Words come from lib/viewsConfig.js.
+ * the table) when it is one of them; each has a name, who sees it, "Narrow this view", (with
+ * edit_settings) "The rule": "List RFIs when" and an optional "Send to Needs review when", and
+ * under Advanced its saved search text. Columns are not here: a line links to Table columns
+ * (`onOpenColumns(viewId)`, null = the line without the link). The save bar says who the save
+ * reaches. Saves with `PUT /views/{id}` + version; if someone else saved first the returned view
+ * replaces the draft and the edit is dropped. `api` is project-scoped. Words come from
+ * lib/viewsConfig.js.
  */
-export default function ViewsConfig({ api, initialListing, initialViewId = null, fieldSource, onReloadFields, onCancel, onSaved, onOpenSetupFields }) {
+export default function ViewsConfig({ api, initialListing, initialViewId = null, onCancel, onSaved, onOpenColumns = null }) {
   const ui = useItemKind();
   const kind = ui.kind;
   const [listing, setListing] = useState(() => initialListing || null);
@@ -85,23 +107,21 @@ export default function ViewsConfig({ api, initialListing, initialViewId = null,
   const [saving, setSaving] = useState(false);
   const [problem, setProblem] = useState([]);
   const [notice, setNotice] = useState("");
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [formOpen, setFormOpen] = useState(false);
 
   const views = useMemo(() => editableViews(listing), [listing]);
   const view = pickView(views, selectedId);
   const canEditBase = view?.canEditBase === true;
-  const opts = { canEditBase };
+  const opts = { canEditBase, noun: ui.countMany };
 
   // Latest values for the async load and the parent's callbacks: new function identities on a
   // parent render must not re-run effects, and a reply must see the current draft state.
   const latest = useRef({});
   const dirty = !!(view && draft && isDraftDirty(draft, view, opts));
   useEffect(() => {
-    latest.current = { listing, selectedId: view?.id ?? null, dirty, onReloadFields, initialListing };
+    latest.current = { listing, selectedId: view?.id ?? null, dirty, initialListing };
   });
-
-  useEffect(() => {
-    latest.current.onReloadFields?.();
-  }, []);
 
   // `withViews` false: the page already holds the listing, so only the schema is fetched.
   const load = useCallback(
@@ -144,12 +164,12 @@ export default function ViewsConfig({ api, initialListing, initialViewId = null,
   if (draftStamp !== stamp) {
     setDraftStamp(stamp);
     setDraft(view ? draftFromView(view) : null);
+    // Advanced starts open when it holds something (a saved search).
+    setAdvancedOpen(!!view?.query);
+    setFormOpen(false);
   }
 
   const set = (patch) => setDraft((d) => ({ ...d, ...patch }));
-  // Locks follow the saved copy: a required column saved as hidden keeps its switch.
-  const savedColumns = view?.columns;
-  const locked = useMemo(() => lockedKeys(savedColumns, kind), [savedColumns, kind]);
   const blockers = view && draft ? saveBlockers(draft, view, schema, opts) : [];
 
   const select = (id) => {
@@ -163,10 +183,10 @@ export default function ViewsConfig({ api, initialListing, initialViewId = null,
   const cancel = () => {
     if (!dirty || window.confirm(`You have unsaved changes. Discard them and go back to the ${ui.noun} list?`)) onCancel();
   };
-  // Leaving for Project setup → Fields drops unsaved edits too: same check as Cancel.
-  const openSetupFields = onOpenSetupFields
+  // Leaving for Table columns drops unsaved edits too: same check as Cancel.
+  const openColumns = onOpenColumns && view
     ? () => {
-        if (!dirty || window.confirm("You have unsaved changes. Discard them and open Project setup?")) onOpenSetupFields();
+        if (!dirty || window.confirm("You have unsaved changes. Discard them and open Table columns?")) onOpenColumns(view.id);
       }
     : null;
 
@@ -273,7 +293,108 @@ export default function ViewsConfig({ api, initialListing, initialViewId = null,
                       </Select>
                     </div>
                   </div>
-                  <div className="space-y-1.5">
+                </Section>
+
+                <Section title={NARROW_TITLE} hint={`Extra conditions: the view lists only its ${ui.countMany} that also match them.`}>
+                  <ConditionWithTry
+                    api={api}
+                    label={NARROW_TITLE}
+                    value={draft.filter}
+                    onChange={(filter) => set({ filter })}
+                    schema={schema}
+                    emptyText={`No extra conditions: the view lists every ${ui.countOne} its rule finds.`}
+                    tryTarget="filter"
+                    tryBodyValue={tryBody("filter", draft.filter, schema, { viewId: view.id, kind })}
+                  />
+                </Section>
+
+                <Section title={WHAT_TITLE}>
+                  <p className="text-sm leading-relaxed text-slate-800" data-testid="rule-sentence">
+                    {draft.preset && !draft.custom && JSON.stringify(draft.preset) !== JSON.stringify(view.rulePreset)
+                      ? presetSentence(draft.preset, ui, schema)
+                      : ruleSentence({ ...view, filter: null }, ui, schema)}
+                  </p>
+                  {canEditBase && draft.preset && !draft.custom ? (
+                    formOpen ? (
+                      <LabelForm
+                        preset={draft.preset}
+                        schema={schema}
+                        kind={kind}
+                        noun={ui.countMany}
+                        onChange={(preset) => set({ preset })}
+                        custom={customStartFor(view, draft.preset)}
+                        onCustom={(start) => {
+                          if (window.confirm(EDIT_AS_CUSTOM_CONFIRM)) setDraft((d) => draftToCustom(d, start));
+                        }}
+                      />
+                    ) : (
+                      <Button variant="outline" size="sm" onClick={() => setFormOpen(true)}>
+                        {CHANGE_RULE}
+                      </Button>
+                    )
+                  ) : null}
+                </Section>
+
+                {canEditBase && hasBaseFilter(view) && draft.custom ? (
+                  <Section
+                    title={RULE_TITLE}
+                    hint={`Which ${ui.countMany} NYA took part in belong to this view, before anyone accepts or rejects them.`}
+                  >
+                    <div className="space-y-4">
+                      <div className="space-y-2">
+                        <h4 className="text-sm font-semibold text-slate-900">{listWhenTitle(ui.countMany)}</h4>
+                        <ConditionEditor
+                          value={draft.include}
+                          schema={schema}
+                          onChange={(include) => set({ include })}
+                          requireLeaf
+                          label={listWhenTitle(ui.countMany)}
+                          emptyText="No conditions yet."
+                        />
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <Checkbox
+                          id="view-use-review"
+                          checked={draft.usesReview}
+                          onCheckedChange={(on) => set({ usesReview: on === true, review: draft.review ?? emptyCondition(kind) })}
+                        />
+                        <Label htmlFor="view-use-review" className="text-sm">{REVIEW_TITLE}…</Label>
+                      </div>
+                      {draft.usesReview ? (
+                        <ConditionEditor
+                          value={draft.review}
+                          schema={schema}
+                          onChange={(review) => set({ review })}
+                          requireLeaf
+                          label={REVIEW_TITLE}
+                          emptyText="No conditions yet."
+                        />
+                      ) : null}
+                      <TryItPanel api={api} target="base" body={tryBaseBody(draft, schema, view.id, kind)} />
+                    </div>
+                  </Section>
+                ) : null}
+
+                <p className="flex flex-wrap items-center gap-x-2 gap-y-1 px-1 text-sm text-slate-600">
+                  <Columns3 className="h-4 w-4 text-slate-400" aria-hidden="true" />
+                  <span>{COLUMNS_LINE}</span>
+                  {openColumns ? (
+                    <button
+                      type="button"
+                      onClick={openColumns}
+                      className="font-medium text-sky-700 underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600"
+                    >
+                      {COLUMNS_LINK}
+                    </button>
+                  ) : null}
+                </p>
+
+                <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen} className="rounded-xl border border-slate-200 bg-white shadow-sm">
+                  <CollapsibleTrigger className="group flex w-full items-center justify-between rounded-xl px-6 py-3 text-left text-base font-semibold text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600">
+                    {ADVANCED_TITLE}
+                    <ChevronDown className="h-4 w-4 text-slate-500 transition-transform group-data-[state=open]:rotate-180 motion-reduce:transition-none" aria-hidden="true" />
+                  </CollapsibleTrigger>
+                  <CollapsibleContent className="space-y-1.5 px-6 pb-5">
                     <Label htmlFor="view-query">Saved search</Label>
                     <Input
                       id="view-query"
@@ -286,76 +407,8 @@ export default function ViewsConfig({ api, initialListing, initialViewId = null,
                     <p id="view-query-hint" className="text-xs text-slate-600">
                       Matches {ui.searchMatches}. Filled into Search when this view is opened.
                     </p>
-                  </div>
-                </Section>
-
-                <Section title="Filter" hint={`Which ${ui.countMany} this view shows, on top of the project scope.`}>
-                  <ConditionWithTry
-                    api={api}
-                    label="Filter"
-                    value={draft.filter}
-                    onChange={(filter) => set({ filter })}
-                    schema={schema}
-                    emptyText={`No conditions — every ${ui.countOne} in scope is shown.`}
-                    tryTarget="filter"
-                    tryBodyValue={tryBody("filter", draft.filter, schema, { viewId: view.id, kind })}
-                  />
-                </Section>
-
-                {canEditBase && hasBaseFilter(view) ? (
-                  <Section
-                    title="Base filter"
-                    hint={`Which ${ui.countMany} count as part of this view, before anyone decides on them.`}
-                  >
-                    <div className="space-y-4">
-                      <div className="space-y-2">
-                        <h4 className="text-sm font-semibold text-slate-900">Include</h4>
-                        <ConditionEditor
-                          value={draft.include}
-                          schema={schema}
-                          onChange={(include) => set({ include })}
-                          requireLeaf
-                          label="Include"
-                          emptyText="No conditions yet."
-                        />
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <Checkbox
-                          id="view-use-review"
-                          checked={draft.usesReview}
-                          onCheckedChange={(on) => set({ usesReview: on === true, review: draft.review ?? emptyCondition(kind) })}
-                        />
-                        <Label htmlFor="view-use-review" className="text-sm">Use a review pile</Label>
-                      </div>
-                      {draft.usesReview ? (
-                        <div className="space-y-2">
-                          <h4 className="text-sm font-semibold text-slate-900">Send to review</h4>
-                          <ConditionEditor
-                            value={draft.review}
-                            schema={schema}
-                            onChange={(review) => set({ review })}
-                            requireLeaf
-                            label="Send to review"
-                            emptyText="No conditions yet."
-                          />
-                        </div>
-                      ) : null}
-                      <TryItPanel api={api} target="base" body={tryBaseBody(draft, schema, view.id, kind)} />
-                    </div>
-                  </Section>
-                ) : null}
-
-                <Section title={`Columns (${draft.columns.length})`} hint="Drag or use the arrows to reorder. Switch a column off to hide it.">
-                  <ColumnsEditor
-                    columns={draft.columns}
-                    onChange={(columns) => set({ columns })}
-                    fieldSource={fieldSource}
-                    viewId={view.id}
-                    locked={locked}
-                    onOpenSetupFields={openSetupFields}
-                    idPrefix="view-col"
-                  />
-                </Section>
+                  </CollapsibleContent>
+                </Collapsible>
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-4">
@@ -384,13 +437,82 @@ export default function ViewsConfig({ api, initialListing, initialViewId = null,
   );
 }
 
+/**
+ * The label form (Admin / PM): which label (the tag set's range, in the project's word) and
+ * where it may appear (ticks in the fixed order label field -> type -> title; at least one),
+ * plus "Edit as custom conditions" when the stored rule has conditions to start from.
+ */
+function LabelForm({ preset, schema, kind, noun, onChange, custom, onCustom }) {
+  const { start, off } = custom;
+  const options = labelOptions(preset.tagSet, schema);
+  const places = labelPlaces(kind);
+  const helpId = "label-form-help";
+  return (
+    <div className="space-y-4 rounded-lg border border-slate-200 bg-slate-50/60 p-4">
+      <div className="max-w-xs space-y-1.5">
+        <Label htmlFor="label-value">Label</Label>
+        <Select
+          value={Number.isInteger(preset.value) ? String(preset.value) : ""}
+          onValueChange={(v) => onChange({ ...preset, value: Number(v) })}
+        >
+          <SelectTrigger id="label-value" className="bg-white">
+            <SelectValue placeholder="Pick a label" />
+          </SelectTrigger>
+          <SelectContent>
+            {options.map((o) => (
+              <SelectItem key={o.value} value={String(o.value)}>{o.label}</SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+      <fieldset className="space-y-2" aria-describedby={helpId}>
+        <legend className="text-sm font-medium text-slate-900">Where the label may appear</legend>
+        {places.map((p) => {
+          const on = preset.where.includes(p.id);
+          const last = on && preset.where.length === 1;
+          const off = placeOffReason(p.id, schema, on);
+          const reasonId = `label-where-${p.id}-off`;
+          return (
+            <div key={p.id} className="flex flex-wrap items-center gap-2">
+              <Checkbox
+                id={`label-where-${p.id}`}
+                checked={on}
+                disabled={last || !!off}
+                aria-describedby={off ? reasonId : undefined}
+                onCheckedChange={(v) => onChange(togglePlace(preset, p.id, v === true))}
+              />
+              <Label
+                htmlFor={`label-where-${p.id}`}
+                className={off ? "text-sm font-normal text-slate-400" : "text-sm font-normal"}
+              >
+                {p.label}
+              </Label>
+              {off ? <span id={reasonId} className="text-xs text-slate-500">{off}</span> : null}
+            </div>
+          );
+        })}
+        <p id={helpId} className="text-xs text-slate-600">{labelFormHelp(noun)}</p>
+      </fieldset>
+      <div className="flex flex-wrap items-center gap-3 border-t border-slate-200 pt-3">
+        <Button variant="ghost" size="sm" disabled={!start} onClick={() => start && onCustom(start)}>
+          {EDIT_AS_CUSTOM}
+        </Button>
+        {off ? <p className="text-xs text-slate-500">{off}</p> : null}
+      </div>
+    </div>
+  );
+}
+
 // "Back to CA Log" only while nothing is unsaved; otherwise the save bar's Cancel / Save.
 function Header({ onCancel, showBack }) {
   return (
     <div className="flex flex-wrap items-center justify-between gap-4">
       <div>
         <h2 className="text-2xl font-semibold tracking-tight text-slate-900">Edit views</h2>
-        <p className="mt-1 text-sm text-slate-500">Name, who sees it, filter, search text and columns of each view you can edit.</p>
+        <p className="mt-1 text-sm text-slate-500">The name, who sees it and what each view you can edit lists.</p>
+        <div className="mt-1.5">
+          <HowViewsWork />
+        </div>
       </div>
       {showBack ? <Button variant="outline" onClick={onCancel}>{BACK_TO_LOG}</Button> : null}
     </div>

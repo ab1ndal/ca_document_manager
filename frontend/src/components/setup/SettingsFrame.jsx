@@ -9,7 +9,7 @@ import { settingsReadOnlyNote } from "@/lib/conditionsSetup";
  * note, and the Save / Discard bar. `children(editable)` renders once the document has loaded.
  *   context   the useConditionContext result (mode, schema)
  *   settings  the useSettingsDoc result      canEdit  can(project, "edit_settings")
- *   dirty / problem  from the section; `onSave()` resolves to null or {message, stale}; a stale save drops the draft (`onDiscard`)
+ *   dirty / problem  from the section; `onSave()` resolves to null or {saved: true, toast} when saved, else {message, stale}; a stale save drops the draft (`onDiscard`)
  */
 export default function SettingsFrame({ title, description, context, settings, canEdit, dirty, problem, onSave, onDiscard, onToast, children }) {
   const [busy, setBusy] = useState(false);
@@ -49,8 +49,8 @@ export default function SettingsFrame({ title, description, context, settings, c
     setError("");
     const failure = await onSave();
     setBusy(false);
-    if (!failure) {
-      onToast?.("Saved", "success");
+    if (!failure || failure.saved) {
+      onToast?.(failure?.toast || "Saved", "success");
       return;
     }
     if (failure.stale) onDiscard();

@@ -67,8 +67,6 @@ function ReviewBar({ ui, placement, onDecide, canDecide, allowDecide, pending })
   const row = placement.row;
   const busy = !!pending?.[row.id];
   const ident = numberLabel(row, ui) || `this ${ui.countOne}`;
-  // RFI views are increments; other kinds' saved views are just views
-  const scope = ui.kind === DEFAULT_KIND ? "increment" : "view";
   const off = !canDecide || busy;
   const showButtons = allowDecide && state.actions.length > 0;
 
@@ -90,12 +88,12 @@ function ReviewBar({ ui, placement, onDecide, canDecide, allowDecide, pending })
         {showButtons ? (
           <div className="flex shrink-0 gap-2">
             {state.actions.includes("accepted") ? (
-              <Button type="button" size="sm" variant="outline" className="border-emerald-200 text-emerald-700 hover:bg-emerald-50 hover:text-emerald-800" disabled={off} onClick={() => onDecide(row, "accepted")} aria-label={`Accept ${ui.noun} ${ident} into this ${scope}`}>
+              <Button type="button" size="sm" variant="outline" className="border-emerald-200 text-emerald-700 hover:bg-emerald-50 hover:text-emerald-800" disabled={off} onClick={() => onDecide(row, "accepted")} aria-label={`Accept ${ui.noun} ${ident} into this view`}>
                 <Check className="h-3.5 w-3.5" aria-hidden="true" /> Accept
               </Button>
             ) : null}
             {state.actions.includes("rejected") ? (
-              <Button type="button" size="sm" variant="outline" className="border-rose-200 text-rose-700 hover:bg-rose-50 hover:text-rose-800" disabled={off} onClick={() => onDecide(row, "rejected")} aria-label={`Reject ${ui.noun} ${ident} from this ${scope}`}>
+              <Button type="button" size="sm" variant="outline" className="border-rose-200 text-rose-700 hover:bg-rose-50 hover:text-rose-800" disabled={off} onClick={() => onDecide(row, "rejected")} aria-label={`Reject ${ui.noun} ${ident} from this view`}>
                 <X className="h-3.5 w-3.5" aria-hidden="true" /> Reject
               </Button>
             ) : null}

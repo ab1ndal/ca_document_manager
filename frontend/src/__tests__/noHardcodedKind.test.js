@@ -98,6 +98,9 @@ const RFI_WORDS_OK = new Set([
   // RFI callers and tests)
   "lib/viewGroups.js",
   "lib/views.js",
+  "lib/viewRule.js",
+  // the tag set save preview: the server lists RFI moves only (RFI views)
+  "lib/tagMoves.js",
   "lib/notices.js",
   "lib/internalEditing.js",
   "lib/columnsPanel.js",

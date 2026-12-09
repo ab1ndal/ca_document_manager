@@ -496,3 +496,117 @@ def test_all_submittals_preset_has_no_review(cli):
     assert preset["base_filter"] is None
     compiled = compile_condition(preset["filter"], cp.context(cli, PID, kind="submittal"))
     assert not isinstance(compiled, CompileError) and compiled.kind == "submittal"
+
+
+# ---------------------------------------------------------------- presets adopt | expand (edit-views Task 4)
+
+def _presets_cli(*argv):
+    return conditions_cli.main(["presets", *argv, "--project", PID])
+
+
+def _preset_store(store):
+    """The INC 1-6 views (field + type + title), a hand-edited copy, and seeded submittal
+    views (sub-inc-N + All submittals) with the Increment field named in the catalog."""
+    conditions_store(store)
+    fx.seed_increment_catalog(store, PID)
+    edited = fx.legacy_view(3)
+    edited.update(id="inc-3-edited", name="INC 3 edited")
+    edited["base_filter"]["include"]["root"]["any"].pop()  # one condition fewer: hand-edited
+    store.create_view(PID, "rfi", edited, "test")
+    assert conditions_cli.seed_submittal_views(store, PID, confirm=True)[0] == 0
+    return {v["id"]: v for k in ("rfi", "submittal") for v in store.list_all_views(PID, k)}
+
+
+def _rules(store):
+    return {v["id"]: v["base_filter"] for k in ("rfi", "submittal")
+            for v in store.list_all_views(PID, k)}
+
+
+def test_presets_adopt_dry_run_writes_nothing(cli, capsys):
+    before = _preset_store(cli)
+    n_audit = len(cli.list_audit(PID, limit=10_000))
+    assert _presets_cli("adopt") == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["changed"] is False and out["due"] == 12  # 6 RFI + 6 submittal views
+    assert out["views"]["INC 3 edited (inc-3-edited, shared)"] == "stays custom (edited by hand)"
+    assert out["views"]["INC 3 (inc-3, shared)"].startswith("-> preset: ")
+    assert {k: v["base_filter"] for k, v in before.items()} == _rules(cli)
+    assert len(cli.list_audit(PID, limit=10_000)) == n_audit
+
+
+def test_presets_adopt_confirm_then_expand_restores_exact_json(cli, capsys):
+    from backend.conditions import presets
+
+    before = _preset_store(cli)
+    raw = {k: v["base_filter"] for k, v in before.items()}
+    versions = {k: v["version"] for k, v in before.items()}
+    calls = []
+    real = cli.update_views
+    cli.update_views = lambda pid, due, by: calls.append(len(due)) or real(pid, due, by)
+    code, out = conditions_cli.presets_cmd(cli, PID, "adopt", confirm=True, by="op@nyase.com")
+    assert code == 0 and out["changed"] is True and calls == [12]  # one transaction
+    after = _rules(cli)
+    for n in range(1, 7):
+        stored = dict(after[f"inc-{n}"])
+        assert stored.pop("fieldKey")  # the label field's key, kept with the rule
+        assert stored == {"preset": presets.LABEL_PRESET,
+                          "v": presets.LABEL_RULE_VERSION, "tagSet": "inc",
+                          "value": n, "where": ["field", "type", "title"]}
+        assert after[f"sub-inc-{n}"]["where"] == ["title"]
+        assert cli.get_view_def(PID, f"inc-{n}")["version"] == versions[f"inc-{n}"] + 1
+    assert after["inc-3-edited"] == raw["inc-3-edited"]  # hand-edited: untouched
+    actions = [a["action"] for a in cli.list_audit(PID, limit=10_000)
+               if a["by"] == "op@nyase.com"]
+    assert actions.count("view_rules_to_presets") == 1 and "view_updated" in actions
+    # adopting again changes nothing
+    assert conditions_cli.presets_cmd(cli, PID, "adopt", confirm=True)[1]["changed"] is False
+    code, out = conditions_cli.presets_cmd(cli, PID, "expand", confirm=True)
+    assert code == 0 and out["changed"] is True and out["due"] == 12
+    restored = _rules(cli)
+    assert json.dumps(restored) == json.dumps(raw)  # the exact JSON, key order included
+
+
+def test_presets_adopt_without_label_field_keeps_field_rules(cli):
+    conditions_store(cli)  # no Increment field in the catalog: field + type + title rules
+    code, out = conditions_cli.presets_cmd(cli, PID, "adopt")  # match no preset shape
+    assert code == 0 and out["due"] == 0
+    assert set(out["views"].values()) == {"stays custom (edited by hand)"}
+
+
+def test_presets_sync_running_exit_1_nothing_written(cli, capsys, monkeypatch):
+    _preset_store(cli)
+    monkeypatch.setattr(conditions_cli, "RULES_LOCK_WAIT", 0)
+    before = _rules(cli)
+    with cli.try_sync_lock(PID) as held:
+        assert held is not None
+        assert _presets_cli("adopt", "--confirm") == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "sync_running"
+    assert _rules(cli) == before
+
+
+def test_presets_view_changed_meanwhile_exit_1(cli, monkeypatch):
+    from backend.errors import StaleView
+
+    _preset_store(cli)
+    before = _rules(cli)
+
+    def stale(*_a, **_k):
+        raise StaleView({"id": "inc-1", "version": 1})
+    monkeypatch.setattr(cli, "update_views", stale)
+    code, out = conditions_cli.presets_cmd(cli, PID, "adopt", confirm=True)
+    assert code == 1 and out["error"] == "view_changed" and _rules(cli) == before
+
+
+def test_presets_expand_unusable_preset_exit_1_and_unknown_project(cli, capsys):
+    from backend.conditions import presets
+
+    _preset_store(cli)
+    conditions_cli.presets_cmd(cli, PID, "adopt", confirm=True)
+    v = cli.get_view_def(PID, "inc-2")
+    gone = {**v["base_filter"], "tagSet": "gone"}
+    cli.update_views(PID, [("inc-2", {"base_filter": gone}, v["version"])], "test")
+    code, out = conditions_cli.presets_cmd(cli, PID, "expand", confirm=True)
+    assert code == 1 and out["failed"] == ["INC 2 (inc-2, shared)"]
+    assert cli.get_view_def(PID, "inc-2")["base_filter"] == gone
+    assert not presets.is_label_rule(cli.get_view_def(PID, "inc-1")["base_filter"])
+    assert conditions_cli.main(["presets", "adopt", "--project", "nope"]) == 2

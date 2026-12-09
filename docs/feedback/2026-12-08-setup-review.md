@@ -19,9 +19,9 @@ Status legend: `open` Â· `answered` (question, no build needed beyond wording) Â
 | 5 | Submittals are first-class like RFIs, not an optional add-on | feature | 2 | built, in 2.3.0 (pending deploy) |
 | 6 | Either document type can be turned off; both on at the start | feature | 2 | built, in 2.3.0 (pending deploy) |
 | 7 | Later: a library of standard log formats to pick from, with a preview of each | feature | 4 | planned |
-| 8 | "Add increment views" is UCSF wording: "Add project views" | wording | 1 | planned |
+| 8 | "Add increment views" is UCSF wording: "Add project views" | wording | 1 | built on feat/edit-views, waiting on user sign-off |
 | 9 | Scope vs "Received by NYA": is the second just the definition? How are specific NYA people assigned? | question + wording | 1 (wording) / 4 (people) | answered |
-| 10 | Tags "may or may not apply to a new project": what are they, how do they differ from views? | question + wording | 1 | answered |
+| 10 | Tags "may or may not apply to a new project": what are they, how do they differ from views? | question + wording | 1 | answered; guide + "How views work" built on feat/edit-views, waiting on user sign-off |
 | 11 | Like the RFI export used for field mapping, prompt users for an ACC submittal export too so submittal fields get mapped | feature | 2 | built, in 2.3.0 (pending deploy) |
 | 12 | NYA review time is contractual for RFIs and Submittals both: setup asks for each value | feature | 2 | built, in 2.3.0 (pending deploy) |
 | 13 | "Sync history" on Project setup gives nothing useful: give it value or remove it | UI | 2 | built, in 2.3.0 (pending deploy) |
@@ -30,7 +30,7 @@ Status legend: `open` Â· `answered` (question, no build needed beyond wording) Â
 | 16 | "Back to RFIs" should say "Back to CA Log" | wording | 1b | in progress |
 | 17 | NYA's company or role also times out (nya-parties 8-12 s) | bug | fix now | in progress |
 | 18 | Views: "Review rules" button looks clickable but isn't | bug | 1b | in progress |
-| 19 | "Edit views" panel looks too detailed and maybe unnecessary (e.g. the INC 3 view's rules) | UI | 2 (proposal first) | open |
+| 19 | "Edit views" panel looks too detailed and maybe unnecessary (e.g. the INC 3 view's rules) | UI | 2 (proposal first) | built on feat/edit-views, waiting on user sign-off |
 | 20 | Own custom filters inside a view: define, save, pick between them quickly (different from views) | feature | 4 (plan) | open |
 | 21 | An attached Excel log = ask what to do: map its columns to (new) app columns with types, preview, then one informed backfill; reorganize UCSF's 12-07 import the same way, never delete | feature | plan now | open |
 | 22 | "New" and "Highlights" take too much width in the frozen pane: show them compactly, e.g. small tags under the RFI # / Submittal # | UI | 1c (small) | open |

@@ -695,6 +695,27 @@ export default function MainPage({
     closeColumns();
     setShowConfig(true);
   };
+  // Edit views → "Open Table columns": back to the table with the sheet open on the view being
+  // edited (opened in the table first when another one is shown; a leave prompt may hold it).
+  // Only where the table offers Table columns itself.
+  const canOpenColumns = allowSettings && !isSetup && !firstRead;
+  const openColumnsFor = (id) => {
+    setShowConfig(false);
+    const target = listing?.views?.find((x) => x.id === id) ?? null;
+    if (!target || target.id === selectedView?.id) {
+      openColumns();
+      return;
+    }
+    guardLeave(() => {
+      leaveCheckedRef.current = true;
+      try {
+        openView(target, true);
+      } finally {
+        leaveCheckedRef.current = false;
+      }
+      openColumns();
+    }, target.name);
+  };
   const canOpenSetup = !!onOpenSetup && can(project, "manage_members");
   // Project setup scrolled to Fields (the setup page owns the `fields` anchor).
   const openSetupFields = () => {
@@ -1100,12 +1121,10 @@ export default function MainPage({
             {editorListingReady ? (
               <ConfigTab
                 api={api}
-                fieldSource={fieldSource}
-                onReloadFields={reloadFields}
                 onCancel={() => setShowConfig(false)} // closing re-reads the listing
                 viewsListing={listing}
                 initialViewId={selectedView?.id ?? null}
-                onOpenSetupFields={canOpenSetup ? openSetupFields : null}
+                onOpenColumns={canOpenColumns ? openColumnsFor : null}
                 onViewsSaved={(view) => setListing((l) => withView(l, view))}
               />
             ) : listingErr ? (

@@ -145,10 +145,10 @@ export default function ReviewPanel({ review = [], accepted = [], rejected = [],
                   <RowSummary row={row} onOpen={onOpen && ((r) => onOpen(r, review))} />
                   {allowDecide ? (
                     <div className="flex shrink-0 gap-2">
-                      <Button size="sm" variant="outline" className="border-emerald-200 text-emerald-700 hover:bg-emerald-50 hover:text-emerald-800" disabled={!canDecide || busy} onClick={() => onDecide(row, "accepted")} aria-label={`Accept ${ui.noun} ${ident} into this increment`}>
+                      <Button size="sm" variant="outline" className="border-emerald-200 text-emerald-700 hover:bg-emerald-50 hover:text-emerald-800" disabled={!canDecide || busy} onClick={() => onDecide(row, "accepted")} aria-label={`Accept ${ui.noun} ${ident} into this view`}>
                         <Check className="h-3.5 w-3.5" aria-hidden="true" /> Accept
                       </Button>
-                      <Button size="sm" variant="outline" className="border-rose-200 text-rose-700 hover:bg-rose-50 hover:text-rose-800" disabled={!canDecide || busy} onClick={() => onDecide(row, "rejected")} aria-label={`Reject ${ui.noun} ${ident} from this increment`}>
+                      <Button size="sm" variant="outline" className="border-rose-200 text-rose-700 hover:bg-rose-50 hover:text-rose-800" disabled={!canDecide || busy} onClick={() => onDecide(row, "rejected")} aria-label={`Reject ${ui.noun} ${ident} from this view`}>
                         <X className="h-3.5 w-3.5" aria-hidden="true" /> Reject
                       </Button>
                     </div>
