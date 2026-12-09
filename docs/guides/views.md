@@ -1,8 +1,7 @@
 # How views work
 
-A guide for Admins and PMs who set up the views of a project. It describes the Edit views page
-as it is being redesigned (feedback #19): label views set with a small form, plain-language
-rules, custom views with a simple condition list.
+A guide for Admins and PMs who set up the views of a project. Label views are set with a small
+form, every rule reads as a plain sentence, and custom views use a simple list of conditions.
 
 ## What a view is
 
