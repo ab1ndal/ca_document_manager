@@ -5,8 +5,9 @@ import { X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
 
-// shadcn's Sheet on Radix Dialog, right side only (the side the app's sheets use), styled like
-// the Edit filters sheet: slate overlay, white panel with a soft left shadow.
+// shadcn's Sheet on Radix Dialog, styled like the Edit filters sheet: slate overlay, white
+// panel with a soft shadow. Right side by default (the app's sheets); `side="left"` for the
+// setup steps on narrow screens.
 
 const Sheet = DialogPrimitive.Root
 const SheetTrigger = DialogPrimitive.Trigger
@@ -24,14 +25,22 @@ const SheetOverlay = React.forwardRef(({ className, ...props }, ref) => (
 ))
 SheetOverlay.displayName = DialogPrimitive.Overlay.displayName
 
-/** `closeLabel`: the ✕ button's accessible name (and tooltip). */
-const SheetContent = React.forwardRef(({ className, children, closeLabel = "Close", ...props }, ref) => (
+const SIDES = {
+  right:
+    "right-0 border-l shadow-[-8px_0_32px_-12px_rgba(15,23,42,0.25)] data-[state=open]:slide-in-from-right data-[state=closed]:slide-out-to-right",
+  left:
+    "left-0 border-r shadow-[8px_0_32px_-12px_rgba(15,23,42,0.25)] data-[state=open]:slide-in-from-left data-[state=closed]:slide-out-to-left",
+}
+
+/** `closeLabel`: the ✕ button's accessible name (and tooltip). `side`: "right" (default) or "left". */
+const SheetContent = React.forwardRef(({ className, children, closeLabel = "Close", side = "right", ...props }, ref) => (
   <SheetPortal>
     <SheetOverlay />
     <DialogPrimitive.Content
       ref={ref}
       className={cn(
-        "fixed inset-y-0 right-0 z-50 flex w-full flex-col border-l border-slate-200 bg-white shadow-[-8px_0_32px_-12px_rgba(15,23,42,0.25)] duration-200 ease-out focus:outline-none data-[state=open]:animate-in data-[state=open]:slide-in-from-right data-[state=closed]:animate-out data-[state=closed]:slide-out-to-right motion-reduce:animate-none sm:w-[min(30rem,94vw)]",
+        "fixed inset-y-0 z-50 flex w-full flex-col border-slate-200 bg-white duration-200 ease-out focus:outline-none data-[state=open]:animate-in data-[state=closed]:animate-out motion-reduce:animate-none sm:w-[min(30rem,94vw)]",
+        SIDES[side] || SIDES.right,
         className
       )}
       {...props}>

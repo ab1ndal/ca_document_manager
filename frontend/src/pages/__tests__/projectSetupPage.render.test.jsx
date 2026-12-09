@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
-// The setup page: the checklist shows while setting up (for those who manage the project) and
-// ticks "Add a PM" / "Name the fields" from what the People and Fields sections load; the
-// status sits at the bottom; `#fields` in the URL scrolls to the Fields section.
+// The setup page: the setup rail's steps show while setting up (for those who manage the
+// project) and tick "Add a PM" / "Name the fields" from what the People and Fields sections
+// load; "On this page" lists the sections shown; the status sits at the bottom; `#fields` in
+// the URL scrolls to the Fields section.
 import React from "react";
 import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
@@ -84,36 +85,61 @@ afterEach(() => {
   window.history.replaceState({}, "", "/");
 });
 
-describe("ProjectSetupPage checklist", () => {
-  it("ticks steps from the page's data and enables Make project active", async () => {
+describe("ProjectSetupPage setup rail", () => {
+  const rail = () => screen.getByRole("navigation", { name: "Project setup" });
+
+  it("ticks steps from the page's data; steps the server doesn't answer yet stay checking", async () => {
     renderPage();
-    const region = screen.getByRole("region", { name: "Set up this project" });
-    await waitFor(() => expect(region.textContent).toMatch(/1 PM on the project/));
-    await waitFor(() => expect(region.textContent).toMatch(/1 field holds values but has no name/));
-    await waitFor(() => expect(region.textContent).toMatch(/1 view: All RFIs/));
-    expect(region.textContent).toMatch(/5 of 5 done/);
-    expect(within(region).getByRole("button", { name: "Make project active" }).disabled).toBe(false);
+    await waitFor(() => expect(rail().textContent).toMatch(/1 PM on the project/));
+    await waitFor(() => expect(rail().textContent).toMatch(/1 field holds values but has no name/));
+    await waitFor(() => expect(rail().textContent).toMatch(/1 view: All RFIs/));
+    // connect, platform, PM, first sync, views done; ACC check and review time not answered yet
+    expect(rail().textContent).toMatch(/5 of 7 done/);
+    expect(within(rail()).getByRole("button", { name: "Make project active" }).disabled).toBe(true);
   });
 
-  it("keeps it disabled without a PM", async () => {
+  it("keeps the PM step open without a PM", async () => {
     renderPage({ api: stubApi({ members: [{ email: "s@example.com", role: "staff" }] }) });
-    const region = screen.getByRole("region", { name: "Set up this project" });
-    await waitFor(() => expect(region.textContent).toMatch(/Add at least one person with the PM role/));
-    expect(within(region).getByRole("button", { name: "Make project active" }).disabled).toBe(true);
+    await waitFor(() => expect(rail().textContent).toMatch(/Add at least one person with the PM role/));
   });
 
-  it("is not shown for an active project, nor to a PM who can't manage the project", () => {
+  it("reads the views of every enabled document type", async () => {
+    const api = stubApi();
+    renderPage({ api, project: project({ itemKinds: ["rfi", "submittal"] }) });
+    await waitFor(() => expect(api.get).toHaveBeenCalledWith("/views?kind=submittal", expect.anything()));
+  });
+
+  it("after setup, or for a PM: no steps, only On this page", () => {
     renderPage({ project: project({ status: "active" }) });
-    expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
+    expect(within(rail()).queryByRole("progressbar")).toBeNull();
+    expect(within(rail()).getByText("On this page")).toBeTruthy();
     cleanup();
     renderPage({ project: project({ permissions: PM }) });
-    expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
+    expect(within(rail()).queryByRole("button", { name: "Make project active" })).toBeNull();
   });
 
-  it("puts the checklist first, then the project status and (Admins) Delete project last", () => {
+  it("lists only the sections the page shows, each a real target", () => {
+    renderPage();
+    const nav = within(rail()).getByText("On this page").parentElement;
+    const ids = within(nav).getAllByRole("link").map((a) => a.getAttribute("href").slice(1));
+    expect(ids).toContain("details");
+    expect(ids).toContain("delete-project");
+    expect(ids).not.toContain("highlights"); // no onOpenHighlights here
+    for (const id of ids) expect(document.getElementById(id), id).toBeTruthy();
+  });
+
+  it("an unknown source: no ACC section, said in words", () => {
+    renderPage({ project: project({ source: "procore" }) });
+    const region = screen.getByRole("region", { name: "Source" });
+    expect(region.textContent).toMatch(/This project's source isn't supported by this version of the app/);
+    expect(screen.queryByRole("region", { name: "ACC" })).toBeNull();
+    expect(within(rail()).queryByRole("link", { name: /Connect ACC/ })).toBeNull();
+  });
+
+  it("puts Details first, then the project status and (Admins) Delete project last", () => {
     const { container } = renderPage();
     const sections = [...container.querySelectorAll("main > section")];
-    expect(sections[0].id).toBe("setup-checklist");
+    expect(sections[0].id).toBe("details");
     expect(sections.at(-2).id).toBe("project-status");
     expect(sections.at(-1).id).toBe("delete-project");
   });

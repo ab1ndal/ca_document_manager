@@ -268,6 +268,7 @@ export function describeSyncError(code) {
 
 const CODE_MESSAGES = {
   project_exists: "A project with that ID already exists — choose another.",
+  source_not_available: "That source can't be set up yet. Pick Autodesk Construction Cloud (ACC).",
   initials_taken: "Someone on this project already uses those initials — try another set.",
   // people (project directory, the NYA list)
   person_inactive: "That person was marked inactive. Pick someone else, or make them active again first.",

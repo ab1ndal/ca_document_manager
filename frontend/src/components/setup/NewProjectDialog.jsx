@@ -2,6 +2,7 @@ import React, { useId, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import {
   Dialog,
   DialogContent,
@@ -13,16 +14,21 @@ import {
 import { Note } from "@/components/setup/parts";
 import { useReturnFocus } from "@/hooks/useReturnFocus";
 import { PROJECT_ID_HINT, describeSetupError, suggestProjectId, validateProjectId } from "@/lib/setup";
+import { COMING_LATER, DEFAULT_SOURCE, SOURCES, SOURCE_HELP, SOURCE_LABEL, findSource, isPickable } from "@/lib/sources";
 
 const TIMEOUT_MS = 8000;
 
 /**
- * Admin only: create a project (status "Setting up") from a name and an ID. The ID follows
+ * Admin only: create a project (status "Setting up") from its source, a name and an ID. The
+ * source (where its RFIs and submittals come from) picks the setup steps and is never changed
+ * later; only ACC can be picked today, the others are listed as coming later. The ID follows
  * the name until edited by hand. `onCreated(project)` opens it; a failure there is shown here.
  */
 export default function NewProjectDialog({ api, open, onOpenChange, onCreated }) {
   const nameId = useId();
   const idId = useId();
+  const sourceId = useId();
+  const [source, setSource] = useState(DEFAULT_SOURCE);
   const [name, setName] = useState("");
   const [id, setId] = useState("");
   const [idEdited, setIdEdited] = useState(false);
@@ -32,6 +38,7 @@ export default function NewProjectDialog({ api, open, onOpenChange, onCreated })
   const returnFocus = useReturnFocus();
 
   const reset = () => {
+    setSource(DEFAULT_SOURCE);
     setName("");
     setId("");
     setIdEdited(false);
@@ -56,7 +63,9 @@ export default function NewProjectDialog({ api, open, onOpenChange, onCreated })
     setSaving(true);
     setError("");
     try {
-      const project = await api.post("/api/projects", { id: projectId, name: name.trim() }, { timeoutMs: TIMEOUT_MS });
+      // an older server ignores `source` and creates an ACC project (the only one it knows)
+      const body = { id: projectId, name: name.trim(), source };
+      const project = await api.post("/api/projects", body, { timeoutMs: TIMEOUT_MS });
       await onCreated(project);
       onOpenChange(false);
       reset();
@@ -73,10 +82,42 @@ export default function NewProjectDialog({ api, open, onOpenChange, onCreated })
         <DialogHeader className="text-left">
           <DialogTitle className="text-base">New project</DialogTitle>
           <DialogDescription className="text-pretty text-slate-600">
-            It starts in Setting up. Next you'll connect ACC, choose the ACC project and add people.
+            {findSource(source)?.nextSteps}
           </DialogDescription>
         </DialogHeader>
         <form id={`${idId}-form`} onSubmit={submit} noValidate className="flex flex-col gap-4">
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor={sourceId}>{SOURCE_LABEL}</Label>
+            <Select value={source} onValueChange={(v) => isPickable(v) && setSource(v)} disabled={saving}>
+              <SelectTrigger id={sourceId} className="bg-white" aria-describedby={`${sourceId}-help`}>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {SOURCES.map((s) => (
+                  <SelectItem
+                    key={s.id}
+                    value={s.id}
+                    disabled={!s.available}
+                    // inactive: muted, no hover tint, "Coming later" in the item itself (never a tooltip)
+                    className="data-[disabled]:text-slate-400 data-[disabled]:opacity-100 [&>span:last-child]:flex-1"
+                  >
+                    <span className="flex w-full items-baseline justify-between gap-4">
+                      <span>{s.name}</span>
+                      {s.available ? null : (
+                        <span className="text-xs text-slate-500">
+                          <span className="sr-only">, </span>
+                          {COMING_LATER}
+                        </span>
+                      )}
+                    </span>
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <p id={`${sourceId}-help`} className="text-xs text-slate-500">
+              {SOURCE_HELP}
+            </p>
+          </div>
           <div className="flex flex-col gap-1.5">
             <Label htmlFor={nameId}>Name</Label>
             <Input
