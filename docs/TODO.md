@@ -25,6 +25,18 @@ Ops: App Setting `MALLOC_ARENA_MAX=2` on `nya-cadocmgr-api` (2026-12-08 ~20:05 P
 
 **New machine checklist:** `git fetch`; `poetry install`; `cd frontend && npm ci`; local DB: `scripts/local_db_setup.py` then `scripts/local_db_refresh.py` (`docs/runbooks/local-db.md`); `.env.production` from Key Vault only if live access is needed. Git-ignored files stay on the first machine: `backups/` (UCSF ACC submittal export, alert-rule JSON, Excel samples), `.env.local`, `.env.production`.
 
+### User answers (2026-12-09, asked one by one)
+- **#22 sort:** add an **"Only new" toggle** above the table (shows only New / Updated rows). To build.
+- **Excel import Q1:** re-import replaces by default **only cells still exactly as the last import left them**; app edits win.
+- **Excel import Q2:** when an import brings a column the app lacks: **ask which columns to import, what each is called in the app and its value type, then import the values; flag every cell with an issue for manual correction.** (Not "pick a view": update the plan's mapping step.)
+- **Excel import Q3:** fill-only imports: **PM and Admin only**.
+- **12-07 audit:** not approved as asked. User: **"There is some resolution needed between Engr and Engineer assigned"**, and **"Engineer assigned" is empty right now** in the app. Next session: find out why it is empty (read-only check, ask first), then design how Engr (Excel / old Text columns) and the "Engineer assigned" Person column are reconciled - through the import's mapping, never by deleting data.
+- **View labels:** **any freeform way of writing a label** should work (not only word + number; e.g. "Package A"). Re-plan the tag parser / label rule for free-form values.
+- **INC 8:** **widen UCSF's label set to 1-8 and add an INC 8 view** (use the Tags save preview; check moves before confirming).
+- **Golden test file** (`tests/golden/view_presets_rfis.json.gz`): **OK to commit**.
+- **RFI-access limit:** **fix now** - prove the ACC account through whichever document type is on (identify via the landing kind), keeping the compare-and-set.
+- Still to ask: sign-off of `PENDING_USER_SIGNOFF` examples (after reading `docs/guides/views.md`), and OK for `presets adopt` on the live DB (after 2.4.0 deploys).
+
 ### Waiting on the user (one at a time)
 - [ ] **(you)** Tick off comments #1-#22 in `docs/feedback/2026-12-08-setup-review.md` (statuses there: built / pending sign-off).
 - [ ] **(you)** UCSF review times: Project setup -> Document types: RFIs **5**, Submittals **10** business days (until saved: RFIs 7 calendar, Submittals 21 business).
