@@ -1,5 +1,5 @@
-"""The document kinds the app reads (the only list of them): RFIs (always on) and submittals
-(per project, `projects.item_kinds`). Pure; the RFI rules are taken from `rfi_rules`, the
+"""The document kinds the app reads (the only list of them): RFIs and submittals, each on or
+off per project (`projects.item_kinds`; at least one stays on). Pure; the RFI rules are taken from `rfi_rules`, the
 submittal ones from `submittal_rules`, never copied."""
 from __future__ import annotations
 
@@ -13,6 +13,8 @@ logger = logging.getLogger(__name__)
 RFI = "rfi"
 SUBMITTAL = "submittal"
 ALL_KINDS = (RFI, SUBMITTAL)
+# The kinds a new project starts with (both on; the row default stays ["rfi"] for old paths).
+NEW_PROJECT_KINDS = (RFI, SUBMITTAL)
 
 
 @dataclass(frozen=True)
@@ -55,8 +57,10 @@ def spec(kind: str) -> KindSpec:
 
 
 def enabled_kinds(project: dict) -> tuple[str, ...]:
-    """The kinds a project reads, in `ALL_KINDS` order; RFIs always. Unknown values in the
-    stored list are skipped with a warning (never an error: the project keeps working)."""
+    """The kinds a project reads: the stored list in `ALL_KINDS` order (RFIs only when listed;
+    a list without `rfi` means RFIs are off). No stored list -> RFIs. Unknown values are
+    skipped with a warning; an empty / all-unknown / non-list value -> RFIs with a warning (a
+    project never has no kind; never an error: the project keeps working)."""
     stored = project.get("item_kinds")
     if stored is None:
         return (RFI,)
@@ -67,4 +71,13 @@ def enabled_kinds(project: dict) -> tuple[str, ...]:
     unknown = [k for k in stored if k not in SPECS]
     if unknown:
         logger.warning("project %s: unknown item kinds %s ignored", project.get("id"), unknown)
-    return tuple(k for k in ALL_KINDS if k == RFI or k in stored)
+    kinds = tuple(k for k in ALL_KINDS if k in stored)
+    if not kinds:
+        logger.warning("project %s: no item kind on (%r); RFIs only", project.get("id"), stored)
+        return (RFI,)
+    return kinds
+
+
+def landing_kind(project: dict) -> str:
+    """The kind a project opens on: its first enabled kind (`ALL_KINDS` order; RFIs when on)."""
+    return enabled_kinds(project)[0]

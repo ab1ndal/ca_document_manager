@@ -75,6 +75,7 @@ from backend.store import (
     LEGACY_CONNECTION_ID,
     PLATFORM_PROJECT_LOCKED,
     PROJECT_DATA_TABLES,
+    SUBMITTAL_DATA_TABLES,
     SETTINGS_AUDIT_ACTIONS,
     UNSET,
     Credentials,
@@ -555,6 +556,13 @@ class InMemoryStore:
                 "directory_people": sum(1 for k in self._directory if k[0] == project_id),
             }
             assert tuple(counts) == PROJECT_DATA_TABLES
+            sub = {
+                "submittals": self._subs, "submittal_derived": self._sub_derived,
+                "submittal_crawl": self._sub_crawl, "submittal_lookups": self._sub_lookups,
+                "submittal_sync_state": self._sub_sync, "item_kind_state": self._kind_state,
+                "submittal_revisions": self._sub_revs}
+            counts.update({t: sum(1 for k in sub[t] if k[0] == project_id) for t in sub})
+            assert tuple(counts) == PROJECT_DATA_TABLES + SUBMITTAL_DATA_TABLES
             return counts
 
     def register_existing(self, project_id, name, by, seed_people) -> dict:
@@ -564,7 +572,8 @@ class InMemoryStore:
             if project_id in self._projects:
                 raise ValueError(f"project {project_id!r} already exists")
             legacy = self._conns.get(LEGACY_CONNECTION_ID)
-            counts = self.project_row_counts(project_id)
+            counts = {t: n for t, n in self.project_row_counts(project_id).items()
+                      if t in PROJECT_DATA_TABLES}  # today's table set, as Postgres reports
             if legacy is None and not any(counts.values()):
                 raise ValueError(f"nothing to register under {project_id!r}")
             if legacy is not None and project_id in self._conns:
@@ -644,15 +653,16 @@ class InMemoryStore:
                             "project_id": project_id, "action": action,
                             "detail": copy.deepcopy(detail)})
 
-    def create_project(self, project_id, name, connector, by) -> dict:
+    def create_project(self, project_id, name, connector, by, item_kinds=None) -> dict:
         check_new_project(project_id, connector)
+        kinds = checked_item_kinds(["rfi"] if item_kinds is None else item_kinds)
         with self._lock:
             if project_id in self._projects:
                 raise ValueError(f"project {project_id!r} already exists")
             now = self.now()
             self._projects[project_id] = {
                 "id": project_id, "name": name, "connector": connector,
-                "connector_settings": {}, "item_kinds": ["rfi"], "scope": default_scope(),
+                "connector_settings": {}, "item_kinds": kinds, "scope": default_scope(),
                 "status": "setup", "created_at": now, "created_by": by,
                 "updated_at": now, "updated_by": by,
                 "scope_version": 0, "scope_hash": None, "involvement_hash": None,

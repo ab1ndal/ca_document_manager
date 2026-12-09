@@ -12,13 +12,38 @@ def test_enabled_kinds_defaults_to_rfi(caplog):
     assert item_kinds.enabled_kinds({"item_kinds": None}) == ("rfi",)
     assert item_kinds.enabled_kinds({}) == ("rfi",)
     assert item_kinds.enabled_kinds({"item_kinds": ["rfi"]}) == ("rfi",)
-    assert item_kinds.enabled_kinds({"item_kinds": ["submittal"]}) == ("rfi", "submittal")
     assert item_kinds.enabled_kinds({"item_kinds": ["submittal", "rfi"]}) == \
         ("rfi", "submittal")
     with caplog.at_level(logging.WARNING, logger="backend.item_kinds"):
         assert item_kinds.enabled_kinds({"id": "p1", "item_kinds": ["rfi", "bogus"]}) == \
             ("rfi",)
     assert any("bogus" in r.getMessage() for r in caplog.records)
+
+
+def test_enabled_kinds_stored_without_rfi():
+    """A stored list without `rfi` means RFIs off (setup flow): RFIs are not forced on."""
+    assert item_kinds.enabled_kinds({"item_kinds": ["submittal"]}) == ("submittal",)
+    assert item_kinds.enabled_kinds({"item_kinds": ("submittal",)}) == ("submittal",)
+
+
+@pytest.mark.parametrize("stored", [[], (), ["bogus"], ["RFI", "x"], "rfi", 3])
+def test_enabled_kinds_empty_or_unknown_falls_back_to_rfi(stored, caplog):
+    """A project never has no kind: empty / all-unknown / not a list -> RFIs, with a WARNING."""
+    with caplog.at_level(logging.WARNING, logger="backend.item_kinds"):
+        assert item_kinds.enabled_kinds({"id": "p1", "item_kinds": stored}) == ("rfi",)
+    assert any(r.levelno == logging.WARNING for r in caplog.records)
+
+
+def test_landing_kind():
+    assert item_kinds.landing_kind({}) == "rfi"
+    assert item_kinds.landing_kind({"item_kinds": ["rfi", "submittal"]}) == "rfi"
+    assert item_kinds.landing_kind({"item_kinds": ["submittal"]}) == "submittal"
+    assert item_kinds.landing_kind({"item_kinds": []}) == "rfi"
+
+
+def test_new_project_kinds():
+    assert item_kinds.NEW_PROJECT_KINDS == ("rfi", "submittal")
+    assert set(item_kinds.NEW_PROJECT_KINDS) <= set(item_kinds.ALL_KINDS)
 
 
 def test_kind_constants():

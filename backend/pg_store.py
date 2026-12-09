@@ -66,6 +66,7 @@ from backend.store import (
     PLATFORM_CONFIG_PREFIXES,
     PLATFORM_PROJECT_LOCKED,
     PROJECT_DATA_TABLES,
+    SUBMITTAL_DATA_TABLES,
     CATALOG_FIELD_COLS,
     CATALOG_OPTION_COLS,
     SETTINGS_AUDIT_ACTIONS,
@@ -1339,17 +1340,19 @@ class PostgresStore:
     # ------------------------------------------------------------ register existing
 
     @staticmethod
-    def _row_counts(conn, project_id) -> dict[str, int]:
-        # table names come from the PROJECT_DATA_TABLES constant, never from input
+    def _row_counts(conn, project_id, tables=PROJECT_DATA_TABLES) -> dict[str, int]:
+        # table names come from the PROJECT_DATA_TABLES / SUBMITTAL_DATA_TABLES constants,
+        # never from input
         sql = " UNION ALL ".join(
             f"SELECT '{t}', count(*) FROM {t} WHERE project_id = %(pid)s"
-            for t in PROJECT_DATA_TABLES)
+            for t in tables)
         rows = dict(conn.execute(sql, {"pid": project_id}).fetchall())
-        return {t: int(rows.get(t, 0)) for t in PROJECT_DATA_TABLES}
+        return {t: int(rows.get(t, 0)) for t in tables}
 
     def project_row_counts(self, project_id) -> dict[str, int]:
         with self._tx() as conn:
-            return self._row_counts(conn, project_id)
+            return self._row_counts(conn, project_id,
+                                    PROJECT_DATA_TABLES + SUBMITTAL_DATA_TABLES)
 
     def register_existing(self, project_id, name, by, seed_people) -> dict:
         check_new_project(project_id, "acc")
@@ -1453,18 +1456,20 @@ class PostgresStore:
                         (project_id,)).fetchone() is None:
             raise KeyError(project_id)
 
-    def create_project(self, project_id, name, connector, by) -> dict:
+    def create_project(self, project_id, name, connector, by, item_kinds=None) -> dict:
         check_new_project(project_id, connector)
+        kinds = checked_item_kinds(["rfi"] if item_kinds is None else item_kinds)
         now = self.now()
         try:
             with self._tx() as conn:
                 row = conn.execute(
                     # conditions_mode named (the column default is still 'legacy')
                     "INSERT INTO projects (id, name, connector, scope, status, conditions_mode,"
-                    " created_at, created_by, updated_at, updated_by)"
-                    " VALUES (%s, %s, %s, %s, 'setup', 'conditions', %s, %s, %s, %s)"
+                    " item_kinds, created_at, created_by, updated_at, updated_by)"
+                    " VALUES (%s, %s, %s, %s, 'setup', 'conditions', %s, %s, %s, %s, %s)"
                     f" RETURNING {_PROJECT_COLS}",
-                    (project_id, name, connector, Jsonb(default_scope()), now, by, now, by)
+                    (project_id, name, connector, Jsonb(default_scope()), Jsonb(kinds),
+                     now, by, now, by)
                 ).fetchone()
                 self._audit(conn, project_id, by, "project_created",
                             {"name": name, "connector": connector})

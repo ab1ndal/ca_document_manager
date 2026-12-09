@@ -135,6 +135,7 @@ PROJECT_DATA_TABLES = ("app_config", "review_decisions", "rfis", "sync_state", "
 # The submittal tables (migration 22; `project_id` on every one). Not in PROJECT_DATA_TABLES:
 # `register_existing` reports today's table set (submittals only exist after a project row
 # does, so registering never finds any), and unregister keeps them like `rfis`.
+# `project_row_counts` counts them too (after PROJECT_DATA_TABLES).
 SUBMITTAL_DATA_TABLES = ("submittals", "submittal_derived", "submittal_crawl",
                          "submittal_lookups", "submittal_sync_state", "item_kind_state",
                          "submittal_revisions")
@@ -697,15 +698,22 @@ def kind_config_key(key: str) -> str | None:
     return None
 
 
+NO_KIND_ON = "no_kind_on"
+
+
 def checked_item_kinds(kinds) -> list[str]:
-    """`set_item_kinds` input -> the stored list (`ALL_KINDS` order, `rfi` always kept);
-    an unknown kind or a non-list -> ValueError."""
+    """`set_item_kinds` / `create_project` input -> the stored list (`ALL_KINDS` order; `rfi`
+    only when given: a list without it means RFIs off). An unknown kind or a non-list ->
+    ValueError; an empty list -> ValueError("no_kind_on") (at least one kind stays on)."""
     if isinstance(kinds, (str, bytes)) or not isinstance(kinds, (list, tuple, set, frozenset)):
         raise ValueError("item kinds must be a list")
     bad = sorted(str(k) for k in kinds if k not in item_kinds.ALL_KINDS)
     if bad:
         raise ValueError(f"unknown item kinds {bad}")
-    return [k for k in item_kinds.ALL_KINDS if k == item_kinds.RFI or k in kinds]
+    out = [k for k in item_kinds.ALL_KINDS if k in kinds]
+    if not out:
+        raise ValueError(NO_KIND_ON)
+    return out
 
 
 def plan_submittal_derivation(row: "SubmittalDerivation", now: datetime, user: str | None,
@@ -2583,8 +2591,9 @@ class Store(Protocol):
         ...
 
     def set_item_kinds(self, project_id: str, kinds: list[str], by: str) -> dict:
-        """The project's enabled kinds (`item_kinds.ALL_KINDS` order, `rfi` always kept; an
-        unknown kind -> ValueError, unknown project -> KeyError) with `updated_at` /
+        """The project's enabled kinds (`checked_item_kinds`: `item_kinds.ALL_KINDS` order, `rfi`
+        only when given; an unknown kind or an empty list (`no_kind_on`) -> ValueError, nothing
+        written; unknown project -> KeyError) with `updated_at` /
         `updated_by` under the project row lock, audited `item_kinds_set` {before, after}
         when it changed. Returns the project row."""
         ...
@@ -2831,11 +2840,13 @@ class Store(Protocol):
         ...
 
     # projects, members, audit (`by` = the acting user's upn; unknown project -> KeyError)
-    def create_project(self, project_id: str, name: str, connector: str, by: str) -> dict:
+    def create_project(self, project_id: str, name: str, connector: str, by: str,
+                       item_kinds: list[str] | None = None) -> dict:
         """New project in status `setup`, `conditions_mode` "conditions" (named in the
         INSERT; the column default is still 'legacy' until the schema contract),
-        `highlight_source` "rules". Bad id/connector or
-        duplicate id -> ValueError."""
+        `highlight_source` "rules", `item_kinds` = `checked_item_kinds(item_kinds)` (None ->
+        ["rfi"], today's default, so the CLIs keep their behaviour). Bad id/connector/kinds or
+        duplicate id -> ValueError, nothing created."""
         ...
 
     def get_project(self, project_id: str) -> dict | None:
@@ -3214,7 +3225,9 @@ class Store(Protocol):
 
     # registering the existing (pre-projects) project in place
     def project_row_counts(self, project_id: str) -> dict[str, int]:
-        """Rows under `project_id` in each of PROJECT_DATA_TABLES (read only)."""
+        """Rows under `project_id` in each of PROJECT_DATA_TABLES, then each of
+        SUBMITTAL_DATA_TABLES, in that order (read only). Any row in `rfis` / `sync_state` /
+        `submittals` / `submittal_sync_state` pins the platform project."""
         ...
 
     def register_existing(self, project_id: str, name: str, by: str,

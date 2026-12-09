@@ -1400,6 +1400,19 @@ def test_project_detail_platform_project_locked_flag(env):
     assert r.status_code == 409  # the flag and the store's refusal agree
 
 
+def test_project_detail_platform_project_locked_by_submittals(env):
+    """A project that synced only submittals is locked too (flag and store agree)."""
+    pid = _fresh(env)
+    url = f"/api/projects/{pid}"
+    assert env.http.put(f"{url}/platform-project", headers=ADMIN_AUTH,
+                        json=PLATFORM).status_code == 200
+    env.store.start_sync(pid, "incremental", item_kind="submittal")
+    assert env.http.get(url, headers=ADMIN_AUTH).json()["platformProjectLocked"] is True
+    r = env.http.put(f"{url}/platform-project", headers=ADMIN_AUTH,
+                     json={**PLATFORM, "projectId": "plat-c"})
+    assert r.status_code == 409
+
+
 def test_platform_project_change_clears_lookups_when_unlocked(env):
     pid = _fresh(env)
     url = f"/api/projects/{pid}/platform-project"

@@ -786,7 +786,7 @@ def _still_admin(settings: Settings, upn: str | None, emails=()) -> bool:
 
 # Rows that pin the platform project: the store refuses a different pick once any exist (a held
 # sync lock refuses it too, but only for the length of a sync).
-_PLATFORM_PINNING_TABLES = ("rfis", "sync_state")
+_PLATFORM_PINNING_TABLES = ("rfis", "sync_state", "submittals", "submittal_sync_state")
 
 
 def _platform_of(project: dict) -> str | None:
