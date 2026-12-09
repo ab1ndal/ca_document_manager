@@ -679,6 +679,9 @@ def test_sync_status_kind(clock, monkeypatch):
     assert sub["detailCompleteAt"] == clock().isoformat()
     assert sub["sourceName"] == "fake"  # the ACC adapter's shows as "ACC" (test below)
     assert sub["running"] is False and sub["firstReadRunning"] is False
+    # the setup status line's times (a full warning run counts as a success)
+    assert sub["lastFullSuccessAt"] == clock().isoformat()
+    assert sub["lastIncrementalSuccessAt"] is None and sub["stale"] is True
     assert body["sync"] == before  # the RFI key is untouched by the submittal run
     # a running submittal run shows here, never as the RFI `sync.running`
     run = GatedRun(_ok("incremental"))

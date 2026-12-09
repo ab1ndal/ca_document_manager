@@ -47,6 +47,15 @@ def test_create_project_source_defaults_to_acc_and_both_kinds_on(clock):
     assert r.json()["source"] == "acc" and r.json()["itemKinds"] == ["rfi", "submittal"]
 
 
+def test_project_list_carries_enabled_kinds(clock):
+    """The list answers each project's enabled kinds, so a first visit knows its landing kind."""
+    env = enable_env(clock)
+    assert put_kinds(env, ["submittal"]).status_code == 200
+    (entry,) = [p for p in env.http.get("/api/projects", headers=PM_AUTH).json()["projects"]
+                if p["id"] == P]
+    assert entry["itemKinds"] == ["submittal"]
+
+
 def test_create_project_explicit_acc_source(clock):
     env = enable_env(clock, enable=False)
     r = env.http.post("/api/projects", headers=ADMIN_AUTH,

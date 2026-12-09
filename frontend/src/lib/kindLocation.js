@@ -62,14 +62,21 @@ export function resolveKind({ requested = null, remembered = null, enabled = [DE
   return { kind: fallback, refused: null };
 }
 
+/** Whether `project` (a list entry or the detail) carries its enabled kinds (`itemKinds`). */
+export const knowsKinds = (project) =>
+  Array.isArray(project?.itemKinds) && project.itemKinds.some(isKnown);
+
 /**
- * Whether choosing the kind needs the project's enabled kinds (its detail): a non-RFI kind asked
- * or remembered, or nothing at all (a first visit: the landing kind depends on the project).
- * RFIs asked (an `?rfi=` link) or remembered show at once; when RFIs turned out to be off, the
- * page moves to the landing kind once the detail says so.
+ * Whether choosing the kind needs the project's enabled kinds from its detail: never when
+ * `project` (the list entry) already carries them (`itemKinds`, newer servers); else a non-RFI
+ * kind asked or remembered, or nothing at all (a first visit: the landing kind depends on the
+ * project). RFIs asked (an `?rfi=` link) or remembered show at once; when RFIs turned out to be
+ * off, the page moves to the landing kind once the detail says so.
  */
-export const needsEnabledKinds = (requested, remembered) =>
-  requested != null ? requested !== DEFAULT_KIND : remembered !== DEFAULT_KIND;
+export const needsEnabledKinds = (requested, remembered, project = null) => {
+  if (knowsKinds(project)) return false;
+  return requested != null ? requested !== DEFAULT_KIND : remembered !== DEFAULT_KIND;
+};
 
 /** The toast for an old link to a kind the project has not switched on. */
 export const kindOffText = (kind) =>

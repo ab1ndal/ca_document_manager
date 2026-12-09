@@ -53,4 +53,15 @@ describe("setup rail helpers", () => {
     expect(railWarning({ status: "setup", connection: { connected: false } })).toBeNull();
     expect(railWarning({ status: "archived", connection: { connected: false } })).toBeNull();
   });
+
+  it("warns when an enabled kind's sync fails (the status line's words), never for a kind that is off", () => {
+    const failing = { lastIncrementalSuccessAt: "2026-12-08T17:00:00Z", lastError: "acc_disconnected" };
+    expect(railWarning({ status: "active", connection: { connected: true }, itemKinds: ["rfi", "submittal"],
+      sync: { lastIncrementalSuccessAt: "2026-12-08T17:00:00Z" }, kinds: { submittal: failing } })).toEqual({
+      text: "Submittals: sync failing. The ACC connection has expired — reconnect to resume syncing.",
+      target: "sync-status",
+    });
+    expect(railWarning({ status: "active", connection: { connected: true }, itemKinds: ["submittal"],
+      sync: failing, kinds: { submittal: { lastFullSuccessAt: "2026-12-08T10:00:00Z" } } })).toBeNull();
+  });
 });

@@ -1,6 +1,8 @@
 // The setup rail's "On this page" list and its scroll-spy, and the one warning row it shows
 // once the project is set up. Pure: the page says which sections it renders, the component
 // feeds the IntersectionObserver entries in.
+import { kindUi } from "./itemKinds.js";
+import { kindStatuses } from "./syncStatus.js";
 
 /** Every section the setup page can show, in page order: {id, label}. */
 export const PAGE_SECTIONS = Object.freeze([
@@ -38,12 +40,14 @@ export function activeSection(order, visible, previous = null) {
 
 /**
  * The rail's warning row on an active project, when something needs action: {text,
- * target} or null. Today: the ACC connection is gone. (The sync status line adds its problem
- * words here later.)
+ * target} or null. The ACC connection gone first, else the first enabled kind whose sync fails
+ * (the sync status line's problem, linking to it).
  */
-export function railWarning(project) {
+export function railWarning(project, now = new Date()) {
   if (!project || project.status !== "active") return null;
   const conn = project.connection;
   if (conn && conn.connected === false) return { text: "ACC disconnected. Reconnect it to keep syncing.", target: "connection" };
+  const failing = kindStatuses(project, now).find((l) => l.status.state === "failing");
+  if (failing) return { text: `${kindUi(failing.kind).nounPlural}: sync failing. ${failing.status.reason}`, target: "sync-status" };
   return null;
 }

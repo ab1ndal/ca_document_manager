@@ -29,6 +29,7 @@ import { DEFAULT_KIND, SUBMITTAL } from "./lib/itemKinds";
 import {
   enabledKinds,
   kindOffText,
+  knowsKinds,
   needsEnabledKinds,
   readRememberedKind,
   rememberKind,
@@ -74,6 +75,15 @@ function writePeopleLink(who = "") {
   for (const k of ADMIN_PARAMS) url.searchParams.delete(k);
   url.searchParams.set("tab", "people");
   if (who) url.searchParams.set("who", who.slice(0, 100));
+  window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
+}
+
+// "See recent syncs" (project setup's sync status, Admins): the admin page's Server tab, whose
+// "Recent syncs" lists every project's runs.
+function writeServerTabLink() {
+  const url = new URL(window.location.href);
+  for (const k of ADMIN_PARAMS) url.searchParams.delete(k);
+  url.searchParams.set("tab", "server");
   window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
 }
 
@@ -281,17 +291,20 @@ function Workspace({ api, onLogout }) {
   const detailState =
     detail?.id === projectId ? "ready" : detailFailed === projectId ? "error" : "loading";
 
-  // The kind shown: RFIs asked or remembered never wait; another kind (asked or remembered), or
-  // none (a first visit: the landing kind is the project's first enabled kind) waits for the
-  // project's detail, which says which kinds are on. RFIs turned off: the page moves to the
-  // landing kind once the detail is in. A detail that failed to load shows RFIs (nothing is
-  // refused: the kinds are unknown).
+  // The kind shown: a list entry carrying `itemKinds` (newer servers) decides at once; else RFIs
+  // asked or remembered never wait, and another kind (asked or remembered), or none (a first
+  // visit: the landing kind is the project's first enabled kind) waits for the project's
+  // detail, which says which kinds are on. RFIs turned off: the page moves to the landing kind
+  // once the kinds are known. A detail that failed to load (with a list without kinds) shows
+  // RFIs (nothing is refused: the kinds are unknown).
   const rememberedKind = projectId ? readRememberedKind(projectId) : null;
-  const kindPending = !!project && detailState === "loading" && needsEnabledKinds(kindAsked, rememberedKind);
+  const kindPending =
+    !!project && detailState === "loading" && needsEnabledKinds(kindAsked, rememberedKind, project);
+  const kindsKnown = detailState === "ready" || knowsKinds(project);
   const kindChoice = useMemo(() => {
-    if (detailState !== "ready") return { kind: DEFAULT_KIND, refused: null };
+    if (!kindsKnown) return { kind: DEFAULT_KIND, refused: null };
     return resolveKind({ requested: kindAsked, remembered: rememberedKind, enabled: enabledKinds(project) });
-  }, [detailState, kindAsked, rememberedKind, project]);
+  }, [kindsKnown, kindAsked, rememberedKind, project]);
   const kind = kindPending ? null : kindChoice.kind;
   // an old link to a kind that is off: said once (the page's first toast); the ask is dropped,
   // and so are the refused kind's page parameters (its view, group, `?rfi=` / `?submittal=`)
@@ -513,6 +526,7 @@ function Workspace({ api, onLogout }) {
             onNewProject={openNewProject}
             onOpenAdmin={openAdmin}
             onOpenFirmList={me?.isAdmin ? (person) => { writePeopleLink(person?.name || ""); showPage(ADMIN_PAGE); } : undefined}
+            onOpenRecentSyncs={me?.isAdmin ? () => { writeServerTabLink(); showPage(ADMIN_PAGE); } : undefined}
             onProjectChanged={refreshProject}
             detailState={detailState}
             onRetryDetail={retryDetail}

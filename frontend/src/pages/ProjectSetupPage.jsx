@@ -13,7 +13,7 @@ import FieldsSection from "@/components/setup/FieldsSection";
 import ArchivedColumnsSection from "@/components/setup/ArchivedColumnsSection";
 import LogLayoutsSection from "@/components/setup/LogLayoutsSection";
 import ViewsSection from "@/components/setup/ViewsSection";
-import SyncHistorySection from "@/components/setup/SyncHistorySection";
+import SyncStatusLine from "@/components/setup/SyncStatusLine";
 import ProjectStatusSection from "@/components/setup/ProjectStatusSection";
 import DeleteProjectSection from "@/components/setup/DeleteProjectSection";
 import SetupRail from "@/components/setup/SetupRail";
@@ -127,6 +127,7 @@ export default function ProjectSetupPage({
   onNewProject,
   onOpenAdmin,
   onOpenFirmList,
+  onOpenRecentSyncs,
   onProjectChanged,
   onLogout,
   initialNotice,
@@ -396,6 +397,13 @@ export default function ProjectSetupPage({
                 onChanged={onProjectChanged}
                 onToast={toast}
               />
+              <SyncStatusLine
+                key={`sync-status-${project.id}`}
+                api={api}
+                project={project}
+                canSeeRuns={can(project, "manage_members")}
+                onOpenRecentSyncs={onOpenRecentSyncs}
+              />
               <PlatformProjectSection
                 api={api}
                 project={project}
@@ -421,7 +429,6 @@ export default function ProjectSetupPage({
               onReviewTime={reportReviewTime}
             />
           ) : null}
-          {can(project, "manage_members") ? <SyncHistorySection key={`sync-history-${project.id}`} api={api} /> : null}
           <PeopleSection
             key={`people-${project.id}`}
             api={api}
