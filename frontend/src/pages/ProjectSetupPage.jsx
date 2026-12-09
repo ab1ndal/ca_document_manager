@@ -16,7 +16,7 @@ import ViewsSection from "@/components/setup/ViewsSection";
 import SyncHistorySection from "@/components/setup/SyncHistorySection";
 import ProjectStatusSection from "@/components/setup/ProjectStatusSection";
 import DeleteProjectSection from "@/components/setup/DeleteProjectSection";
-import SetupChecklist from "@/components/setup/SetupChecklist";
+import SetupRail from "@/components/setup/SetupRail";
 import DocumentTypesSection from "@/components/setup/DocumentTypesSection";
 import KindSwitch from "@/components/KindSwitch";
 import { BACK_TO_LOG, DEFAULT_KIND, kindParam, kindUi } from "@/lib/itemKinds";
@@ -26,7 +26,9 @@ const ConditionSettings = React.lazy(() => import("@/components/setup/ConditionS
 import { Note, Section } from "@/components/setup/parts";
 import { can } from "@/lib/projects";
 import { goToSection } from "@/lib/focus";
-import { showChecklist } from "@/lib/setupChecklist";
+import { checklistSteps, showChecklist } from "@/lib/setupChecklist";
+import { pageSections, railWarning } from "@/lib/setupRail";
+import { UNKNOWN_SOURCE_TEXT, knownSource } from "@/lib/sources";
 import { normalizeViews } from "@/lib/views";
 import { PROJECT_STATUSES, showConditionSettings } from "@/lib/setup";
 
@@ -36,7 +38,7 @@ const VIEWS_TIMEOUT_MS = 8000;
 function DetailPending({ state, onRetry }) {
   if (state === "error") {
     return (
-      <Section title="ACC">
+      <Section id="acc" title="ACC">
         <Note tone="error">
           Couldn't load this project's ACC connection and project.{" "}
           {onRetry ? (
@@ -49,7 +51,7 @@ function DetailPending({ state, onRetry }) {
     );
   }
   return (
-    <Section title="ACC">
+    <Section id="acc" title="ACC">
       <div className="flex flex-col gap-2.5" aria-busy="true" aria-label="Loading the ACC connection and project">
         {[0, 1, 2, 3].map((i) => (
           <div key={i} className="h-4 w-2/3 animate-pulse rounded bg-slate-100 motion-reduce:animate-none" />
@@ -154,7 +156,8 @@ export default function ProjectSetupPage({
   const reportMissing = useCallback((n) => setMissingFor({ projectId, n }), [projectId]);
   const members = membersFor?.projectId === projectId ? membersFor.members : null;
   const missingNames = missingFor?.projectId === projectId ? missingFor.n : undefined;
-  useScrollToHash(`${detailState}|${members ? "m" : ""}|${missingNames ?? ""}|${viewsListing?.state ?? ""}`);
+  const settled = `${detailState}|${members ? "m" : ""}|${missingNames ?? ""}|${viewsListing?.state ?? ""}`;
+  useScrollToHash(settled);
 
   const viewsReq = useRef(0);
   // Fetch only (no state change before the reply), so the mount effect sets state only in callbacks.
@@ -198,6 +201,40 @@ export default function ProjectSetupPage({
         : null;
 
 
+  // The setup steps' "Create the views" is per enabled document type: the page's own kind comes
+  // from the Views section's listing, the others are read here (only while the steps show).
+  const checklistOn = showChecklist(project);
+  const kinds = enabledKinds(project);
+  const otherKindsKey = checklistOn ? kinds.filter((k) => k !== ui.kind).join(",") : "";
+  const [otherViews, setOtherViews] = useState(null); // {projectId, byKind: {<kind>: array | false}}
+  useEffect(() => {
+    if (!otherKindsKey) return undefined;
+    let live = true;
+    const put = (k, value) => {
+      if (!live) return;
+      setOtherViews((cur) => {
+        const byKind = cur?.projectId === projectId ? cur.byKind : {};
+        return { projectId, byKind: { ...byKind, [k]: value } };
+      });
+    };
+    for (const k of otherKindsKey.split(",")) {
+      api.get(`/views?${kindParam(k)}`, { timeoutMs: VIEWS_TIMEOUT_MS }).then(
+        (raw) => {
+          const listing = normalizeViews(raw);
+          put(k, listing ? listing.views.filter((v) => v.visibility === "shared") : false);
+        },
+        () => put(k, false)
+      );
+    }
+    return () => {
+      live = false;
+    };
+  }, [api, projectId, otherKindsKey]);
+  const viewsByKind = {
+    ...(otherViews?.projectId === projectId ? otherViews.byKind : {}),
+    [ui.kind]: sharedViews,
+  };
+
   // A platform-project save can clear (or confirm) the ACC account: re-read the connection too.
   const refreshAll = useCallback(async () => {
     const fresh = await onProjectChanged();
@@ -215,6 +252,29 @@ export default function ProjectSetupPage({
 
   const canConnect = can(project, "connect");
   const status = PROJECT_STATUSES.find((s) => s.value === project.status);
+  const source = knownSource(project);
+  // The steps (while setting up, for those who can activate), from the page's data. The ACC
+  // checks, review times and imports aren't passed yet: those steps read "checking", never
+  // "done".
+  const steps = checklistOn
+    ? checklistSteps({ project, detailReady: detailState === "ready", members, missingNames, views: viewsByKind, kinds })
+    : null;
+  const showDocumentTypes = can(project, "manage_project") || (can(project, "edit_settings") && kinds.length > 1);
+  // The sections this page shows, for the rail's "On this page" (same conditions as below).
+  const shownSections = [
+    "details",
+    "acc",
+    showDocumentTypes && "document-types",
+    "people",
+    canManageMembers && "fields",
+    can(project, "edit_settings") && "archived-columns",
+    can(project, "edit_settings") && "log-formats",
+    canManageMembers && "views",
+    conditionSettings && isRfi && "rules",
+    onOpenHighlights && "highlights",
+    "project-status",
+    can(project, "manage_project") && "delete-project",
+  ].filter(Boolean);
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-white via-slate-50 to-sky-50 text-slate-900">
@@ -251,7 +311,18 @@ export default function ProjectSetupPage({
           </div>
         </header>
 
-        <main className="mx-auto flex w-full max-w-4xl flex-col gap-4 pb-10 pt-2">
+        <div className="mx-auto flex w-full max-w-[73.5rem] flex-col pt-2 lg:flex-row lg:items-start lg:gap-6">
+        <SetupRail
+          api={api}
+          steps={steps}
+          sections={pageSections(shownSections)}
+          warning={railWarning(project)}
+          unknownSource={!source}
+          settled={settled}
+          onActivated={onProjectChanged}
+          onToast={toast}
+        />
+        <main className="flex w-full min-w-0 max-w-4xl flex-1 flex-col gap-4 pb-10">
           <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 px-1">
             <h2 className="text-2xl font-semibold tracking-tight text-balance">Project setup</h2>
             <span className="min-w-0 truncate text-base text-slate-500">{project.name || "Untitled project"}</span>
@@ -268,18 +339,6 @@ export default function ProjectSetupPage({
             </Note>
           ) : null}
 
-          {showChecklist(project) ? (
-            <SetupChecklist
-              api={api}
-              project={project}
-              detailReady={detailState === "ready"}
-              members={members}
-              missingNames={missingNames}
-              views={isRfi ? sharedViews : null}
-              onActivated={onProjectChanged}
-              onToast={toast}
-            />
-          ) : null}
           <ProjectDetails
             // re-seed the form whenever the server's name changes
             key={JSON.stringify([project.id, project.name])}
@@ -289,7 +348,11 @@ export default function ProjectSetupPage({
             onSaved={onProjectChanged}
             onToast={toast}
           />
-          {detailState === "ready" ? (
+          {!source ? (
+            <Section id="acc" title="Source">
+              <Note tone="warning">{UNKNOWN_SOURCE_TEXT}</Note>
+            </Section>
+          ) : detailState === "ready" ? (
             <Section id="acc" title="ACC">
               <ConnectionSection
                 api={api}
@@ -311,7 +374,7 @@ export default function ProjectSetupPage({
           ) : (
             <DetailPending state={detailState} onRetry={onRetryDetail} />
           )}
-          {can(project, "manage_project") || (can(project, "edit_settings") && enabledKinds(project).length > 1) ? (
+          {showDocumentTypes ? (
             <DocumentTypesSection
               key={`document-types-${project.id}`}
               api={api}
@@ -365,13 +428,17 @@ export default function ProjectSetupPage({
           ) : null}
           {/* scope / received / tags: the RFI settings (another kind's come with its views) */}
           {conditionSettings && isRfi ? (
-            <React.Suspense fallback={null}>
-              <ConditionSettings key={`conditions-${project.id}`} api={api} canEdit={can(project, "edit_settings")} onToast={toast} />
-            </React.Suspense>
+            // one link target for the three sections ("On this page")
+            <div id="rules" tabIndex={-1} className="flex scroll-mt-16 flex-col gap-4 focus:outline-none lg:scroll-mt-4">
+              <React.Suspense fallback={null}>
+                <ConditionSettings key={`conditions-${project.id}`} api={api} canEdit={can(project, "edit_settings")} onToast={toast} />
+              </React.Suspense>
+            </div>
           ) : null}
 
           {onOpenHighlights ? (
             <Section
+              id="highlights"
               title="Highlight rules"
               description={`Which ${ui.countMany} get marked for attention, with a named color, in the table and the export.`}
               actions={
@@ -398,6 +465,7 @@ export default function ProjectSetupPage({
             <DeleteProjectSection key={`delete-${project.id}`} api={api} project={project} onDeleted={onProjectChanged} />
           ) : null}
         </main>
+        </div>
       </div>
       <Toaster toasts={toasts} onDismiss={dismissToast} onHold={holdToast} />
     </div>

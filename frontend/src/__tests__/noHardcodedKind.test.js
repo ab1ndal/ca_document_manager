@@ -73,8 +73,8 @@ const RFI_WORDS_OK = new Set([
   "components/setup/ViewsSection.jsx",
   "components/setup/ScopeSection.jsx",
   "components/setup/ReceivedSection.jsx",
-  "components/setup/SetupChecklist.jsx",
-  "lib/setupChecklist.js",
+  // the source picker speaks of the project's RFIs and submittals
+  "lib/sources.js",
   "lib/fieldsSetup.js",
   "components/setup/FieldsSection.jsx",
   "lib/fieldDefaults.js",

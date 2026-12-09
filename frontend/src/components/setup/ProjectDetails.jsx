@@ -43,14 +43,14 @@ export default function ProjectDetails({ api, project, canEdit, onSaved, onToast
 
   if (!canEdit) {
     return (
-      <Section title="Details">
+      <Section id="details" title="Details">
         <Facts rows={[{ label: "Name", value: project.name || "Untitled project" }]} />
       </Section>
     );
   }
 
   return (
-    <Section title="Details" description="The name everyone sees.">
+    <Section id="details" title="Details" description="The name everyone sees.">
       <form onSubmit={submit} className="flex flex-col gap-4" noValidate>
         <div className="flex max-w-xl flex-col gap-1.5">
           <Label htmlFor={nameId}>Name</Label>
