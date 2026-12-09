@@ -4,6 +4,7 @@ import React from "react";
 import { describe, it, expect } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { UnnamedHeader } from "../RFITable.jsx";
+import { DEFAULT_COL_DEF } from "@/lib/gridDefaults";
 import ErrorBoundary from "../ErrorBoundary.jsx";
 import { NAME_MISSING } from "@/lib/fieldCatalog";
 
@@ -12,6 +13,14 @@ describe("UnnamedHeader", () => {
     const html = renderToStaticMarkup(<UnnamedHeader displayName="Unnamed field 2" />);
     expect(html).toContain("Unnamed field 2");
     expect(html).toContain(NAME_MISSING);
+  });
+});
+
+describe("table headers", () => {
+  it("wrap when they overflow and the header row grows to fit", () => {
+    expect(DEFAULT_COL_DEF.wrapHeaderText).toBe(true);
+    expect(DEFAULT_COL_DEF.autoHeaderHeight).toBe(true);
+    expect(DEFAULT_COL_DEF.resizable).toBe(true);
   });
 });
 

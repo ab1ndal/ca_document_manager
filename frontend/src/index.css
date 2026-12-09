@@ -38,6 +38,18 @@ button {
   font-family: inherit;
 }
 
+/* Wrapped table headers (wrapHeaderText): at most 3 lines, then an ellipsis, so a long name
+   never makes the header row taller than that. Words break only when one alone is too long. */
+.ag-header-cell-wrap-text .ag-header-cell-text {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+
 /* RFI table zones by column: the team's NYA columns are tinted (header and cells) and a click
    there selects the cell instead of opening the RFI, so they never show the "open" pointer. */
 .ag-header-cell.nya-header {

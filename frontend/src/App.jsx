@@ -523,7 +523,6 @@ function Workspace({ api, onLogout }) {
           <ProjectSetupPage
             key={project.id}
             kind={kind}
-            onSwitchKind={switchKind}
             api={api.forProject(project.id)}
             me={me}
             project={project}

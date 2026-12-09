@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AllCommunityModule, ModuleRegistry, themeQuartz } from 'ag-grid-community';
 import { AgGridReact } from 'ag-grid-react';
+import { DEFAULT_COL_DEF } from '@/lib/gridDefaults';
 import { Button } from "@/components/ui/button";
 import { Badge, NewStateBadge, NyaBadge } from "@/components/Badges";
 import { formatDate, formatDateTime } from "@/lib/dates";
@@ -358,14 +359,6 @@ function latestReader() {
 }
 const ROW_SELECTION = { mode: 'singleRow', checkboxes: false, enableClickSelection: true };
 
-const DEFAULT_COL_DEF = {
-  sortable: true,
-  resizable: true,
-  filter: true,
-  wrapText: true,
-  autoHeight: true,
-  cellStyle: { wordBreak: 'normal', lineHeight: '1.5', paddingTop: '8px', paddingBottom: '8px', textAlign: 'left', whiteSpace: 'pre-wrap' },
-};
 
 /** Header text of an unnamed field's column, with its "Name missing" mark (sort/filter stay AG Grid's). */
 export function UnnamedHeader({ displayName }) {

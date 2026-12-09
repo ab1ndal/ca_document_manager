@@ -18,9 +18,8 @@ import ProjectStatusSection from "@/components/setup/ProjectStatusSection";
 import DeleteProjectSection from "@/components/setup/DeleteProjectSection";
 import SetupRail from "@/components/setup/SetupRail";
 import DocumentTypesSection from "@/components/setup/DocumentTypesSection";
-import KindSwitch from "@/components/KindSwitch";
 import { BACK_TO_LOG, DEFAULT_KIND, kindParam, kindUi } from "@/lib/itemKinds";
-import { enabledKinds, kindHref, switchKinds } from "@/lib/kindLocation";
+import { enabledKinds } from "@/lib/kindLocation";
 // Loaded on demand: keeps the condition editor out of the first-paint bundle.
 const ConditionSettings = React.lazy(() => import("@/components/setup/ConditionSettings"));
 import { Note, Section } from "@/components/setup/parts";
@@ -167,7 +166,6 @@ export default function ProjectSetupPage({
   detailState = "ready",
   onRetryDetail,
   kind = DEFAULT_KIND,
-  onSwitchKind,
 }) {
   // The setup page follows the header's document type (the project's landing kind unless
   // another is chosen): Fields, NYA columns and Views are the kind's; the project, ACC, people
@@ -363,12 +361,8 @@ export default function ProjectSetupPage({
               onOpenAdmin={onOpenAdmin}
             />
           </div>
-          <KindSwitch
-            kinds={switchKinds(project, ui.kind)}
-            value={ui.kind}
-            hrefFor={(k) => `${kindHref(project.id, k)}&page=setup`}
-            onSwitch={onSwitchKind}
-          />
+          {/* no RFIs / Submittals switcher here (2026-12-09 feedback): it lives on the CA log only;
+              the page follows the kind chosen there (remembered by App) */}
           <div className="flex flex-wrap items-center justify-end gap-3">
             <Button variant="outline" onClick={onBack}>
               <ArrowLeft aria-hidden="true" />

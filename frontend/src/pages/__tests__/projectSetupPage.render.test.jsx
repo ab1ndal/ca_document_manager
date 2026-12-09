@@ -195,6 +195,12 @@ describe("ProjectSetupPage setup rail", () => {
     expect(document.getElementById("rules")).toBeNull();
   });
 
+  it("shows no RFIs / Submittals switcher (it lives on the CA log only)", () => {
+    renderPage({ project: project({ itemKinds: ["rfi", "submittal"] }) });
+    expect(screen.queryByRole("navigation", { name: "Document type" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Submittals" })).toBeNull();
+  });
+
   it("an unknown source: no ACC section, said in words", () => {
     renderPage({ project: project({ source: "procore" }) });
     const region = screen.getByRole("region", { name: "Source" });
