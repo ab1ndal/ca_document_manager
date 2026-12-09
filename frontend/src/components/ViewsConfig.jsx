@@ -29,6 +29,7 @@ import {
   labelFormHelp,
   labelOptions,
   labelPlaces,
+  placeOffReason,
   presetSentence,
   ruleSentence,
   togglePlace,
@@ -469,15 +470,24 @@ function LabelForm({ preset, schema, kind, noun, onChange, customStart: start, o
         {places.map((p) => {
           const on = preset.where.includes(p.id);
           const last = on && preset.where.length === 1;
+          const off = placeOffReason(p.id, schema, on);
+          const reasonId = `label-where-${p.id}-off`;
           return (
-            <div key={p.id} className="flex items-center gap-2">
+            <div key={p.id} className="flex flex-wrap items-center gap-2">
               <Checkbox
                 id={`label-where-${p.id}`}
                 checked={on}
-                disabled={last}
+                disabled={last || !!off}
+                aria-describedby={off ? reasonId : undefined}
                 onCheckedChange={(v) => onChange(togglePlace(preset, p.id, v === true))}
               />
-              <Label htmlFor={`label-where-${p.id}`} className="text-sm font-normal">{p.label}</Label>
+              <Label
+                htmlFor={`label-where-${p.id}`}
+                className={off ? "text-sm font-normal text-slate-400" : "text-sm font-normal"}
+              >
+                {p.label}
+              </Label>
+              {off ? <span id={reasonId} className="text-xs text-slate-500">{off}</span> : null}
             </div>
           );
         })}

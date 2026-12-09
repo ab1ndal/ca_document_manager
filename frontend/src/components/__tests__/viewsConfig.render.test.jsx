@@ -112,9 +112,13 @@ describe("ViewsConfig label views", () => {
     baseFilter: PRESET, rulePreset: PRESET, baseSummary: SENTENCE,
   };
 
-  function renderLabel(view = LABEL) {
-    const schema = { fields: [], statusGroups: [], tagSets: [{ id: "inc", name: "INC", from: 1, to: 6 }], people: [] };
-    const api = { get: vi.fn(async () => schema), put: vi.fn(async (_p, body) => ({ ...view, ...body, version: view.version + 1 })) };
+  function renderLabel(view = LABEL, extraSchema = {}) {
+    const schema = { fields: [], statusGroups: [], tagSets: [{ id: "inc", name: "INC", from: 1, to: 6 }], people: [], ...extraSchema };
+    const api = {
+      get: vi.fn(async () => schema),
+      post: vi.fn(async () => ({ examples: [], counts: {} })), // Try it beside an open editor
+      put: vi.fn(async (_p, body) => ({ ...view, ...body, version: view.version + 1 })),
+    };
     render(<ViewsConfig api={api} initialListing={{ views: [view] }} initialViewId={view.id} onCancel={vi.fn()} onSaved={vi.fn()} />);
     return api;
   }
@@ -148,7 +152,36 @@ describe("ViewsConfig label views", () => {
     );
   });
 
-  it("a stored preset can't turn custom (no conditions to start from), with the reason", async () => {
+  it("a stored preset turns custom from the server's expansion (ruleConditions) after a confirm", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const raw = { include: cond(leaf), review: cond(leaf) };
+    const api = renderLabel({ ...LABEL, ruleConditions: raw });
+    await act(() => Promise.resolve());
+    fireEvent.click(screen.getByRole("button", { name: "Change" }));
+    const button = screen.getByRole("button", { name: "Edit as custom conditions" });
+    expect(button.disabled).toBe(false);
+    expect(screen.queryByText(/can't start from this rule yet/)).toBeNull();
+    fireEvent.click(button);
+    expect(confirm).toHaveBeenCalled();
+    expect(screen.getByText("List RFIs when")).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Save view" }));
+    });
+    expect(api.put).toHaveBeenCalledWith("/views/v3", { version: 4, baseFilter: raw }, expect.anything());
+    confirm.mockRestore();
+  });
+
+  it("the label field tick is greyed with the reason when the project has none", async () => {
+    const where = { ...PRESET, where: ["type", "title"] };
+    renderLabel({ ...LABEL, baseFilter: where, rulePreset: where }, { hasLabelField: false });
+    await act(() => Promise.resolve());
+    fireEvent.click(screen.getByRole("button", { name: "Change" }));
+    expect(screen.getByRole("checkbox", { name: "The label field" }).disabled).toBe(true);
+    expect(screen.getByText("This project has no label field")).toBeTruthy();
+    expect(screen.getByRole("checkbox", { name: "The type" }).disabled).toBe(false);
+  });
+
+  it("a stored preset the server could not expand can't turn custom, with the reason", async () => {
     renderLabel();
     await act(() => Promise.resolve());
     fireEvent.click(screen.getByRole("button", { name: "Change" }));

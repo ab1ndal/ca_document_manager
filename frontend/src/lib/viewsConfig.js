@@ -6,7 +6,7 @@ import { DEFAULT_KIND, normalizeKind } from "./itemKinds.js";
 import { SHARED_REASON, TRY_IT_FAILED, tryItErrorText } from "./views.js";
 import { saveScopeText } from "./columnsPanel.js";
 import { viewHasColumnsText } from "./internalColumnsPanel.js";
-import { customStart, labelPreset, presetProblem } from "./viewRule.js";
+import { labelPreset, presetProblem } from "./viewRule.js";
 
 export * from "./viewRule.js";
 
@@ -137,7 +137,7 @@ export function draftChanges(draft, view, { canEditBase = false } = {}) {
   if (canEditBase && hasBaseFilter(view)) {
     if (!draft.custom && draft.preset) {
       if (!sameJson(draft.preset, was.preset)) out.baseFilter = draft.preset;
-    } else if (!sameJson(draftBaseFilter(draft), draftBaseFilter(was)) || (labelPreset(view) && !customStart(view))) {
+    } else if (!sameJson(draftBaseFilter(draft), draftBaseFilter(was)) || (labelPreset(view) && !isObject(view.baseFilter?.include))) {
       // A stored preset turned custom always sends its conditions (the stored rule is no
       // longer them); a recognised raw rule turned custom is already stored as conditions.
       out.baseFilter = draftBaseFilter(draft);

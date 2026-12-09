@@ -23,6 +23,14 @@ export const labelFormHelp = (noun = "RFIs") =>
   `When these places disagree, or the label is only in the question, the ${noun} go to Needs review.`;
 export const WHERE_REQUIRED = "Tick at least one place where the label may appear.";
 export const LABEL_REQUIRED = "Pick a label.";
+export const NO_LABEL_FIELD = "This project has no label field";
+
+/**
+ * Why a place can't be ticked on, else "": the label field when the project's catalog has
+ * none (`schema.hasLabelField` false; unknown = offered). A ticked one can still be unticked.
+ */
+export const placeOffReason = (placeId, schema, ticked = false) =>
+  placeId === "field" && !ticked && schema?.hasLabelField === false ? NO_LABEL_FIELD : "";
 
 /** The places a label may appear, in their fixed order (the first ticked one is the reference). */
 export const LABEL_PLACES = [
@@ -107,11 +115,13 @@ export function presetProblem(preset) {
 
 /**
  * The conditions "Edit as custom conditions" starts from: the stored rule when it is raw
- * conditions (a setup-built rule the server recognised as a label rule), else null: a stored
- * preset has no conditions to start from (no expand route).
+ * conditions (a setup-built rule the server recognised as a label rule), else the server's
+ * expansion of the stored preset (`view.ruleConditions`); null when neither exists (the
+ * server could not expand it, e.g. a range too wide for one rule).
  */
 export function customStart(view) {
   const base = view?.baseFilter;
-  if (!isObject(base) || !isObject(base.include)) return null;
-  return { include: base.include, review: isObject(base.review) ? base.review : null };
+  const raw = isObject(base) && isObject(base.include) ? base : view?.ruleConditions;
+  if (!isObject(raw) || !isObject(raw.include)) return null;
+  return { include: raw.include, review: isObject(raw.review) ? raw.review : null };
 }

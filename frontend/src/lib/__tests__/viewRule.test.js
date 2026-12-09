@@ -1,8 +1,32 @@
 import { describe, it, expect } from "vitest";
 import {
   ruleSentence, labelOptions, togglePlace, labelPlaces, presetProblem, WHERE_REQUIRED, customStart, draftToCustom,
-  draftFromView, draftChanges, putBody, saveBlockers,
+  draftFromView, draftChanges, putBody, saveBlockers, placeOffReason, NO_LABEL_FIELD,
 } from "../viewsConfig.js";
+
+describe("Edit as custom conditions + label field", () => {
+  const P = { preset: "label", v: 1, tagSet: "inc", value: 3, where: ["field", "type", "title"] };
+  const c = (...all) => ({ v: 1, kind: "rfi", root: { all } });
+  const l = { field: "title", op: "contains", values: ["INC 3"] };
+
+  it("a stored preset starts from ruleConditions and always sends them", () => {
+    const raw = { include: c(l), review: c(l) };
+    const view = { id: "v", name: "INC 3", visibility: "shared", version: 2, filter: c(), columns: [],
+      baseFilter: P, rulePreset: P, ruleConditions: raw };
+    expect(customStart(view)).toEqual(raw);
+    expect(customStart({ ...view, ruleConditions: null })).toBeNull();
+    const custom = draftToCustom(draftFromView(view), customStart(view));
+    expect(draftChanges(custom, view, { canEditBase: true })).toEqual({ baseFilter: raw });
+  });
+
+  it("the label field is off only when the project has none, and only for ticking on", () => {
+    expect(placeOffReason("field", { hasLabelField: false })).toBe(NO_LABEL_FIELD);
+    expect(placeOffReason("field", { hasLabelField: false }, true)).toBe("");
+    expect(placeOffReason("field", { hasLabelField: true })).toBe("");
+    expect(placeOffReason("field", null)).toBe("");
+    expect(placeOffReason("type", { hasLabelField: false })).toBe("");
+  });
+});
 
 const leaf = { field: "title", op: "contains", values: ["x"] };
 const cond = (...children) => ({ v: 1, kind: "rfi", root: { all: children } });
