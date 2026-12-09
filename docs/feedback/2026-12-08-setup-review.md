@@ -121,7 +121,9 @@ an archived column.
 the Table columns sheet; the Columns card leaves Edit views (link to Table columns). The INC 3
 rule itself is too complicated (~300 condition rows): setup-built increment views move to a
 simple preset rule edited as a small form (increment number + where to look); the raw builder
-stays for custom views; placement results must stay identical (golden test).
+stays for custom views; placement results must stay identical (golden test). User: **all views**
+are too complicated, not just INC 3: every view kind (INC 1-6, All, other starters, custom) gets a
+simple form or a flatter editor with a plain sentence first.
 
 ## Waves
 
