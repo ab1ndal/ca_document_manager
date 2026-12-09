@@ -1483,6 +1483,24 @@ def _settings_kind(name: str, kind, project) -> str | JSONResponse:
     return got
 
 
+def _tag_moves(store, ctx: ProjectCtx, cctx: ConditionContext, value: list
+               ) -> dict | JSONResponse:
+    """The Tags save preview (`cproject.tag_set_moves`) over the project's shared views and
+    the RFIs in scope NYA took part in; a view that can't use the new tag sets -> 422
+    `invalid_tag_set` naming it (nothing saved). A label outside the old range (e.g. INC 8
+    in a 1-6 set) is read once the range is widened, so such RFIs count as moves."""
+    new_ctx = replace(cctx, tag_sets={ts["id"]: TagSet.from_json(ts) for ts in value or []})
+    views = [v for v in store.list_views(ctx.pid, KIND, None) if v["visibility"] == "shared"]
+    if not views:
+        return {"rfis": 0, "views": 0, "moves": []}
+    rows = [r.data for r in ctx.runtime.views.try_scope(cctx, ctx.user)[0]]
+    try:
+        return cproject.tag_set_moves(views, rows, cctx, new_ctx)
+    except cproject.TagSetMoveError as e:
+        return _err("invalid_tag_set", 422,
+                    messages=[f"{e.view}: {e.message}" if e.view else e.message])
+
+
 def _add_settings_routes(app: FastAPI, name: str) -> None:
     path = f"/api/projects/{{pid}}/settings/{name}"
 
@@ -1512,8 +1530,21 @@ def _add_settings_routes(app: FastAPI, name: str) -> None:
         value, error = _check_settings(name, copy.deepcopy(body["value"]), store, ctx.pid, cctx)
         if error is not None:
             return error
+        moves = None
+        if name == "tags" and kind == KIND:
+            moves = _tag_moves(store, ctx, cctx, value)
+            if isinstance(moves, JSONResponse):
+                return moves
+            if moves["rfis"] and body.get("confirm") is not True:
+                return _err("moves_pending", 409, **moves)
         out = _save_settings(store, ctx, name, value, body["version"], kind)
-        return out if isinstance(out, JSONResponse) else _json(out)
+        if isinstance(out, JSONResponse):
+            return out
+        if moves is not None and moves["rfis"]:
+            store.add_audit(ctx.pid, ctx.user.upn, "tag_set_moves_confirmed",
+                            {"rfis": moves["rfis"], "views": moves["views"]})
+            out["moved"] = {"rfis": moves["rfis"], "views": moves["views"]}
+        return _json(out)
 
     get_settings.__name__ = f"get_settings_{name}"
     put_settings.__name__ = f"put_settings_{name}"
