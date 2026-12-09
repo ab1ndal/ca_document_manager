@@ -30,6 +30,7 @@ Status legend: `open` Â· `answered` (question, no build needed beyond wording) Â
 | 16 | "Back to RFIs" should say "Back to CA Log" | wording | 1b | in progress |
 | 17 | NYA's company or role also times out (nya-parties 8-12 s) | bug | fix now | in progress |
 | 18 | Views: "Review rules" button looks clickable but isn't | bug | 1b | in progress |
+| 19 | "Edit views" panel looks too detailed and maybe unnecessary (e.g. the INC 3 view's rules) | UI | 2 (proposal first) | open |
 
 ## Answers
 
