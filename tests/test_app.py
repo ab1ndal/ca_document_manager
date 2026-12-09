@@ -330,6 +330,7 @@ PROTECTED = [
     ("GET", f"{BASE}/log-review-days", None, "view"),
     ("PUT", f"{BASE}/log-review-days", {"x": 1}, "edit_settings"),
     ("PUT", f"{BASE}/item-kinds", {"kinds": ["rfi"]}, "manage_project"),
+    ("POST", f"{BASE}/item-kinds/check?kind=rfi", None, "manage_project"),
     ("GET", f"{BASE}/submittals/find?number=1", None, "view"),
     ("GET", f"{BASE}/submittals/sub-x", None, "view"),
     # people (backend/app_people.py): the directory is read by every viewer (pickers), the
@@ -1061,7 +1062,8 @@ def test_create_project_keeps_the_project_when_the_starter_view_fails(env, monke
     monkeypatch.setattr(env.store, "create_views_atomic", boom)
     r = env.http.post("/api/projects", headers=ADMIN_AUTH, json={"id": "new-2", "name": "N"})
     assert r.status_code == 201, r.text
-    assert r.json()["notices"] == [app_module.STARTER_VIEW_FAILED]
+    assert r.json()["notices"] == [app_module.STARTER_VIEW_FAILED,
+                                   app_module.STARTER_SUBMITTALS_VIEW_FAILED]
     assert env.store.get_project("new-2") is not None
 
 
