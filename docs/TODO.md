@@ -26,8 +26,11 @@ Ship queue (one at a time, user OK'd merging finished work; each: Codex review, 
    Azure alert rules already changed (memory >95%/30 min, connections >40, new failed-connections;
    old JSON in `backups/alerts-before-2026-12-08.json`). **Still to do: App Setting
    `MALLOC_ARENA_MAX=2` on `nya-cadocmgr-api` after 20:00 PT (restart; user approved).**
-4. `feat/delete-project` (wave 3, soft delete, 2.2.0): agent was finishing; check, review
-   (Codex + Claude), ship.
+4. `feat/delete-project` (wave 3, soft delete, 2.2.0) BUILT, green (fast suite 4720, PG variants of
+   touched files 1251, vitest 1677): migration 28 `projects.deleted_at/deleted_by`, `DELETE
+   /api/projects/{pid}` (Admins), hold-to-confirm button, runbook `docs/runbooks/delete-project.md`.
+   Not pushed. Next: Codex + Claude review in parallel, one fix round, ship last in the queue
+   (rebase on main; VERSION stays 2.2.0 as minor).
 Plans ready (build after the above, one at a time; they share setup files):
 - Wave 2 setup flow: `docs/setup-flow-plan` -> `docs/superpowers/plans/2026-12-08-setup-flow.md`
   (answers in the review log: business days only, UCSF RFIs 5 / Submittals 10, left rail, ...).
