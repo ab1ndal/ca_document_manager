@@ -281,8 +281,10 @@ function Workspace({ api, onLogout }) {
   const detailState =
     detail?.id === projectId ? "ready" : detailFailed === projectId ? "error" : "loading";
 
-  // The kind shown: RFIs never wait; another kind (asked or remembered) waits for the project's
-  // detail, which says which kinds are on. A detail that failed to load shows RFIs (nothing is
+  // The kind shown: RFIs asked or remembered never wait; another kind (asked or remembered), or
+  // none (a first visit: the landing kind is the project's first enabled kind) waits for the
+  // project's detail, which says which kinds are on. RFIs turned off: the page moves to the
+  // landing kind once the detail is in. A detail that failed to load shows RFIs (nothing is
   // refused: the kinds are unknown).
   const rememberedKind = projectId ? readRememberedKind(projectId) : null;
   const kindPending = !!project && detailState === "loading" && needsEnabledKinds(kindAsked, rememberedKind);
@@ -291,10 +293,14 @@ function Workspace({ api, onLogout }) {
     return resolveKind({ requested: kindAsked, remembered: rememberedKind, enabled: enabledKinds(project) });
   }, [detailState, kindAsked, rememberedKind, project]);
   const kind = kindPending ? null : kindChoice.kind;
-  // an old link to a kind that is off: said once (the page's first toast); the ask is dropped
+  // an old link to a kind that is off: said once (the page's first toast); the ask is dropped,
+  // and so are the refused kind's page parameters (its view, group, `?rfi=` / `?submittal=`)
   if (kindChoice.refused && kindAsked !== null) {
     setKindAsked(null);
-    if (kindChoice.refused !== "unknown") setNotice({ message: kindOffText(kindChoice.refused), kind: "warning" });
+    if (kindChoice.refused !== "unknown") {
+      setNotice({ message: kindOffText(kindChoice.refused), kind: "warning" });
+      writeKindToUrl(kindChoice.kind, { switching: true });
+    }
   }
   useEffect(() => {
     if (!projectId || !kind) return;
@@ -484,7 +490,7 @@ function Workspace({ api, onLogout }) {
     );
   }
 
-  if (!kind) return <PageLoading />; // a non-RFI kind waits for the project's kinds
+  if (!kind) return <PageLoading />; // the kind waits for the project's kinds (see kindPending)
 
   if (onSetupPage) {
     return (

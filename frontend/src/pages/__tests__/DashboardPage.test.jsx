@@ -48,6 +48,23 @@ beforeEach(() => window.history.replaceState({}, "", "/?project=p1&page=dashboar
 afterEach(cleanup);
 
 describe("DashboardPage", () => {
+  it("RFIs turned off: a note and the way back, nothing asked of the server", async () => {
+    const project = { ...PROJECT, itemKinds: ["submittal"] };
+    const { api, onBack } = renderPage({ project });
+    expect(await screen.findByText(/RFIs are turned off for this project/)).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "Right now" })).toBeNull();
+    expect(api.get).not.toHaveBeenCalled();
+    const back = screen.getAllByRole("button", { name: "Back to CA Log" });
+    expect(back.length).toBe(2);
+    fireEvent.click(back[1]);
+    expect(onBack).toHaveBeenCalled();
+  });
+
+  it("a project whose kinds are not known yet (list entry) shows the dashboard", async () => {
+    renderPage({ project: { ...PROJECT, itemKinds: undefined } });
+    expect(await screen.findByRole("region", { name: "Right now" })).toBeTruthy();
+  });
+
   it("shows the tiles in two groups with their words", async () => {
     renderPage();
     expect(await screen.findByRole("region", { name: "Right now" })).toBeTruthy();
