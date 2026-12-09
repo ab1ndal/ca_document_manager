@@ -195,6 +195,62 @@ describe("ProjectSetupPage setup rail", () => {
     expect(document.getElementById("rules")).toBeNull();
   });
 
+  it("shows no RFIs / Submittals switcher (it lives on the CA log only)", () => {
+    renderPage({ project: project({ itemKinds: ["rfi", "submittal"] }) });
+    expect(screen.queryByRole("navigation", { name: "Document type" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Submittals" })).toBeNull();
+  });
+
+  it("per-kind sections carry their own RFIs / Submittals switch; one kind on = none", async () => {
+    const api = stubApi();
+    renderPage({ api, project: project({ itemKinds: ["rfi", "submittal"] }) });
+    const views = document.getElementById("views");
+    const group = within(views).getByRole("group", { name: "Document type" });
+    expect(within(group).getByRole("button", { name: "RFIs" }).getAttribute("aria-pressed")).toBe("true");
+    act(() => within(group).getByRole("button", { name: "Submittals" }).click());
+    await waitFor(() => expect(api.get).toHaveBeenCalledWith("/views?kind=submittal", expect.anything()));
+    // the other sections keep their own kind
+    const fields = document.getElementById("fields");
+    if (fields) expect(within(fields).getByRole("button", { name: "RFIs" }).getAttribute("aria-pressed")).toBe("true");
+    cleanup();
+    renderPage({ project: project({ itemKinds: ["rfi"] }) });
+    expect(screen.queryByRole("group", { name: "Document type" })).toBeNull();
+  });
+
+  it("a Views choice whose kind is turned off falls back to an enabled kind for the listing too", async () => {
+    const ALL_SUBS = { ...ALL_RFIS, id: "all-subs-d4e5f6", name: "All submittals" };
+    const api = stubApi();
+    const base = api.get.getMockImplementation();
+    api.get.mockImplementation(async (path, opts) =>
+      path.startsWith("/views?kind=submittal") ? { ...LISTING, views: [ALL_SUBS] } : base(path, opts)
+    );
+    const props = { api, project: project({ status: "active", itemKinds: ["rfi", "submittal"] }) };
+    const { rerender } = renderPage(props);
+    const views = document.getElementById("views");
+    const group = within(views).getByRole("group", { name: "Document type" });
+    act(() => within(group).getByRole("button", { name: "Submittals" }).click());
+    await waitFor(() => expect(document.getElementById("views").textContent).toMatch(/All submittals/));
+    // Submittals turned off under Document types: the section and its listing are the RFIs'
+    const rfiOnly = project({ status: "active", itemKinds: ["rfi"] });
+    rerender(
+      <ProjectSetupPage
+        api={api}
+        me={{ name: "Jo", upn: "jo@example.com", isAdmin: true }}
+        project={rfiOnly}
+        projects={[rfiOnly]}
+        onSelectProject={() => {}}
+        onShowProjects={() => {}}
+        onBack={() => {}}
+        onProjectChanged={vi.fn().mockResolvedValue(rfiOnly)}
+        onLogout={() => {}}
+      />
+    );
+    await waitFor(() => expect(document.getElementById("views").textContent).toMatch(/All RFIs/));
+    expect(document.getElementById("views").textContent).not.toMatch(/All submittals/);
+    const viewCalls = api.get.mock.calls.map(([path]) => path).filter((path) => path.startsWith("/views?"));
+    expect(viewCalls.at(-1)).toBe("/views?kind=rfi");
+  });
+
   it("an unknown source: no ACC section, said in words", () => {
     renderPage({ project: project({ source: "procore" }) });
     const region = screen.getByRole("region", { name: "Source" });

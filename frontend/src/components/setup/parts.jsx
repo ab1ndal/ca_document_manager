@@ -1,4 +1,5 @@
-import React, { useEffect, useId, useRef, useState } from "react";
+import React, { useContext, useEffect, useId, useRef, useState } from "react";
+import { SectionTabsContext } from "./sectionTabs";
 import { AlertTriangle, Check, CheckCircle2, Copy, Info, X, XCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -19,6 +20,9 @@ import { useReturnFocus } from "@/hooks/useReturnFocus";
  */
 export function Section({ id, title, description, actions, children, className }) {
   const headingId = useId();
+  // a per-kind section's RFIs / Submittals switch (ProjectSetupPage), under the heading;
+  // sections nested inside never repeat it
+  const tabs = useContext(SectionTabsContext);
   return (
     <section
       id={id}
@@ -33,7 +37,12 @@ export function Section({ id, title, description, actions, children, className }
         </div>
         {actions ? <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div> : null}
       </div>
-      {children ? <div className="mt-4">{children}</div> : null}
+      {tabs ? <div className="mt-3">{tabs}</div> : null}
+      {children ? (
+        <SectionTabsContext.Provider value={null}>
+          <div className="mt-4">{children}</div>
+        </SectionTabsContext.Provider>
+      ) : null}
     </section>
   );
 }

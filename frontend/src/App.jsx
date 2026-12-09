@@ -523,7 +523,6 @@ function Workspace({ api, onLogout }) {
           <ProjectSetupPage
             key={project.id}
             kind={kind}
-            onSwitchKind={switchKind}
             api={api.forProject(project.id)}
             me={me}
             project={project}
@@ -531,7 +530,11 @@ function Workspace({ api, onLogout }) {
             onSelectProject={selectProject}
             onShowProjects={showProjects}
             onBack={() => showPage(null)}
-            onOpenHighlights={() => showPage(HIGHLIGHTS_PAGE)}
+            onOpenHighlights={(hk) => {
+              // the setup section's kind (its own switch); the highlights page reads App's kind
+              if (typeof hk === "string" && hk !== kind) switchKind(hk);
+              showPage(HIGHLIGHTS_PAGE);
+            }}
             onEditViews={editViews}
             onNewProject={openNewProject}
             onOpenAdmin={openAdmin}
