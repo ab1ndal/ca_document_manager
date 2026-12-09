@@ -1,0 +1,86 @@
+import { describe, it, expect } from "vitest";
+import {
+  ruleSentence, labelOptions, togglePlace, labelPlaces, presetProblem, WHERE_REQUIRED, customStart, draftToCustom,
+  draftFromView, draftChanges, putBody, saveBlockers,
+} from "../viewsConfig.js";
+
+const leaf = { field: "title", op: "contains", values: ["x"] };
+const cond = (...children) => ({ v: 1, kind: "rfi", root: { all: children } });
+const schema = { tagSets: [{ id: "inc", name: "INC", from: 1, to: 6 }, { id: "pkg", name: "Package", from: 1, to: 4 }] };
+const RFI = { countOne: "RFI", countMany: "RFIs" };
+const SUB = { countOne: "submittal", countMany: "submittals" };
+const preset = (where, extra = {}) => ({ preset: "label", v: 1, tagSet: "inc", value: 3, where, ...extra });
+
+describe("ruleSentence", () => {
+  it("prefers the server's baseSummary", () => {
+    expect(ruleSentence({ baseSummary: "From the server.", rulePreset: preset(["title"]) }, RFI)).toBe("From the server.");
+  });
+
+  it("INC 3 with the label field, type and title", () => {
+    expect(ruleSentence({ rulePreset: preset(["field", "type", "title"]) }, RFI, schema)).toBe(
+      "RFIs labelled INC 3 in the label field, the type or the title. RFIs where these disagree, or that mention INC 3 only in the question, go to Needs review."
+    );
+  });
+
+  it("INC 3 without the field", () => {
+    expect(ruleSentence({ rulePreset: preset(["type", "title"]) }, RFI, schema)).toMatch(/^RFIs labelled INC 3 in the type or the title\. /);
+  });
+
+  it("a submittal label view (title only)", () => {
+    expect(ruleSentence({ rulePreset: preset(["title"], { tagSet: "pkg", value: 2 }) }, SUB, schema)).toBe(
+      "submittals labelled Package 2 in the title. submittals that mention Package 2 only in the question go to Needs review."
+    );
+  });
+
+  it("All: every item NYA took part in", () => {
+    expect(ruleSentence({ baseFilter: null, rulePreset: null, baseSummary: null }, RFI)).toBe("Every RFI NYA took part in.");
+    expect(ruleSentence({ baseFilter: null }, SUB)).toBe("Every submittal NYA took part in.");
+  });
+
+  it("custom: the server's summary", () => {
+    expect(ruleSentence({ baseFilter: { include: cond(leaf) }, rulePreset: null, baseSummary: "Included: Title contains x" }, RFI))
+      .toBe("Included: Title contains x");
+  });
+
+  it("filter only: every item, also only the narrowing", () => {
+    expect(ruleSentence({ baseFilter: null, filter: cond(leaf), filterSummary: "Title contains x" }, RFI))
+      .toBe("Every RFI NYA took part in. Also only: Title contains x");
+    expect(ruleSentence({ baseFilter: null, filter: cond(), filterSummary: "No filter" }, RFI)).toBe("Every RFI NYA took part in.");
+  });
+});
+
+describe("the label form helpers", () => {
+  it("values come from the tag set's range; ticks keep the fixed order", () => {
+    expect(labelOptions("inc", schema).map((o) => o.label)).toEqual(["INC 1", "INC 2", "INC 3", "INC 4", "INC 5", "INC 6"]);
+    expect(labelOptions("missing", schema)).toEqual([]);
+    expect(togglePlace(preset(["title"]), "field", true).where).toEqual(["field", "title"]);
+    expect(togglePlace(preset(["field", "type", "title"]), "type", false).where).toEqual(["field", "title"]);
+    expect(labelPlaces("submittal").map((p) => p.id)).toEqual(["title"]);
+    expect(presetProblem(preset([]))).toBe(WHERE_REQUIRED);
+    expect(presetProblem(preset(["title"]))).toBe("");
+  });
+
+  it("a label view's draft sends only the preset body when the form changed it", () => {
+    const view = { id: "v", name: "INC 3", visibility: "shared", version: 2, filter: cond(), columns: [],
+      baseFilter: preset(["field", "type", "title"]), rulePreset: preset(["field", "type", "title"]) };
+    const draft = draftFromView(view);
+    expect(draft.custom).toBe(false);
+    expect(draftChanges(draft, view, { canEditBase: true })).toEqual({});
+    const next = { ...draft, preset: { ...draft.preset, value: 4 } };
+    expect(putBody(next, view, { canEditBase: true })).toEqual({ version: 2, baseFilter: preset(["field", "type", "title"], { value: 4 }) });
+    expect(saveBlockers({ ...draft, preset: preset([]) }, view, null, { canEditBase: true })).toEqual([`The rule: ${WHERE_REQUIRED}`]);
+    expect(customStart(view)).toBeNull();
+  });
+
+  it("a recognised setup-built rule turns custom from its stored conditions", () => {
+    const view = { id: "v", name: "INC 3", visibility: "shared", version: 2, filter: cond(), columns: [],
+      baseFilter: { include: cond(leaf), review: null }, rulePreset: preset(["type", "title"]) };
+    const start = customStart(view);
+    expect(start).toEqual({ include: cond(leaf), review: null });
+    const custom = draftToCustom(draftFromView(view), start);
+    expect(custom.custom).toBe(true);
+    expect(draftChanges(custom, view, { canEditBase: true })).toEqual({});
+    const edited = { ...custom, include: cond(leaf, leaf) };
+    expect(draftChanges(edited, view, { canEditBase: true }).baseFilter).toEqual({ include: cond(leaf, leaf), review: null });
+  });
+});

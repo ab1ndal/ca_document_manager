@@ -103,3 +103,74 @@ describe("ViewsConfig page", () => {
     }
   });
 });
+
+describe("ViewsConfig label views", () => {
+  const PRESET = { preset: "label", v: 1, tagSet: "inc", value: 3, where: ["field", "type", "title"] };
+  const SENTENCE = "RFIs labelled INC 3 in Increment (the label field), the type or the title.";
+  const LABEL = {
+    ...VIEW, id: "v3", name: "INC 3", visibility: "shared", position: 0, canEditBase: true,
+    baseFilter: PRESET, rulePreset: PRESET, baseSummary: SENTENCE,
+  };
+
+  function renderLabel(view = LABEL) {
+    const schema = { fields: [], statusGroups: [], tagSets: [{ id: "inc", name: "INC", from: 1, to: 6 }], people: [] };
+    const api = { get: vi.fn(async () => schema), put: vi.fn(async (_p, body) => ({ ...view, ...body, version: view.version + 1 })) };
+    render(<ViewsConfig api={api} initialListing={{ views: [view] }} initialViewId={view.id} onCancel={vi.fn()} onSaved={vi.fn()} />);
+    return api;
+  }
+
+  it("shows the sentence and no form until Change; the list says Label view", async () => {
+    renderLabel();
+    await act(() => Promise.resolve());
+    expect(screen.getByText("What this view lists")).toBeTruthy();
+    expect(screen.getByTestId("rule-sentence").textContent).toBe(SENTENCE);
+    expect(screen.getByText(/Label view/)).toBeTruthy();
+    expect(screen.queryByRole("combobox", { name: "Label" })).toBeNull();
+    expect(screen.queryByText("List RFIs when")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Change" }));
+    expect(screen.getByRole("combobox", { name: "Label" })).toBeTruthy();
+    expect(screen.getByRole("checkbox", { name: "The label field" })).toBeTruthy();
+  });
+
+  it("the form saves a preset body", async () => {
+    const api = renderLabel();
+    await act(() => Promise.resolve());
+    fireEvent.click(screen.getByRole("button", { name: "Change" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "The type" }));
+    expect(screen.getByTestId("rule-sentence").textContent).toMatch(/^RFIs labelled INC 3 in the label field or the title\./);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Save view" }));
+    });
+    expect(api.put).toHaveBeenCalledWith(
+      "/views/v3",
+      { version: 4, baseFilter: { ...PRESET, where: ["field", "title"] } },
+      expect.anything()
+    );
+  });
+
+  it("a stored preset can't turn custom (no conditions to start from), with the reason", async () => {
+    renderLabel();
+    await act(() => Promise.resolve());
+    fireEvent.click(screen.getByRole("button", { name: "Change" }));
+    expect(screen.getByRole("button", { name: "Edit as custom conditions" }).disabled).toBe(true);
+    expect(screen.getByText(/can't start from this rule yet/)).toBeTruthy();
+  });
+
+  it("a recognised setup-built rule turns custom after a confirm", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    renderLabel({ ...LABEL, baseFilter: { include: cond(leaf), review: null } });
+    await act(() => Promise.resolve());
+    fireEvent.click(screen.getByRole("button", { name: "Change" }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit as custom conditions" }));
+    expect(confirm).toHaveBeenCalled();
+    expect(screen.getByText("List RFIs when")).toBeTruthy();
+    confirm.mockRestore();
+  });
+
+  it("a Staff member (no canEditBase) sees the sentence only", async () => {
+    renderLabel({ ...LABEL, canEditBase: false });
+    await act(() => Promise.resolve());
+    expect(screen.getByTestId("rule-sentence").textContent).toBe(SENTENCE);
+    expect(screen.queryByRole("button", { name: "Change" })).toBeNull();
+  });
+});

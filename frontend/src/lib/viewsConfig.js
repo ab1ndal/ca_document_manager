@@ -6,6 +6,9 @@ import { DEFAULT_KIND, normalizeKind } from "./itemKinds.js";
 import { SHARED_REASON, TRY_IT_FAILED, tryItErrorText } from "./views.js";
 import { saveScopeText } from "./columnsPanel.js";
 import { viewHasColumnsText } from "./internalColumnsPanel.js";
+import { customStart, labelPreset, presetProblem } from "./viewRule.js";
+
+export * from "./viewRule.js";
 
 export const STALE_VIEW_TEXT = "Someone else changed this view — your edit was not saved.";
 export const NO_EDITABLE_VIEWS = "You can't edit any views in this project yet. Save a view of your own from the RFI list.";
@@ -96,6 +99,23 @@ export function draftFromView(view) {
     include: isObject(view.baseFilter?.include) ? view.baseFilter.include : emptyCondition(),
     review: hasReviewPile(view) ? view.baseFilter.review : emptyCondition(),
     usesReview: hasReviewPile(view),
+    // A label view is edited with the small form (`preset`); `custom` = the raw editor.
+    preset: labelPreset(view) ? { ...view.rulePreset, where: [...view.rulePreset.where] } : null,
+    custom: !labelPreset(view),
+  };
+}
+
+/**
+ * The draft turned into custom conditions ("Edit as custom conditions"): the raw editor opens
+ * on `start` ({include, review}); saving then sends them, replacing the label rule.
+ */
+export function draftToCustom(draft, start) {
+  return {
+    ...draft,
+    custom: true,
+    include: start.include,
+    review: start.review ?? draft.review,
+    usesReview: !!start.review,
   };
 }
 
@@ -114,8 +134,14 @@ export function draftChanges(draft, view, { canEditBase = false } = {}) {
   if (draft.query !== was.query) out.query = draft.query;
   if (!sameJson(draft.columns, was.columns)) out.columns = draft.columns;
   if (!sameJson(draft.filter, was.filter)) out.filter = draft.filter;
-  if (canEditBase && hasBaseFilter(view) && !sameJson(draftBaseFilter(draft), draftBaseFilter(was))) {
-    out.baseFilter = draftBaseFilter(draft);
+  if (canEditBase && hasBaseFilter(view)) {
+    if (!draft.custom && draft.preset) {
+      if (!sameJson(draft.preset, was.preset)) out.baseFilter = draft.preset;
+    } else if (!sameJson(draftBaseFilter(draft), draftBaseFilter(was)) || (labelPreset(view) && !customStart(view))) {
+      // A stored preset turned custom always sends its conditions (the stored rule is no
+      // longer them); a recognised raw rule turned custom is already stored as conditions.
+      out.baseFilter = draftBaseFilter(draft);
+    }
   }
   return out;
 }
@@ -142,7 +168,10 @@ export function saveBlockers(draft, view, schema, { canEditBase = false, noun = 
     for (const e of clientErrors(cond, schema, opts)) out.push(`${where}: ${e.message}`);
   };
   add(draft.filter, NARROW_TITLE);
-  if (canEditBase && hasBaseFilter(view)) {
+  if (canEditBase && hasBaseFilter(view) && !draft.custom && draft.preset) {
+    const bad = presetProblem(draft.preset);
+    if (bad) out.push(`${RULE_TITLE}: ${bad}`);
+  } else if (canEditBase && hasBaseFilter(view)) {
     add(draft.include, listWhenTitle(noun), { requireLeaf: true });
     if (draft.usesReview) add(draft.review, REVIEW_TITLE, { requireLeaf: true });
   }

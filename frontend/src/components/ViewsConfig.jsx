@@ -18,7 +18,20 @@ import {
   ADVANCED_TITLE,
   COLUMNS_LINE,
   COLUMNS_LINK,
+  CHANGE_RULE,
+  EDIT_AS_CUSTOM,
+  EDIT_AS_CUSTOM_CONFIRM,
+  EDIT_AS_CUSTOM_OFF,
   NARROW_TITLE,
+  WHAT_TITLE,
+  customStart,
+  draftToCustom,
+  labelFormHelp,
+  labelOptions,
+  labelPlaces,
+  presetSentence,
+  ruleSentence,
+  togglePlace,
   REVIEW_TITLE,
   RULE_TITLE,
   listWhenTitle,
@@ -95,6 +108,7 @@ export default function ViewsConfig({ api, initialListing, initialViewId = null,
   const [problem, setProblem] = useState([]);
   const [notice, setNotice] = useState("");
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [formOpen, setFormOpen] = useState(false);
 
   const views = useMemo(() => editableViews(listing), [listing]);
   const view = pickView(views, selectedId);
@@ -152,6 +166,7 @@ export default function ViewsConfig({ api, initialListing, initialViewId = null,
     setDraft(view ? draftFromView(view) : null);
     // Advanced starts open when it holds something (a saved search).
     setAdvancedOpen(!!view?.query);
+    setFormOpen(false);
   }
 
   const set = (patch) => setDraft((d) => ({ ...d, ...patch }));
@@ -293,7 +308,34 @@ export default function ViewsConfig({ api, initialListing, initialViewId = null,
                   />
                 </Section>
 
-                {canEditBase && hasBaseFilter(view) ? (
+                <Section title={WHAT_TITLE}>
+                  <p className="text-sm leading-relaxed text-slate-800" data-testid="rule-sentence">
+                    {draft.preset && !draft.custom && JSON.stringify(draft.preset) !== JSON.stringify(view.rulePreset)
+                      ? presetSentence(draft.preset, ui, schema)
+                      : ruleSentence({ ...view, filter: null }, ui, schema)}
+                  </p>
+                  {canEditBase && draft.preset && !draft.custom ? (
+                    formOpen ? (
+                      <LabelForm
+                        preset={draft.preset}
+                        schema={schema}
+                        kind={kind}
+                        noun={ui.countMany}
+                        onChange={(preset) => set({ preset })}
+                        customStart={customStart(view)}
+                        onCustom={(start) => {
+                          if (window.confirm(EDIT_AS_CUSTOM_CONFIRM)) setDraft((d) => draftToCustom(d, start));
+                        }}
+                      />
+                    ) : (
+                      <Button variant="outline" size="sm" onClick={() => setFormOpen(true)}>
+                        {CHANGE_RULE}
+                      </Button>
+                    )
+                  ) : null}
+                </Section>
+
+                {canEditBase && hasBaseFilter(view) && draft.custom ? (
                   <Section
                     title={RULE_TITLE}
                     hint={`Which ${ui.countMany} NYA took part in belong to this view, before anyone accepts or rejects them.`}
@@ -391,6 +433,62 @@ export default function ViewsConfig({ api, initialListing, initialViewId = null,
           ) : null}
         </div>
       )}
+    </div>
+  );
+}
+
+/**
+ * The label form (Admin / PM): which label (the tag set's range, in the project's word) and
+ * where it may appear (ticks in the fixed order label field -> type -> title; at least one),
+ * plus "Edit as custom conditions" when the stored rule has conditions to start from.
+ */
+function LabelForm({ preset, schema, kind, noun, onChange, customStart: start, onCustom }) {
+  const options = labelOptions(preset.tagSet, schema);
+  const places = labelPlaces(kind);
+  const helpId = "label-form-help";
+  return (
+    <div className="space-y-4 rounded-lg border border-slate-200 bg-slate-50/60 p-4">
+      <div className="max-w-xs space-y-1.5">
+        <Label htmlFor="label-value">Label</Label>
+        <Select
+          value={Number.isInteger(preset.value) ? String(preset.value) : ""}
+          onValueChange={(v) => onChange({ ...preset, value: Number(v) })}
+        >
+          <SelectTrigger id="label-value" className="bg-white">
+            <SelectValue placeholder="Pick a label" />
+          </SelectTrigger>
+          <SelectContent>
+            {options.map((o) => (
+              <SelectItem key={o.value} value={String(o.value)}>{o.label}</SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+      <fieldset className="space-y-2" aria-describedby={helpId}>
+        <legend className="text-sm font-medium text-slate-900">Where the label may appear</legend>
+        {places.map((p) => {
+          const on = preset.where.includes(p.id);
+          const last = on && preset.where.length === 1;
+          return (
+            <div key={p.id} className="flex items-center gap-2">
+              <Checkbox
+                id={`label-where-${p.id}`}
+                checked={on}
+                disabled={last}
+                onCheckedChange={(v) => onChange(togglePlace(preset, p.id, v === true))}
+              />
+              <Label htmlFor={`label-where-${p.id}`} className="text-sm font-normal">{p.label}</Label>
+            </div>
+          );
+        })}
+        <p id={helpId} className="text-xs text-slate-600">{labelFormHelp(noun)}</p>
+      </fieldset>
+      <div className="flex flex-wrap items-center gap-3 border-t border-slate-200 pt-3">
+        <Button variant="ghost" size="sm" disabled={!start} onClick={() => start && onCustom(start)}>
+          {EDIT_AS_CUSTOM}
+        </Button>
+        {!start ? <p className="text-xs text-slate-500">{EDIT_AS_CUSTOM_OFF}</p> : null}
+      </div>
     </div>
   );
 }
