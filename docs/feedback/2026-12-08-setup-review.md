@@ -61,18 +61,20 @@ collapse Tags until a view needs one.
 #3 duplicate ACC message removed (one "App to allow in ACC" note, shown only on the ACC
 connection step), #8 "Add project views", #9 and #10 section help text.
 
-**Wave 2: setup flow (feature; spec first).** #3 source picker on the New project dialog (ACC now;
-others listed as "coming later" or hidden) that decides which setup steps show; #4 steps in a
+**Wave 2: setup flow (feature; spec first).** #3 source picker on the New project dialog. Decided
+2026-12-08: a dropdown of sources (ACC, Procore, Email, ...); only ACC can be picked for now, the
+others are listed but inactive ("coming later"). The source that decides which setup steps show; #4 steps in a
 sticky side rail with progress; #5 / #6 RFIs and Submittals both standard, both on for a new
 project, each can be turned off per project (what "off" hides: views, sync, exports; data kept).
 
-**Wave 3: delete a project (feature; needs decisions).** #2. Today a project can only be
-archived (hidden from non-admins, data kept). Open questions before the spec:
-- Delete = remove the project's data (RFIs, views, NYA values, people assignments) or only hide it
-  for good? The audit log is append-only by design (migration 17); its rows for the project stay
-  either way.
-- Allowed only for archived projects, or any? Typing the project name + a long press (e.g. 2 s
-  hold with a fill) on Delete; audited.
+**Wave 3: delete a project (feature).** #2. Decided 2026-12-08: **soft delete**. "Delete" hides the
+project on the portal for everyone (Admins included: gone from the switcher, the overview, the
+health checks, the scheduler and the pre-warm); its data stays in the database. A full purge of a
+deleted project's data is done by hand (ops runbook), never from the app. The audit log keeps its
+rows (append-only). Admin only, audited; confirmation dialog + a long press on Delete (about 2 s,
+with a visible fill). Still to settle in the spec: allowed on any project or only an archived one
+(suggest: any, the dialog says what stops: syncs, views, links), and whether a deleted project can
+be restored (suggest: by hand only, with the purge runbook).
 
 **Wave 4: later.** #7 log-format library with preview (today: Project setup -> Log formats lists
 only the INC 3 log and Submittals log). #9 suggesting the engineer from ACC assignees.
