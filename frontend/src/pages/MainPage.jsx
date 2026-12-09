@@ -56,6 +56,7 @@ import { DEFAULT_KIND, kindParam, kindUi } from "@/lib/itemKinds";
 import { firstReadState, kindHref, switchKinds } from "@/lib/kindLocation";
 import { buildNotices, isDisconnectedWarning } from "@/lib/notices";
 import { readUiFlag, writeUiFlag } from "@/lib/uiPrefs";
+import { ONLY_NEW, filterOnlyNew, isNewOrUpdated, onlyNewEmpty, onlyNewPref } from "@/lib/onlyNew";
 import NoticeLine from "@/components/NoticeLine";
 import { emptyViewsText, showEmptyViews } from "@/lib/emptyViews";
 import { legacyModeNote } from "@/lib/starterViews";
@@ -678,12 +679,19 @@ export default function MainPage({
 
   // "Table columns": the side panel for the view open in the table. A fresh `key`
   // per open restarts its draft; it stays mounted after closing (close animation, focus return).
-  const [columnsPanel, setColumnsPanel] = useState({ open: false, key: 0 });
-  const openColumns = () => {
+  // It is pinned to the view it opened on (`viewId`, the one the table shows) and closes when
+  // the table moves to another view, so it never edits a view other than the one shown.
+  const [columnsPanel, setColumnsPanel] = useState({ open: false, key: 0, viewId: null });
+  const openColumns = (forId = viewId) => {
     stopTableEditing();
-    setColumnsPanel((p) => ({ open: true, key: p.key + 1 }));
+    setColumnsPanel((p) => ({ open: true, key: p.key + 1, viewId: forId ?? null }));
   };
   const closeColumns = useCallback(() => setColumnsPanel((p) => ({ ...p, open: false })), []);
+  if (columnsPanel.open && columnsPanel.viewId !== (viewId ?? null)) setColumnsPanel((p) => ({ ...p, open: false }));
+  const columnsView = useMemo(
+    () => (listing && columnsPanel.viewId ? listing.views.find((x) => x.id === columnsPanel.viewId) ?? null : null),
+    [listing, columnsPanel.viewId]
+  );
   const columnsButtonRef = useRef(null);
   const columnsFocusFallbacks = useCallback(() => [columnsButtonRef.current], []);
   // The returned view replaces the listed one; its new version reloads the rows.
@@ -696,24 +704,26 @@ export default function MainPage({
     setShowConfig(true);
   };
   // Edit views → "Open Table columns": back to the table with the sheet open on the view being
-  // edited (opened in the table first when another one is shown; a leave prompt may hold it).
+  // edited (opened in the table first when another one is shown). A switch with unsaved NYA
+  // changes asks first, while Edit views is still open: Stay keeps Edit views.
   // Only where the table offers Table columns itself.
   const canOpenColumns = allowSettings && !isSetup && !firstRead;
   const openColumnsFor = (id) => {
-    setShowConfig(false);
     const target = listing?.views?.find((x) => x.id === id) ?? null;
     if (!target || target.id === selectedView?.id) {
-      openColumns();
+      setShowConfig(false);
+      openColumns(selectedView?.id ?? viewId);
       return;
     }
     guardLeave(() => {
+      setShowConfig(false);
       leaveCheckedRef.current = true;
       try {
         openView(target, true);
       } finally {
         leaveCheckedRef.current = false;
       }
-      openColumns();
+      openColumns(target.id);
     }, target.name);
   };
   const canOpenSetup = !!onOpenSetup && can(project, "manage_members");
@@ -827,10 +837,25 @@ export default function MainPage({
         : null,
     [shownFlags, activeFlags]
   );
+  // "Only new and updated": the table keeps only rows tagged New / Updated for this user (the
+  // tags' own `newState`), on top of the highlight chips. Remembered per user and view in this
+  // browser; another view reads its own choice.
+  const onlyNewKey = onlyNewPref(projectId, viewId);
+  const [onlyNewState, setOnlyNewState] = useState({ key: null, on: false });
+  if (onlyNewState.key !== onlyNewKey) setOnlyNewState({ key: onlyNewKey, on: readUiFlag(me?.oid, onlyNewKey, false) });
+  const onlyNew = onlyNewState.key === onlyNewKey ? onlyNewState.on : readUiFlag(me?.oid, onlyNewKey, false);
+  const toggleOnlyNew = useCallback(() => {
+    const next = !onlyNew;
+    setOnlyNewState({ key: onlyNewKey, on: next });
+    writeUiFlag(me?.oid, onlyNewKey, next);
+  }, [onlyNew, onlyNewKey, me?.oid]);
+  const flaggedRows = useMemo(() => filterByFlags(data?.items || [], shownFlags), [data, shownFlags]);
+  // what the toggle would show: the count on it
+  const onlyNewCount = useMemo(() => flaggedRows.filter(isNewOrUpdated).length, [flaggedRows]);
   // Pending NYA edits shown in their rows; only edited row objects change (one row re-renders).
   const tableRows = useMemo(
-    () => rowsWithEdits(filterByFlags(data?.items || [], shownFlags), v.edits),
-    [data, shownFlags, v.edits]
+    () => rowsWithEdits(filterOnlyNew(flaggedRows, onlyNew), v.edits),
+    [flaggedRows, onlyNew, v.edits]
   );
   const allowEditInternal = can(project, "edit_internal");
   // Every NYA column the view lists (shown in the table or not), for the detail panel.
@@ -917,7 +942,8 @@ export default function MainPage({
     return table + (isInc ? (data?.review || []).filter((r) => tallyIds.has(String(r?.id))).length : 0);
   }, [tallyIds, tableRows, backOnly, isInc, data]);
   // "Back with NYA" is off for submittals in this release (always blank): no chip
-  const backCount = useMemo(() => (isRfi ? tableRows.filter((r) => r?._backWithNya).length : 0), [tableRows, isRfi]);
+  // (counted over the highlighted rows, like "Only new and updated": each toggle names its own count)
+  const backCount = useMemo(() => (isRfi ? flaggedRows.filter((r) => r?._backWithNya).length : 0), [flaggedRows, isRfi]);
   useEffect(() => {
     if (!backCount) setBackOnly(false);
   }, [backCount]);
@@ -1099,7 +1125,7 @@ export default function MainPage({
           />
         ) : null}
         {allowSettings && !isSetup && !showConfig && !firstRead ? (
-          <Button ref={columnsButtonRef} variant="outline" onClick={openColumns} aria-haspopup="dialog">
+          <Button ref={columnsButtonRef} variant="outline" onClick={() => openColumns()} aria-haspopup="dialog">
             <Columns3 className="h-4 w-4" aria-hidden="true" />
             Table columns
           </Button>
@@ -1110,6 +1136,30 @@ export default function MainPage({
         </Button>
       </div>
     </header>
+  );
+
+  // The leave prompt for unsaved NYA changes: on the table page and in Edit views (its
+  // "Open Table columns" asks before it leaves the editor).
+  const leaveDialog = (
+    <LeaveEditsDialog
+      pending={leavePrompt}
+      onStay={() => setLeavePrompt(null)}
+      onRetry={() => {
+        leavePrompt?.problems
+          .filter((e) => isRetryable(e.status))
+          .forEach((e) => {
+            const column = tableFields.find((f) => f.key === e.key)?.internal;
+            if (column) resend(e.rfiId, column, { onArchived: reloadFields });
+          });
+        setLeavePrompt(null);
+      }}
+      onDiscard={() => {
+        const p = leavePrompt;
+        setLeavePrompt(null);
+        p?.problems.forEach((e) => v.discardInternal(e.rfiId, e.key));
+        p?.proceed();
+      }}
+    />
   );
 
   if (showConfig) {
@@ -1156,6 +1206,7 @@ export default function MainPage({
             )}
           </div>
         </div>
+        {leaveDialog}
         <Toaster toasts={toasts} onDismiss={dismissToast} />
       </div>
     );
@@ -1538,8 +1589,20 @@ export default function MainPage({
                       </button>
                     </div>
                   ) : null}
-                  {backCount ? (
-                    <div className="mx-4 mb-2 flex items-center">
+                  {backCount || onlyNewCount || onlyNew ? (
+                    <div className="mx-4 mb-2 flex flex-wrap items-center gap-2" role="group" aria-label="Table filters">
+                      {onlyNewCount || onlyNew ? (
+                        <Button
+                          size="sm"
+                          variant={onlyNew ? "default" : "outline"}
+                          aria-pressed={onlyNew}
+                          onClick={toggleOnlyNew}
+                          title={onlyNew ? `Showing only ${ui.countMany} new or updated for you — click to show all` : `Show only ${ui.countMany} tagged New or Updated for you`}
+                        >
+                          {ONLY_NEW} <span className="tabular-nums">({onlyNewCount})</span>
+                        </Button>
+                      ) : null}
+                      {backCount ? (
                       <Button
                         size="sm"
                         variant={backOnly ? "default" : "outline"}
@@ -1549,6 +1612,7 @@ export default function MainPage({
                       >
                         {backFilterText(backCount)}
                       </Button>
+                      ) : null}
                     </div>
                   ) : null}
                   {showTally ? (
@@ -1597,7 +1661,13 @@ export default function MainPage({
                     api={api}
                     onToast={toast}
                     canDownload={allowExport}
-                    emptyMessage={shownFlags.length ? `No highlighted ${ui.countMany} in this view.` : emptyMessage}
+                    emptyMessage={
+                      onlyNew
+                        ? onlyNewEmpty(ui, { highlighted: shownFlags.length > 0 })
+                        : shownFlags.length
+                          ? `No highlighted ${ui.countMany} in this view.`
+                          : emptyMessage
+                    }
                     onOpenRfi={openDetail}
                   />
                   </>
@@ -1740,7 +1810,7 @@ export default function MainPage({
             open={columnsPanel.open}
             onClose={closeColumns}
             api={api}
-            view={selectedView}
+            view={columnsView}
             fieldSource={fieldSource}
             fieldsFailed={fieldsFailed}
             onReloadFields={reloadFields}
@@ -1759,25 +1829,7 @@ export default function MainPage({
         </Suspense>
       ) : null}
       {/* While the sheet is open its own copy shows the messages (the modal hides this one). */}
-      <LeaveEditsDialog
-        pending={leavePrompt}
-        onStay={() => setLeavePrompt(null)}
-        onRetry={() => {
-          leavePrompt?.problems
-            .filter((e) => isRetryable(e.status))
-            .forEach((e) => {
-              const column = tableFields.find((f) => f.key === e.key)?.internal;
-              if (column) resend(e.rfiId, column, { onArchived: reloadFields });
-            });
-          setLeavePrompt(null);
-        }}
-        onDiscard={() => {
-          const p = leavePrompt;
-          setLeavePrompt(null);
-          p?.problems.forEach((e) => v.discardInternal(e.rfiId, e.key));
-          p?.proceed();
-        }}
-      />
+      {leaveDialog}
       {openRfi ? null : <Toaster toasts={toasts} onDismiss={dismissToast} onHold={holdToast} />}
     </div>
   );

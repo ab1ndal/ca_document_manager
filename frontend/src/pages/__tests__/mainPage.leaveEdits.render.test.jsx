@@ -32,6 +32,15 @@ vi.mock("@/components/filters/FiltersPanel", () => ({
   ),
 }));
 
+// Table columns: only which view MainPage hands it, and its link to Edit views.
+vi.mock("@/components/ColumnsPanel", () => ({
+  default: (props) => (
+    <div data-testid="columns-panel" data-open={String(props.open)} data-view={props.view?.id ?? ""}>
+      {props.open ? <button type="button" onClick={props.onMore}>More view settings</button> : null}
+    </div>
+  ),
+}));
+
 import MainPage from "../MainPage.jsx";
 
 const PERMS = ["view", "export", "decide", "edit_rules", "manage_members", "edit_settings", "edit_internal"];
@@ -129,5 +138,39 @@ describe("MainPage leave prompt for NYA changes", () => {
     fireEvent.click(screen.getByRole("button", { name: "Discard and switch" }));
     await waitFor(() => expect(viewLoads(api, "v5")).toBeGreaterThan(0));
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+});
+
+describe("Edit views -> Open Table columns with an unsaved NYA change", () => {
+  async function toEditViewsOnInc5(api) {
+    await failAnEdit(api);
+    fireEvent.click(screen.getByRole("button", { name: "Table columns" }));
+    fireEvent.click(await screen.findByRole("button", { name: "More view settings" }));
+    expect(await screen.findByRole("heading", { name: "Edit views" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /INC 5/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Open Table columns" }));
+  }
+
+  it("asks while Edit views is still open; Stay keeps Edit views and the change", async () => {
+    const api = stubApi();
+    await toEditViewsOnInc5(api);
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog.textContent).toContain("Switching to INC 5 discards it.");
+    expect(screen.getByRole("heading", { name: "Edit views", hidden: true })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Stay" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Stay" })).toBeNull());
+    expect(screen.getByRole("heading", { name: "Edit views" })).toBeTruthy();
+    expect(viewLoads(api, "v5")).toBe(0);
+  });
+
+  it("Discard and switch leaves Edit views with Table columns open on the view now shown", async () => {
+    const api = stubApi();
+    await toEditViewsOnInc5(api);
+    fireEvent.click(await screen.findByRole("button", { name: "Discard and switch" }));
+    await waitFor(() => expect(screen.queryByRole("heading", { name: "Edit views" })).toBeNull());
+    await waitFor(() => expect(viewLoads(api, "v5")).toBeGreaterThan(0));
+    const panel = await screen.findByTestId("columns-panel");
+    expect(panel.dataset.open).toBe("true");
+    expect(panel.dataset.view).toBe("v5");
   });
 });
