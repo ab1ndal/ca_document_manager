@@ -23,6 +23,7 @@ Status legend: `open` Â· `answered` (question, no build needed beyond wording) Â
 | 9 | Scope vs "Received by NYA": is the second just the definition? How are specific NYA people assigned? | question + wording | 1 (wording) / 4 (people) | answered |
 | 10 | Tags "may or may not apply to a new project": what are they, how do they differ from views? | question + wording | 1 | answered |
 | 11 | Like the RFI export used for field mapping, prompt users for an ACC submittal export too so submittal fields get mapped | feature | 2 | planned |
+| 12 | NYA review time is contractual for RFIs and Submittals both: setup asks for each value | feature | 2 | planned |
 
 ## Answers
 
@@ -62,6 +63,15 @@ exists but nothing fills it from an export. Wave 2: the same import for an ACC s
 export (preview, then apply), and the setup steps prompt for both exports (one per document type
 that is on).
 
+**12. NYA review time for both types.** Today only Submittals have a setting ("NYA review time",
+business days, default 21, Project setup -> Document types; drives "NYA review due" and the
+Submittals log's "Due (+N business days)" / OVERDUE). RFIs have none: the INC 3 log's
+"Due (+7 days)" is a fixed 7 calendar days in code (`backend/inc3_log.py` `DUE_OFFSET`). Wave 2:
+one "NYA review time" per document type, asked in the setup steps (the contract's numbers), used
+by the log exports, "NYA review due" and the dashboard's overdue. Open: calendar or business days
+per contract (the UCSF master uses +7 / +14 calendar days; the app's submittal setting is business
+days) -> suggest asking the number and the kind of days.
+
 ## Waves
 
 **Wave 1: words only (small; frontend; no review beyond one Codex pass).** #1 Project ID hint,
@@ -73,7 +83,8 @@ connection step), #8 "Add project views", #9 and #10 section help text.
 others are listed but inactive ("coming later"). The chosen source decides which setup steps show; #4 steps in a
 sticky side rail with progress; #5 / #6 RFIs and Submittals both standard, both on for a new
 project, each can be turned off per project (what "off" hides: views, sync, exports; data kept); #11 the
-ACC export import for submittals too, and a setup step asking for each type's export.
+ACC export import for submittals too, and a setup step asking for each type's export; #12 an NYA review time per document type, asked
+in setup.
 
 **Wave 3: delete a project (feature).** #2. Decided 2026-12-08: **soft delete**. "Delete" hides the
 project on the portal for everyone (Admins included: gone from the switcher, the overview, the
