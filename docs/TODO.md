@@ -8,6 +8,22 @@ Deploy branch: `main` (PR -> merge = deploy).
 
 Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs the user
 
+## RESUME HERE (2026-12-09 ~00:00 PT) - shipped overnight, waiting on the user
+
+**Live:** 2.3.0 (`/api/health` ok). Shipped 2026-12-08 evening, each one reviewed, merged, tagged and deploy-checked:
+2.1.3 setup-page speed (#33) · 2.1.4 wording round 2 + review notes (#34) · 2.1.5 fewer DB connections + smaller caches + malloc_trim (#35) · 2.2.0 delete project, soft (#36) · 2.2.1 compact New / highlight tags under the number (#37) · 2.3.0 setup flow wave 2 (#38: document types on/off, review time per kind in business days, ACC submittal export import, left setup rail, sync status line).
+App Setting `MALLOC_ARENA_MAX=2` set on `nya-cadocmgr-api` (2026-12-08 ~20:05 PT, restart OK). Azure alert rules changed earlier (memory >95% / 30 min, connections max >40, new failed-connections alert).
+
+**The user (tomorrow):** check off comments #1-#22 in `docs/feedback/2026-12-08-setup-review.md`. Then, one at a time:
+- [ ] **(you)** UCSF review times in Project setup -> Document types: RFIs 5 business days, Submittals 10 (until saved, RFIs use 7 calendar days, Submittals 21 business).
+- [ ] **(you)** #22 follow-up: the table no longer sorts by New / Updated from a header (column hidden). Bring back a sort (e.g. "Only new" toggle or a sort on the number column)?
+- [ ] **(you)** Excel log import plan (`docs/excel-import-plan`, pushed): 3 questions (re-import default "replace cells still as the last import left them"; new columns in every view or the log's view; Staff may fill existing columns?). Its migration number must move past 28 (taken by delete project). The 12-07 "Engineer assigned" fill: confirm from the live audit (read-only, needs OK).
+- [ ] **(you)** Edit views (`feat/edit-views`, not merged): read `docs/guides/views.md`; sign off the `PENDING_USER_SIGNOFF` examples in `tests/test_conditions_presets.py` (title only / field only / field + title); letter labels ("Package A") are not read by the tag parser today (numbers only) - new feature or keep numbers? Rollout needs OK for `presets adopt` on the live DB.
+- [ ] **(you)** Known limit (2.3.0): an ACC account that can't read RFIs can't be identified, even with RFIs off (`docs/runbooks/document-types.md`). Fix later?
+- [ ] #20 saved filters within views: plan later (personal vs shared, conditions, default per person).
+
+**Edit views build state** (`feat/edit-views`): Task 1 (label rule) + Task 11 (guide) merged; Task 2 (wire + shadow) and Tasks 9-10 (flat editor, general words) in progress. Next: 3, 3b, 4, 5, 6-8, 12, then Codex + Claude review, full PG suite, user OK, ship (minor bump), `presets adopt` per project.
+
 ## RESUME HERE (2026-12-08 ~17:15 PT) - user review + alerts
 
 Live: 2.1.2 (excelts, PR #32). Review log (all comments #1-#21, answers, waves):
