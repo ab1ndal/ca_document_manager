@@ -100,9 +100,18 @@ never deleted, only archived; their values are kept. This section lists them so 
 one or download its values. Wave 2: say that in its description, and show it only when there is
 an archived column.
 
-**Wave 2 answers (2026-12-08):** Q1 review time = **business days only**, one number per document
-type (RFIs and Submittals) asked in setup (UCSF's RFI "+7 days" needs a business-day value: ask).
-Q2 existing RFI-only projects: Submittals stay off until an Admin turns them on.
+**Wave 2 answers (2026-12-08):**
+1. Review time = **business days only** (Mon-Fri, no holidays), one number per document type, asked
+   in setup. UCSF RFIs: **5 business days** (replaces today's "+7 days" calendar; INC 3 log header
+   "Due (+5 business days)"); UCSF Submittals keep their stored value (21).
+2. Existing RFI-only projects: Submittals stay off until an Admin turns them on.
+3. Steps rail on the **left**.
+4. New project whose ACC account can't read submittals: keep Submittals on; say so in words with a
+   one-click "Turn off Submittals".
+5. Sources: ACC, Procore, Email / PDF, Excel log (last three inactive, "coming later").
+6. Submittal export import (#11): fill **companies and people**; waits for a real UCSF ACC
+   submittal export (xlsx) under `backups/` (user to provide).
+7. Private RFI count stays ops-only (not on the status line).
 
 ## Waves
 
