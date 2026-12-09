@@ -4,15 +4,14 @@ const ViewsConfig = React.lazy(() => import("@/components/ViewsConfig"));
 
 /**
  * The full settings page behind the Columns panel's "More view settings" (and the setup page's
- * "Edit views"): the views editor.
+ * "Edit views"): the views editor. `onOpenColumns(viewId)` leaves it for Table columns on that
+ * view (null when the user can't open Table columns here).
  */
 export default function ConfigTab({
   api,
   viewsListing,
   initialViewId,
-  fieldSource,
-  onReloadFields,
-  onOpenSetupFields,
+  onOpenColumns,
   onCancel,
   onViewsSaved,
 }) {
@@ -22,9 +21,7 @@ export default function ConfigTab({
         api={api}
         initialListing={viewsListing}
         initialViewId={initialViewId}
-        onOpenSetupFields={onOpenSetupFields}
-        fieldSource={fieldSource}
-        onReloadFields={onReloadFields}
+        onOpenColumns={onOpenColumns}
         onCancel={onCancel}
         onSaved={onViewsSaved}
       />

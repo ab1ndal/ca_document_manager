@@ -34,7 +34,7 @@ describe("statusLabel", () => {
 describe("matchedByLabel", () => {
   it("maps classifier sources", () => {
     expect(matchedByLabel("type")).toBe("RFI type");
-    expect(matchedByLabel("dropdown, title")).toBe("Increment field, Title");
+    expect(matchedByLabel("dropdown, title")).toBe("Label field, Title");
   });
   it("shows typo-only matches as near matches", () =>
     expect(matchedByLabel("title~INC3x")).toBe("Title (near match: INC3x)"));
@@ -43,7 +43,7 @@ describe("matchedByLabel", () => {
 
 describe("reasonLabel", () => {
   it("renames the leading source of each segment", () => {
-    expect(reasonLabel("dropdown = INC 3; title disagrees")).toBe("Increment field: INC 3; Title disagrees");
+    expect(reasonLabel("dropdown = INC 3; title disagrees")).toBe("Label field: INC 3; Title disagrees");
     expect(reasonLabel("type = INC 3 - Structural RFI; type names INC 3")).toBe(
       "RFI type: INC 3 - Structural RFI; RFI type names INC 3"
     );

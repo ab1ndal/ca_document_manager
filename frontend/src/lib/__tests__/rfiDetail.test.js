@@ -221,7 +221,7 @@ describe("reviewState", () => {
     const s = reviewState({ bucket: "review", row: { reason: "dropdown = INC 3; title disagrees", matchedBy: "type, title~INC3x", decisionStale: false } });
     expect(s).toEqual({
       placement: "Needs review",
-      reason: "Increment field: INC 3; Title disagrees",
+      reason: "Label field: INC 3; Title disagrees",
       matchedBy: "RFI type, Title (near match: INC3x)",
       stale: false,
       actions: ["accepted", "rejected"],
@@ -233,8 +233,8 @@ describe("reviewState", () => {
     expect(s.actions).toEqual(["accepted", "rejected"]);
   });
   it("accepted / rejected can be undone; automatic inclusion has no action", () => {
-    expect(reviewState({ bucket: "items", row: { decision: "accepted", reason: "" } })).toMatchObject({ placement: "Accepted into this increment", actions: ["undo"] });
-    expect(reviewState({ bucket: "rejected", row: { decision: "rejected" } })).toMatchObject({ placement: "Rejected from this increment", actions: ["undo"] });
+    expect(reviewState({ bucket: "items", row: { decision: "accepted", reason: "" } })).toMatchObject({ placement: "Accepted into this view", actions: ["undo"] });
+    expect(reviewState({ bucket: "rejected", row: { decision: "rejected" } })).toMatchObject({ placement: "Rejected from this view", actions: ["undo"] });
     expect(reviewState({ bucket: "items", row: { decision: null, matchedBy: "type" } })).toMatchObject({ placement: "Included automatically", matchedBy: "RFI type", actions: [] });
   });
   it("no placement -> null", () => {

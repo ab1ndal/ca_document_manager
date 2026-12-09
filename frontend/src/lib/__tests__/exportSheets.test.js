@@ -85,7 +85,7 @@ describe("buildSheets", () => {
     const [included, review] = buildSheets(d, fields, { exportedAt: new Date("2026-03-02T00:00:00Z") });
     expect(included.rows[0].status).toBe("Open (Rev. 1)");
     expect(review.rows[0].status).toBe("Answered");
-    expect(review.rows[0].reason).toBe("Increment field: INC 3; Title disagrees");
+    expect(review.rows[0].reason).toBe("Label field: INC 3; Title disagrees");
     expect(d.items[0].status).toBe("openRev1"); // source rows untouched
   });
 
