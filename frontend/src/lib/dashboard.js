@@ -136,11 +136,11 @@ export function dataQualityLines(dq) {
   });
 }
 
-export function onTimeLine(onTime) {
+export function onTimeLine(onTime, overdueBy) {
   if (!onTime || !isNum(onTime.rate)) return "No answers with a due date in this period";
   const total = onTime.onTime + onTime.late;
   const tail = onTime.noDueDate ? `; ${onTime.noDueDate} had no due date` : "";
-  return `${onTime.onTime} of ${total} answered by the ACC due date${tail}`;
+  return `${onTime.onTime} of ${total} answered by the ${dueColumnName(overdueBy)} date${tail}`;
 }
 
 /**
@@ -191,7 +191,7 @@ export function buildDashboardSheets(data, meta = {}) {
     ["Moved on without a NYA answer", formatCount(w.movedOn)],
     ["Too recent (received in the last 5 business days)", formatCount(w.tooRecent)],
     ["Answered so far", formatRate(w.answeredRate)],
-    ["On time", `${formatRate(w.onTime?.rate)}: ${onTimeLine(w.onTime)}`],
+    ["On time", `${formatRate(w.onTime?.rate)}: ${onTimeLine(w.onTime, data?.overdueBy)}`],
     ["Median response", formatDays(rt.medianDays)],
     ["90% within", formatDays(rt.p90Days)],
     ["Responses", formatCount(rt.responses)],

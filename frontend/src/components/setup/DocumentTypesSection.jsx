@@ -23,6 +23,7 @@ import {
   nyaPartiesConfirmText,
   OVERDUE_BY_PATH,
   OVERDUE_BY_WORDS,
+  overdueByOffered,
   nyaPartiesSavedText,
   partyContext,
   projectKinds,
@@ -786,7 +787,7 @@ export default function DocumentTypesSection({ api, project, canManage, canEditS
             </KindRow>
           );
         })}
-        {canEditSettings ? <OverdueBy api={api} onToast={onToast} /> : null}
+        {canEditSettings && overdueByOffered(kinds) ? <OverdueBy api={api} onToast={onToast} /> : null}
       </div>
       <ConfirmDialog
         open={!!confirmOff}

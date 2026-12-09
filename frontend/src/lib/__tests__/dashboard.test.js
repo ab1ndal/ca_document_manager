@@ -118,7 +118,7 @@ describe("buildDashboardSheets", () => {
     expect(text).toContain("Period: last 26 weeks");
     expect(text).toContain("Warning: Sync is stale — data may be out of date");
     expect(text.some((t) => t.startsWith("Data as of: 12/04/2026"))).toBe(true);
-    expect(text).toContain("On time: 81%: 34 of 42 answered by the ACC due date; 5 had no due date");
+    expect(text).toContain("On time: 81%: 34 of 42 answered by the Due (ACC) date; 5 had no due date");
     expect(text).toContain("Moved on without a NYA answer: 6");
     expect(text).toContain("Due in the next 5 business days: 7");
     expect(text).toContain("Data quality: No received date (not in the timing numbers): 2");

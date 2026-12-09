@@ -473,6 +473,14 @@ describe("OverdueBy: which due date counts as overdue", () => {
     expect((await ours()).getAttribute("aria-checked")).toBe("true");
   });
 
+  it("not offered while RFIs are off (the dashboard and the counts are RFI-only)", async () => {
+    const api = overdueApi();
+    show({ id: "p", itemKinds: ["submittal"] }, api);
+    await screen.findAllByRole("switch");
+    expect(screen.queryByRole("radio", { name: /NYA due \(calculated\)/ })).toBeNull();
+    expect(api.get).not.toHaveBeenCalledWith("/settings/overdue-by", expect.anything());
+  });
+
   it("a failed save puts the choice back and says so", async () => {
     const api = overdueApi(() => Promise.reject(new Error("down")));
     show(OFF, api);

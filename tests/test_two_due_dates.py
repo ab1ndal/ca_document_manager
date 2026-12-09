@@ -222,3 +222,91 @@ def test_new_project_counts_overdue_against_ours(clock):
     assert env.store.get_config("new-proj", review_time.OVERDUE_BY_KEY) == review_time.REVIEW
     # an existing project (no setting) keeps ACC's due date
     assert env.store.get_config(P, review_time.OVERDUE_BY_KEY) is None
+
+
+# ---------------------------------------------------------------- review fixes
+
+def test_add_due_columns_renames_retired_default_labels_only():
+    cols = [{"key": "receivedByNyaAt", "label": "Received by NYA", "enabled": True},
+            {"key": "nyaReviewDue", "label": "NYA review due", "enabled": True},
+            {"key": "dueDate", "label": "Due (per ACC)", "enabled": True},
+            {"key": "title", "label": "My title", "enabled": True}]
+    out, changed = conditions_cli._with_due_columns(cols, "rfi")
+    labels = {c["key"]: c["label"] for c in out}
+    assert labels["dueDate"] == "Due (ACC)" and labels["title"] == "My title"
+    assert labels["nyaReviewDue"] == "NYA due (calculated)"
+    assert changed == ["renamed: NYA review due -> NYA due (calculated)",
+                       "renamed: Due (per ACC) -> Due (ACC)"]
+    typed = [{"key": "dueDate", "label": "ACC says", "enabled": True},
+             {"key": "nyaReviewDue", "label": "Ours", "enabled": True}]
+    out, changed = conditions_cli._with_due_columns(typed, "rfi")
+    assert [c["label"] for c in out] == ["ACC says", "Ours"] and changed == []
+    sub = [{"key": "nyaReviewDue", "label": "NYA review due (business days)", "enabled": True},
+           {"key": "nyaDueDate", "label": "NYA due (ACC)", "enabled": True},
+           {"key": "dueDate", "label": "Due date", "enabled": False}]
+    out, changed = conditions_cli._with_due_columns(sub, "submittal")
+    assert {c["key"]: c["label"] for c in out} == {
+        "nyaReviewDue": "NYA due (calculated)", "nyaDueDate": "NYA due (ACC)",
+        "dueDate": "Submittal due date"}
+    # "Due date" on an RFI view was typed by someone: kept
+    out, _ = conditions_cli._with_due_columns([{"key": "dueDate", "label": "Due date"}], "rfi")
+    assert out[0]["label"] == "Due date"
+
+
+def test_view_columns_read_retired_names_as_current():
+    cols = presets.view_columns([{"key": "dueDate", "label": "Due (per ACC)"},
+                                 {"key": "title", "label": "Typed"}])
+    assert [c["label"] for c in cols] == ["Due (ACC)", "Typed"]
+    sub = presets.view_columns([{"key": "dueDate", "label": "Due date"}], kind="submittal")
+    assert sub[0]["label"] == "Submittal due date"
+    rfi = presets.view_columns([{"key": "dueDate", "label": "Due date"}])
+    assert rfi[0]["label"] == "Due date"
+
+
+def _overdue_on_ours(ctx, data) -> bool:
+    from backend.conditions.engine import compile as compile_condition
+    cond = {"v": 1, "kind": ctx.kind,
+            "root": {"all": [{"field": "nyaReviewDue", "op": "overdue"}]}}
+    return compile_condition(cond, ctx).matches(data)
+
+
+def _stored(data) -> StoredRfi:
+    return StoredRfi(data=data, first_seen_at=BASE_TIME, became_candidate_at=BASE_TIME,
+                     acc_updated_at=None, has_detail=True, deleted_at=None, view_group=1)
+
+
+def test_overdue_on_ours_stops_once_nya_answered_rfi():
+    """RFI: "is overdue" on NYA due (calculated) holds only while awaiting NYA (the
+    dashboard's gate): an RFI NYA answered as co-reviewer this round is not overdue."""
+    from backend.conditions.engine import NYA_AWAITING_KEY
+    ctx = _ctx(highlight=True)  # today = Dec 1, 2026
+    base = {"status": "open", "nyaReviewDue": "2026-11-09"}
+    assert _overdue_on_ours(ctx, {**base, NYA_AWAITING_KEY: True})
+    assert not _overdue_on_ours(ctx, {**base, NYA_AWAITING_KEY: False})
+    assert not _overdue_on_ours(ctx, base)  # no marker: not awaiting
+
+    # the marker the view puts on: NYA (co-reviewer) answered after the RFI reached NYA
+    rfi = fx.make_rfi(status="open", coReviewers=[{"id": NYA_USER_ID}], responses=[
+        {"createdBy": NYA_USER_ID, "createdAt": "2026-11-05T17:00:00Z", "text": "answer"}])
+    svc = ViewService(None, P)
+    req = {"user_id": NYA_USER_ID, "_earlier": frozenset()}
+    data = svc.highlight_data(_stored(rfi), RECEIVED, "2026-11-09", req)
+    assert data[NYA_AWAITING_KEY] is False and not _overdue_on_ours(ctx, data)
+    data = svc.highlight_data(_stored({**rfi, "responses": []}), RECEIVED, "2026-11-09", req)
+    assert data[NYA_AWAITING_KEY] is True and _overdue_on_ours(ctx, data)
+
+
+def test_overdue_on_ours_stops_once_submittal_returned(memory_store):
+    """Submittal revision: NYA responded (returned) -> not overdue on ours; ACC's still is."""
+    from backend.catalog import load_catalog
+    from backend.conditions.engine import compile as compile_condition
+    memory_store.create_project(P, "Project", "acc", "a@nya.com")
+    ctx = dataclasses.replace(_ctx(), kind="submittal",
+                              catalog=load_catalog(memory_store, P, "submittal"))
+    base = {"state": "open", "nyaReviewDue": "2026-11-09", "nyaDueDate": "2026-11-09"}
+    assert _overdue_on_ours(ctx, base)
+    returned = {**base, "respondedByNyaAt": "2026-11-20T18:00:00+00:00"}
+    assert not _overdue_on_ours(ctx, returned)
+    acc = {"v": 1, "kind": "submittal",
+           "root": {"all": [{"field": "nyaDueDate", "op": "overdue"}]}}
+    assert compile_condition(acc, ctx).matches(returned)

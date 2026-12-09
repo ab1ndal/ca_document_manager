@@ -127,7 +127,7 @@ INC3_LOG_FIELD = "inc3Log"
 # NYA's first response at/after "Received by NYA" (`inc3_log.first_response_at`); a table
 # column only, never a condition field (`acc.fields.VIEW_ONLY_KEYS`)
 RESPONDED_FIELD = "respondedByNyaAt"
-# "NYA review due" = Received by NYA (Pacific date) + the project's RFI review time
+# "NYA due (calculated)" = Received by NYA (Pacific date) + the project's RFI review time
 # (`review_time`); a table column only (`acc.fields.VIEW_ONLY_KEYS`), computed only when
 # named in `fields` (never for "*")
 NYA_REVIEW_FIELD = "nyaReviewDue"
@@ -1923,7 +1923,7 @@ class ViewService:
             # when the project last switched into conditions mode: an earlier group-1 stamp
             # is no observed entry ("Back with NYA", `nya_ball.observed_entry`)
             "conditions_since": self.store.conditions_since(self.project_id),
-            # the RFI review time ("NYA review due", the INC 3 log's due column); its config
+            # the RFI review time ("NYA due (calculated)", the INC 3 log's due column); its config
             # key is an RFI context input, so this context is rebuilt when it changes
             "review_time": review_time.read(self.store, self.project_id, RFI),
             # which due date counts for "overdue" (dashboard, "Engr" tally); an RFI context
@@ -2072,7 +2072,8 @@ class ViewService:
                     attachment_names=[f["name"] for f in display_files(extra) or []],
                     fields=self._log_fields(ctx), review_time=rt)
         if hl_due:  # a rule reads "NYA due (calculated)": the value the column shows
-            row["flags"] = ctx["highlights"].row({**rfi.data, NYA_REVIEW_FIELD: due_iso})
+            row["flags"] = ctx["highlights"].row(self.highlight_data(
+                rfi, received if derived is not None else None, due_iso, ctx))
         if fields == "*":
             out = dict(row)
             for k in ROW_META:
@@ -2090,15 +2091,49 @@ class ViewService:
         due = review_time.due_date(inc3_log.pt_date(received), rt or review_time.DEFAULTS[RFI])
         return due.isoformat() if due else None
 
+    def _earlier_accounts(self, ctx: dict, user_id: str | None) -> frozenset[str]:
+        """The project's other NYA accounts (their answers are NYA's), read once per request
+        context (`_earlier` is dropped with the context)."""
+        got = ctx.get("_earlier")
+        if got is None:
+            got = ctx["_earlier"] = frozenset(
+                a for a in self.store.nya_seen_accounts(self.project_id) if a and a != user_id)
+        return got
+
+    def highlight_data(self, rfi: StoredRfi, received: datetime | None, due_iso: str | None,
+                       ctx: dict) -> dict:
+        """The data an RFI's highlight rules read when one reads "NYA due (calculated)": the
+        stored data + `nyaReviewDue` (as the column) + `engine.NYA_AWAITING_KEY` (in "With
+        NYA now" and awaiting NYA, `nya_ball.ball_state`: the dashboard's and the tally's
+        gate, so "is overdue" agrees with their overdue counts)."""
+        from backend.conditions.engine import NYA_AWAITING_KEY
+
+        user_id = ctx.get("user_id")
+        awaiting = rfi.view_group == 1 and nya_ball.ball_state(
+            rfi.data, received_at=received, became_candidate_at=rfi.became_candidate_at,
+            first_seen_at=rfi.first_seen_at, conditions_since=ctx.get("conditions_since"),
+            user_id=user_id,
+            earlier_accounts=self._earlier_accounts(ctx, user_id)) == "awaiting"
+        return {**rfi.data, NYA_REVIEW_FIELD: due_iso, NYA_AWAITING_KEY: awaiting}
+
     def with_highlight_values(self, datas: list[dict], cctx: ConditionContext) -> list[dict]:
-        """RFI data (Try it of a highlight rule) with the `HIGHLIGHT_KEYS` values the table
-        puts on the data it highlights: "NYA due (calculated)" (one derived read)."""
+        """RFI data (Try it of a highlight rule) as the table highlights it (`highlight_data`;
+        one derived and one stored-row read)."""
         ids = [d.get("id") for d in datas if d.get("id")]
         derived = self.store.get_rfi_derived(self.project_id, ids) if ids else {}
+        stored = self.store.get_rfis(self.project_id, ids) if ids else {}
         spec = self._received_spec(cctx)
         rt = review_time.read(self.store, self.project_id, RFI)
-        return [{**d, NYA_REVIEW_FIELD: self.review_due_iso(
-            self._received(d, derived.get(d.get("id")) or {}, spec), rt)} for d in datas]
+        ctx = {"user_id": cctx.connection_user_id,
+               "conditions_since": self.store.conditions_since(self.project_id)}
+        out = []
+        for d in datas:
+            received = self._received(d, derived.get(d.get("id")) or {}, spec)
+            due = self.review_due_iso(received, rt)
+            rfi = stored.get(d.get("id"))
+            out.append(self.highlight_data(rfi, received, due, ctx) if rfi is not None
+                       else {**d, NYA_REVIEW_FIELD: due})
+        return out
 
     def _log_fields(self, ctx: dict) -> inc3_log.LogFields:
         """The INC 3 log's custom fields (by name), found once per context; a missing or

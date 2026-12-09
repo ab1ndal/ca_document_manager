@@ -33,7 +33,7 @@ options changed, 422 for a bad ref) and `/settings/nya-parties/preview` counts w
 would mark / unmark without writing. `GET|PUT /settings/review-days?kind=rfi|submittal`
 (`backend.review_time`: `{days, unit, saved}`; a save is 1..90 business days, PUT
 `edit_settings`, 422 `bad_review_days`, audited `review_time_set`; defaults RFI 7 calendar
-days, submittal 21 business days): the NYA review time the "NYA review due" date adds to
+days, submittal 21 business days): the NYA review time the "NYA due (calculated)" date adds to
 Received by NYA (computed on read: a plain config write, only that kind's view context
 moves). A view's conditions must be of the view's kind (400
 `condition_other_kind`); a submittal view's leaf must name a submittal field (400
@@ -365,7 +365,8 @@ def _view_json(view: dict, ctx: ProjectCtx, cctx: ConditionContext,
         "baseSummary": _base_summary(preset or view.get("base_filter"), cctx),
         "ruleConditions": _rule_conditions(preset, cctx),
         "query": view.get("query") or "", "columns": view_columns(
-            view.get("columns"), cctx.catalog if cctx is not None else None),
+            view.get("columns"), cctx.catalog if cctx is not None else None,
+            kind=cctx.kind if cctx is not None else (view.get("kind") or KIND)),
         "rulesWithoutIncrementField": flagged,
         # a starter view without the Increment field whose tag set has more phases than the
         # rule with the field holds: it can't be upgraded (it keeps reading titles and types)
@@ -1895,7 +1896,7 @@ def _resolve_refs(store, pid: str, refs, *, fresh: bool = False):
 
 def _add_review_days_routes(app: FastAPI) -> None:
     """The NYA review time of a kind (`?kind=rfi|submittal`, default RFI; `review_time`):
-    days after "Received by NYA" for the "NYA review due" date (and the RFIs' INC 3 log due
+    days after "Received by NYA" for the "NYA due (calculated)" date (and the RFIs' INC 3 log due
     column). GET answers `{days, unit, saved}` (+ `reviewBusinessDays` for submittals); PUT
     `{days, unit?: "business"}` (or the older `{reviewBusinessDays}`), business days only,
     1..90, else 422 `bad_review_days`; audited `review_time_set` when the stored value

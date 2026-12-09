@@ -338,11 +338,19 @@ _DUE_ANCHOR = "receivedByNyaAt"
 def _with_due_columns(columns, kind: str) -> tuple[list[dict], list[str]]:
     """The view's columns with both due dates of `kind` listed and shown: a missing one is
     inserted after "Received by NYA" (else after the last column), each after the one before
-    it; one saved hidden is switched on. Returns (columns, what changed)."""
+    it; one saved hidden is switched on. A saved label that is a retired default name
+    (`presets.RETIRED_LABELS`, e.g. "Due (per ACC)") becomes the current one; a typed label
+    stays. Returns (columns, what changed)."""
+    from backend.conditions.presets import current_label
     from backend.store import normalize_view_columns
 
     cols = normalize_view_columns(columns)
     changed: list[str] = []
+    for i, c in enumerate(cols):
+        new = current_label(kind, c["key"], c.get("label"))
+        if new is not None:
+            changed.append(f"renamed: {c['label'].strip()} -> {new}")
+            cols[i] = {**c, "label": new}
     pair = DUE_COLUMNS[kind]
     for n, (key, label) in enumerate(pair):
         at = next((i for i, c in enumerate(cols) if c["key"] == key), None)

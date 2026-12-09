@@ -1,5 +1,5 @@
 import React from "react";
-import { DASH, formatCount, formatDays, formatRate, onTimeLine } from "@/lib/dashboard";
+import { DASH, dueColumnName, formatCount, formatDays, formatRate, onTimeLine } from "@/lib/dashboard";
 
 const linkBtn =
   "rounded-sm font-medium text-sky-700 underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-sky-600";
@@ -85,7 +85,7 @@ export default function KpiTiles({ data, scopeName, open }) {
               next 5 business days {now.dueSoon ?? 0}
             </button>
           </p>
-          <p>Awaiting NYA only, by ACC's due date</p>
+          <p>Awaiting NYA only, by the {dueColumnName(data.overdueBy)} date</p>
         </Tile>
         <Tile label="Oldest waiting" value={days(now.oldestAgeDays)}>
           <p>Awaiting NYA only</p>
@@ -108,7 +108,7 @@ export default function KpiTiles({ data, scopeName, open }) {
           )}
         </Tile>
         <Tile label="On time" value={formatRate(w.onTime?.rate)}>
-          <p>{onTimeLine(w.onTime)}</p>
+          <p>{onTimeLine(w.onTime, data.overdueBy)}</p>
         </Tile>
         <Tile label="Answered so far" value={formatRate(w.answeredRate)}>
           <p>

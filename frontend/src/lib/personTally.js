@@ -167,6 +167,9 @@ export const ANSWERED_WORDS = (n) => `+ ${n} answered, waiting on others`;
 export const COUNT_STATUS_PROMPT = "Count a status column";
 export const TALLY_FAILED = "The counts couldn't be loaded.";
 export const TALLY_PREPARING = "Preparing the counts…";
-export const TALLY_INFO =
+/** The (i) text; `overdueBy` = the tally answer's (the project's "Overdue by"). */
+export const tallyInfo = (overdueBy) =>
   "Counts the RFIs this view lists under \"With NYA now\". Awaiting = NYA has not answered since the RFI last came to NYA; " +
-  "overdue = awaiting and past ACC's due date. A re-assignment back to NYA without leaving \"With NYA now\" is not seen as a new start.";
+  `overdue = awaiting and past ${overdueBy === "review_time" ? "NYA due (calculated)" : "Due (ACC)"}. ` +
+  "A re-assignment back to NYA without leaving \"With NYA now\" is not seen as a new start.";
+export const TALLY_INFO = tallyInfo("acc");

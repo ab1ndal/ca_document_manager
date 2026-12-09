@@ -3,7 +3,7 @@
 // the UI.
 
 import { AccDisconnectedError, ApiError, ForbiddenError, NotFoundError, TimeoutError } from "./api.js";
-import { SUBMITTAL, kindUi } from "./itemKinds.js";
+import { RFI, SUBMITTAL, kindUi } from "./itemKinds.js";
 import { enabledKinds } from "./kindLocation.js";
 
 const PROJECT_ID_RE = /^[a-z0-9][a-z0-9-]{1,39}$/;
@@ -256,6 +256,9 @@ export const OVERDUE_BY_WORDS = {
 };
 
 /** The table / export name of the due date "overdue" counts against (`overdueBy` of an answer). */
+/** "Overdue by" is offered only while RFIs are on: the dashboard and the Engr counts are RFI-only. */
+export const overdueByOffered = (kinds) => Array.isArray(kinds) && kinds.includes(RFI);
+
 export const overdueDateName = (value) => (value === "review_time" ? "NYA due (calculated)" : "Due (ACC)");
 
 /**
