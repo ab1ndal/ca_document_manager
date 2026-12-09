@@ -20,17 +20,17 @@ import SetupRail from "@/components/setup/SetupRail";
 import DocumentTypesSection from "@/components/setup/DocumentTypesSection";
 import KindSwitch from "@/components/KindSwitch";
 import { BACK_TO_LOG, DEFAULT_KIND, kindParam, kindUi } from "@/lib/itemKinds";
-import { enabledKinds, kindHref, switchKinds } from "@/lib/kindLocation";
+import { kindHref, switchKinds } from "@/lib/kindLocation";
 // Loaded on demand: keeps the condition editor out of the first-paint bundle.
 const ConditionSettings = React.lazy(() => import("@/components/setup/ConditionSettings"));
 import { Note, Section } from "@/components/setup/parts";
 import { can } from "@/lib/projects";
 import { goToSection } from "@/lib/focus";
-import { checklistSteps, showChecklist } from "@/lib/setupChecklist";
+import { IMPORTS_UNAVAILABLE, checklistSteps, showChecklist } from "@/lib/setupChecklist";
 import { pageSections, railWarning } from "@/lib/setupRail";
 import { UNKNOWN_SOURCE_TEXT, knownSource } from "@/lib/sources";
 import { normalizeViews } from "@/lib/views";
-import { PROJECT_STATUSES, showConditionSettings } from "@/lib/setup";
+import { PROJECT_STATUSES, projectKinds, runItemKindChecks, showConditionSettings } from "@/lib/setup";
 
 const VIEWS_TIMEOUT_MS = 8000;
 
@@ -155,6 +155,15 @@ export default function ProjectSetupPage({
   const reportMembers = useCallback((members) => setMembersFor({ projectId, members }), [projectId]);
   const reportMissing = useCallback((n) => setMissingFor({ projectId, n }), [projectId]);
   const members = membersFor?.projectId === projectId ? membersFor.members : null;
+  // Each document type's NYA review time as Document types loads / saves it ({days, unit,
+  // saved} | false), for the "NYA review times" step.
+  const [reviewFor, setReviewFor] = useState(null); // {projectId, byKind}
+  const reportReviewTime = useCallback(
+    (kind, value) =>
+      setReviewFor((cur) => ({ projectId, byKind: { ...(cur?.projectId === projectId ? cur.byKind : {}), [kind]: value } })),
+    [projectId]
+  );
+  const reviewTimes = reviewFor?.projectId === projectId ? reviewFor.byKind : undefined;
   const missingNames = missingFor?.projectId === projectId ? missingFor.n : undefined;
   const settled = `${detailState}|${members ? "m" : ""}|${missingNames ?? ""}|${viewsListing?.state ?? ""}`;
   useScrollToHash(settled);
@@ -204,7 +213,8 @@ export default function ProjectSetupPage({
   // The setup steps' "Create the views" is per enabled document type: the page's own kind comes
   // from the Views section's listing, the others are read here (only while the steps show).
   const checklistOn = showChecklist(project);
-  const kinds = enabledKinds(project);
+  // the stored document types (RFIs can be off; the steps follow what is on)
+  const kinds = projectKinds(project);
   const otherKindsKey = checklistOn ? kinds.filter((k) => k !== ui.kind).join(",") : "";
   const [otherViews, setOtherViews] = useState(null); // {projectId, byKind: {<kind>: array | false}}
   useEffect(() => {
@@ -253,13 +263,34 @@ export default function ProjectSetupPage({
   const canConnect = can(project, "connect");
   const status = PROJECT_STATUSES.find((s) => s.value === project.status);
   const source = knownSource(project);
-  // The steps (while setting up, for those who can activate), from the page's data. The ACC
-  // checks, review times and imports aren't passed yet: those steps read "checking", never
-  // "done".
+  // The steps (while setting up, for those who can activate), from the page's data: the ACC
+  // read checks from the detail (an older server without them reads "checking"), the review
+  // times as Document types reports them. No route says yet whether an ACC export was
+  // imported, so the optional import step is left out.
+  const detailReady = detailState === "ready";
+  const checks = detailReady && project.itemKindChecks && typeof project.itemKindChecks === "object" ? project.itemKindChecks : undefined;
   const steps = checklistOn
-    ? checklistSteps({ project, detailReady: detailState === "ready", members, missingNames, views: viewsByKind, kinds })
+    ? checklistSteps({
+        project,
+        detailReady,
+        members,
+        missingNames,
+        views: viewsByKind,
+        kinds,
+        checks,
+        reviewTimes,
+        imports: IMPORTS_UNAVAILABLE,
+      })
     : null;
-  const showDocumentTypes = can(project, "manage_project") || (can(project, "edit_settings") && kinds.length > 1);
+  // After the ACC project is saved: run each enabled type's ACC read check, then re-read the
+  // project (its `itemKindChecks`). A check that can't run yet (not syncable) is skipped.
+  const kindsKey = kinds.join(",");
+  const checkAfterPick = useCallback(async () => {
+    const answers = await runItemKindChecks(api, kindsKey.split(","));
+    if (answers.some(Boolean)) await onProjectChanged().catch(() => null);
+  }, [api, kindsKey, onProjectChanged]);
+  // Admins switch types; PMs set each type's review time (and NYA's company or role)
+  const showDocumentTypes = can(project, "manage_project") || can(project, "edit_settings");
   // The sections this page shows, for the rail's "On this page" (same conditions as below).
   const shownSections = [
     "details",
@@ -368,6 +399,7 @@ export default function ProjectSetupPage({
                 canEdit={canConnect}
                 connected={!!project.connection?.connected}
                 onSaved={refreshAll}
+                onPicked={checkAfterPick}
                 onToast={toast}
               />
             </Section>
@@ -383,6 +415,7 @@ export default function ProjectSetupPage({
               canEditSettings={can(project, "edit_settings")}
               onChanged={onProjectChanged}
               onToast={toast}
+              onReviewTime={reportReviewTime}
             />
           ) : null}
           {can(project, "manage_members") ? <SyncHistorySection key={`sync-history-${project.id}`} api={api} /> : null}

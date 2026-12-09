@@ -2,6 +2,13 @@ import { describe, it, expect, vi } from "vitest";
 import { ApiError, ConflictError, ForbiddenError, NotFoundError, TimeoutError } from "../api.js";
 import {
   addMemberIntent,
+  checkRefusalText,
+  describeItemKindCheckError,
+  describeItemKindsError,
+  normalizeReviewTime,
+  projectKinds,
+  reviewTimeSavedText,
+  runItemKindChecks,
   describeSetupError,
   describeSyncError,
   isLastPm,
@@ -275,5 +282,77 @@ describe("NYA-parties counts", () => {
       "Saved. 1 submittal revision newly marked as NYA's, 0 unmarked."
     );
     expect(nyaPartiesConfirmText({ marked: 3, unmarked: 0 })).toBe("This marks 3 submittals as NYA's (0 unmarked). Save?");
+  });
+});
+
+describe("document types and review times (setup flow Task 7)", () => {
+  const CODE = /_forbidden|_unavailable|_check_failed|no_kind_on|not_syncable|source_not_available/;
+
+  it("projectKinds: the stored types in the app's order, RFIs when none", () => {
+    expect(projectKinds({ itemKinds: ["submittal", "rfi"] })).toEqual(["rfi", "submittal"]);
+    expect(projectKinds({ itemKinds: ["submittal"] })).toEqual(["submittal"]);
+    expect(projectKinds({ itemKinds: ["bogus"] })).toEqual(["rfi"]);
+    expect(projectKinds({})).toEqual(["rfi"]);
+  });
+
+  it("says every switch / check refusal in words, never the code", () => {
+    const codes = [
+      "rfis_forbidden",
+      "rfis_unavailable",
+      "rfis_check_failed",
+      "submittals_forbidden",
+      "submittals_unavailable",
+      "submittals_check_failed",
+      "no_kind_on",
+      "not_syncable",
+    ];
+    for (const code of codes) {
+      const text = describeItemKindsError(new ConflictError(null, { error: code }));
+      expect(text).not.toMatch(CODE);
+      expect(text).not.toBe("Couldn't change the document types. Try again.");
+    }
+    expect(describeItemKindsError(new ConflictError(null, { error: "no_kind_on" }))).toBe("At least one document type stays on.");
+    expect(describeSetupError(new ApiError(400, { error: "source_not_available" }))).not.toMatch(CODE);
+    expect(describeItemKindCheckError(new ConflictError(null, { error: "not_syncable" }))).toBe(
+      "Connect ACC and pick the ACC project first, then check again."
+    );
+  });
+
+  it("a kept refusal in words per type", () => {
+    expect(checkRefusalText("submittal", "submittals_forbidden")).toBe(
+      "ACC doesn't allow the connected account to read submittals on this project."
+    );
+    expect(checkRefusalText("rfi", "rfis_forbidden")).toBe("ACC doesn't allow the connected account to read RFIs on this project.");
+    expect(checkRefusalText("submittal", "submittals_unavailable")).toMatch(/BIM 360/);
+    expect(checkRefusalText("rfi", "something_new")).not.toMatch(/something_new/);
+  });
+
+  it("normalizeReviewTime: the new shape, an older submittal answer, nothing usable", () => {
+    expect(normalizeReviewTime({ days: 7, unit: "calendar", saved: false })).toEqual({ days: 7, unit: "calendar", saved: false });
+    expect(normalizeReviewTime({ days: 10, unit: "business", saved: true, reviewBusinessDays: 10 })).toEqual({
+      days: 10,
+      unit: "business",
+      saved: true,
+    });
+    expect(normalizeReviewTime({ reviewBusinessDays: 21 })).toEqual({ days: 21, unit: "business", saved: true });
+    expect(normalizeReviewTime({})).toBeNull();
+    expect(normalizeReviewTime(null)).toBeNull();
+  });
+
+  it("reviewTimeSavedText names the type and the unit", () => {
+    expect(reviewTimeSavedText(1, "rfi")).toBe(
+      "NYA review time for RFIs saved: 1 business day. Everyone on this project sees the new due dates."
+    );
+  });
+
+  it("runItemKindChecks: one POST per type, a failure is null, never rejects", async () => {
+    const api = {
+      post: vi.fn((path) =>
+        path.endsWith("rfi") ? Promise.resolve({ kind: "rfi", ok: true }) : Promise.reject(new ConflictError(null, { error: "not_syncable" }))
+      ),
+    };
+    await expect(runItemKindChecks(api, ["rfi", "submittal"])).resolves.toEqual([{ kind: "rfi", ok: true }, null]);
+    expect(api.post).toHaveBeenCalledWith("/item-kinds/check?kind=rfi", undefined, { timeoutMs: 60000 });
+    expect(api.post).toHaveBeenCalledWith("/item-kinds/check?kind=submittal", undefined, { timeoutMs: 60000 });
   });
 });

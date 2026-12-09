@@ -20,6 +20,12 @@ export const READY_TEXT = "Everyone on the project can then work with it.";
  */
 export const FIELDS_UNAVAILABLE = "unavailable";
 
+/**
+ * `imports` when the server can't tell whether an ACC export was imported: the optional
+ * "Import the ACC export(s)" step is left out rather than reading "checking" for good.
+ */
+export const IMPORTS_UNAVAILABLE = "unavailable";
+
 const CHECKING = "Checking…";
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const sentence = (s) => `${s.charAt(0).toUpperCase()}${s.slice(1)}${/[.…]$/.test(s) ? "" : "."}`;
@@ -55,7 +61,7 @@ function perKind(key, title, target, kinds, part, optional = false) {
 }
 
 const checking = { state: "checking", text: "checking…" };
-const UNIT_WORDS = { business: ["business day", "business days"], calendar: ["day", "days"] };
+const UNIT_WORDS = { business: ["business day", "business days"], calendar: ["calendar day", "calendar days"] };
 const daysText = (days, unit) => {
   const [one, many] = UNIT_WORDS[unit] || UNIT_WORDS.business;
   return plural(days, one, many);
@@ -120,7 +126,8 @@ function syncPart(project, kind) {
  * fields list: no step), and per document type (`{<kind>: value}`; a missing map or kind reads
  * "checking", never "done"): `views` (the shared views: array; null while loading; false when
  * they failed to load), `checks` (the ACC read check: {ok}), `reviewTimes` ({days, unit,
- * saved}), `imports` (true once an ACC export was imported). `kinds` defaults to the
+ * saved}; false = failed to load), `imports` (true once an ACC export was imported;
+ * IMPORTS_UNAVAILABLE = no step). A check `null` = never run ("todo"). `kinds` defaults to the
  * project's enabled document types.
  */
 export function checklistSteps({
@@ -141,7 +148,8 @@ export function checklistSteps({
   steps.push(
     perKind("types", "Document types", "document-types", kinds, (k) => {
       const c = checks?.[k];
-      if (!c) return checking;
+      if (c === undefined) return checking;
+      if (c === null) return { state: "todo", text: "ACC access not checked yet" };
       return c.ok
         ? { state: "done", text: "can be read" }
         : { state: "todo", text: `the connected account can't read ${kindUi(k).countMany}` };
@@ -162,6 +170,7 @@ export function checklistSteps({
   steps.push(
     perKind("review", kinds.length > 1 ? "NYA review times" : "NYA review time", "document-types", kinds, (k) => {
       const t = reviewTimes?.[k];
+      if (t === false) return { state: "unknown", text: "couldn't check, the review time didn't load" };
       if (!t) return checking;
       if (t.saved) return { state: "done", text: daysText(t.days, t.unit) };
       return { state: "todo", text: t.days ? `not set yet (using ${daysText(t.days, t.unit)})` : "not set yet" };
@@ -184,7 +193,7 @@ export function checklistSteps({
     })
   );
 
-  steps.push(
+  if (imports !== IMPORTS_UNAVAILABLE) steps.push(
     perKind(
       "imports",
       kinds.length > 1 ? "Import the ACC exports" : "Import the ACC export",

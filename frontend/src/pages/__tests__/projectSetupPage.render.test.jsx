@@ -33,9 +33,13 @@ const catalog = {
 const ALL_RFIS = { id: "all-rfis-a1b2c3", name: "All RFIs", visibility: "shared", position: 0, version: 1, hasReview: false };
 const LISTING = { mode: "conditions", canCreateShared: true, views: [ALL_RFIS], notices: [] };
 
-function stubApi({ members = [{ email: "pm@example.com", role: "pm" }], views = LISTING, post } = {}) {
+function stubApi({ members = [{ email: "pm@example.com", role: "pm" }], views = LISTING, post, reviewTime } = {}) {
   return {
     get: vi.fn(async (path) => {
+      if (path.startsWith("/settings/review-days")) {
+        if (!reviewTime) throw new Error("no review time route");
+        return reviewTime;
+      }
       if (path.startsWith("/views")) {
         if (views instanceof Error) throw views;
         return typeof views === "function" ? views() : views;
@@ -95,6 +99,23 @@ describe("ProjectSetupPage setup rail", () => {
     await waitFor(() => expect(rail().textContent).toMatch(/1 view: All RFIs/));
     // connect, platform, PM, first sync, views done; ACC check and review time not answered yet
     expect(rail().textContent).toMatch(/5 of 7 done/);
+    expect(within(rail()).getByRole("button", { name: "Make project active" }).disabled).toBe(true);
+  });
+
+  it("ticks the ACC check and the review time from the page's data, then allows activation", async () => {
+    const api = stubApi({ reviewTime: { days: 5, unit: "business", saved: true } });
+    renderPage({ api, project: project({ itemKinds: ["rfi"], itemKindChecks: { rfi: { ok: true, code: null, at: "2026-12-08T10:00:00Z" } } }) });
+    await waitFor(() => expect(rail().textContent).toMatch(/7 of 7 done/));
+    expect(rail().textContent).toMatch(/5 business days/);
+    expect(rail().textContent).not.toMatch(/Import the ACC export/); // no import data: no step
+    expect(within(rail()).getByRole("button", { name: "Make project active" }).disabled).toBe(false);
+  });
+
+  it("an unsaved review time and an unchecked type keep activation off", async () => {
+    const api = stubApi({ reviewTime: { days: 7, unit: "calendar", saved: false } });
+    renderPage({ api, project: project({ itemKinds: ["rfi"], itemKindChecks: { rfi: null } }) });
+    await waitFor(() => expect(rail().textContent).toMatch(/Not set yet \(using 7 calendar days\)/));
+    expect(rail().textContent).toMatch(/ACC access not checked yet/);
     expect(within(rail()).getByRole("button", { name: "Make project active" }).disabled).toBe(true);
   });
 

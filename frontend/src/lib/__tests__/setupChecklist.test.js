@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
   FIELDS_UNAVAILABLE,
+  IMPORTS_UNAVAILABLE,
   checklistSteps,
   currentStep,
   progress,
@@ -107,7 +108,7 @@ describe("checklistSteps (ACC source, RFIs only)", () => {
   it("says a refused ACC check and an unsaved review time in words", () => {
     const s = byKey(all({ checks: { rfi: { ok: false, code: "forbidden" } }, reviewTimes: { rfi: { days: 7, unit: "calendar", saved: false } } }));
     expect(s.types).toMatchObject({ state: "todo", text: "The connected account can't read RFIs." });
-    expect(s.review).toMatchObject({ state: "todo", title: "NYA review time", text: "Not set yet (using 7 days)." });
+    expect(s.review).toMatchObject({ state: "todo", title: "NYA review time", text: "Not set yet (using 7 calendar days)." });
     expect(JSON.stringify(s.types)).not.toContain("forbidden");
   });
 
@@ -199,6 +200,37 @@ describe("progress, hint and current step", () => {
     expect(currentStep(steps).key).toBe("pm");
     expect(readyHint(steps)).toBe("Finish steps 1–7 first.");
     expect(currentStep(all())).toBeNull();
+  });
+});
+
+describe("checklistSteps: the page's checks and review times (setup flow Task 7)", () => {
+  const both = project({ itemKinds: ["rfi", "submittal"], kinds: { submittal: { detailCompleteAt: "2026-12-08T10:00:00Z" } } });
+  const VIEWS2 = { rfi: [{ name: "All RFIs" }], submittal: [{ name: "All submittals" }] };
+
+  it("a check never run is to do, not checking", () => {
+    const steps = all({ checks: { rfi: null } });
+    expect(byKey(steps).types).toMatchObject({ state: "todo", text: "ACC access not checked yet." });
+    expect(currentStep(steps).key).toBe("types");
+  });
+
+  it("a review time that failed to load can't be checked", () => {
+    expect(byKey(all({ reviewTimes: { rfi: false } })).review.state).toBe("unknown");
+  });
+
+  it("without import data the optional step is left out and never blocks activation", () => {
+    const steps = all({ imports: IMPORTS_UNAVAILABLE, project: both, views: VIEWS2 });
+    expect(steps.map((s) => s.key)).not.toContain("imports");
+    expect(readyToActivate(steps)).toBe(true);
+    expect(progressText(steps)).toBe("7 of 7 done");
+  });
+
+  it("activation waits for every enabled type's check and saved review time", () => {
+    const base = { imports: IMPORTS_UNAVAILABLE, project: both, views: VIEWS2 };
+    expect(readyToActivate(all({ ...base, checks: { rfi: { ok: true }, submittal: null } }))).toBe(false);
+    const unsaved = { ...TIMES, submittal: { days: 21, unit: "business", saved: false } };
+    const steps = all({ ...base, reviewTimes: unsaved });
+    expect(byKey(steps).review.text).toBe("RFIs: 5 business days\nSubmittals: not set yet (using 21 business days)");
+    expect(readyToActivate(steps)).toBe(false);
   });
 });
 

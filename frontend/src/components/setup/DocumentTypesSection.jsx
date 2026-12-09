@@ -3,26 +3,30 @@ import { Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
-import { Block, ConfirmDialog, Note, Section } from "@/components/setup/parts";
-import { DEFAULT_KIND, SUBMITTAL, kindUi } from "@/lib/itemKinds";
-import { enabledKinds, firstReadState } from "@/lib/kindLocation";
+import { Block, ConfirmDialog, Note, Section, StatusDot } from "@/components/setup/parts";
+import { ALL_KINDS, SUBMITTAL, kindUi } from "@/lib/itemKinds";
+import { firstReadState } from "@/lib/kindLocation";
 import {
   DOCUMENT_TYPE_WORDS,
   ITEM_KINDS_TIMEOUT_MS,
   SUBMITTAL_SETTINGS_TIMEOUT_MS,
+  checkItemKind,
+  checkRefusalText,
+  describeItemKindCheckError,
   describeItemKindsError,
   describeNyaPartiesError,
   describeReviewTimeError,
+  normalizeReviewTime,
   nyaPartiesConfirmText,
   nyaPartiesSavedText,
   partyContext,
+  projectKinds,
   REVIEW_TIME_WORDS,
   reviewTimeSavedText,
 } from "@/lib/setup";
 import { parseReviewDays } from "@/lib/logLayouts";
 
 const PARTIES_PATH = `/settings/nya-parties?kind=${SUBMITTAL}`;
-const REVIEW_DAYS_PATH = `/settings/review-days?kind=${SUBMITTAL}`;
 const LOAD_TIMEOUT_MS = 15000;
 
 /**
@@ -205,39 +209,59 @@ export function NyaPartiesPicker({ api, companyKnown: knownFromEnable = null, on
 }
 
 /**
- * "NYA review time" (PM, Admin): the business days (Mon-Fri, no holidays) after "Received by
- * NYA" when NYA's review of a submittal revision is due. Due dates are computed when rows are
- * read, so a save rewrites nothing and reaches everyone at their next load.
+ * "NYA review time" of one document type (PM, Admin): the contract's business days (Mon-Fri,
+ * no holidays) after "Received by NYA" when NYA's response is due. Until a value is saved the
+ * server's default is in use ("Not set yet: using 7 calendar days"); the setup step waits for a
+ * saved value. Due dates are computed when rows are read, so a save rewrites nothing.
+ * `onReport(kind, {days, unit, saved} | false)` tells the page (the setup steps).
  */
-export function NyaReviewTime({ api, onToast }) {
-  const [saved, setSaved] = useState(null); // the stored number
+export function NyaReviewTime({ api, kind = SUBMITTAL, onToast, onReport }) {
+  const [time, setTime] = useState(null); // {days, unit, saved}
   const [text, setText] = useState("");
   const [loadError, setLoadError] = useState("");
   const [saveError, setSaveError] = useState("");
   const [busy, setBusy] = useState(false);
   const reqRef = useRef(0);
+  const reportRef = useRef(onReport);
+  useEffect(() => {
+    reportRef.current = onReport;
+  });
   const inputId = useId();
   const helpId = useId();
+  const path = `/settings/review-days?kind=${kind}`;
+
+  const take = useCallback(
+    (rt) => {
+      setTime(rt);
+      // a saved value (always business days) fills the box; an unsaved default in another unit
+      // leaves it empty so the contract's value is typed in
+      setText(rt.saved || rt.unit === "business" ? String(rt.days) : "");
+      reportRef.current?.(kind, rt);
+    },
+    [kind]
+  );
 
   // the request and its reply only (state set in the continuation); load clears the error first
   const fetchDoc = useCallback(() => {
     const req = ++reqRef.current;
-    return api.get(REVIEW_DAYS_PATH, { timeoutMs: LOAD_TIMEOUT_MS }).then(
+    return api.get(path, { timeoutMs: LOAD_TIMEOUT_MS }).then(
       (res) => {
         if (req !== reqRef.current) return;
-        const n = res?.reviewBusinessDays;
-        if (!Number.isInteger(n)) {
+        const rt = normalizeReviewTime(res);
+        if (!rt) {
           setLoadError(REVIEW_TIME_WORDS.loadFailed);
+          reportRef.current?.(kind, false);
           return;
         }
-        setSaved(n);
-        setText(String(n));
+        take(rt);
       },
       () => {
-        if (req === reqRef.current) setLoadError(REVIEW_TIME_WORDS.loadFailed);
+        if (req !== reqRef.current) return;
+        setLoadError(REVIEW_TIME_WORDS.loadFailed);
+        reportRef.current?.(kind, false);
       }
     );
-  }, [api]);
+  }, [api, path, kind, take]);
   const load = useCallback(() => {
     setLoadError("");
     return fetchDoc();
@@ -256,18 +280,19 @@ export function NyaReviewTime({ api, onToast }) {
   }, [fetchDoc]);
 
   const parsed = parseReviewDays(text);
-  const dirty = saved !== null && parsed !== saved;
+  const savedText = time?.saved ? String(time.days) : null;
+  // unsaved: the save stays offered (saving the shown default confirms it as the contract's)
+  const offerSave = !!time && (savedText === null || text !== savedText);
 
   const save = async () => {
     if (parsed === null) return;
     setBusy(true);
     setSaveError("");
     try {
-      const out = await api.put(REVIEW_DAYS_PATH, { reviewBusinessDays: parsed }, { timeoutMs: LOAD_TIMEOUT_MS });
-      const n = Number.isInteger(out?.reviewBusinessDays) ? out.reviewBusinessDays : parsed;
-      setSaved(n);
-      setText(String(n));
-      onToast?.(reviewTimeSavedText(n), "success");
+      const out = await api.put(path, { days: parsed, unit: "business" }, { timeoutMs: LOAD_TIMEOUT_MS });
+      const rt = normalizeReviewTime(out);
+      take(rt && rt.saved ? rt : { days: parsed, unit: "business", saved: true });
+      onToast?.(reviewTimeSavedText(rt?.days ?? parsed, kind), "success");
     } catch (err) {
       setSaveError(describeReviewTimeError(err));
     } finally {
@@ -275,8 +300,9 @@ export function NyaReviewTime({ api, onToast }) {
     }
   };
 
+  const label = REVIEW_TIME_WORDS.label(kind);
   return (
-    <Block title={REVIEW_TIME_WORDS.title} description={REVIEW_TIME_WORDS.description}>
+    <Block title={REVIEW_TIME_WORDS.title} description={REVIEW_TIME_WORDS.description(kind)}>
       {loadError ? (
         <Note tone="error">
           {loadError}{" "}
@@ -284,19 +310,19 @@ export function NyaReviewTime({ api, onToast }) {
             Try again
           </button>
         </Note>
-      ) : saved === null ? (
-        <div className="h-8 w-48 animate-pulse rounded bg-slate-100 motion-reduce:animate-none" aria-busy="true" aria-label="Loading the NYA review time" />
+      ) : !time ? (
+        <div className="h-8 w-48 animate-pulse rounded bg-slate-100 motion-reduce:animate-none" aria-busy="true" aria-label={`Loading the ${label}`} />
       ) : (
         <form
           className="flex flex-col gap-2"
           onSubmit={(e) => {
             e.preventDefault();
-            if (dirty && parsed !== null && !busy) save();
+            if (offerSave && parsed !== null && !busy) save();
           }}
         >
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
             <label htmlFor={inputId} className="sr-only">
-              {REVIEW_TIME_WORDS.title}
+              {label}
             </label>
             <Input
               id={inputId}
@@ -308,24 +334,29 @@ export function NyaReviewTime({ api, onToast }) {
               className="h-8 w-20 tabular-nums"
               value={text}
               disabled={busy}
-              aria-invalid={parsed === null || undefined}
+              aria-invalid={(text !== "" && parsed === null) || undefined}
               aria-describedby={helpId}
               onChange={(e) => setText(e.target.value)}
             />
             <span className="text-sm text-slate-700" aria-hidden="true">{REVIEW_TIME_WORDS.suffix}</span>
           </div>
-          <p id={helpId} className={`text-xs text-pretty ${parsed === null ? "text-rose-700" : "text-slate-500"}`}>
-            {parsed === null ? REVIEW_TIME_WORDS.invalid : REVIEW_TIME_WORDS.help}
-          </p>
+          <div id={helpId} className="flex flex-col gap-0.5">
+            {!time.saved ? (
+              <p className="text-xs font-medium text-pretty text-amber-800">{REVIEW_TIME_WORDS.notSet(time.days, time.unit)}</p>
+            ) : null}
+            <p className={`text-xs text-pretty ${text !== "" && parsed === null ? "text-rose-700" : "text-slate-500"}`}>
+              {text !== "" && parsed === null ? REVIEW_TIME_WORDS.invalid : REVIEW_TIME_WORDS.help}
+            </p>
+          </div>
           {saveError ? <Note tone="error">{saveError}</Note> : null}
-          {dirty ? (
+          {offerSave ? (
             <div className="flex items-center gap-2">
               <Button type="submit" size="sm" disabled={parsed === null || busy} aria-busy={busy || undefined}>
                 {busy ? <Loader2 className="animate-spin motion-reduce:animate-none" aria-hidden="true" /> : null}
                 {REVIEW_TIME_WORDS.save}
               </Button>
-              {!busy ? (
-                <Button type="button" size="sm" variant="ghost" onClick={() => setText(String(saved))}>
+              {savedText !== null && !busy ? (
+                <Button type="button" size="sm" variant="ghost" onClick={() => setText(savedText)}>
                   Discard changes
                 </Button>
               ) : null}
@@ -337,96 +368,228 @@ export function NyaReviewTime({ api, onToast }) {
   );
 }
 
-/**
- * "Document types": RFIs (always on) and Submittals (a switch for Admins, `manage_project`).
- * Turning Submittals on runs the server's read check first ("Checking ACC access..."); a refusal
- * is said in words. While the first read runs, its progress is said here (the header switch
- * waits for it). With Submittals on, PMs and Admins (`edit_settings`) pick NYA's company or role.
- * `onChanged()` re-reads the project (its `itemKinds` / `kinds`).
- */
-export default function DocumentTypesSection({ api, project, canManage, canEditSettings, onChanged, onToast }) {
-  const on = enabledKinds(project).includes(SUBMITTAL);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [result, setResult] = useState(null); // the last enable answer
-  const [confirmOff, setConfirmOff] = useState(false);
-  const { reading, sourceName } = firstReadState(project, SUBMITTAL);
-  const switchId = useId();
+/** The newer of two check answers by their `at` (an answer without one loses). */
+function newerCheck(a, b) {
+  if (!a) return b;
+  if (!b) return a;
+  return String(a.at || "") >= String(b.at || "") ? a : b;
+}
 
-  const put = async (kinds) => {
-    setBusy(true);
-    setError("");
+const STATUS_TONE = { ok: "emerald", refused: "amber", pending: "slate", off: "slate" };
+
+/**
+ * One document type's row: its name, one status line, the switch, a refused ACC check in words
+ * (with "Turn off <type>" while another type stays on) and "Check ACC access" / "Check again".
+ * `check`: the last read check (`{ok, code, at}`), null = never checked, undefined = the server
+ * doesn't keep checks (no check line).
+ */
+function KindRow({ kind, on, check, reading, sourceName, canManage, lastOn, busy, checking, checkError, onSwitch, onCheck, children }) {
+  const ui = kindUi(kind);
+  const switchId = useId();
+  const statusId = useId();
+  const knowsChecks = check !== undefined;
+  let tone = "off";
+  let status = DOCUMENT_TYPE_WORDS.offState;
+  if (on) {
+    if (!knowsChecks || check?.ok) {
+      tone = "ok";
+      status = knowsChecks ? DOCUMENT_TYPE_WORDS.checkedOk(kind) : "On";
+    } else if (check === null) {
+      tone = "pending";
+      status = DOCUMENT_TYPE_WORDS.notChecked;
+    } else {
+      tone = "refused";
+      status = DOCUMENT_TYPE_WORDS.refusedState;
+    }
+  }
+  const refused = on && knowsChecks && check && !check.ok;
+  const canTurnOff = canManage && !lastOn;
+  const checkButton =
+    on && canManage && knowsChecks ? (
+      <Button type="button" size="sm" variant={check === null ? "default" : "outline"} onClick={onCheck} disabled={busy || checking} aria-busy={checking || undefined}>
+        {checking ? <Loader2 className="animate-spin motion-reduce:animate-none" aria-hidden="true" /> : null}
+        {checking ? DOCUMENT_TYPE_WORDS.checking : check === null ? DOCUMENT_TYPE_WORDS.checkNow : DOCUMENT_TYPE_WORDS.checkAgain}
+      </Button>
+    ) : null;
+
+  return (
+    <div className="flex flex-col gap-3 rounded-xl border border-slate-200 px-4 py-3">
+      <div className="flex items-start justify-between gap-4">
+        <div className="flex min-w-0 flex-col gap-1">
+          <label htmlFor={switchId} className="text-sm font-medium text-slate-800">
+            {ui.nounPlural}
+          </label>
+          <span id={statusId} className="text-sm text-pretty text-slate-600">
+            <StatusDot tone={STATUS_TONE[tone]}>
+              <span className="font-normal text-slate-600">{status}</span>
+            </StatusDot>
+          </span>
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          {busy ? (
+            <span className="flex items-center gap-1.5 text-sm text-slate-500" role="status">
+              <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+              {on ? DOCUMENT_TYPE_WORDS.turningOff : DOCUMENT_TYPE_WORDS.checking}
+            </span>
+          ) : null}
+          <Switch
+            id={switchId}
+            checked={on}
+            aria-describedby={statusId}
+            disabled={!canManage || busy || (on && lastOn)}
+            onCheckedChange={onSwitch}
+          />
+        </div>
+      </div>
+      {on && lastOn && canManage ? <p className="text-xs text-slate-500">{DOCUMENT_TYPE_WORDS.lastOn}</p> : null}
+      {refused ? (
+        <Note tone="warning">
+          <span className="block">{checkRefusalText(kind, check.code)}</span>
+          {canManage ? (
+            <span className="mt-2 flex flex-wrap items-center gap-2">
+              {canTurnOff ? (
+                <Button type="button" size="sm" variant="outline" onClick={() => onSwitch(false)} disabled={busy || checking}>
+                  {DOCUMENT_TYPE_WORDS.turnOff(kind)}
+                </Button>
+              ) : null}
+              {checkButton}
+            </span>
+          ) : null}
+        </Note>
+      ) : checkButton ? (
+        <div className="flex flex-wrap items-center gap-2">{checkButton}</div>
+      ) : null}
+      {checkError ? <Note tone="error">{checkError}</Note> : null}
+      {on && kind === SUBMITTAL && !refused ? (
+        <p className="text-sm text-pretty text-slate-600" role="status">
+          {reading ? DOCUMENT_TYPE_WORDS.reading(sourceName) : DOCUMENT_TYPE_WORDS.ready}
+        </p>
+      ) : null}
+      {children ? <div className="flex flex-col border-t border-slate-100 pt-4">{children}</div> : null}
+    </div>
+  );
+}
+
+/**
+ * "Document types": RFIs and Submittals as equal rows, each with a switch for Admins
+ * (`manage_project`); at least one stays on. Turning a type on in a project that can sync runs
+ * the server's read check first ("Checking ACC access..."); a refusal is said in words. Each
+ * enabled row shows its last ACC read check (`project.itemKindChecks`) with "Check ACC access"
+ * / "Check again"; a refused one offers "Turn off <type>" (the type stays on until someone
+ * does). Under each enabled row (PMs, Admins: `edit_settings`): its NYA review time, and for
+ * Submittals NYA's company or role. `onChanged()` re-reads the project (its `itemKinds`,
+ * `kinds`, `itemKindChecks`); `onReviewTime(kind, value)` reports each review time.
+ */
+export default function DocumentTypesSection({ api, project, canManage, canEditSettings, onChanged, onToast, onReviewTime }) {
+  const kinds = projectKinds(project);
+  const [busy, setBusy] = useState(null); // the kind being switched
+  const [error, setError] = useState(null); // {kind, text}
+  const [result, setResult] = useState(null); // the last turn-on answer of Submittals
+  const [confirmOff, setConfirmOff] = useState(null); // the kind to turn off
+  const [checks, setChecks] = useState({}); // {kind: the last check answer run here}
+  const [checking, setChecking] = useState(null); // the kind being checked
+  const [checkError, setCheckError] = useState(null); // {kind, text}
+  const stored = project?.itemKindChecks;
+
+  const put = async (next, kind) => {
+    setBusy(kind);
+    setError(null);
     try {
-      const out = await api.put("/item-kinds", { kinds }, { timeoutMs: ITEM_KINDS_TIMEOUT_MS });
-      const turnedOn = kinds.includes(SUBMITTAL);
-      setResult(turnedOn ? out || {} : null);
-      onToast?.(turnedOn ? (out?.syncQueued ? DOCUMENT_TYPE_WORDS.onQueued : DOCUMENT_TYPE_WORDS.on) : DOCUMENT_TYPE_WORDS.off, "success");
+      const out = await api.put("/item-kinds", { kinds: next }, { timeoutMs: ITEM_KINDS_TIMEOUT_MS });
+      const turnedOn = next.includes(kind);
+      if (kind === SUBMITTAL) setResult(turnedOn ? out || {} : null);
+      const words = !turnedOn
+        ? DOCUMENT_TYPE_WORDS.off(kind)
+        : out?.checkPending
+          ? DOCUMENT_TYPE_WORDS.onPending(kind)
+          : out?.syncQueued
+            ? DOCUMENT_TYPE_WORDS.onQueued(kind)
+            : DOCUMENT_TYPE_WORDS.on(kind);
+      onToast?.(words, "success");
       await onChanged?.();
       return true;
     } catch (err) {
-      setError(describeItemKindsError(err));
+      setError({ kind, text: describeItemKindsError(err) });
       return false;
     } finally {
-      setBusy(false);
+      setBusy(null);
     }
   };
 
-  const change = (next) => {
-    if (next) put([DEFAULT_KIND, SUBMITTAL]);
-    else setConfirmOff(true);
+  const change = (kind, next) => {
+    if (next) put(ALL_KINDS.filter((k) => k === kind || kinds.includes(k)), kind);
+    else setConfirmOff(kind);
+  };
+
+  const runCheck = async (kind) => {
+    setChecking(kind);
+    setCheckError(null);
+    try {
+      const out = await checkItemKind(api, kind);
+      if (out && typeof out.ok === "boolean") setChecks((cur) => ({ ...cur, [kind]: out }));
+      if (kind === SUBMITTAL && out?.companyKnown !== undefined) setResult((cur) => ({ ...(cur || {}), companyKnown: out.companyKnown }));
+      await onChanged?.();
+    } catch (err) {
+      setCheckError({ kind, text: describeItemKindCheckError(err) });
+    } finally {
+      setChecking(null);
+    }
   };
 
   return (
-    <Section id="document-types" title="Document types" description={`What the project page lists. ${kindUi(DEFAULT_KIND).nounPlural} are always on.`}>
+    <Section id="document-types" title="Document types" description={DOCUMENT_TYPE_WORDS.description}>
       <div className="flex flex-col gap-3">
-        <div className="flex items-center justify-between gap-4 rounded-xl border border-slate-200 px-4 py-3">
-          <span className="text-sm font-medium text-slate-800">{kindUi(DEFAULT_KIND).nounPlural}</span>
-          <span className="text-sm text-slate-500">Always on</span>
-        </div>
-        <div className="flex flex-col gap-2 rounded-xl border border-slate-200 px-4 py-3">
-          <div className="flex items-center justify-between gap-4">
-            <label htmlFor={switchId} className="text-sm font-medium text-slate-800">
-              Submittals
-            </label>
-            <div className="flex items-center gap-2">
-              {busy ? (
-                <span className="flex items-center gap-1.5 text-sm text-slate-500" role="status">
-                  <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
-                  {on ? "Turning off..." : DOCUMENT_TYPE_WORDS.checking}
-                </span>
+        {!canManage ? <p className="text-xs text-slate-500">{DOCUMENT_TYPE_WORDS.adminOnly}</p> : null}
+        {ALL_KINDS.map((kind) => {
+          const on = kinds.includes(kind);
+          const check = stored === undefined && !checks[kind] ? undefined : newerCheck(checks[kind], stored?.[kind] ?? null);
+          const { reading, sourceName } = firstReadState(project, kind);
+          return (
+            <KindRow
+              key={kind}
+              kind={kind}
+              on={on}
+              check={check}
+              reading={reading}
+              sourceName={sourceName}
+              canManage={canManage}
+              lastOn={on && kinds.length === 1}
+              busy={busy === kind}
+              checking={checking === kind}
+              checkError={checkError?.kind === kind ? checkError.text : ""}
+              onSwitch={(next) => change(kind, next)}
+              onCheck={() => runCheck(kind)}
+            >
+              {error?.kind === kind ? <Note tone="error">{error.text}</Note> : null}
+              {on && kind === SUBMITTAL && result?.presetCreated === false ? (
+                <Note tone="warning">{DOCUMENT_TYPE_WORDS.presetMissing}</Note>
               ) : null}
-              <Switch id={switchId} checked={on} disabled={!canManage || busy} onCheckedChange={change} />
-            </div>
-          </div>
-          {!canManage ? <p className="text-xs text-slate-500">Only an Admin can turn document types on or off.</p> : null}
-          {error ? <Note tone="error">{error}</Note> : null}
-          {on && result?.presetCreated === false ? <Note tone="warning">{DOCUMENT_TYPE_WORDS.presetMissing}</Note> : null}
-          {on ? (
-            <p className="text-sm text-pretty text-slate-600" role="status">
-              {reading ? DOCUMENT_TYPE_WORDS.reading(sourceName) : DOCUMENT_TYPE_WORDS.ready}
-            </p>
-          ) : null}
-        </div>
-        {on && canEditSettings ? (
-          <div className="flex flex-col">
-            <NyaPartiesPicker api={api} companyKnown={result ? result.companyKnown !== false : null} onToast={onToast} />
-            <NyaReviewTime api={api} onToast={onToast} />
-          </div>
-        ) : null}
+              {on && canEditSettings ? (
+                <>
+                  {kind === SUBMITTAL ? (
+                    <NyaPartiesPicker api={api} companyKnown={result ? result.companyKnown !== false : null} onToast={onToast} />
+                  ) : null}
+                  <NyaReviewTime api={api} kind={kind} onToast={onToast} onReport={onReviewTime} />
+                </>
+              ) : null}
+            </KindRow>
+          );
+        })}
       </div>
       <ConfirmDialog
-        open={confirmOff}
-        onOpenChange={setConfirmOff}
-        title="Turn off submittals?"
+        open={!!confirmOff}
+        onOpenChange={(open) => !open && setConfirmOff(null)}
+        title={confirmOff ? DOCUMENT_TYPE_WORDS.confirmOffTitle(confirmOff) : ""}
         confirmLabel="Turn off"
         destructive
-        busy={busy}
+        busy={!!busy}
         onConfirm={async () => {
-          await put([DEFAULT_KIND]); // a failure is said under the switch
-          setConfirmOff(false);
+          const kind = confirmOff;
+          await put(kinds.filter((k) => k !== kind), kind); // a failure is said under the row
+          setConfirmOff(null);
         }}
       >
-        <p>The submittals already read stay stored. The Submittals page, its sync and the header switch go away until an Admin turns them on again.</p>
+        <p>{confirmOff ? DOCUMENT_TYPE_WORDS.confirmOffText(confirmOff) : ""}</p>
       </ConfirmDialog>
     </Section>
   );

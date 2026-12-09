@@ -3,6 +3,7 @@
 // the UI.
 
 import { AccDisconnectedError, ApiError, ForbiddenError, NotFoundError, TimeoutError } from "./api.js";
+import { ALL_KINDS, DEFAULT_KIND, SUBMITTAL, kindUi } from "./itemKinds.js";
 
 const PROJECT_ID_RE = /^[a-z0-9][a-z0-9-]{1,39}$/;
 const RESERVED_IDS = new Set(["global"]); // the pre-projects connection row
@@ -68,11 +69,39 @@ export const SUBMITTAL_SETTINGS_TIMEOUT_MS = 120000;
 // Document types (setup, Admins): turning Submittals on runs a read check against the source
 // (the connected account and the first list page) before anything is stored.
 export const ITEM_KINDS_TIMEOUT_MS = 60000;
+
+/** The project's document types as stored, in the app's order (none stored: RFIs). */
+export function projectKinds(project) {
+  const stored = Array.isArray(project?.itemKinds) ? project.itemKinds : [];
+  const list = ALL_KINDS.filter((k) => stored.includes(k));
+  return list.length ? list : [DEFAULT_KIND];
+}
+
+const nounOf = (kind) => kindUi(kind).nounPlural;
+const lowerOf = (kind) => kindUi(kind).countMany;
+
 export const DOCUMENT_TYPE_WORDS = {
+  description: "What this project reads from ACC and lists. Each type can be turned off; at least one stays on.",
   checking: "Checking ACC access...",
-  on: "Submittals are on. The first read from ACC has started.",
-  onQueued: "Submittals are on. The first read from ACC starts as soon as the running sync ends.",
-  off: "Submittals are off. The submittals already read stay stored.",
+  checkNow: "Check ACC access",
+  checkAgain: "Check again",
+  turningOff: "Turning off...",
+  adminOnly: "Only an Admin can turn document types on or off.",
+  lastOn: "At least one document type stays on.",
+  on: (kind = SUBMITTAL) => `${nounOf(kind)} are on. The first read from ACC has started.`,
+  onQueued: (kind = SUBMITTAL) => `${nounOf(kind)} are on. The first read from ACC starts as soon as the running sync ends.`,
+  onPending: (kind = SUBMITTAL) =>
+    `${nounOf(kind)} are on. ACC access is checked and the first read starts once ACC is connected and the ACC project is chosen.`,
+  off: (kind = SUBMITTAL) => `${nounOf(kind)} are off. The ${lowerOf(kind)} already read stay stored.`,
+  offState: "Off: the data already read is kept; nothing new is read.",
+  notChecked: "On · ACC access not checked yet.",
+  notSyncable: "On · ACC access is checked once ACC is connected and the ACC project is chosen.",
+  checkedOk: (kind) => `On · the connected account can read ${lowerOf(kind)}.`,
+  refusedState: "On · ACC refuses this account",
+  turnOff: (kind) => `Turn off ${nounOf(kind)}`,
+  confirmOffTitle: (kind) => `Turn off ${lowerOf(kind)}?`,
+  confirmOffText: (kind) =>
+    `The ${lowerOf(kind)} already read stay stored. The ${nounOf(kind)} page, its sync and its exports go away until an Admin turns them on again.`,
   presetMissing: "Submittals are on, but the starting view could not be created; open Edit views to add one.",
   companyUnknown:
     "Only submittals assigned to the connected person are matched; add NYA's company or role in setup.",
@@ -81,19 +110,53 @@ export const DOCUMENT_TYPE_WORDS = {
   ready: "Submittals are read. The RFIs / Submittals switch shows in the header.",
 };
 
-// Refusals of the read check and other answers of PUT /item-kinds, in words (never a code).
+// Refusals of the read check and other answers of PUT /item-kinds and POST /item-kinds/check,
+// in words (never a code).
 const ITEM_KINDS_CODES = {
+  rfis_unavailable: "This ACC project doesn't offer RFIs to this app.",
+  rfis_forbidden: "The connected ACC account can't read RFIs.",
+  rfis_check_failed: "ACC didn't answer the RFIs check. Try again in a minute.",
   submittals_unavailable: "This ACC project doesn't support submittals (BIM 360 projects don't).",
   submittals_forbidden: "The connected ACC account can't read submittals.",
   submittals_check_failed: "ACC didn't answer the submittals check. Try again in a minute.",
-  not_syncable: "Connect ACC and pick the ACC project first, then turn Submittals on.",
+  not_syncable: "Connect ACC and pick the ACC project first, then try again.",
+  no_kind_on: "At least one document type stays on.",
 };
 
-/** A failed Submittals switch in words. */
+// A kept check answer's refusal, said under its type (the code itself is never shown).
+const CHECK_REFUSALS = {
+  rfis_unavailable: ITEM_KINDS_CODES.rfis_unavailable,
+  submittals_unavailable: ITEM_KINDS_CODES.submittals_unavailable,
+};
+
+/** A refused read check (`{ok: false, code}`) of `kind` in words. */
+export function checkRefusalText(kind, code) {
+  return CHECK_REFUSALS[code] || `ACC doesn't allow the connected account to read ${lowerOf(kind)} on this project.`;
+}
+
+/** A failed document-type switch in words. */
 export function describeItemKindsError(err) {
   const code = err?.body?.error;
   if (code && ITEM_KINDS_CODES[code]) return ITEM_KINDS_CODES[code];
   return describeSetupError(err, "Couldn't change the document types. Try again.");
+}
+
+/** A "Check ACC access" with no answer to keep (not syncable, ACC down) in words. */
+export function describeItemKindCheckError(err) {
+  if (err?.body?.error === "not_syncable") return "Connect ACC and pick the ACC project first, then check again.";
+  return describeSetupError(err, "Couldn't check ACC access. Try again.");
+}
+
+/** POST /item-kinds/check for one kind (Admins). */
+export const checkItemKind = (api, kind) =>
+  api.post(`/item-kinds/check?kind=${encodeURIComponent(kind)}`, undefined, { timeoutMs: ITEM_KINDS_TIMEOUT_MS });
+
+/**
+ * The ACC read check of every kind in `kinds` (after the ACC project is picked): per kind its
+ * answer, or null when it could not run (not syncable yet, ACC down). Never rejects.
+ */
+export function runItemKindChecks(api, kinds) {
+  return Promise.all(kinds.map((k) => checkItemKind(api, k).then((out) => out || null, () => null)));
 }
 
 // The NYA company / role picker (PM, Admin). A save waits for the submittal sync lock, then
@@ -138,23 +201,44 @@ export function describeNyaPartiesError(err, { saving = false } = {}) {
   return describeSetupError(err, saving ? "Couldn't save NYA's company or role. Try again." : "Couldn't count what this changes. Try again.");
 }
 
-// The NYA review time (PM, Admin; submittals): business days after "Received by NYA" for the
-// "NYA review due" date. Computed when rows are read, so a save rewrites nothing.
+// The NYA review time (PM, Admin; per document type): the contract's business days after
+// "Received by NYA" for the "NYA review due" date. Computed when rows are read, so a save
+// rewrites nothing. Saved in business days only (the contract's unit).
+const dayWords = (n, unit) =>
+  `${n} ${unit === "calendar" ? "calendar" : "business"} ${Number(n) === 1 ? "day" : "days"}`;
+
 export const REVIEW_TIME_WORDS = {
   title: "NYA review time",
-  description: "When NYA's review of a submittal revision is due.",
-  label: "Business days",
+  description: (kind = SUBMITTAL) =>
+    `The contract's review time for ${lowerOf(kind)}: when NYA's response is due after Received by NYA.`,
+  label: (kind = SUBMITTAL) => `NYA review time for ${lowerOf(kind)}`,
   suffix: "business days (Mon-Fri)",
   help: "Due date = Received by NYA + this many business days. Holidays are not skipped.",
+  notSet: (days, unit) =>
+    days
+      ? `Not set yet: using ${dayWords(days, unit)} until you save the contract's review time.`
+      : "Not set yet: enter the contract's review time.",
   invalid: "Enter a whole number of business days from 1 to 90.",
   save: "Save review time",
   loadFailed: "Couldn't load the NYA review time.",
   saveFailed: "Couldn't save the NYA review time. Try again.",
 };
 
+/**
+ * A review-days answer as {days, unit, saved}; an older answer with only
+ * `reviewBusinessDays` (submittals) counts as saved business days. null when unusable.
+ */
+export function normalizeReviewTime(res) {
+  if (Number.isInteger(res?.days) && res.days > 0) {
+    return { days: res.days, unit: res.unit === "calendar" ? "calendar" : "business", saved: res.saved === true };
+  }
+  if (Number.isInteger(res?.reviewBusinessDays)) return { days: res.reviewBusinessDays, unit: "business", saved: true };
+  return null;
+}
+
 /** After a save: the new time and who it reaches. */
-export const reviewTimeSavedText = (n) =>
-  `NYA review time saved: ${n} business ${Number(n) === 1 ? "day" : "days"}. Everyone on this project sees the new due dates.`;
+export const reviewTimeSavedText = (n, kind = SUBMITTAL) =>
+  `NYA review time for ${lowerOf(kind)} saved: ${dayWords(n, "business")}. Everyone on this project sees the new due dates.`;
 
 /** A failed review-time save in words (never the code). */
 export function describeReviewTimeError(err) {

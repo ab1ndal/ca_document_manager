@@ -17,9 +17,10 @@ const errorCode = (err) => err?.body?.error ?? null;
 /**
  * Which ACC project this project syncs. Admins (`connect`) pick hub -> project -> Save; it is
  * locked once the project has synced data. Saving a different project clears the confirmed ACC
- * account until it is confirmed against the new pick (the server tries straight away).
+ * account until it is confirmed against the new pick (the server tries straight away). After a
+ * save `onPicked()` runs the document types' ACC read checks.
  */
-export default function PlatformProjectSection({ api, project, canEdit: canEditRole, connected, onSaved, onToast }) {
+export default function PlatformProjectSection({ api, project, canEdit: canEditRole, connected, onSaved, onPicked, onToast }) {
   const hubId = useId();
   const projectSelectId = useId();
   const filterId = useId();
@@ -118,6 +119,8 @@ export default function PlatformProjectSection({ api, project, canEdit: canEditR
       setEditing(false);
       onToast(`ACC project set to ${picked.name}.`, "success");
       await onSaved();
+      // the document types' ACC read checks run against the new pick (in the background)
+      onPicked?.();
     } catch (err) {
       // The pick may be saved even when confirming the account against it failed: re-read
       // the project so the page shows what the server holds.
