@@ -103,7 +103,8 @@ an archived column.
 **Wave 2 answers (2026-12-08):**
 1. Review time = **business days only** (Mon-Fri, no holidays), one number per document type, asked
    in setup. UCSF RFIs: **5 business days** (replaces today's "+7 days" calendar; INC 3 log header
-   "Due (+5 business days)"); UCSF Submittals keep their stored value (21).
+   "Due (+5 business days)"); UCSF Submittals: **10 business days** (user, 2026-12-08; today's stored value is 21: set it in
+   Project setup -> Document types -> NYA review time).
 2. Existing RFI-only projects: Submittals stay off until an Admin turns them on.
 3. Steps rail on the **left**.
 4. New project whose ACC account can't read submittals: keep Submittals on; say so in words with a
