@@ -63,7 +63,7 @@ connection step), #8 "Add project views", #9 and #10 section help text.
 
 **Wave 2: setup flow (feature; spec first).** #3 source picker on the New project dialog. Decided
 2026-12-08: a dropdown of sources (ACC, Procore, Email, ...); only ACC can be picked for now, the
-others are listed but inactive ("coming later"). The source that decides which setup steps show; #4 steps in a
+others are listed but inactive ("coming later"). The chosen source decides which setup steps show; #4 steps in a
 sticky side rail with progress; #5 / #6 RFIs and Submittals both standard, both on for a new
 project, each can be turned off per project (what "off" hides: views, sync, exports; data kept).
 
