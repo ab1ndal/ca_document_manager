@@ -33,7 +33,8 @@ def main(argv=None) -> int:
 
     from backend import db
     from backend.acc.client import AccClient
-    from backend.acc.submittals import CLI_PER_MINUTE, LIST_SORT, set_process_rate
+    from backend.acc.submittals import (CLI_PER_MINUTE, LIST_SORT, SUBMITTALS_BUCKET,
+                                        set_process_rate)
     from backend.errors import AccError
     from backend.pg_store import PostgresStore
     from backend.secrets_box import SecretBox
@@ -58,6 +59,7 @@ def main(argv=None) -> int:
         client = AccClient(settings, store, args.project, platform)
 
         def get(params: dict) -> dict:
+            SUBMITTALS_BUCKET.take()  # the CLI rate (200/min), as the adapter's calls
             report["calls"] += 1
             return client.submittals_get("items", {"limit": LIMIT, "sort": LIST_SORT, **params})
 

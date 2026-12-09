@@ -825,8 +825,9 @@ class _Run:
         whose stored state is open (or unknown) that neither this list nor the run's list
         holds: it left the open states without a move of `updatedAt` (closed, voided, back to
         draft), was deleted or turned private. A record is upserted (so a closed item leaves
-        group 1 now, as with the whole list); gone / private ones are left to the full run's
-        step 5 (counted). False (nothing written) when the list is short of its total or more
+        group 1 now, as with the whole list); a private one (403) is marked inaccessible as in
+        step 5 (later passes skip it); a gone one is left to the full run's step 5 (counted);
+        a 429 stops the reads (`open_pass_rate_limited`, the reads so far are kept). False (nothing written) when the list is short of its total or more
         than `OPEN_MISSING_BY_ID_CAP` stored open items are missing: the caller lists all."""
         records, ok, _ = self._paged(None, OPEN_PASS_STATES)
         if not ok:
@@ -844,18 +845,25 @@ class _Run:
         due = self._open_due(records)
         self.count("open_listed", len(due))
         read: list[SubmittalRecord] = []
-        gone = forbidden = failed = 0
-        for sid in missing:
+        forbidden: list[str] = []
+        gone = failed = tried = 0
+        for n, sid in enumerate(missing):
+            if n % CRAWL_CHUNK == 0:
+                self.guard()  # a lost lock / changed connection is noticed between reads
             self.spend()
+            tried += 1
             try:
                 rec = self.source.item(sid)
             except SourceError as e:
                 if e.code == "not_supported":
                     raise
+                if e.code == "rate_limited":  # every next call would be refused too
+                    self.warn(OPEN_PASS_RATE_LIMITED)
+                    break
                 if e.code == "not_found":
                     gone += 1
                 elif e.code == "forbidden":
-                    forbidden += 1
+                    forbidden.append(sid)
                 else:
                     failed += 1
                 continue
@@ -863,14 +871,32 @@ class _Run:
                 gone += 1
             else:
                 read.append(rec)
-        self.count("open_by_id", len(missing))
+        self.count("open_by_id", tried)
         self.count("open_by_id_gone", gone)
-        self.count("open_by_id_forbidden", forbidden)
+        self.count("open_by_id_forbidden", len(forbidden))
         if failed:
             self.count("open_read_failed", failed)
             self.warn(f"open_read_failed:{failed}")
         self.upsert(due + read)
+        self._mark_inaccessible(forbidden)
         return True
+
+    def _mark_inaccessible(self, ids: list[str]) -> None:
+        """Items ACC refuses to the account (403): marked inaccessible (as step 5 does), so
+        later open passes skip them (the full run retries them every 6 h)."""
+        if not ids:
+            return
+        self.guard()
+        marks = self.store.submittal_revision_marks(self.pid, ids)
+        for sid in ids:
+            item, derived = self.stored.get(sid, (None, {}))
+            revs, warnings = _inaccessible_rows(item, derived, self.ctx, marks.get(sid),
+                                                self.now())
+            self.warn_revisions(warnings)
+            self.store.set_submittal_detail_error(self.pid, sid, "forbidden",
+                                                  inaccessible=True, now=self.now(),
+                                                  revision_rows=revs)
+            self.count("inaccessible")
 
     def _open_pass_by_id(self) -> None:
         """On open (bounded): items stored open with NYA in group 1 or 2, by id, rotating
@@ -976,16 +1002,7 @@ class _Run:
         self.count("by_id_read", len(read))
         self.count("void", sum(1 for r in records if r.state == "void"))
         self.guard()  # the reads above are written only under the same lock / connection
-        marks = self.store.submittal_revision_marks(self.pid, forbidden) if forbidden else {}
-        for sid in forbidden:
-            item, derived = self.stored.get(sid, (None, {}))
-            revs, warnings = _inaccessible_rows(item, derived, self.ctx, marks.get(sid),
-                                                self.now())
-            self.warn_revisions(warnings)
-            self.store.set_submittal_detail_error(self.pid, sid, "forbidden",
-                                                  inaccessible=True, now=self.now(),
-                                                  revision_rows=revs)
-            self.count("inaccessible")
+        self._mark_inaccessible(forbidden)
         self.upsert(records)
         if gone:
             self.count("deleted", self.store.mark_submittals_deleted(self.pid, gone,

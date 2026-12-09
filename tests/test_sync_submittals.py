@@ -508,12 +508,52 @@ def test_open_pass_by_id_gone_or_private_left_to_the_full_run(memory_store, cloc
     assert res["status"] == "ok", res
     assert res["counts"]["open_by_id_gone"] == 1
     assert "X" in store.submittal_live_ids(P)  # step 5 of the full run marks it deleted
-    src.by_id["X"] = SourceError("forbidden", status=403)
-    res = sync(src, store, clock, mode="incremental", profile="background")
-    assert res["status"] == "ok" and res["counts"]["open_by_id_forbidden"] == 1
     src.by_id["X"] = SourceError("failed", status=500)
     res = sync(src, store, clock, mode="incremental", profile="background")
     assert res["status"] == "warning" and "open_read_failed:1" in res["warnings"]
+    src.by_id["X"] = SourceError("forbidden", status=403)
+    res = sync(src, store, clock, mode="incremental", profile="background")
+    assert res["counts"]["open_by_id_forbidden"] == 1 and res["counts"]["inaccessible"] == 1
+    assert store.get_submittal(P, "X").inaccessible_at is not None
+    src.log.clear()  # marked private: later open passes skip it (never toward the cap)
+    res = sync(src, store, clock, mode="incremental", profile="background")
+    assert not src.names("item") and "open_by_id" not in res["counts"]
+
+
+def test_open_pass_by_id_stops_on_rate_limit(memory_store, clock):
+    store = memory_store
+    env(store)
+    old = T0 - timedelta(days=30)
+    recs = [rec(f"Q{i}", ball=[("user", OTHER_U)], updated=old, manager=("user", NYA_U))
+            for i in range(3)]
+    src = FakeSource(recs + [rec("Y", updated=T0)])  # Y moves the watermark past them
+    assert sync(src, store, clock)["status"] == "ok"
+    for r in recs:  # all three closed quietly
+        src.records[r.source_id] = dataclasses.replace(r, state="closed")
+    src.by_id["Q1"] = SourceError("rate_limited", status=429)
+    src.log.clear()
+    res = sync(src, store, clock, mode="incremental", profile="background")
+    assert ss.OPEN_PASS_RATE_LIMITED in res["warnings"]
+    assert src.names("item") == ["Q0", "Q1"]  # stopped at the 429, Q2 never tried
+    assert res["counts"]["open_by_id"] == 2
+    assert group(store, "Q0") == 3  # the read before the 429 is kept
+    assert store.get_submittal(P, "Q2").state != "closed"
+
+
+def test_open_pass_by_id_guards_between_reads(memory_store, clock, monkeypatch):
+    store = memory_store
+    src, x = _open_pass_env(store, clock)
+    src.records["X"] = dataclasses.replace(x, state="closed")
+    calls = []
+    real = ss._Run.guard
+
+    def guard(self):
+        calls.append([n for n, _ in src.log].count("item"))
+        return real(self)
+    monkeypatch.setattr(ss._Run, "guard", guard)
+    src.log.clear()
+    assert sync(src, store, clock, mode="incremental", profile="background")["status"] == "ok"
+    assert 0 in calls and 1 in calls  # before the first by-id read and before writing it
 
 
 def test_open_pass_too_many_missing_lists_everything(memory_store, clock, monkeypatch):
