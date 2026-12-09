@@ -663,30 +663,81 @@ def _put_review_days(env, value, headers=PM_AUTH, query=SUB):
                         json={"reviewBusinessDays": value})
 
 
-def test_review_days_get_default_21(senv):
+SUB_DEFAULT = {"days": 21, "unit": "business", "saved": False, "reviewBusinessDays": 21}
+RFI_DEFAULT = {"days": 7, "unit": "calendar", "saved": False}
+
+
+def _audits(env, action="review_time_set"):
+    return [x for x in env.store.list_audit(P, limit=100) if x["action"] == action]
+
+
+def test_review_days_get_defaults(senv):
     r = _review_days(senv, headers=AUTH)
-    assert (r.status_code, r.json()) == (200, {"reviewBusinessDays": 21})
-    assert _review_days(senv, query="kind=rfi").status_code == 404
+    assert (r.status_code, r.json()) == (200, SUB_DEFAULT)
+    # RFIs: today's INC 3 log time, 7 calendar days (the default when no kind is given)
+    assert _review_days(senv, query="kind=rfi").json() == RFI_DEFAULT
+    assert _review_days(senv, query="").json() == RFI_DEFAULT
+    assert _review_days(senv, query="kind=bogus").status_code == 400
     senv.store.set_item_kinds(P, ["rfi"], BY)
     assert _review_days(senv).status_code == 404
+
+
+def test_review_days_old_submittal_key_is_the_default(senv):
+    senv.store.set_config(P, "review_business_days:submittal", 15)
+    assert _review_days(senv).json() == {**SUB_DEFAULT, "days": 15, "reviewBusinessDays": 15}
 
 
 def test_review_days_put_validates(senv):
     for bad in (0, 91, 2.5, "x", True, None):
         r = _put_review_days(senv, bad)
         assert (r.status_code, r.json()["error"]) == (422, "bad_review_days"), bad
+    for body in ({"days": 5, "unit": "calendar"}, {"days": 5, "unit": "x"}, {}, [5]):
+        r = senv.http.put(f"{BASE}/settings/review-days?{SUB}", headers=PM_AUTH, json=body)
+        assert (r.status_code, r.json()["error"]) == (422, "bad_review_days"), body
     assert _put_review_days(senv, 15, headers=AUTH).status_code == 403  # staff
-    r = _put_review_days(senv, 15)
-    assert (r.status_code, r.json()) == (200, {"reviewBusinessDays": 15})
+    assert _audits(senv) == [] and senv.store.get_config(P, "review_time:submittal") is None
+
+
+def test_review_days_put_submittal(senv):
+    r = _put_review_days(senv, 15)  # today's frontend body
+    want = {"days": 15, "unit": "business", "saved": True, "reviewBusinessDays": 15}
+    assert (r.status_code, r.json()) == (200, want)
+    assert senv.store.get_config(P, "review_time:submittal") == {"days": 15, "unit": "business"}
+    # the old key keeps the value (the previous release reads it during a deploy)
     assert senv.store.get_config(P, "review_business_days:submittal") == 15
-    [a] = [x for x in senv.store.list_audit(P, limit=100)
-           if x["action"] == "review_business_days_set"]
-    assert a["detail"] == {"from": 21, "to": 15, "itemKind": "submittal"}
-    assert _put_review_days(senv, 15).status_code == 200  # the same value: no second audit
-    assert len([x for x in senv.store.list_audit(P, limit=100)
-                if x["action"] == "review_business_days_set"]) == 1
-    assert _review_days(senv).json() == {"reviewBusinessDays": 15}
-    assert _put_review_days(senv, 15, query="kind=rfi").status_code == 404
+    [a] = _audits(senv)
+    assert a["detail"] == {"itemKind": "submittal",
+                           "before": {"days": 21, "unit": "business", "saved": False},
+                           "after": {"days": 15, "unit": "business"}}
+    r = senv.http.put(f"{BASE}/settings/review-days?{SUB}", headers=PM_AUTH,
+                      json={"days": 15, "unit": "business"})
+    assert r.json() == want and len(_audits(senv)) == 1  # the same value: no second audit
+    assert _review_days(senv).json() == want
+    assert _audits(senv, "review_business_days_set") == []
+
+
+def test_review_days_put_rfi(senv):
+    r = senv.http.put(f"{BASE}/settings/review-days?kind=rfi", headers=PM_AUTH,
+                      json={"days": 5, "unit": "business"})
+    assert (r.status_code, r.json()) == (200, {"days": 5, "unit": "business", "saved": True})
+    assert senv.store.get_config(P, "review_time:rfi") == {"days": 5, "unit": "business"}
+    assert senv.store.get_config(P, "review_business_days:submittal") is None
+    [a] = _audits(senv)
+    assert a["detail"] == {"itemKind": "rfi",
+                           "before": {"days": 7, "unit": "calendar", "saved": False},
+                           "after": {"days": 5, "unit": "business"}}
+    # the submittal time is its own
+    assert _review_days(senv).json() == SUB_DEFAULT
+
+
+def test_review_days_put_rfi_keeps_submittal_generation(senv):
+    gen = senv.store.view_generation(P)
+    sgen = senv.store.view_generation(P, "submittal")
+    r = senv.http.put(f"{BASE}/settings/review-days?kind=rfi", headers=PM_AUTH,
+                      json={"days": 5})
+    assert r.status_code == 200
+    assert senv.store.view_generation(P) != gen
+    assert senv.store.view_generation(P, "submittal") == sgen
 
 
 def test_review_days_put_keeps_rfi_generation(senv):

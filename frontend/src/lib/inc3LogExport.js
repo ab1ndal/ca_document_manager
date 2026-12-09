@@ -35,7 +35,19 @@ export const INC3_LOG_COLUMNS = [
   "NMA/ACD #",
 ];
 
-export const INC3_LOG_DATE_COLUMNS = new Set(["RFI Rec'd", "Due (+7 days)", "Due (ACC)", "Returned"]);
+// the due column's slot (its key in the server's log row and the layout's headers); the sheet
+// writes its header from the project's RFI review time (`inc3DueHeader`)
+export const INC3_DUE_COLUMN = "Due (+7 days)";
+export const INC3_LOG_DATE_COLUMNS = new Set(["RFI Rec'd", INC3_DUE_COLUMN, "Due (ACC)", "Returned"]);
+
+/**
+ * The due column's header from the rows' `meta.reviewTime` (the server's "Due (+5 business
+ * days)"); today's "Due (+7 days)" without one (older server, or no saved review time).
+ */
+export function inc3DueHeader(reviewTime) {
+  const header = reviewTime && typeof reviewTime === "object" ? reviewTime.header : null;
+  return typeof header === "string" && header.trim() ? header : INC3_DUE_COLUMN;
+}
 export const INC3_LOG_DATE_FORMAT = "mm/dd/yyyy";
 export const INC3_LOG_FIELD = "inc3Log";
 
@@ -276,14 +288,15 @@ export function blankColumnsMessage(blank, name = "INC 3 log") {
  * `group` (conditions mode) is named in the workbook's subject ("Show: Closed"); the RFIs
  * sheet's header row stays the master sheet's so the rows paste as they are.
  */
-export function buildInc3LogWorkbook(Excel, rows, exportedAt, { group, blank, rounds, headers = INC3_LOG_COLUMNS, headerNotes } = {}) {
+export function buildInc3LogWorkbook(Excel, rows, exportedAt, { group, blank, rounds, headers = INC3_LOG_COLUMNS, headerNotes, dueHeader = INC3_DUE_COLUMN } = {}) {
   const wb = new Excel.Workbook();
   wb.creator = "CA Document Manager";
   wb.created = exportedAt;
   if (group) wb.subject = `Show: ${exportGroupLabel(group)}`;
   const ws = wb.addWorksheet("RFIs", { views: [{ state: "frozen", ySplit: 1 }] });
   ws.columns = headers.map((header) => ({
-    header,
+    // the due column says the project's review time ("Due (+5 business days)")
+    header: header === INC3_DUE_COLUMN ? dueHeader : header,
     key: header,
     width: header === "Response" || header === "Description" ? 60 : INC3_LOG_DATE_COLUMNS.has(header) ? 13 : 16,
   }));
@@ -332,13 +345,20 @@ export async function fetchInc3LogRows(api, args) {
   return (await fetchInc3LogAnswer(api, args)).items;
 }
 
-/** As fetchInc3LogRows, with the answer's Person labels: {items, internalPeople}. */
+/**
+ * As fetchInc3LogRows, with the answer's Person labels and the review time its due dates were
+ * built with: {items, internalPeople, reviewTime (null from an older server)}.
+ */
 export async function fetchInc3LogAnswer(api, { viewId, q = "", group = null, nyaKeys = [] }) {
   let url = rowsRequestUrl({ view: viewId, q, fieldKeys: [INC3_LOG_FIELD, ...nyaKeys], group });
   if (nyaKeys.length) url += `${url.includes("?") ? "&" : "?"}nyaFull=true`;
   const res = await api.get(url, { timeoutMs: INC3_TIMEOUT_MS });
   const people = res?.internalPeople;
-  return { items: res?.items || [], internalPeople: people && typeof people === "object" ? people : {} };
+  return {
+    items: res?.items || [],
+    internalPeople: people && typeof people === "object" ? people : {},
+    reviewTime: res?.meta?.reviewTime ?? null,
+  };
 }
 
 /**
@@ -405,7 +425,9 @@ export async function exportInc3Log({ api, data, meta, group = null, layout = nu
   const blank = blankInc3LogColumns(items, headers);
   for (const [h, why] of fromLayout.blank) if (!blank.has(h)) blank.set(h, why);
   const rounds = roundsSummary(rows);
-  const wb = buildInc3LogWorkbook(Excel, rows, exportedAt, { group, blank, rounds, headers, headerNotes: fromLayout.headerNotes });
+  const wb = buildInc3LogWorkbook(Excel, rows, exportedAt, {
+    group, blank, rounds, headers, headerNotes: fromLayout.headerNotes, dueHeader: inc3DueHeader(answer.reviewTime),
+  });
   save(await wb.xlsx.writeBuffer(), exportFileName(filePrefix(layout), view, group, formatFileStamp(exportedAt)));
   if (blank.size) warn?.(blankColumnsMessage(blank, name));
   const differs = disagreementMessage(rows);

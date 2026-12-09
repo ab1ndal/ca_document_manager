@@ -1039,6 +1039,19 @@
      "valueKind": "date"
     },
     {
+     "category": "dates",
+     "hidden": false,
+     "key": "nyaReviewDue",
+     "label": "NYA review due",
+     "name": "NYA review due",
+     "nameSource": "builtin",
+     "options": [],
+     "origin": "builtin",
+     "type": "date",
+     "unnamed": false,
+     "valueKind": "date"
+    },
+    {
      "category": "people",
      "hidden": false,
      "key": "createdBy",
@@ -1932,6 +1945,24 @@
      "options": [],
      "origin": "builtin",
      "type": "datetime",
+     "unnamed": false,
+     "usage": {
+      "examples": [],
+      "rfis": 0,
+      "samples": []
+     },
+     "valueKind": "date"
+    },
+    {
+     "category": "dates",
+     "hidden": false,
+     "key": "nyaReviewDue",
+     "label": "NYA review due",
+     "name": "NYA review due",
+     "nameSource": "builtin",
+     "options": [],
+     "origin": "builtin",
+     "type": "date",
      "unnamed": false,
      "usage": {
       "examples": [],
@@ -2865,6 +2896,14 @@
      "title": "NC3 - ALL - MC13x31.8 Increase Due To Lack Of Availability"
     }
    ],
+   "meta": {
+    "reviewTime": {
+     "days": 7,
+     "header": "Due (+7 days)",
+     "saved": false,
+     "unit": "calendar"
+    }
+   },
    "notices": {
     "detailWaiting": 0,
     "goneFromAcc": 0,
