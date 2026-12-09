@@ -11,20 +11,25 @@ from __future__ import annotations
 import html
 import re
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 from backend.log_layouts import INC3_LOG, SUGGESTED_COLUMN  # noqa: F401 (re-export)
 from backend.named_fields import CCD_NUMBERS, TRADE_PARTNER, NamedField, find_field
+from backend.review_time import DEFAULTS as REVIEW_TIME_DEFAULTS
+from backend.review_time import ReviewTime, due_date
 from backend.rfi_columns import parse_ts
 
 PT = ZoneInfo("America/Los_Angeles")
-DUE_OFFSET = timedelta(days=7)
+# the due column's key in a log row: the master sheet's header slot, whatever the project's
+# RFI review time (`review_time`, default 7 calendar days); the export writes the header from
+# the rows' `meta.reviewTime` (`review_time.due_header`)
+DUE_COLUMN = "Due (+7 days)"
 
 # the master sheet's headers live in the log layout (`log_layouts`, the one definition of
 # the format); re-exported here for existing imports
 COLUMNS = INC3_LOG.headers
-DATE_COLUMNS = ("RFI Rec'd", "Due (+7 days)", "Due (ACC)", "Returned")
+DATE_COLUMNS = ("RFI Rec'd", DUE_COLUMN, "Due (ACC)", "Returned")
 
 _TAG = re.compile(r"<[^>]+>")
 _BR = re.compile(r"<\s*(br|/p|/div|/li)\s*/?\s*>", re.I)
@@ -215,11 +220,13 @@ def _iso(d: date | None) -> str | None:
 
 
 def log_row(row: dict, *, user_id: str | None, received: datetime | None,
-            attachment_names, fields: LogFields) -> dict:
+            attachment_names, fields: LogFields,
+            review_time: ReviewTime | None = None) -> dict:
     """One sheet row. `row` is the flattened view row with the raw RFI fields (responses,
     answeredAt, officialResponse, dueDate, locations as names, custom attributes as labels);
     `received` is the "received by NYA" time (activity log, else openedAt/createdAt);
-    `fields`: the project's custom fields the log reads (`log_fields`)."""
+    `fields`: the project's custom fields the log reads (`log_fields`); `review_time`: the
+    project's RFI review time for the due column (None = the default, 7 calendar days)."""
     rec = pt_date(received)
     returned = pt_date(returned_at(row, received, user_id))
     text = response_text(row, user_id)
@@ -234,7 +241,7 @@ def log_row(row: dict, *, user_id: str | None, received: datetime | None,
         # an unnamed option shows as such ("Unnamed option 2"): a blank would read as "none"
         "Trade Partner": "" if trade is None else str(trade),
         "RFI Rec'd": _iso(rec),
-        "Due (+7 days)": _iso(rec + DUE_OFFSET) if rec else None,
+        DUE_COLUMN: _iso(due_date(rec, review_time or REVIEW_TIME_DEFAULTS["rfi"])),
         "Due (ACC)": _iso(calendar_date(row.get("dueDate"))),
         "Returned": _iso(returned),
         "Days Held": (returned - rec).days if rec and returned else None,

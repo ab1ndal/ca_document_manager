@@ -1252,6 +1252,13 @@ def test_review_days_in_due_date(memory_store, clock):
     views_mod.GENERATIONS.clear()
     [row] = s.get_view_rows(view["id"], ALICE, group="all", fields="*")["items"]
     assert row["nyaReviewDue"] < due21
+    due5 = row["nyaReviewDue"]
+    # the new `review_time:submittal` setting wins over the old key
+    store.set_config(P, "review_time:submittal", {"days": 21, "unit": "business"})
+    views_mod.GENERATIONS.clear()
+    res = s.get_view_rows(view["id"], ALICE, group="all", fields="*")
+    assert res["items"][0]["nyaReviewDue"] == due21 != due5
+    assert res["meta"] == {"reviewBusinessDays": 21}
 
 
 _LISTING_SITES = ("_kind_group_rows", "_ItemSnapshot", "_place", "_listed",

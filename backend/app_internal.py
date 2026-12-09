@@ -1270,8 +1270,8 @@ def add_internal_routes(app: FastAPI) -> None:
         live = store.list_internal_columns(ctx.pid, kind=kind)  # the view's kind only
         business = None
         if kind == "submittal":
-            from backend.submittal_revisions import REVIEW_DAYS_KEY, review_days
-            business = review_days(store.get_config(ctx.pid, REVIEW_DAYS_KEY))
+            from backend import review_time
+            business = review_time.read(store, ctx.pid, kind).days
         out = []
         for lay in layouts:
             match = LL.match_log_columns(lay, listed)

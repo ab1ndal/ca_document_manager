@@ -33,7 +33,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from backend import (highlights, inc3_log, item_kinds, memtrim, nya_ball, obs, people_tally,
-                     submittal_parties, submittal_revisions, submittal_rows, submittal_rules)
+                     review_time, submittal_parties, submittal_revisions, submittal_rows,
+                     submittal_rules)
 from backend.internal_columns import NOTES_PREVIEW, parse_key, split_fields
 from backend.internal_overlay import overlay
 from backend.attachments import display_files
@@ -125,6 +126,10 @@ INC3_LOG_FIELD = "inc3Log"
 # NYA's first response at/after "Received by NYA" (`inc3_log.first_response_at`); a table
 # column only, never a condition field (`acc.fields.VIEW_ONLY_KEYS`)
 RESPONDED_FIELD = "respondedByNyaAt"
+# "NYA review due" = Received by NYA (Pacific date) + the project's RFI review time
+# (`review_time`); a table column only (`acc.fields.VIEW_ONLY_KEYS`), computed only when
+# named in `fields` (never for "*")
+NYA_REVIEW_FIELD = "nyaReviewDue"
 # "Back with NYA since" (`nya_ball.back_with_nya_since`): selectable like the NYA date
 # columns; every row back with NYA also carries the `_backWithNya` marker, whatever `fields`
 BACK_FIELD = "backWithNyaSince"
@@ -1892,6 +1897,9 @@ class ViewService:
             # when the project last switched into conditions mode: an earlier group-1 stamp
             # is no observed entry ("Back with NYA", `nya_ball.observed_entry`)
             "conditions_since": self.store.conditions_since(self.project_id),
+            # the RFI review time ("NYA review due", the INC 3 log's due column); its config
+            # key is an RFI context input, so this context is rebuilt when it changes
+            "review_time": review_time.read(self.store, self.project_id, RFI),
         }
 
     @staticmethod
@@ -1906,7 +1914,8 @@ class ViewService:
         if self.kind != RFI:
             return None
         if not (self._wants(fields, RECEIVED_FIELD) or self._wants(fields, RESPONDED_FIELD)
-                or self._wants(fields, INC3_LOG_FIELD, star=False)):
+                or self._wants(fields, INC3_LOG_FIELD, star=False)
+                or self._wants(fields, NYA_REVIEW_FIELD, star=False)):
             return None
         ids = [r.data.get("id") for r in rfis if r.data.get("id")]
         return self.store.get_rfi_derived(self.project_id, ids) if ids else {}
@@ -2013,11 +2022,16 @@ class ViewService:
                 responded = (inc3_log.first_response_at(rfi.data, received, ctx["user_id"])
                              if received is not None else None)
                 row[RESPONDED_FIELD] = responded.isoformat() if responded else None
+            rt = ctx.get("review_time")
+            if self._wants(fields, NYA_REVIEW_FIELD, star=False):
+                due = review_time.due_date(inc3_log.pt_date(received),
+                                           rt or review_time.DEFAULTS[RFI])
+                row[NYA_REVIEW_FIELD] = due.isoformat() if due else None
             if self._wants(fields, INC3_LOG_FIELD, star=False):
                 row[INC3_LOG_FIELD] = inc3_log.log_row(
                     row, user_id=ctx["user_id"], received=received,
                     attachment_names=[f["name"] for f in display_files(extra) or []],
-                    fields=self._log_fields(ctx))
+                    fields=self._log_fields(ctx), review_time=rt)
         if fields == "*":
             out = dict(row)
             for k in ROW_META:
@@ -2340,10 +2354,12 @@ class ViewService:
         # account parties | setup, as `submittal_parties.stored_nya_parties`)
         state = store.get_kind_state(pid, self.kind)
         setup = submittal_parties.setup_parties(store, pid)
-        raw_days = store.get_config(pid, submittal_revisions.REVIEW_DAYS_KEY)
-        review_days = submittal_revisions.review_days(raw_days)
-        if raw_days is not None and review_days != raw_days:
-            log.warning("project %s: NYA review time %r out of range, using %d", pid, raw_days,
+        # business days (`review_time`: the saved `review_time:submittal`, else the old
+        # `review_business_days:submittal`, else 21)
+        raw_days = store.get_config(pid, review_time.config_key(self.kind))
+        review_days = review_time.read(store, pid, self.kind).days
+        if raw_days is not None and review_time.review_time(self.kind, raw_days).saved is False:
+            log.warning("project %s: NYA review time %r invalid, using %d", pid, raw_days,
                         review_days)
         identity = store.get_acc_identity(pid)
         parts = (catalog, cctx, lookups, state, setup, review_days, identity,
@@ -3191,6 +3207,12 @@ class ViewService:
         if self.kind != RFI and "review_days" in ctx:
             # the N of every row's `nyaReviewDue` (same build): the export header reads it
             extra["meta"] = {"reviewBusinessDays": ctx["review_days"]}
+        elif (self.kind == RFI and "review_time" in ctx
+              and (self._wants(fields, INC3_LOG_FIELD, star=False)
+                   or self._wants(fields, NYA_REVIEW_FIELD, star=False))):
+            # the review time these rows' due dates were built with (same build): the INC 3
+            # log export writes its due header from it ("Due (+7 days)" by default)
+            extra["meta"] = {"reviewTime": review_time.to_meta(ctx["review_time"])}
         return {
             "view": view["name"],
             "viewId": view["id"],
