@@ -213,3 +213,19 @@ Example (generic, the user's own): RFI 4487.1, round 1 received 8/24, returned 8
 4. **How should a reopened row be named?** Proposal: "4487.1 (reopened)", "4487.1 (reopened 2)" for a third round, matching the log's "(reopened)" marker. Or "4487.1 round 2"?
 5. **Engr backfill when the log's Rec'd date and the app's round disagree by more than a few days:** list only (proposal), or trust the log's row order?
 6. **A round where NYA was not involved again** (reopened between others only): no row (proposal, like the log), or a muted row anyway?
+
+## Answers (user, 2026-12-09)
+
+1. **Decisions are per RFI, never per round.** Accept / Reject is blanket for the RFI and all its
+   rounds (rounds share the RFI's decision; a reopen never resets it). Note from the user: RFIs
+   numbered ".1", ".2" in ACC are separate RFIs, connected to their base RFI but tracked on their
+   own; a reopen (same number) usually means the contractor wants a different response, tracked
+   as a separate response. So rounds = separate response tracking, not separate decisions.
+2. New round's NYA values start **empty**, with "Copy from round N" (empty cells only, Undo).
+3. Values typed during a later round on today's single row: **listed for a PM**, never moved.
+4. Row name: **"4487.1 (reopened)"**, third round "(reopened 2)" (matches the log).
+5. A reopened round NYA is not involved in: **no row**.
+6. Engr backfill when a log row's Rec'd date and the round don't line up: **list only**.
+
+Migration number: taken at build time (29 is reserved by the Excel log import plan, 31 by the
+AI-filled columns plan; use the next free number then).
