@@ -133,13 +133,16 @@ describe("SetupRail", () => {
   it("lists the page's sections and marks the one in view", () => {
     const { rail } = renderRail();
     const nav = within(rail).getByText("On this page").parentElement;
-    expect(within(nav).getAllByRole("link").map((a) => a.textContent)).toEqual(["Details", "ACC", "People", "Views"]);
+    const labels = (el) => within(el).getAllByRole("link").map((a) => a.querySelector("span:not(.sr-only)").textContent);
+    expect(labels(nav)).toEqual(["Details", "ACC", "People", "Views"]);
+    // under short headings, in page order
+    expect(within(nav).getAllByRole("heading", { level: 3 }).map((h) => h.textContent)).toEqual(["Connect", "Team", "Views and rules"]);
     const spy = observers.at(-1);
     expect(spy.opts.rootMargin).toBe("0px 0px -60% 0px");
     const people = document.getElementById("people");
     act(() => spy.cb([{ target: people, isIntersecting: true }]));
-    expect(within(nav).getByRole("link", { name: "People" }).getAttribute("aria-current")).toBe("location");
-    expect(within(nav).getByRole("link", { name: "Details" }).getAttribute("aria-current")).toBeNull();
+    expect(within(nav).getByRole("link", { name: /^People/ }).getAttribute("aria-current")).toBe("location");
+    expect(within(nav).getByRole("link", { name: /^Details/ }).getAttribute("aria-current")).toBeNull();
   });
 
   it("after setup: no progress or button, the sections and a warning row when something needs action", () => {
@@ -246,5 +249,26 @@ describe("SetupRail scroll-spy", () => {
     );
     expect(observers.at(-1)).not.toBe(first);
     expect(observers.at(-1).els.map((e) => e.id)).toEqual(["details", "acc", "fields"]);
+  });
+
+  it("marks each section's setup status in words, and sets Delete project apart", () => {
+    const steps = [
+      { key: "connect", title: "Connect ACC", target: "connection", state: "done", text: "" },
+      { key: "platform", title: "Choose", target: "acc-project", state: "done", text: "" },
+      { key: "pm", title: "Add a PM", target: "people", state: "todo", text: "" },
+      { key: "views", title: "Views", target: "views", state: "unknown", text: "" },
+    ];
+    const { container } = render(
+      <SetupRail api={{}} steps={steps} sections={pageSections(["details", "acc", "people", "views", "delete-project"])} />
+    );
+    const rail = container.querySelector("aside");
+    const nav = within(rail).getByText("On this page").parentElement;
+    expect(within(nav).getByRole("link", { name: "ACC, done" })).toBeTruthy();
+    expect(within(nav).getByRole("link", { name: "People, to do" })).toBeTruthy();
+    expect(within(nav).getByRole("link", { name: "Views, needs attention" })).toBeTruthy();
+    expect(within(nav).getByRole("link", { name: "Details" })).toBeTruthy();
+    const del = within(nav).getByRole("link", { name: "Delete project" });
+    expect(del.className).toMatch(/text-rose-700/);
+    expect(within(nav).getByRole("heading", { name: "Project" }).parentElement.className).toMatch(/border-t/);
   });
 });

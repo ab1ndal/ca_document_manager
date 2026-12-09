@@ -397,3 +397,55 @@ describe("DocumentTypesSection: NYA review time per document type", () => {
     expect(api2.get).not.toHaveBeenCalled();
   });
 });
+
+describe("NyaPartiesPicker: the filter", () => {
+  const MANY = [
+    ...Array.from({ length: 6 }, (_, i) => ({
+      ref: `${i}.v`,
+      name: `Unnamed company ${i + 1}`,
+      seenWith: i === 2 ? ["Raj Patel"] : [],
+      examples: [`0011${i}`],
+    })),
+    { ref: "6.v", name: "Unnamed role 1", seenWith: [], examples: [] },
+    { ref: "7.v", name: "Unnamed person 1", seenWith: ["Jane Doe"], examples: [] },
+  ];
+  const listed = (container) => [...container.querySelectorAll("input[type=checkbox]")].map((c) => c.closest("label").textContent);
+
+  it("searches, counts, pins a chosen option the filter hides, Esc and Clear reset", async () => {
+    const api = apiWith({ get: () => Promise.resolve({ ...PARTIES, options: MANY, parties: [{ name: "Unnamed company 1", ref: "0.v" }] }) });
+    const { container } = show(ON, api);
+    const box = await screen.findByRole("searchbox", { name: "Filter the companies, roles and people" });
+    expect(screen.getByText(/^8 · 1 selected$/)).toBeTruthy();
+    // every kind is known here (all unnamed): the kind chips with counts
+    expect(screen.getByRole("button", { name: "Roles 1" })).toBeTruthy();
+    fireEvent.change(box, { target: { value: "raj  PATEL" } });
+    expect(screen.getByText(/^1 of 8/)).toBeTruthy();
+    expect(screen.getByText("Selected, outside this filter")).toBeTruthy();
+    expect(listed(container)).toHaveLength(2);
+    const pinned = screen.getByRole("checkbox", { name: /Unnamed company 1/ });
+    expect(pinned.checked).toBe(true);
+    fireEvent.keyDown(box, { key: "Escape" });
+    expect(box.value).toBe("");
+    expect(listed(container)).toHaveLength(8);
+    fireEvent.change(box, { target: { value: "zzz" } });
+    expect(screen.getByText("Nothing matches “zzz”.")).toBeTruthy();
+    fireEvent.click(screen.getAllByRole("button", { name: /Clear filter/ })[0]);
+    expect(box.value).toBe("");
+  });
+
+  it("kind chips and Selected narrow the list; named options come first, kinds unknown = no kind chips", async () => {
+    const options = [...MANY.slice(0, 7), { ref: "7.v", name: "Ann Lee", seenWith: [], examples: [] }];
+    const api = apiWith({ get: () => Promise.resolve({ ...PARTIES, options }) });
+    const { container } = show(ON, api);
+    await screen.findByRole("searchbox");
+    expect(listed(container)[0]).toBe("Ann Lee");
+    expect(screen.queryByRole("button", { name: /^Roles/ })).toBeNull();
+    fireEvent.click(screen.getByRole("checkbox", { name: /Unnamed role 1/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Selected/ }));
+    expect(listed(container)).toEqual(["Unnamed role 1"]);
+    fireEvent.click(screen.getByRole("button", { name: /^Selected/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Named only" }));
+    expect(listed(container)).toEqual(["Unnamed role 1", "Ann Lee"]); // the pinned choice on top
+    expect(screen.getByText("Selected, outside this filter")).toBeTruthy();
+  });
+});

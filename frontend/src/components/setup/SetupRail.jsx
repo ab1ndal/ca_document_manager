@@ -1,5 +1,22 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
-import { AlertTriangle, CheckCircle2, ListChecks } from "lucide-react";
+import {
+  Activity,
+  AlertTriangle,
+  Archive,
+  CheckCircle2,
+  Circle,
+  Columns3,
+  FileSpreadsheet,
+  FileText,
+  Files,
+  Filter,
+  Highlighter,
+  LayoutList,
+  Link2,
+  ListChecks,
+  Trash2,
+  Users,
+} from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { useReturnFocus } from "@/hooks/useReturnFocus";
@@ -15,7 +32,7 @@ import {
   readyHint,
   readyToActivate,
 } from "@/lib/setupChecklist";
-import { ON_THIS_PAGE, activeSection } from "@/lib/setupRail";
+import { ON_THIS_PAGE, SECTION_STATUS_WORDS, activeSection, groupSections, sectionStatuses } from "@/lib/setupRail";
 import { UNKNOWN_SOURCE_TEXT } from "@/lib/sources";
 import { cn } from "@/lib/utils";
 
@@ -150,13 +167,124 @@ function useScrollSpy(ids, settled) {
       },
       { rootMargin: SPY_MARGIN }
     );
-    for (const id of order) {
-      const el = document.getElementById(id);
-      if (el) observer.observe(el);
-    }
-    return () => observer.disconnect();
+    // Sections remount (per-kind tabs, loading -> ready): re-observe the element now holding
+    // each id, so the mark never follows a detached node.
+    const watched = new Map();
+    const sync = () => {
+      for (const id of order) {
+        const el = document.getElementById(id);
+        const was = watched.get(id);
+        if (el === was) continue;
+        if (was) {
+          observer.unobserve(was);
+          visible.delete(id);
+        }
+        if (el) {
+          observer.observe(el);
+          watched.set(id, el);
+        } else {
+          watched.delete(id);
+        }
+      }
+    };
+    sync();
+    let frame = 0;
+    const mutations =
+      typeof MutationObserver === "undefined"
+        ? null
+        : new MutationObserver(() => {
+            if (frame) return;
+            frame = requestAnimationFrame(() => {
+              frame = 0;
+              sync();
+            });
+          });
+    mutations?.observe(document.body, { childList: true, subtree: true });
+    return () => {
+      mutations?.disconnect();
+      if (frame) cancelAnimationFrame(frame);
+      observer.disconnect();
+    };
   }, [key, settled]);
   return active;
+}
+
+const SECTION_ICONS = {
+  details: FileText,
+  acc: Link2,
+  "document-types": Files,
+  people: Users,
+  fields: Columns3,
+  "archived-columns": Archive,
+  "log-formats": FileSpreadsheet,
+  views: LayoutList,
+  rules: Filter,
+  highlights: Highlighter,
+  "project-status": Activity,
+  "delete-project": Trash2,
+};
+
+/** A section's setup status: an icon with its words (never colour alone); nothing when unknown. */
+function SectionStatus({ status }) {
+  if (!status) return null;
+  const words = <span className="sr-only">{`, ${SECTION_STATUS_WORDS[status]}`}</span>;
+  if (status === "done") return <>{words}<CheckCircle2 aria-hidden="true" className="ml-auto h-3.5 w-3.5 shrink-0 text-emerald-600" /></>;
+  if (status === "attention") return <>{words}<AlertTriangle aria-hidden="true" className="ml-auto h-3.5 w-3.5 shrink-0 text-amber-600" /></>;
+  return <>{words}<Circle aria-hidden="true" className="ml-auto h-3 w-3 shrink-0 text-slate-500" strokeWidth={2.5} /></>;
+}
+
+/**
+ * "On this page": the sections under short headings, each with its icon, the section in view
+ * marked (`aria-current="location"`: tinted row, sky bar, bold), a setup status mark while
+ * the checklist runs, and "Delete project" set apart in a muted danger tone.
+ */
+function SectionList({ sections, active, statuses, onGo }) {
+  return (
+    <div className="flex flex-col gap-3">
+      {groupSections(sections).map((g) => (
+        <div key={g.id} className={cn("flex flex-col gap-0.5", g.id === "project" && "border-t border-slate-200 pt-3")}>
+          <h3 className="px-2 pb-0.5 text-[11px] font-medium tracking-wide text-slate-500">{g.label}</h3>
+          <ul className="flex flex-col gap-px">
+            {g.sections.map((s) => {
+              const here = active === s.id;
+              const danger = s.danger || s.id === "delete-project";
+              const Icon = SECTION_ICONS[s.id] || FileText;
+              return (
+                <li key={s.id}>
+                  <a
+                    href={`#${s.id}`}
+                    aria-current={here ? "location" : undefined}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      onGo(s.id);
+                    }}
+                    className={cn(
+                      "group flex items-center gap-2 rounded-md px-2 py-1.5 text-sm leading-5 transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-sky-600 motion-reduce:transition-none",
+                      here
+                        ? "bg-sky-50 font-medium text-slate-900 shadow-[inset_2px_0_0_var(--color-sky-600)]"
+                        : danger
+                          ? "text-rose-700 hover:bg-rose-50 hover:text-rose-800"
+                          : "text-slate-700 hover:bg-slate-50 hover:text-slate-900"
+                    )}
+                  >
+                    <Icon
+                      aria-hidden="true"
+                      className={cn(
+                        "h-4 w-4 shrink-0",
+                        here ? "text-sky-700" : danger ? "text-rose-600" : "text-slate-500 group-hover:text-slate-700"
+                      )}
+                    />
+                    <span className="min-w-0 flex-1 text-pretty">{s.label}</span>
+                    <SectionStatus status={statuses[s.id]} />
+                  </a>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      ))}
+    </div>
+  );
 }
 
 /** What the rail and the narrow screens' sheet show. */
@@ -223,33 +351,11 @@ function RailBody({ steps, activation, sections, active, warning, unknownSource,
       ) : null}
 
       {sections.length ? (
-        <div className="flex flex-col gap-1.5">
+        <div className="flex flex-col gap-2">
           <h2 className="px-1 text-xs font-semibold text-slate-500 focus:outline-none" {...(steps ? {} : headingProps)}>
             {ON_THIS_PAGE}
           </h2>
-          <ul className="flex flex-col">
-            {sections.map((s) => {
-              const here = active === s.id;
-              return (
-                <li key={s.id}>
-                  <a
-                    href={`#${s.id}`}
-                    aria-current={here ? "location" : undefined}
-                    onClick={(e) => {
-                      e.preventDefault();
-                      onGo(s.id);
-                    }}
-                    className={cn(
-                      "block rounded-md px-1 py-1 text-sm transition-colors hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-sky-600 motion-reduce:transition-none",
-                      here ? "font-medium text-slate-900" : "text-slate-600"
-                    )}
-                  >
-                    {s.label}
-                  </a>
-                </li>
-              );
-            })}
-          </ul>
+          <SectionList sections={sections} active={active} statuses={steps ? sectionStatuses(steps) : {}} onGo={onGo} />
         </div>
       ) : null}
     </div>

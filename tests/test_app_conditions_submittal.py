@@ -221,8 +221,12 @@ def test_nya_parties_options_context(senv):
     companies = [o for o in doc["options"] if o["name"].startswith("Unnamed company")]
     assert [o["name"] for o in companies] == [f"Unnamed company {n}" for n in (1, 2, 3)]
     for o in companies:
+        assert o["kind"] == "company"
         assert len(o["seenWith"]) == 1 and o["seenWith"][0].startswith("Person ")
         assert len(o["examples"]) == 2
+    # every option carries its party kind (the picker's kind chips)
+    assert {o["kind"] for o in doc["options"]} == {"company", "user"}
+    assert all(o["kind"] == "user" for o in doc["options"] if o["name"].startswith("Person "))
     text = json.dumps(doc)
     for raw in ("CA", "CB", "CC", "UA", "UB", "UC"):
         assert f'"{raw}"' not in text
