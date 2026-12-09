@@ -293,6 +293,51 @@ in this plan.
 - **Concurrent branch**: `perf/submittal-sync-speed` owns `sync_submittals.py`; this plan does not
   edit it.
 
+## Phase 2: shared scope + base views (after this plan ships)
+
+Source: user, 2026-12-09: "RFI and Submittals usually have same filters applied to them to find
+which ones fall into our scope and how to sort them into base views." Built only after the NYA
+parties phase is live; it gets its own detailed plan before any build (this section sets the
+direction).
+
+**Today (per kind)**: RFI scope = `projects.scope` `{"rfi": cond}` (UCSF: empty, every RFI);
+submittal scope = settings doc `scope:submittal` (record-only fields, `SCOPE_RECORD_ONLY`; UCSF:
+none saved = every item). Tag sets per kind (`tag_sets:rfi`, UCSF "Increment" INC 1-6 with
+misspellings; `tag_sets:submittal`: none). Views are per kind (`views.item_kind`; UCSF: 6 RFI views
+INC 1-6, 1 submittal view "All submittals"); the increment views' base rules come from the
+starter / `POST /views/increment-rules` over RFI fields (type, the "Increment" field found by name,
+title tags).
+
+**Direction**: one project definition "What's in scope and how items sort into base views",
+written once in **roles**, mapped per kind to fields:
+
+| Role | RFIs | Submittals |
+| --- | --- | --- |
+| Title (tags) | title | title |
+| Phase field (e.g. Increment) | custom field by name | custom field by name |
+| Type | RFI type | submittal type |
+| Section / package | - (or a custom field) | spec section, package |
+| Any custom field | by name | by name |
+
+- Shared: the scope condition and the base-view rules written over roles, the tag sets (one
+  "Increment" set for both kinds), the base-view list (INC 1-6 exist once and show an RFI and a
+  Submittals table, or a pair of views per name, decided in the Phase 2 plan).
+- Per kind: the field mapping (a role may map to nothing for a kind: that kind's leaf is then
+  "not used", never "false"), statuses and groups, columns, review time, NYA parties already shared
+  (this plan), and an override per kind when a project really differs (default: no override).
+- Engine: a role leaf compiles to the kind's field through the mapping (`conditions/fields.py`
+  accessors per kind; the submittal scope stays record-only), so stored view rules keep working
+  and the existing per-kind keys stay readable (expand only).
+- Migration of UCSF: build the shared definition from today's RFI rules (scope empty, tag set
+  "Increment", INC 1-6 base rules); map the submittal side (title tags, the submittal "Increment"
+  field if it has one, spec section / package); a preview per kind (items in scope, per base view
+  included / needs review / rejected counts and examples, items that move), then confirm.
+- Proof: `snapshot_cli take` before / after for both kinds, `snapshot_cli moves` per kind: RFIs
+  must show **no move** (the shared definition reproduces today's RFI rules exactly; golden tests),
+  submittal moves are the intended ones, listed and approved in the preview.
+- Same hot-file rule: the store / sync changes in one task sequence; `sync_submittals.py` only
+  after `perf/submittal-sync-speed` has merged.
+
 ## Open questions (for the user)
 
 1. New people found at NYA's company later: count automatically (recommended, audited and listed
@@ -301,3 +346,5 @@ in this plan.
    "Open, with others" and "Responded by NYA" (recommended)?
 3. Is "NYA Team" only the shared ACC login (it is the connected user in UCSF's data, not a role),
    or is there also an ACC role of that name we should look for?
+4. Phase 2: should INC 1-6 be one view each showing both RFIs and submittals, or a pair of views
+   (RFI + Submittals) sharing one rule?
