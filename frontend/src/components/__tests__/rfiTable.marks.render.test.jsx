@@ -31,13 +31,13 @@ const ROWS = [
   { id: "c", customIdentifier: "003", title: "Gamma" },
 ];
 
-function mount(fields) {
+function mount(fields, rows = ROWS) {
   let grid = null;
-  render(
+  const ui = (f, r) => (
     <div style={{ height: 600, width: 1200 }}>
       <RFITable
-        data={ROWS}
-        fields={fields}
+        data={r}
+        fields={f}
         lookups={{}}
         flagDefs={FLAG_DEFS}
         onGridReadyApi={(api) => {
@@ -46,7 +46,10 @@ function mount(fields) {
       />
     </div>
   );
-  return () => grid;
+  const { rerender } = render(ui(fields, rows));
+  const get = () => grid;
+  get.rerender = (f, r) => rerender(ui(f, r));
+  return get;
 }
 
 const pinnedLeft = (grid) =>
@@ -90,6 +93,32 @@ describe("RFITable row marks under the number", () => {
       grid().onFilterChanged();
     });
     expect(shownIds(grid())).toEqual(["a"]);
+  });
+
+  it("an updated row redraws its tags even when the number is unchanged (Mark all seen)", async () => {
+    const fields = [NUMBER, TITLE]; // the same fields: only the rows change
+    const grid = mount(fields);
+    await screen.findByText("001");
+    await waitFor(() => expect(grid()).toBeTruthy());
+    expect(screen.getByText("001").closest(".ag-cell").textContent).toContain("New");
+    // AG Grid skips a cell whose value is unchanged; the number cell never compares equal
+    expect(grid().getColumn("customIdentifier").getColDef().equals("001", "001")).toBe(false);
+    const seen = ROWS.map((r) => ({ ...r, newState: null }));
+    await act(async () => grid.rerender(fields, seen));
+    await waitFor(() => {
+      expect(screen.queryByText("New")).toBeNull();
+      expect(screen.queryByText("Updated")).toBeNull();
+    });
+    expect(screen.getByText("001").closest(".ag-cell").textContent).toContain("Overdue response");
+  });
+
+  it("dropping the number column from a mounted table shows the pinned columns again", async () => {
+    const grid = mount([NUMBER, TITLE]);
+    await screen.findByText("001");
+    await waitFor(() => expect(grid()).toBeTruthy());
+    expect(grid().getColumn("__newState").isVisible()).toBe(false);
+    await act(async () => grid.rerender([TITLE], ROWS));
+    await waitFor(() => expect(pinnedLeft(grid())).toEqual(["__newState", "__flags"]));
   });
 
   it("a view without its number column keeps the pinned New? and Highlights columns", async () => {

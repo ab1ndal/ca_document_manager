@@ -552,9 +552,14 @@ const RFITable = ({
         cellRendererParams: { ...col.cellRendererParams, marks: true, flagDefs },
         // a colDef cellStyle replaces the default one: keep its padding and wrapping
         cellStyle: (p) => ({ ...DEFAULT_COL_DEF.cellStyle, ...topFlagBorder(p) }),
+        // the tags read other fields of the row (newState, flags, _backWithNya): an updated
+        // row ("Mark all seen" clears newState) must redraw this cell even when its number is
+        // unchanged, which AG Grid's value check alone would skip
+        equals: () => false,
       };
     }
-    const placed = merged ? { hide: true } : { pinned: "left" };
+    // hide is explicit both ways: AG Grid keeps a column's earlier hidden state otherwise
+    const placed = merged ? { hide: true } : { pinned: "left", hide: false };
     const flagCol = {
       colId: "__newState",
       field: "newState",
