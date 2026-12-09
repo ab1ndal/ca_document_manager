@@ -8,21 +8,41 @@ Deploy branch: `main` (PR -> merge = deploy).
 
 Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs the user
 
-## RESUME HERE (2026-12-09 ~00:00 PT) - shipped overnight, waiting on the user
+## RESUME HERE (2026-12-09 morning) - shipped overnight; open decisions; next session on another machine
 
-**Live:** 2.3.0 (`/api/health` ok). Shipped 2026-12-08 evening, each one reviewed, merged, tagged and deploy-checked:
-2.1.3 setup-page speed (#33) · 2.1.4 wording round 2 + review notes (#34) · 2.1.5 fewer DB connections + smaller caches + malloc_trim (#35) · 2.2.0 delete project, soft (#36) · 2.2.1 compact New / highlight tags under the number (#37) · 2.3.0 setup flow wave 2 (#38: document types on/off, review time per kind in business days, ACC submittal export import, left setup rail, sync status line).
-App Setting `MALLOC_ARENA_MAX=2` set on `nya-cadocmgr-api` (2026-12-08 ~20:05 PT, restart OK). Azure alert rules changed earlier (memory >95% / 30 min, connections max >40, new failed-connections alert).
+**Live:** 2.3.0 (`/api/health` ok, `main` = `v2.3.0` + docs). Shipped 2026-12-08 evening / night; each reviewed, CI green, merged, tagged, deploy-checked:
 
-**The user (tomorrow):** check off comments #1-#22 in `docs/feedback/2026-12-08-setup-review.md`. Then, one at a time:
-- [ ] **(you)** UCSF review times in Project setup -> Document types: RFIs 5 business days, Submittals 10 (until saved, RFIs use 7 calendar days, Submittals 21 business).
-- [ ] **(you)** #22 follow-up: the table no longer sorts by New / Updated from a header (column hidden). Bring back a sort (e.g. "Only new" toggle or a sort on the number column)?
-- [ ] **(you)** Excel log import plan (`docs/excel-import-plan`, pushed): 3 questions (re-import default "replace cells still as the last import left them"; new columns in every view or the log's view; Staff may fill existing columns?). Its migration number must move past 28 (taken by delete project). The 12-07 "Engineer assigned" fill: confirm from the live audit (read-only, needs OK).
-- [ ] **(you)** Edit views (`feat/edit-views`, not merged): read `docs/guides/views.md`; sign off the `PENDING_USER_SIGNOFF` examples in `tests/test_conditions_presets.py` (title only / field only / field + title); letter labels ("Package A") are not read by the tag parser today (numbers only) - new feature or keep numbers? Rollout needs OK for `presets adopt` on the live DB.
-- [ ] **(you)** Known limit (2.3.0): an ACC account that can't read RFIs can't be identified, even with RFIs off (`docs/runbooks/document-types.md`). Fix later?
-- [ ] #20 saved filters within views: plan later (personal vs shared, conditions, default per person).
+| Version | PR | What |
+|---|---|---|
+| 2.1.3 | #33 | Setup page no longer times out (NYA-parties picker cached) |
+| 2.1.4 | #34 | Wording round 2 ("Back to CA Log", review rules text, ACC note) + setup review notes |
+| 2.1.5 | #35 | Fewer DB connections (sync max 5, idle close), smaller caches, gc + malloc_trim after sync / pre-warm, cache counts in `metrics snapshot` |
+| 2.2.0 | #36 | Delete project (Admin, hold 2 s or type the name; soft delete, migration 28; runbook `docs/runbooks/delete-project.md`) |
+| 2.2.1 | #37 | New / Updated + highlight tags under the RFI # / Submittal # (narrower frozen pane) |
+| 2.3.0 | #38 | Setup flow wave 2: RFIs / Submittals each on or off; source picker (ACC; others "Coming later"); per-kind ACC read check; NYA review time per kind in business days; ACC Submittals export import (names only, never overwrites); left setup rail; sync status line replaces Sync history; `itemKinds` on the project list (runbook `docs/runbooks/document-types.md`) |
 
-**Edit views build state** (`feat/edit-views`): Task 1 (label rule) + Task 11 (guide) merged; Task 2 (wire + shadow) and Tasks 9-10 (flat editor, general words) in progress. Next: 3, 3b, 4, 5, 6-8, 12, then Codex + Claude review, full PG suite, user OK, ship (minor bump), `presets adopt` per project.
+Ops: App Setting `MALLOC_ARENA_MAX=2` on `nya-cadocmgr-api` (2026-12-08 ~20:05 PT, restart OK). Azure alerts changed (memory >95% / 30 min, connections max >40, new failed-connections alert; old rules' JSON in `backups/` on the first machine only). The full Postgres suite shows 3 wall-clock budget tests over budget on the old machine; they fail the same on untouched `main` (machine speed).
+
+**New machine checklist:** `git fetch`; `poetry install`; `cd frontend && npm ci`; local DB: `scripts/local_db_setup.py` then `scripts/local_db_refresh.py` (`docs/runbooks/local-db.md`); `.env.production` from Key Vault only if live access is needed. Git-ignored files stay on the first machine: `backups/` (UCSF ACC submittal export, alert-rule JSON, Excel samples), `.env.local`, `.env.production`.
+
+### Waiting on the user (one at a time)
+- [ ] **(you)** Tick off comments #1-#22 in `docs/feedback/2026-12-08-setup-review.md` (statuses there: built / pending sign-off).
+- [ ] **(you)** UCSF review times: Project setup -> Document types: RFIs **5**, Submittals **10** business days (until saved: RFIs 7 calendar, Submittals 21 business).
+- [ ] **(you)** #22 follow-up: header sort by New / Updated is gone since 2.2.1 (column hidden; highlight chips still filter). Bring a sort back ("Only new" toggle or a sort on the number column)?
+- [ ] **(you)** Excel log import plan (branch `docs/excel-import-plan`, `docs/superpowers/plans/2026-12-08-excel-log-mapping-import.md`, not reviewed): (1) re-importing the same log: replace by default the cells still exactly as the last import left them? (2) columns an import creates: every view, or only the log's view? (3) may Staff run an import that only fills existing columns? Also: its migration number must move past 28; OK for a read-only look at the live audit to confirm how the 12-07 "Engineer assigned" values got in?
+- [ ] **(you)** Edit views (branch `feat/edit-views`): read `docs/guides/views.md`; sign off `PENDING_USER_SIGNOFF` in `tests/test_conditions_presets.py` (title only / field only / field + title); labels are word + number only ("Package A" isn't read): keep or add letters?; UCSF data carries **INC 8** (Increment field 56, types 26, titles 35) outside the 1-6 tag set: widen?; OK to run `presets adopt` on the live DB (runbook `docs/runbooks/view-presets.md`)?; OK to commit `tests/golden/view_presets_rfis.json.gz` (1.9 MB, built from the local UCSF copy, every word replaced by a fake word, leak scan clean)?
+- [ ] **(you)** Known limit in 2.3.0: an ACC account that can't read RFIs can't be identified even with RFIs off. Fix later?
+
+### Built, not merged: Edit views simplify (`feat/edit-views`, 2.4.0; plan `docs/superpowers/plans/2026-12-08-edit-views-simplify.md`, feedback #8 / #10 / #19)
+- [x] Tasks 1-13 code + docs: label rule evaluator / matcher (`conditions/presets.py`), wired through `compile_base` with a one-release shadow (`label_rule_mismatch`), golden equivalence over all 6,615 local RFIs (0 differences), `conditions_cli presets adopt|expand` (local proof: compare identical, no moves), Tags save preview (409 `moves_pending` -> confirm), routes write presets (`rulePreset`, `baseSummary`, `ruleConditions`, `hasLabelField`), sentence + small label form in Edit views, sentence in Table columns, flat custom editor, "label" words, Columns card removed, "How views work" panel + guide, CLAUDE.md + runbook.
+- [x] Codex review + one fix round (455d47f: presets store the label field key; preview counts scope changes; fixture script refuses a remote DB; "Edit as custom conditions" needs the label change saved first). Backend fast suite green (5071).
+- [ ] Claude review (release tier) + fix round if blocker/major.
+- [ ] Full Postgres suite (local, ~40 min) and full frontend vitest (load-flaky render files: rerun alone).
+- [ ] User sign-offs above, then PR -> merge (2.4.0) -> deploy -> `presets adopt` per project (dry run, snapshots, compare / moves) -> watch the shadow one release -> remove it.
+
+### Later
+- [ ] #20 saved filters within views: plan (personal vs shared, conditions, default per person).
+- [ ] Clean up merged worktrees under `.claude/worktrees/` on the first machine (local only).
 
 ## RESUME HERE (2026-12-08 ~17:15 PT) - user review + alerts
 
