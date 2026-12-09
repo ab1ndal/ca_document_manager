@@ -116,6 +116,13 @@ an archived column.
    submittal export (xlsx) under `backups/` (user to provide).
 7. Private RFI count stays ops-only (not on the status line).
 
+**19. Edit views (answers 2026-12-08).** Proposal: `docs/superpowers/plans/2026-12-08-edit-views-simplify.md`
+(branch `docs/edit-views-proposal`). Admins and PMs edit rules; Staff see a one-sentence rule in
+the Table columns sheet; the Columns card leaves Edit views (link to Table columns). The INC 3
+rule itself is too complicated (~300 condition rows): setup-built increment views move to a
+simple preset rule edited as a small form (increment number + where to look); the raw builder
+stays for custom views; placement results must stay identical (golden test).
+
 ## Waves
 
 **Wave 1: words only (small; frontend; no review beyond one Codex pass).** #1 Project ID hint,
