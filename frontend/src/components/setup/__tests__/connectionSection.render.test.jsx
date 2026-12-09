@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 // ACC connection panel: the one "App to allow in ACC" note (with the client id and Copy), shown
-// while connecting is still to do or the account is not confirmed (integration_required), and a "Sync problems" row that never reads "None".
+// while connecting is still to do or the account is not confirmed (integration_required); the
+// sync itself is the SyncStatusLine under it.
 import React from "react";
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
@@ -99,23 +100,10 @@ describe("ConnectionSection", () => {
     expect(screen.queryByText("App to allow in ACC")).toBeNull();
   });
 
-  it('Sync problems reads "No problems in the latest syncs" after a sync', async () => {
-    show(base);
-    expect(await screen.findByText("Sync problems")).toBeTruthy();
-    expect(screen.getByText("No problems in the latest syncs")).toBeTruthy();
-    expect(screen.queryByText("Last error")).toBeNull();
-  });
-
-  it('... "Waiting for the first sync" before any', async () => {
-    show({ ...base, lastSyncAt: null });
-    expect(await screen.findByText("Waiting for the first sync")).toBeTruthy();
-  });
-
-  it("an error shows the described error, never the word None", async () => {
+  it("no sync rows: the sync status line under the block says it", async () => {
     show({ ...base, lastError: "sync_failed" });
-    await screen.findByText("Sync problems");
-    expect(screen.queryByText("None")).toBeNull();
-    expect(screen.queryByText("No problems in the latest syncs")).toBeNull();
-    expect(screen.getByText("The last sync didn't finish. It will try again.")).toBeTruthy();
+    await screen.findByText("Status");
+    expect(screen.queryByText("Sync problems")).toBeNull();
+    expect(screen.queryByText("Last sync")).toBeNull();
   });
 });

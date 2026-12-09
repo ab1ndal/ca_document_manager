@@ -859,7 +859,7 @@ SOURCE_DISPLAY_NAMES = {"acc": "ACC"}
 
 def _kinds_json(store, ctx: ProjectCtx) -> dict:
     """Per enabled non-RFI kind: `{detailCompleteAt, sourceName, running, firstReadRunning,
-    lastError}` from the kind's sync health, its coordinator and its source; {} when only
+    lastError, lastIncrementalSuccessAt, lastFullSuccessAt, stale}` from the kind's sync health, its coordinator and its source; {} when only
     RFIs are on. `lastError` through `public_error` (a code word for non-Admins)."""
     out = {}
     for kind, kr in (ctx.runtime.kinds or {}).items():
@@ -874,6 +874,10 @@ def _kinds_json(store, ctx: ProjectCtx) -> dict:
             "running": bool(health.get("running") or coord.is_running()),
             "firstReadRunning": coord.crawl_state() is not None,
             "lastError": public_error(ctx.access, health.get("lastError")),
+            # the setup page's sync status line (as the RFI `sync`)
+            "lastIncrementalSuccessAt": health.get("lastIncrementalSuccessAt"),
+            "lastFullSuccessAt": health.get("lastFullSuccessAt"),
+            "stale": bool(health.get("stale")),
         }
     return out
 
@@ -1076,7 +1080,9 @@ def _add_routes(app: FastAPI) -> None:
             if access is None or access.role is None:
                 continue
             out.append({"id": p["id"], "name": p["name"], "status": p["status"],
-                        "role": access.role, "permissions": permissions(access)})
+                        "role": access.role, "permissions": permissions(access),
+                        # kind names only, as the project detail: the first visit's landing kind
+                        "itemKinds": list(item_kinds.enabled_kinds(p))})
         return {"projects": out}
 
     @app.get("/api/projects/{pid}")

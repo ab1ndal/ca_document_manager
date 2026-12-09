@@ -80,7 +80,7 @@ const RFI_WORDS_OK = new Set([
   "lib/fieldDefaults.js",
   "lib/labels.js",
   "lib/viewState.js",
-  // project-level screens that speak of the project's RFIs (connection, people, sync history,
+  // project-level screens that speak of the project's RFIs (connection, people,
   // project picker, sign-in), not of the page's kind
   "pages/LoginPage.jsx",
   "pages/ProjectPickerPage.jsx",
@@ -90,7 +90,6 @@ const RFI_WORDS_OK = new Set([
   "components/setup/LegacyMembersSection.jsx",
   "components/setup/PlatformProjectSection.jsx",
   "components/setup/ProjectStatusSection.jsx",
-  "components/setup/SyncHistorySection.jsx",
   "lib/setup.js",
   "lib/dates.js",
   "lib/focus.js",

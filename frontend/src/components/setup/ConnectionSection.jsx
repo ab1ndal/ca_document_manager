@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Block, ConfirmDialog, CopyValue, Facts, Note, StatusDot } from "@/components/setup/parts";
 import { API_BASE } from "@/lib/api";
 import { formatDateTime } from "@/lib/dates";
-import { INTEGRATION_REMINDER, RECONNECT_WARNING, describeSetupError, describeSyncError } from "@/lib/setup";
+import { INTEGRATION_REMINDER, RECONNECT_WARNING, describeSetupError } from "@/lib/setup";
 
 const TIMEOUT_MS = 8000;
 
@@ -100,7 +100,6 @@ export default function ConnectionSection({ api, project, canConnect: canConnect
 
   const connected = !!conn?.connected;
   const hasPlatformProject = !!project.platformProject;
-  const errorText = describeSyncError(conn?.lastError);
   // older servers send no id: the Copy field is hidden, the reminder text stays
   const clientId = typeof conn?.apsClientId === "string" && conn.apsClientId ? conn.apsClientId : "";
   const copyId = clientId ? <CopyValue value={clientId} name="Client id" label="App client id to allow in ACC" onToast={onToast} /> : null;
@@ -179,17 +178,7 @@ export default function ConnectionSection({ api, project, canConnect: canConnect
                   ? `${conn.connectedBy}${conn.connectedAt ? ` · ${formatDateTime(conn.connectedAt)}` : ""}`
                   : null,
               },
-              { label: "Last sync", value: conn.lastSyncAt ? formatDateTime(conn.lastSyncAt) : <span className="text-slate-500">Not synced yet</span> },
-              {
-                label: "Sync problems",
-                value: errorText ? (
-                  <span className="text-amber-800">{errorText}</span>
-                ) : conn.lastSyncAt ? (
-                  <StatusDot tone="emerald">No problems in the latest syncs</StatusDot>
-                ) : (
-                  <span className="text-slate-500">Waiting for the first sync</span>
-                ),
-              },
+              // the sync itself: the "Sync" status line under this block (SyncStatusLine)
             ]}
           />
           {showAllowNote ? (

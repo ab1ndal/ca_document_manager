@@ -461,7 +461,8 @@ def test_projects_list_member_sees_only_own(env):
     assert r.json() == {"projects": [{"id": P, "name": "Test project", "status": "active",
                                       "role": "staff",
                                       "permissions": ["view", "export", "decide",
-                                                      "edit_rules", "edit_internal"]}]}
+                                                      "edit_rules", "edit_internal"],
+                                      "itemKinds": ["rfi"]}]}
     assert env.http.get("/api/projects", headers=OUTSIDER_AUTH).json() == {"projects": []}
     principal = env.http.get("/api/projects", headers=PRINCIPAL_AUTH).json()["projects"]
     assert sorted(p["id"] for p in principal) == sorted([P, "other-1"])

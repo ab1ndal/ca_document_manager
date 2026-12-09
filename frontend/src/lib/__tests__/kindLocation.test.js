@@ -6,6 +6,7 @@ import {
   firstReadState,
   kindHref,
   kindOffText,
+  knowsKinds,
   landingKind,
   needsEnabledKinds,
   requestedKind,
@@ -71,6 +72,21 @@ describe("resolveKind", () => {
     expect(needsEnabledKinds(null, "submittal")).toBe(true);
     expect(needsEnabledKinds("submittal", null)).toBe(true);
     expect(needsEnabledKinds("bogus", null)).toBe(true);
+  });
+
+  it("never waits when the list entry already carries the project's kinds", () => {
+    const entry = { id: "p", itemKinds: ["submittal"] };
+    expect(knowsKinds(entry)).toBe(true);
+    expect(needsEnabledKinds(null, null, entry)).toBe(false);
+    expect(needsEnabledKinds("submittal", null, entry)).toBe(false);
+    expect(needsEnabledKinds(null, "submittal", { itemKinds: BOTH })).toBe(false);
+    // and the entry's kinds decide the landing kind on a first visit
+    expect(resolveKind({ enabled: enabledKinds(entry) })).toEqual({ kind: "submittal", refused: null });
+    // an older server's entry (no list, or nothing known in it): wait as before
+    expect(knowsKinds({ id: "p" })).toBe(false);
+    expect(needsEnabledKinds(null, null, { id: "p" })).toBe(true);
+    expect(needsEnabledKinds(null, null, { itemKinds: [] })).toBe(true);
+    expect(needsEnabledKinds(null, null, { itemKinds: ["bogus"] })).toBe(true);
   });
 
   it("says an old link's kind is off in words", () => {
