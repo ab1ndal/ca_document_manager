@@ -5,6 +5,9 @@
 
 const freeze = (o) => Object.freeze(o);
 
+/** The label of every button that returns to the main table (the CA log, whatever kind it shows). */
+export const BACK_TO_LOG = "Back to CA Log";
+
 export const RFI = "rfi";
 export const SUBMITTAL = "submittal";
 export const DEFAULT_KIND = RFI;

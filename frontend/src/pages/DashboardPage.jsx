@@ -15,6 +15,7 @@ import InternalColumnDialog from "@/components/columns/InternalColumnDialog";
 import RfiListSheet from "@/components/dashboard/RfiListSheet";
 import { ApiError, NotFoundError, auditExport, createInternalColumn, unavailableText } from "@/lib/api";
 import { formatFileStamp } from "@/lib/dates";
+import { BACK_TO_LOG } from "@/lib/itemKinds";
 import { downloadXlsx } from "@/lib/download";
 import { loadExcel } from "@/lib/loadExcel";
 import { isDisconnectedWarning } from "@/lib/notices";
@@ -244,7 +245,7 @@ export default function DashboardPage({
       <div className="flex flex-wrap items-center justify-end gap-3">
         <Button variant="outline" onClick={onBack}>
           <ArrowLeft aria-hidden="true" />
-          Back to RFIs
+          {BACK_TO_LOG}
         </Button>
         {me?.name ? <span className="hidden text-sm text-slate-500 md:inline">{me.name}</span> : null}
         <Button variant="outline" onClick={onLogout} className="shadow-sm">
@@ -333,7 +334,7 @@ export default function DashboardPage({
                 No RFIs with NYA yet in {scopeName}. Numbers appear once a sync finds RFIs NYA took part in.
               </p>
               <button type="button" onClick={onBack} className="mt-2 rounded-sm font-medium text-sky-700 underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-sky-600">
-                Back to RFIs
+                {BACK_TO_LOG}
               </button>
             </div>
           ) : (

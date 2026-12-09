@@ -1,21 +1,23 @@
 // Setup page "Views" section: the starter presets (POST /views/starter) — "All RFIs" for a
-// project with no shared views, "Add increment views" on any project (the admin's own tag word,
+// project with no shared views, "Add project views" on any project (the admin's own tag word,
 // range and phase names; no default tags) — the listing summary and the "Use the Increment
 // field" notice. Pure, so every word and request body is testable; no ids ever reach the text.
 
 import { describeSetupError } from "./setup.js";
 
 export const VIEWS_TITLE = "Views";
-export const VIEWS_DESCRIPTION = "The lists people pick from on the RFI page.";
+/** Next to a listed view with a review pile (its base filter's review rule): what that does. */
+export const REVIEW_PILE_TEXT = "Doubts go to Needs review";
+export const VIEWS_DESCRIPTION ="The lists people pick from in the CA log.";
 export const LEGACY_MODE_NOTE = "This project still uses the old increment setup. Ask an admin to switch it.";
-export const NOT_SYNCED_TEXT = "Run the first sync before creating increment views.";
-export const WITH_ALL_LABEL = 'Also create "All RFIs" (every RFI, increment or not)';
+export const NOT_SYNCED_TEXT = "Run the first sync before creating project views.";
+export const WITH_ALL_LABEL = 'Also create "All RFIs" (every RFI, in a phase or not)';
 export const WITH_ALL_WARNING = "RFIs that name no phase won't be in any view.";
 export const WITHOUT_FIELD_LABEL = "Create without the Increment field";
 export const USE_FIELD_LABEL = "Use the Increment field";
 export const CREATE_LABEL = "Create this";
 export const NO_VIEWS_TEXT = "No views yet.";
-export const ADD_INCREMENTS_LABEL = "Add increment views";
+export const ADD_INCREMENTS_LABEL = "Add project views";
 /** Phase name inputs are offered up to this many phases (a rule fits at most 23; the server says). */
 export const MAX_NAMED_PHASES = 30;
 /** The tag set select's "type a new word" choice. */
@@ -39,7 +41,7 @@ export function starterCards({ canEditSettings, tagSets = [], syncDone = false, 
   const sets = Array.isArray(tagSets) ? tagSets : [];
   const increments = {
     key: "increments",
-    title: hasViews ? ADD_INCREMENTS_LABEL : "Increment views",
+    title: hasViews ? ADD_INCREMENTS_LABEL : "Project views",
     text: "One view per phase of the project, found by a tag word in RFI titles, types and the Increment field (e.g. PH 2). RFIs whose tags disagree go to a review pile.",
     button: hasViews ? ADD_INCREMENTS_LABEL : CREATE_LABEL,
     disabled: !syncDone,
