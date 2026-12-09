@@ -8,12 +8,37 @@ Deploy branch: `main` (PR -> merge = deploy).
 
 Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs the user
 
-## User review in progress (2026-12-08)
+## RESUME HERE (2026-12-08 ~17:15 PT) - user review + alerts
 
-Setup walkthrough comments, answers and waves: `docs/feedback/2026-12-08-setup-review.md`
-(append new comments there). Wave 1 = wording, wave 2 = setup flow (source picker, side rail,
-RFIs + Submittals both standard), wave 3 = delete a project (decisions first), wave 4 = later.
-2.1.2 live 2026-12-08: exceljs replaced by excelts (PR #32).
+Live: 2.1.2 (excelts, PR #32). Review log (all comments #1-#21, answers, waves):
+`docs/feedback/2026-12-08-setup-review.md` (this branch `docs/setup-review`, not pushed; ship it with
+the next PR). Agents of the old session may have finished after it ended: check branches/PRs first.
+
+Ship queue (one at a time, user OK'd merging finished work; each: Codex review, PR, CI, merge, tag):
+1. PR #33 `fix/setup-page-speed` (2.1.3): NYA-parties picker cached per data generation, Fields load
+   20 s. Root cause of the setup page timeouts (#14/#17). Check `gh pr view 33`; finish if not merged.
+2. `fix/setup-wording-2` (on top of `fix/setup-wording`; Codex-reviewed, its findings fixed): wave 1
+   wording + "Back to CA Log" + "Review rules" badge -> plain text. Version 2.1.4 (bump; add this
+   docs branch).
+3. `fix/memory-connections` (pushed): alerts fix. Pools part in progress (sync max 5, min sizes,
+   max_idle 120); still TODO: cache caps + sizes in `metrics snapshot`, gc + malloc_trim after
+   sync/prewarm (Linux only), tests, VERSION, ship. Write-up: `docs/ops/2026-12-08-alerts-memory-connections.md`.
+   Azure alert rules already changed (memory >95%/30 min, connections >40, new failed-connections;
+   old JSON in `backups/alerts-before-2026-12-08.json`). **Still to do: App Setting
+   `MALLOC_ARENA_MAX=2` on `nya-cadocmgr-api` after 20:00 PT (restart; user approved).**
+4. `feat/delete-project` (wave 3, soft delete, 2.2.0): agent was finishing; check, review
+   (Codex + Claude), ship.
+Plans ready (build after the above, one at a time; they share setup files):
+- Wave 2 setup flow: `docs/setup-flow-plan` -> `docs/superpowers/plans/2026-12-08-setup-flow.md`
+  (answers in the review log: business days only, UCSF RFIs 5 / Submittals 10, left rail, ...).
+- Edit views simplify (#19): `docs/edit-views-proposal` -> `docs/superpowers/plans/2026-12-08-edit-views-simplify.md`
+  (labels not "increment", preset label rules, guide; Q-C fixed priority, Q-D built in).
+- Excel log mapping import (#21): agent writing `docs/excel-import-plan` ->
+  `docs/superpowers/plans/2026-12-08-excel-log-mapping-import.md` (ask -> map columns/types ->
+  preview -> one informed backfill; reorganize UCSF's 12-07 "Engineer assigned" import, never delete).
+Waiting on user: UCSF Submittals review time -> 10 in Project setup (stored 21); #20 saved filters
+plan questions. UCSF submittal export: `backups/acc-submittal-export-20261208/ucsf-submittals.xlsx`.
+Agent tip: CLAUDE.md is very long; brief agents to grep only the sections they need.
 
 ## RESUME HERE (2026-12-07 ~19:30 PT)
 
