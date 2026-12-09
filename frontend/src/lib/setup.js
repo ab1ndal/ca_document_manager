@@ -22,8 +22,15 @@ export const PROJECT_STATUSES = [
 
 export const roleLabel = (role) => PROJECT_ROLES.find((r) => r.value === role)?.label ?? "Member";
 
+/** The New project dialog's hint under "Project ID": this app's own name for links, not ACC's. */
+export const PROJECT_ID_HINT =
+  "This app's short name for the project, used in its links; filled in from the name. It isn't the ACC project (you pick that later). Lowercase letters, numbers and hyphens; it can't be changed later.";
+/** The one "allow our app in ACC" note (Connection step) and the `integration_required` error. */
 export const INTEGRATION_REMINDER =
-  "Before connecting, ask the owner's ACC account admin to add our app under Account Admin → Custom Integrations.";
+  "Before connecting, ask the project owner's ACC account admin to add our app under Account Admin → Custom Integrations.";
+/** Platform project step: the connection sees no ACC account (usually the app isn't allowed yet). */
+export const NO_HUBS_NOTE =
+  "This connection can't see any ACC account. Check that the ACC account admin has added our app (see Connection).";
 export const RECONNECT_WARNING =
   "This project's scope uses the connected account. Signing in as a different account changes which RFIs are included.";
 export const LOCKED_NOTE = "Locked — this project already has synced data.";

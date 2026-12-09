@@ -101,9 +101,12 @@ export default function ConnectionSection({ api, project, canConnect: canConnect
   const connected = !!conn?.connected;
   const hasPlatformProject = !!project.platformProject;
   const errorText = describeSyncError(conn?.lastError);
-  // older servers send no id: the row is hidden, the reminder text stays
+  // older servers send no id: the Copy field is hidden, the reminder text stays
   const clientId = typeof conn?.apsClientId === "string" && conn.apsClientId ? conn.apsClientId : "";
   const copyId = clientId ? <CopyValue value={clientId} name="Client id" label="App client id to allow in ACC" onToast={onToast} /> : null;
+  // The one "allow our app in ACC" note: only while connecting is still to do (not connected,
+  // or connected but no ACC project picked yet, which also needs the app allowed).
+  const showAllowNote = canConnect && (!connected || !hasPlatformProject);
 
   // Archived projects can still be disconnected (clean-up), never connected.
   const actions = canConnectRole && conn ? (
@@ -184,24 +187,14 @@ export default function ConnectionSection({ api, project, canConnect: canConnect
                   <span className="text-slate-500">Waiting for the first sync</span>
                 ),
               },
-              ...(clientId
-                ? [{
-                  label: "App to allow in ACC",
-                  value: (
-                    <div className="flex flex-col gap-1.5">
-                      {copyId}
-                      <span className="text-slate-500">Your ACC account admin adds this under Account Admin → Custom Integrations.</span>
-                    </div>
-                  ),
-                }]
-                : []),
             ]}
           />
-          {canConnect && !connected ? (
+          {showAllowNote ? (
             <Note tone="info">
               <div className="flex flex-col gap-2">
+                <span className="font-medium text-slate-900">App to allow in ACC</span>
                 <span>{INTEGRATION_REMINDER}</span>
-                {clientId ? copyId : null}
+                {copyId}
               </div>
             </Note>
           ) : null}

@@ -19,7 +19,7 @@ export default function ReceivedSection({ api, canEdit, context, onToast }) {
       kind="received"
       target="received"
       title="Received by NYA"
-      description="When an RFI counts as received: the first time in its history that it matched this condition."
+      description="When NYA took part in an RFI, and the date: the first time in its history it matched this rule (by default, NYA's connected ACC account is the assignee or a co-reviewer). Which NYA engineer has it is set in the app's Person column (e.g. “Engineer assigned”), not in ACC."
       label="Received by NYA"
       emptyText="Add at least one condition to say when an RFI is received."
       idleText="Add a condition to see how many received dates would change."

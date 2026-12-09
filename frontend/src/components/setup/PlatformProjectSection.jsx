@@ -5,7 +5,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Block, Facts, Note } from "@/components/setup/parts";
-import { INTEGRATION_REMINDER, LOCKED_NOTE, describeSetupError, isPlatformLocked } from "@/lib/setup";
+import { LOCKED_NOTE, NO_HUBS_NOTE, describeSetupError, isPlatformLocked } from "@/lib/setup";
 
 const TIMEOUT_MS = 15000; // ACC listings page through every project of a hub
 const FILTER_FROM = 12; // show a filter box above longer project lists
@@ -199,7 +199,7 @@ export default function PlatformProjectSection({ api, project, canEdit: canEditR
             {hubs && hubs.length === 1 ? (
               <Facts rows={[{ label: "ACC account", value: hubs[0].name }]} />
             ) : null}
-            {hubs && hubs.length === 0 ? <Note tone="warning">{INTEGRATION_REMINDER}</Note> : null}
+            {hubs && hubs.length === 0 ? <Note tone="warning">{NO_HUBS_NOTE}</Note> : null}
 
             {hub && loading ? <p className="text-sm text-slate-500" role="status">Loading ACC projects…</p> : null}
             {platformProjects ? (

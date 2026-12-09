@@ -191,7 +191,7 @@ function StarterCard({ card, busy, otherBusy, error, onCreate, onConfirmWithout,
 
 /**
  * Setup page "Views": the project's shared views with "Edit views" (`edit_rules`) and "Add
- * increment views" (`edit_settings`), or, while there are none, the two starter presets
+ * project views" (`edit_settings`), or, while there are none, the two starter presets
  * (`edit_settings`; POST /views/starter). `listing`:
  * {state: "loading" | "error" | "ready", listing}. `onChanged` re-reads the listing (resolves
  * when it is back); `onEditViews` opens the RFI page with the views editor.
@@ -201,7 +201,7 @@ export default function ViewsSection({ api, project, listingState, canEditSettin
   const rows = sharedViewRows(listing);
   const legacyNote = legacyModeNote(listing);
   const ready = listingState?.state === "ready" && !legacyNote;
-  const [adding, setAdding] = useState(false); // the "Add increment views" form is open
+  const [adding, setAdding] = useState(false); // the "Add project views" form is open
   // `starters` false (another kind than RFIs): no presets here (their views come with the kind)
   const showStarters = starters && ready && (rows.length === 0 || adding);
   const hasAllView = rows.some((v) => String(v.name || "").trim().toLowerCase() === "all rfis");

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-// ACC connection panel: the app id the owner's ACC admin must allow (with Copy), and a
-// "Sync problems" row that never reads "None".
+// ACC connection panel: the one "App to allow in ACC" note (with the client id and Copy), shown
+// only while connecting is still to do, and a "Sync problems" row that never reads "None".
 import React from "react";
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
@@ -9,6 +9,8 @@ import ConnectionSection from "../ConnectionSection.jsx";
 const CID = "aBcD1234clientid";
 const base = { connected: true, accountName: "NYA", accountEmail: null, connectedAt: null,
   connectedBy: null, lastSyncAt: "2026-12-01T10:00:00Z", lastError: null, apsClientId: CID };
+// not connected yet: allowing the app is the step still to do
+const fresh = { ...base, connected: false, lastSyncAt: null };
 
 afterEach(() => {
   cleanup();
@@ -28,18 +30,34 @@ function stubClipboard(writeText) {
 }
 
 describe("ConnectionSection", () => {
-  it("shows the client id with a Copy button", async () => {
-    show(base);
+  it("not connected: one note with the client id and a Copy button", async () => {
+    show(fresh);
     expect(await screen.findByText("App to allow in ACC")).toBeTruthy();
+    expect(screen.getAllByText("App to allow in ACC").length).toBe(1);
+    expect(screen.getAllByDisplayValue(CID).length).toBe(1);
     expect(screen.getByDisplayValue(CID).readOnly).toBe(true);
     expect(screen.getByRole("button", { name: /copy/i })).toBeTruthy();
+    expect(screen.getByText(/ask the project owner's ACC account admin/)).toBeTruthy();
     expect(screen.getByText(/Account Admin → Custom Integrations/)).toBeTruthy();
+  });
+
+  it("connected with an ACC project picked: no allow note", async () => {
+    show(base);
+    await screen.findByText("Status");
+    expect(screen.queryByText("App to allow in ACC")).toBeNull();
+    expect(screen.queryByDisplayValue(CID)).toBeNull();
+  });
+
+  it("connected but no ACC project picked yet: the note stays", async () => {
+    show(base, { project: { status: "setup", platformProject: null } });
+    expect(await screen.findByText("App to allow in ACC")).toBeTruthy();
+    expect(screen.getAllByDisplayValue(CID).length).toBe(1);
   });
 
   it("Copy writes the id to the clipboard and says so", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     stubClipboard(writeText);
-    const onToast = show(base);
+    const onToast = show(fresh);
     fireEvent.click(await screen.findByRole("button", { name: /copy/i }));
     await waitFor(() => expect(onToast).toHaveBeenCalledWith("Client id copied.", "success"));
     expect(writeText).toHaveBeenCalledWith(CID);
@@ -48,7 +66,7 @@ describe("ConnectionSection", () => {
 
   it("Copy failure selects the text and says how to copy", async () => {
     stubClipboard(vi.fn().mockRejectedValue(new Error("denied")));
-    const onToast = show(base);
+    const onToast = show(fresh);
     fireEvent.click(await screen.findByRole("button", { name: /copy/i }));
     await waitFor(() => expect(onToast).toHaveBeenCalledWith(
       "Couldn't copy — the client id is selected, press Ctrl+C.", "error"));
@@ -57,17 +75,16 @@ describe("ConnectionSection", () => {
     expect([field.selectionStart, field.selectionEnd]).toEqual([0, CID.length]);
   });
 
-  it("no client id from an older server hides the row", async () => {
-    show({ ...base, apsClientId: undefined });
-    await screen.findByText("Status");
-    expect(screen.queryByText("App to allow in ACC")).toBeNull();
+  it("no client id from an older server: the note's text stays, no Copy field", async () => {
+    show({ ...fresh, apsClientId: undefined });
+    expect(await screen.findByText(/ask the project owner's ACC account admin/)).toBeTruthy();
     expect(screen.queryByRole("button", { name: /copy/i })).toBeNull();
   });
 
-  it("the not-connected reminder carries the id too", async () => {
-    show({ ...base, connected: false, lastSyncAt: null });
-    expect(await screen.findByText(/ask the owner's ACC account admin/)).toBeTruthy();
-    expect(screen.getAllByDisplayValue(CID).length).toBe(2);
+  it("without the connect right: no allow note", async () => {
+    show(fresh, { canConnect: false });
+    await screen.findByText("Status");
+    expect(screen.queryByText("App to allow in ACC")).toBeNull();
   });
 
   it('Sync problems reads "No problems in the latest syncs" after a sync', async () => {
