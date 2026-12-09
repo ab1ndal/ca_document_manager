@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import {
   ruleSentence, labelOptions, togglePlace, labelPlaces, presetProblem, WHERE_REQUIRED, customStart, draftToCustom,
   draftFromView, draftChanges, putBody, saveBlockers, placeOffReason, NO_LABEL_FIELD,
+  customStartFor, EDIT_AS_CUSTOM_SAVE_FIRST, EDIT_AS_CUSTOM_OFF,
 } from "../viewsConfig.js";
 
 describe("Edit as custom conditions + label field", () => {
@@ -17,6 +18,20 @@ describe("Edit as custom conditions + label field", () => {
     expect(customStart({ ...view, ruleConditions: null })).toBeNull();
     const custom = draftToCustom(draftFromView(view), customStart(view));
     expect(draftChanges(custom, view, { canEditBase: true })).toEqual({ baseFilter: raw });
+  });
+
+  it("an edited label never converts the saved rule's conditions (save it first)", () => {
+    const raw = { include: c(l), review: c(l) };
+    const stored = { ...P, fieldKey: "k1" };
+    const view = { id: "v", name: "INC 3", visibility: "shared", version: 2, filter: c(), columns: [],
+      baseFilter: stored, rulePreset: stored, ruleConditions: raw };
+    expect(customStartFor(view, stored)).toEqual({ start: raw, off: "" });
+    expect(customStartFor(view, { ...stored })).toEqual({ start: raw, off: "" });
+    for (const edited of [{ ...stored, value: 4 }, togglePlace(stored, "type", false)]) {
+      expect(customStartFor(view, edited)).toEqual({ start: null, off: EDIT_AS_CUSTOM_SAVE_FIRST });
+    }
+    expect(customStartFor({ ...view, ruleConditions: null }, stored))
+      .toEqual({ start: null, off: EDIT_AS_CUSTOM_OFF });
   });
 
   it("the label field is off only when the project has none, and only for ticking on", () => {

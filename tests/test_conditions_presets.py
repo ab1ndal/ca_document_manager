@@ -436,7 +436,10 @@ def test_match_label_round_trip(n):
     for where in STORED_WHERE:
         rule = _label(n, where)
         base = presets.expand_label(rule, CTX, KEY)
-        assert presets.match_label(base, tag_sets, KEY) == rule
+        # a matched rule with the field ticked carries the field's key
+        keyed = {**rule, "fieldKey": KEY} if "field" in where else rule
+        assert presets.match_label(base, tag_sets, KEY) == keyed
+        assert presets.expand_label(keyed, CTX, KEY) == base  # the key never changes it
     # without a known label field only the type + title shape is recognised
     assert presets.match_label(presets.expand_label(_label(n, STORED_WHERE[1]), CTX), tag_sets,
                                None) == _label(n, STORED_WHERE[1])
@@ -510,7 +513,8 @@ def test_match_label_refuses_other_shapes():
     assert presets.match_label(base, [LEGACY_TAG_SET], "other-key") is None
     # the tag set changed since (a typo added): the stored JSON no longer equals the build
     changed = {**LEGACY_TAG_SET, "misspellings": [*LEGACY_TAG_SET["misspellings"], "INV"]}
-    assert presets.match_label(base, [changed], KEY) == _label(3, STORED_WHERE[0])
+    assert presets.match_label(base, [changed], KEY) == {**_label(3, STORED_WHERE[0]),
+                                                         "fieldKey": KEY}
     narrowed = {**LEGACY_TAG_SET, "values": {"from": 1, "to": 5}}
     assert presets.match_label(base, [narrowed], KEY) is None
     assert presets.match_label(base, [{"id": "inc"}], KEY) is None  # broken tag set: skipped

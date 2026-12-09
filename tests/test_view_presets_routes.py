@@ -18,9 +18,11 @@ def test_listing_shows_preset_and_sentence(senv):
     assert _starter(senv, INC_BODY).status_code == 201
     views = {v["name"]: v for v in listed(senv, PM_AUTH)["views"]}
     inc3 = views["INC 3"]
-    assert inc3["rulePreset"] == inc3["baseFilter"] == {
-        "preset": "label", "v": 1, "tagSet": "inc", "value": 3,
-        "where": ["field", "type", "title"]}
+    assert inc3["rulePreset"] == inc3["baseFilter"]
+    preset = dict(inc3["rulePreset"])
+    assert preset.pop("fieldKey")  # the label field's key, stored with the rule
+    assert preset == {"preset": "label", "v": 1, "tagSet": "inc", "value": 3,
+                      "where": ["field", "type", "title"]}
     assert inc3["baseSummary"].startswith("RFIs labelled INC 3 in Increment (the label field)")
     assert views["All RFIs"]["rulePreset"] is None
     assert views["All RFIs"]["baseSummary"] is None
@@ -33,9 +35,11 @@ def test_put_view_label_rule(senv):
     bad = {**v["rulePreset"], "where": ["title", "type"]}
     r = senv.http.put(url, headers=PM_AUTH, json={"version": v["version"], "baseFilter": bad})
     assert r.status_code == 400 and r.json()["error"] == "invalid_label_rule", r.text
-    title_only = {**v["rulePreset"], "where": ["title"]}
-    r = senv.http.put(url, headers=PM_AUTH,
-                      json={"version": v["version"], "baseFilter": title_only})
+    title_only = {k: x for k, x in v["rulePreset"].items() if k != "fieldKey"}
+    title_only["where"] = ["title"]
+    r = senv.http.put(url, headers=PM_AUTH,  # a leftover key of an unticked field is dropped
+                      json={"version": v["version"],
+                            "baseFilter": {**title_only, "fieldKey": "k"}})
     assert r.status_code == 200, r.text
     assert r.json()["rulePreset"] == title_only
     assert senv.store.get_view_def(P, v["id"])["base_filter"] == title_only
@@ -43,6 +47,19 @@ def test_put_view_label_rule(senv):
     r = senv.http.put(url, headers=PM_AUTH,
                       json={"version": v["version"] + 1, "baseFilter": out_of_range})
     assert r.status_code == 422, r.text
+
+
+def test_put_label_rule_with_field_stamps_its_key(senv):
+    """Codex review: a preset saved with the label field ticked stores the field's key."""
+    assert _starter(senv, INC_BODY).status_code == 201
+    v = next(x for x in listed(senv, PM_AUTH)["views"] if x["name"] == "INC 3")
+    key = v["rulePreset"]["fieldKey"]
+    sent = {k: x for k, x in v["rulePreset"].items() if k != "fieldKey"}
+    sent["value"] = 4
+    r = senv.http.put(f"{BASE}/views/{v['id']}", headers=PM_AUTH,
+                      json={"version": v["version"], "baseFilter": sent})
+    assert r.status_code == 200, r.text
+    assert senv.store.get_view_def(P, v["id"])["base_filter"] == {**sent, "fieldKey": key}
 
 
 def test_rule_conditions_is_the_expansion(senv):

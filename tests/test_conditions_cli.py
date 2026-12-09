@@ -547,9 +547,11 @@ def test_presets_adopt_confirm_then_expand_restores_exact_json(cli, capsys):
     assert code == 0 and out["changed"] is True and calls == [12]  # one transaction
     after = _rules(cli)
     for n in range(1, 7):
-        assert after[f"inc-{n}"] == {"preset": presets.LABEL_PRESET,
-                                     "v": presets.LABEL_RULE_VERSION, "tagSet": "inc",
-                                     "value": n, "where": ["field", "type", "title"]}
+        stored = dict(after[f"inc-{n}"])
+        assert stored.pop("fieldKey")  # the label field's key, kept with the rule
+        assert stored == {"preset": presets.LABEL_PRESET,
+                          "v": presets.LABEL_RULE_VERSION, "tagSet": "inc",
+                          "value": n, "where": ["field", "type", "title"]}
         assert after[f"sub-inc-{n}"]["where"] == ["title"]
         assert cli.get_view_def(PID, f"inc-{n}")["version"] == versions[f"inc-{n}"] + 1
     assert after["inc-3-edited"] == raw["inc-3-edited"]  # hand-edited: untouched

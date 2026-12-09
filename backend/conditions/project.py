@@ -21,6 +21,7 @@ import hashlib
 import json
 import logging
 import threading
+from collections.abc import Callable
 from datetime import datetime
 
 from backend.acc.fields import VALUE_LIST_KEYS
@@ -615,10 +616,14 @@ def _view_state(view: dict, ctx: ConditionContext):
 
 
 def tag_set_moves(views: list[dict], rows: list[dict], old: ConditionContext,
-                  new: ConditionContext) -> dict:
+                  new: ConditionContext, *, in_old: Callable[[dict], bool] | None = None,
+                  in_new: Callable[[dict], bool] | None = None) -> dict:
     """What saving new tag sets would change (Tags settings save preview): per view, the RFIs
-    (`rows` = engine data of the RFIs in scope) whose bucket (included / review / not listed,
-    before Accept/Reject decisions) differs between the `old` and the `new` context. Names and
+    (`rows` = engine data of the RFIs in scope with the old or the new tag sets) whose bucket
+    (included / review / not listed, before Accept/Reject decisions) differs between the `old`
+    and the `new` context. `in_old` / `in_new`: whether a row is in the project scope with the
+    old / new tag sets (the scope can name tags too; out of scope = not listed; None = every
+    row). Names and
     RFI numbers only, never ids: `{rfis, views, moves: [{view, count, rfis: [{number, from,
     to}], more}]}` (top `rfis` = distinct RFIs moving in any view). TagSetMoveError when a view
     compiles today and not with the new tag sets; a view that can't be used today is skipped
@@ -633,7 +638,8 @@ def tag_set_moves(views: list[dict], rows: list[dict], old: ConditionContext,
             raise TagSetMoveError(view.get("name") or "", (after or [""])[0])
         changes = []
         for data in rows:
-            a, b = before(data), after(data)
+            a = before(data) if in_old is None or in_old(data) else None
+            b = after(data) if in_new is None or in_new(data) else None
             if a != b:
                 number = data.get("customIdentifier") or data.get("number") or ""
                 changes.append((str(number), a, b))

@@ -526,10 +526,13 @@ class CompiledLabelBase:
 
 
 def _label_field_key(rule, ctx: ConditionContext) -> str | None:
-    """The label field's key when the rule ticks it: the Increment field found by name
-    (`named_fields.increment_field`), as the routes build today's rules."""
+    """The label field's key when the rule ticks it: the key stored with the rule (stamped on
+    save, so a renamed or duplicated field never changes its meaning), else (a rule saved
+    before keys were stored) the Increment field found by name (`named_fields.increment_field`)."""
     if "field" not in rule.where:
         return None
+    if rule.field_key is not None:
+        return rule.field_key
     from backend.named_fields import increment_field
     return increment_field(ctx.catalog).key
 

@@ -76,15 +76,17 @@ def main(argv=None) -> int:
 
     from backend.conditions import presets
     from backend.conditions import project as cp
-    from backend.conditions_cli import _store_from_env
+    from backend import pg_store
     from backend.named_fields import increment_field
-    from backend.settings import _get, is_local_host
+    from backend.settings import Settings, is_local_host
 
-    store, pool = _store_from_env()  # loads the env file
-    if not is_local_host(_get("PG_HOST")):
-        pool.close()
+    # settings first (loads the env file): refuse a non-local host before any connection is
+    # opened, since opening the store runs migrations
+    settings = Settings.from_env(require_entra=False)
+    if not is_local_host(settings.pg_host):
         print("refused: the local database only", file=sys.stderr)
         return 2
+    store, pool = pg_store.open_store(settings)
     try:
         pid = args.project
         ctx = cp.context(store, pid)

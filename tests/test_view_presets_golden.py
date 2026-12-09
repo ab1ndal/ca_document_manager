@@ -77,7 +77,8 @@ def test_stored_inc_view_raw_equals_label_rule(n, caplog):
     view = doc["views"][n - 1]
     rule = presets.match_label(view["baseFilter"], doc["tagSets"], FAKE_FIELD)
     assert rule == {"preset": presets.LABEL_PRESET, "v": presets.LABEL_RULE_VERSION,
-                    "tagSet": "inc", "value": n, "where": ["field", "type", "title"]}
+                    "tagSet": "inc", "value": n, "where": ["field", "type", "title"],
+                    "fieldKey": FAKE_FIELD}  # the label field's key, kept with the rule
     raw = compile_base(view["baseFilter"], ctx)
     assert isinstance(raw, CompiledBase)
     label = compile_base(rule, ctx, view_id=view["id"])

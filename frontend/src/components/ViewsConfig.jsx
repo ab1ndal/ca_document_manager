@@ -21,10 +21,9 @@ import {
   CHANGE_RULE,
   EDIT_AS_CUSTOM,
   EDIT_AS_CUSTOM_CONFIRM,
-  EDIT_AS_CUSTOM_OFF,
   NARROW_TITLE,
   WHAT_TITLE,
-  customStart,
+  customStartFor,
   draftToCustom,
   labelFormHelp,
   labelOptions,
@@ -323,7 +322,7 @@ export default function ViewsConfig({ api, initialListing, initialViewId = null,
                         kind={kind}
                         noun={ui.countMany}
                         onChange={(preset) => set({ preset })}
-                        customStart={customStart(view)}
+                        custom={customStartFor(view, draft.preset)}
                         onCustom={(start) => {
                           if (window.confirm(EDIT_AS_CUSTOM_CONFIRM)) setDraft((d) => draftToCustom(d, start));
                         }}
@@ -443,7 +442,8 @@ export default function ViewsConfig({ api, initialListing, initialViewId = null,
  * where it may appear (ticks in the fixed order label field -> type -> title; at least one),
  * plus "Edit as custom conditions" when the stored rule has conditions to start from.
  */
-function LabelForm({ preset, schema, kind, noun, onChange, customStart: start, onCustom }) {
+function LabelForm({ preset, schema, kind, noun, onChange, custom, onCustom }) {
+  const { start, off } = custom;
   const options = labelOptions(preset.tagSet, schema);
   const places = labelPlaces(kind);
   const helpId = "label-form-help";
@@ -497,7 +497,7 @@ function LabelForm({ preset, schema, kind, noun, onChange, customStart: start, o
         <Button variant="ghost" size="sm" disabled={!start} onClick={() => start && onCustom(start)}>
           {EDIT_AS_CUSTOM}
         </Button>
-        {!start ? <p className="text-xs text-slate-500">{EDIT_AS_CUSTOM_OFF}</p> : null}
+        {off ? <p className="text-xs text-slate-500">{off}</p> : null}
       </div>
     </div>
   );

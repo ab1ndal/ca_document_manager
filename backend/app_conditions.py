@@ -481,6 +481,22 @@ def _view_conditions(changes: dict) -> list:
     return [c for c in conds if isinstance(c, dict)]
 
 
+def _stamp_label_key(changes: dict, cctx: ConditionContext) -> None:
+    """A label preset saved with the label field ticked stores the field's key (the Increment
+    field found by name now, unless the rule already carries one): a later rename or a second
+    field of that name never changes what the stored rule means (engine `_label_field_key`)."""
+    base = changes.get("base_filter")
+    if not presets.is_label_rule(base):
+        return
+    rule = presets.LabelRule.from_json(base)  # shape already checked by `_view_changes`
+    if "field" in rule.where and rule.field_key is None and cctx.catalog is not None:
+        try:
+            rule = rule.with_field_key(increment_field(cctx.catalog).key)
+        except Exception:  # noqa: BLE001 - no key: compiled by name, as before
+            logger.warning("label field key lookup failed", exc_info=True)
+    changes["base_filter"] = rule.to_json()
+
+
 def _kind_error(changes: dict, kind: str, cctx: ConditionContext) -> JSONResponse | None:
     """A non-RFI view's conditions must be of its kind (400 `condition_other_kind`) and name
     only fields of that kind's catalog (400 `unknown_field`, never a silently empty leaf). RFI
@@ -1034,6 +1050,7 @@ def add_condition_routes(app: FastAPI) -> None:
         messages = _condition_messages(changes, cctx)
         if messages:
             return _invalid(messages)
+        _stamp_label_key(changes, cctx)
         try:
             row = store.create_view(ctx.pid, kind, {**changes, "owner_key": _me(ctx) or None},
                                     ctx.user.upn, strip_foreign=src is not None,
@@ -1110,6 +1127,7 @@ def add_condition_routes(app: FastAPI) -> None:
         messages = _condition_messages(changes, cctx)
         if messages:
             return _invalid(messages)
+        _stamp_label_key(changes, cctx)
         if not changes:
             if version != current["version"]:
                 return _err("stale_view", 409, view=_view_json(current, ctx, cctx))
@@ -1426,7 +1444,7 @@ def _rebuild_increment_rules(store, ctx: ProjectCtx, body) -> JSONResponse:
             ts, n = flagged[item["id"]]
             try:  # capacity first: one view that can't take the field never blocks the rest
                 presets.increment_base_filter(n, key, ts)
-                rule = presets.LabelRule(ts["id"], n, presets.LABEL_PLACES).to_json()
+                rule = presets.LabelRule(ts["id"], n, presets.LABEL_PLACES, key).to_json()
             except ValueError:
                 skipped.append({"id": view["id"], "name": view["name"]})
                 continue
@@ -1576,9 +1594,19 @@ def _tag_moves(store, ctx: ProjectCtx, cctx: ConditionContext, value: list
     views = [v for v in store.list_views(ctx.pid, KIND, None) if v["visibility"] == "shared"]
     if not views:
         return {"rfis": 0, "views": 0, "moves": []}
-    rows = [r.data for r in ctx.runtime.views.try_scope(cctx, ctx.user)[0]]
+    old_rows = {r.data["id"]: r.data for r in ctx.runtime.views.try_scope(cctx, ctx.user)[0]}
+    # the scope can name tags too: RFIs entering or leaving it with the new tag sets move
+    new_scope = cproject.scope_predicate(store, ctx.pid, new_ctx)
+    if isinstance(new_scope, CompileError):  # served from the stored rows either way
+        new_rows = old_rows
+    else:
+        new_rows = {r.data["id"]: r.data for r in
+                    cproject.live_scope_rows(store, ctx.pid, new_ctx, scope=new_scope)[0]}
+    rows = list({**new_rows, **old_rows}.values())
     try:
-        return cproject.tag_set_moves(views, rows, cctx, new_ctx)
+        return cproject.tag_set_moves(views, rows, cctx, new_ctx,
+                                      in_old=lambda d: d["id"] in old_rows,
+                                      in_new=lambda d: d["id"] in new_rows)
     except cproject.TagSetMoveError as e:
         return _err("invalid_tag_set", 422,
                     messages=[f"{e.view}: {e.message}" if e.view else e.message])

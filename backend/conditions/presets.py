@@ -382,6 +382,9 @@ LABEL_RULE_VERSION = 1
 LABEL_PLACES = ("field", "type", "title")
 SUBMITTAL_LABEL_WHERE = ("title",)
 _LABEL_KEYS = frozenset({"preset", "v", "tagSet", "value", "where"})
+# optional: the label field's catalog key, stamped when the rule is saved with the field ticked
+# (a renamed or duplicated "Increment" field never changes what a stored rule means)
+_LABEL_FIELD_KEY = "fieldKey"
 _PLACE_KEYS = {"type": TYPE, "title": TITLE}  # "field": the tag set's label field key
 
 
@@ -405,12 +408,13 @@ class LabelRule:
     tag_set: str
     value: int
     where: tuple[str, ...]  # a non-empty subset of LABEL_PLACES, in that order
+    field_key: str | None = None  # the label field's key (only with "field" in `where`)
 
     @classmethod
     def from_json(cls, obj) -> LabelRule:
         """The validated shape (exact keys, `where` in priority order, no repeats); the tag
         set and the value's range are checked against a context by `check`."""
-        if not isinstance(obj, dict) or set(obj) != _LABEL_KEYS:
+        if not isinstance(obj, dict) or set(obj) - {_LABEL_FIELD_KEY} != _LABEL_KEYS:
             raise _bad("A label rule needs exactly preset, v, tagSet, value and where")
         if obj["preset"] != LABEL_PRESET or isinstance(obj["v"], bool) \
                 or obj["v"] != LABEL_RULE_VERSION:
@@ -430,11 +434,25 @@ class LabelRule:
             raise _bad("A place is listed twice")
         if list(where) != [p for p in LABEL_PLACES if p in where]:
             raise _bad("Places must be in the order label field, type, title")
-        return cls(tag_set=tag, value=value, where=tuple(where))
+        field_key = obj.get(_LABEL_FIELD_KEY)
+        if _LABEL_FIELD_KEY in obj and (not isinstance(field_key, str) or not field_key.strip()):
+            raise _bad("The label field key must be a field key")
+        if field_key is not None and "field" not in where:
+            field_key = None  # the field unticked: its key no longer applies
+        return cls(tag_set=tag, value=value, where=tuple(where), field_key=field_key)
 
     def to_json(self) -> dict:
-        return {"preset": LABEL_PRESET, "v": LABEL_RULE_VERSION, "tagSet": self.tag_set,
-                "value": self.value, "where": list(self.where)}
+        out = {"preset": LABEL_PRESET, "v": LABEL_RULE_VERSION, "tagSet": self.tag_set,
+               "value": self.value, "where": list(self.where)}
+        if self.field_key is not None and "field" in self.where:
+            out[_LABEL_FIELD_KEY] = self.field_key
+        return out
+
+    def with_field_key(self, key: str | None) -> LabelRule:
+        """This rule with the label field's key stamped (the field ticked and no key yet)."""
+        if "field" not in self.where or self.field_key is not None or key is None:
+            return self
+        return LabelRule(self.tag_set, self.value, self.where, key)
 
     def check(self, ctx: ConditionContext) -> TagSet:
         """The rule's tag set in `ctx`; LabelRuleError when the tag set is gone, the value is
@@ -701,7 +719,8 @@ def match_label(base_filter, tag_sets: list[dict], field_key: str | None,
             for where, build in shapes:
                 try:
                     if base_filter == build(n, ts):
-                        return LabelRule(ts["id"], n, where).to_json()
+                        return LabelRule(ts["id"], n, where,
+                                         field_key if "field" in where else None).to_json()
                 except ValueError:
                     continue  # wider than any built rule holds
     return None

@@ -73,3 +73,39 @@ def test_tag_save_with_moves_needs_confirm(senv):
     assert r.json()["moved"] == {"rfis": 1, "views": body["views"]}
     (audit,) = _audits(senv)
     assert audit["detail"] == {"rfis": 1, "views": body["views"]}
+
+
+def test_tag_save_counts_scope_changes(senv):
+    """Codex review: the project scope can name tags too; an RFI leaving (or entering) the
+    scope with the new tag sets is a move that needs confirming."""
+    inc3 = fx.make_rfi(title="INC 3 - Walls")
+    senv.store.upsert_detail_rows(P, [inc3])
+    cp.apply_rules(senv.store, P, rederive_limit=None)
+    r = _starter(senv, INC_BODY)
+    assert r.status_code == 201, r.text
+    senv.coord.start_soon = lambda mode, **kw: None
+    scope = senv.http.get(f"{BASE}/settings/scope", headers=PM_AUTH).json()
+    r = senv.http.put(f"{BASE}/settings/scope", headers=PM_AUTH, json={
+        "version": scope["version"], "value": {"rfi": {"v": 1, "kind": "rfi", "root": {
+            "field": "title", "op": "has_tag", "tag": "inc", "match": "any",
+            "values": [3]}}}})
+    assert r.status_code == 200, r.text
+    cp.apply_rules(senv.store, P, rederive_limit=None)
+    tags = _tags(senv)
+    renamed = [dict(ts, word="PH") if ts["id"] == "inc" else ts for ts in tags["value"]]
+    r = _put(senv, renamed, tags["version"])
+    assert r.status_code == 409, r.text
+    body = r.json()
+    assert body["error"] == "moves_pending", body
+    move = {m["view"]: m for m in body["moves"]}["All RFIs"]  # no tag rule: scope only
+    assert {"number": inc3["customIdentifier"], "from": "included",
+            "to": "not listed"} in move["rfis"]
+    # back again: the RFI enters the scope
+    assert _put(senv, renamed, tags["version"], confirm=True).status_code == 200
+    cp.apply_rules(senv.store, P, rederive_limit=None)
+    tags = _tags(senv)
+    r = _put(senv, [dict(ts, word="INC") if ts["id"] == "inc" else ts
+                    for ts in tags["value"]], tags["version"])
+    assert r.status_code == 409, r.text
+    back = {m["view"]: m for m in r.json()["moves"]}["All RFIs"]["rfis"]
+    assert {"number": inc3["customIdentifier"], "from": "not listed", "to": "included"} in back

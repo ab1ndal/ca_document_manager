@@ -131,6 +131,37 @@ def test_label_field_ticked_but_not_found_is_an_error():
     assert isinstance(compile_base(_label(3, ("type", "title")), CTX), CompiledLabelBase)
 
 
+def test_label_rule_keeps_its_stored_field_key(monkeypatch):
+    """Codex review: a preset stores the label field's key; a renamed (or second) "Increment"
+    field never changes what it means, as raw rules keep their stored key."""
+    from types import SimpleNamespace
+
+    import backend.named_fields as nf
+    ref = compile_base(_label(3, FULL), CTX)
+    # the field renamed: no field is found by the name "Increment" any more
+    monkeypatch.setattr(nf, "increment_field", lambda _catalog: SimpleNamespace(key=None))
+    assert compile_base(_label(3, FULL), CTX) == CompileError(("Label field not found",))
+    got = compile_base({**_label(3, FULL), "fieldKey": KEY}, CTX)
+    assert isinstance(got, CompiledLabelBase)
+    for data in MATRIX:
+        assert got.bucket(data) == ref.bucket(data)
+        assert got.signature(data) == ref.signature(data)
+
+
+def test_label_rule_field_key_shape():
+    rule = presets.LabelRule.from_json({**_label(3, FULL), "fieldKey": KEY})
+    assert rule.field_key == KEY and rule.to_json() == {**_label(3, FULL), "fieldKey": KEY}
+    assert presets.LabelRule.from_json(_label(3, FULL)).to_json() == _label(3, FULL)
+    # the field unticked: its key is dropped
+    assert "fieldKey" not in presets.LabelRule.from_json(
+        {**_label(3, ("type", "title")), "fieldKey": KEY}).to_json()
+    for bad in ("", 3, None):
+        with pytest.raises(presets.LabelRuleError):
+            presets.LabelRule.from_json({**_label(3, FULL), "fieldKey": bad})
+    with pytest.raises(presets.LabelRuleError):
+        presets.LabelRule.from_json({**_label(3, FULL), "other": 1})
+
+
 # ---------------------------------------------------------------- readers
 
 

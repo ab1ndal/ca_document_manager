@@ -19,6 +19,8 @@ export const EDIT_AS_CUSTOM_CONFIRM =
   "Turn this rule into custom conditions? The view keeps listing the same items, but it is no longer a label view, so this form won't open it again.";
 export const EDIT_AS_CUSTOM_OFF =
   "Custom conditions can't start from this rule yet: the app can't show it as conditions. Change the label or the places instead.";
+export const EDIT_AS_CUSTOM_SAVE_FIRST =
+  "Save your label change first: custom conditions start from the saved rule.";
 export const labelFormHelp = (noun = "RFIs") =>
   `When these places disagree, or the label is only in the question, the ${noun} go to Needs review.`;
 export const WHERE_REQUIRED = "Tick at least one place where the label may appear.";
@@ -124,4 +126,19 @@ export function customStart(view) {
   const raw = isObject(base) && isObject(base.include) ? base : view?.ruleConditions;
   if (!isObject(raw) || !isObject(raw.include)) return null;
   return { include: raw.include, review: isObject(raw.review) ? raw.review : null };
+}
+
+const presetCore = (p) => JSON.stringify([p?.tagSet, p?.value, p?.where]);
+
+/**
+ * "Edit as custom conditions" for the label form: `{start, off}`. The conditions come from
+ * the saved rule only, so an edited label (value or places) must be saved first: converting
+ * it would silently bring back the saved rule's conditions.
+ */
+export function customStartFor(view, draftPreset) {
+  if (draftPreset && presetCore(draftPreset) !== presetCore(view?.rulePreset)) {
+    return { start: null, off: EDIT_AS_CUSTOM_SAVE_FIRST };
+  }
+  const start = customStart(view);
+  return { start, off: start ? "" : EDIT_AS_CUSTOM_OFF };
 }
