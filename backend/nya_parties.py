@@ -28,8 +28,17 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
 from backend.fields import norm_label
+
+PT = ZoneInfo("America/Los_Angeles")
+
+
+def today_pt() -> date:
+    """Today's Pacific date: the day a taken-out person's removal is judged against."""
+    return datetime.now(PT).date()
+
 
 DOC_KEY = "nya_parties"
 KNOWN_KEY = "nya_parties_known"
@@ -81,10 +90,15 @@ class NyaSet:
             out.add(("user", self.connection))
         return frozenset(out)
 
-    def hash(self) -> str:
+    def hash(self, today: date | None = None) -> str:
+        """The setting (connection, typed picks, D5) plus the members actually matched, with
+        their removal days and who counts on `today` (Pacific, default now): a removal day
+        passing changes it; storing a person nobody picked does not."""
+        day = today if today is not None else today_pt()
         raw = json.dumps({"c": self.connection, "g": sorted(map(list, self.groups)),
                           "u": sorted([u, d.isoformat() if d else None]
                                       for u, d in self.users.items()),
+                          "now": sorted(self.active_users(day)),
                           **({"a": 1} if self.answers else {})},
                          sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
@@ -401,25 +415,32 @@ def parties_of(nya: NyaSet | None, today: date | None) -> frozenset:
 
 
 
-def answerers(nya: NyaSet | None, connection_id: str | None):
+def answerers(nya: NyaSet | None, connection_id: str | None, today: date | None = None):
     """Whose responses count as NYA's answer (#53 "answered as reviewer", "Responded by NYA"):
     the connected account (a str, today's rule) unless "What counts as NYA" is saved with
-    `answersByPeople` on (D5, off by default): then the connection + every NYA person (a
-    frozenset; `rfi_rules.answer_ids` accepts both)."""
+    `answersByPeople` on (D5, off by default): then the connection + every NYA person who
+    counts on `today` (Pacific, default now; a taken-out person stops after their removal
+    day) (a frozenset; `rfi_rules.answer_ids` accepts both)."""
     if nya is None or not nya.answers:
         return connection_id
-    out = set(nya.active_users(None))
+    out = set(nya.active_users(today if today is not None else today_pt()))
     conn = connection_id or nya.connection
     if conn:
         out.add(conn)
     return frozenset(out)
 
 
+def answers_set(store, project_id: str) -> NyaSet | None:
+    """The set D5 answers with, read once **before** a store transaction (never inside one:
+    a CLI pool has two connections): None unless the saved document turns
+    `answersByPeople` on. Read errors propagate (never a quiet fallback)."""
+    doc = stored_doc(store, project_id).get("value")
+    if not isinstance(doc, dict) or doc.get("answersByPeople") is not True:
+        return None
+    return load(store, project_id, doc=doc)
+
+
 def store_answerers(store, project_id: str, connection_id: str | None):
     """`answerers` for a store's group pass: the connection alone (one config read) unless the
     saved document turns `answersByPeople` on."""
-    doc = stored_doc(store, project_id).get("value")
-    if not isinstance(doc, dict) or doc.get("answersByPeople") is not True:
-        return connection_id
-    return answerers(load(store, project_id, doc=doc, connection_id=connection_id,
-                          identity_read=False), connection_id)
+    return answerers(answers_set(store, project_id), connection_id)

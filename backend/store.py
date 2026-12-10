@@ -3012,7 +3012,10 @@ class Store(Protocol):
     def try_sync_lock(self, project_id: str, *, timeout: float | None = None
                       ) -> ContextManager[SyncLock | None]:
         """The project's sync lock, or None when another session holds it. `timeout` bounds
-        the wait for the lock's own connection (None: the pool default); giving up -> None."""
+        the wait for the lock's own connection (None: the pool default); giving up -> None.
+        Stores taking `kind=` also take `share=<a held SyncLock>`: the lock is taken on that
+        lock's own session (no second connection; the holder of both locks still has a
+        working connection on a CLI's two-connection pool)."""
         ...
 
     # projects, members, audit (`by` = the acting user's upn; unknown project -> KeyError)

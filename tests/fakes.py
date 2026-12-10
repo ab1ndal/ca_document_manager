@@ -505,11 +505,12 @@ class InMemoryStore:
         ident = c["identity"] if c else None
         return ident["user_id"] if ident else None
 
-    def _answerers(self, project_id, user_id):
-        """D5: as `pg_store._answerers` (the account alone unless `answersByPeople` is on)."""
+    def _answer_set(self, project_id):
+        """D5: as Postgres, read once before the batch (`nya_parties.answers_set`; None unless
+        `answersByPeople` is on; errors propagate)."""
         from backend import nya_parties
 
-        return nya_parties.store_answerers(self, project_id, user_id)
+        return nya_parties.answers_set(self, project_id)
 
     def _candidate_user(self, project_id) -> str | None:
         """The connected user of the row's own project."""
@@ -3161,6 +3162,10 @@ class InMemoryStore:
     # ------------------------------------------------------------ rfis
 
     def _upsert(self, project_id, rows: Iterable[dict], detail: bool, scope, involved) -> int:
+        from backend import nya_parties
+
+        rows = list(rows)
+        answer_set = self._answer_set(project_id) if rows else None
         user = self._candidate_user(project_id)
         now = self.now()
         derived = self._derived.setdefault(project_id, {})
@@ -3181,7 +3186,7 @@ class InMemoryStore:
                 old.columns["status"], cols["status"], old.row_updated_at,
                 stored.get("open_round_at"))
             grp = view_group(cols["status"], inv, inv and answered_as_reviewer(
-                data, self._answerers(project_id, user), round_start(None if old is None else stored.get("received_v2"), orr)))
+                data, nya_parties.answerers(answer_set, user), round_start(None if old is None else stored.get("received_v2"), orr)))
             if old is None:
                 became = now if (sc if scope is None else enters_with_nya(
                     grp, is_new=True, prev_group=None, prev_deleted=False)) else None
@@ -3527,6 +3532,9 @@ class InMemoryStore:
             return changed
 
     def refresh_involvement(self, project_id, involved, involvement_hash) -> dict:
+        from backend import nya_parties
+
+        answer_set = self._answer_set(project_id)  # as Postgres: before the transaction
         with self._lock:
             self._need_project(project_id)
             user = self._identity_user(project_id)
@@ -3542,7 +3550,8 @@ class InMemoryStore:
                 if orr is None and r.columns["status"] in OPEN_STATUSES:
                     orr = last_open_round_at(e.get("acts"))  # #53: as Postgres
                 grp = view_group(r.columns["status"], inv, inv and answered_as_reviewer(
-                    r.data, self._answerers(project_id, user), round_start(e.get("received_v2"), orr)))
+                    r.data, nya_parties.answerers(answer_set, user),
+                    round_start(e.get("received_v2"), orr)))
                 if inv and e.get("nya_first_seen_at") is None:
                     marked += 1
                 if e.get("view_group") != grp:
@@ -4907,7 +4916,7 @@ class InMemoryStore:
     # ------------------------------------------------------------ locks
 
     @contextmanager
-    def try_sync_lock(self, project_id, *, timeout=None, kind="rfi"):
+    def try_sync_lock(self, project_id, *, timeout=None, kind="rfi", share=None):
         if kind not in SYNC_LOCK_KINDS:
             raise ValueError(f"unknown item kind: {kind!r}")
         with self._lock:

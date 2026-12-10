@@ -212,32 +212,46 @@ def _hash(what: str, payload, cond: dict | None, tag_sets, catalog_version,
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
 
-def scope_hash(cond: dict, tag_sets, catalog_version, user_id) -> str:
+def scope_hash(cond: dict, tag_sets, catalog_version, user_id, *, nya=None,
+               today=None) -> str:
     """Changes with the scope, a tag set it uses, the catalog version or the connected user;
-    the rows' `in_scope` is current while `projects.scope_hash` equals it."""
-    return _hash("scope", cond, cond, tag_sets, catalog_version, user_id)
+    the rows' `in_scope` is current while `projects.scope_hash` equals it. `nya`: the
+    context's `NyaSet`; its hash (as of `today`) joins only when the scope uses
+    `{"ref": "nya"}` and the set is saved (otherwise today's hash, byte for byte)."""
+    h = _hash("scope", cond, cond, tag_sets, catalog_version, user_id)
+    if nya is not None and nya_parties.uses_nya_ref(cond):
+        h = hashlib.sha1(f"{h}:nya:{nya.hash(today)}".encode()).hexdigest()
+    return h
 
 
 def received_hash(defn: dict, tag_sets, catalog_version, user_id, *,
-                  nya=None) -> str:
+                  nya=None, today=None) -> str:
     """As `scope_hash`, for a "Received by NYA" definition (`rfi_derived.received_def_hash`).
     The condition is hashed in its full `{v, kind, root}` form, so a bare root and the same
     condition written in full give one hash (saving an unchanged definition re-derives
     nothing). `nya`: the context's `NyaSet`; its hash joins only when the definition uses
-    `{"ref": "nya"}` and the set is saved (otherwise the hash is today's, byte for byte)."""
+    `{"ref": "nya"}` and the set is saved (otherwise the hash is today's, byte for byte); it
+    is taken as of `today` (Pacific), so a removal day passing re-derives."""
     cond = _received_condition(defn)
     if isinstance(defn, dict) and cond is not None:
         defn = {**defn, "condition": cond}
     h = _hash("received", defn, cond, tag_sets, catalog_version, user_id)
     if nya is not None and nya_parties.uses_nya_ref(cond):
-        h = hashlib.sha1(f"{h}:nya:{nya.hash()}".encode()).hexdigest()
+        h = hashlib.sha1(f"{h}:nya:{nya.hash(today)}".encode()).hexdigest()
     return h
 
 
 def received_hash_for(defn: dict, ctx: ConditionContext) -> str:
     """`received_hash` of `defn` in `ctx` (tag sets, catalog, connection, NYA set)."""
     return received_hash(defn, ctx.tag_sets, ctx.catalog.version, ctx.connection_user_id,
-                         nya=ctx.nya)
+                         nya=ctx.nya, today=_ctx_day(ctx))
+
+
+def _ctx_day(ctx: ConditionContext):
+    """The Pacific day a context judges removal days by (its `now_pt`)."""
+    now = getattr(ctx, "now_pt", None)
+    return now.astimezone(PT).date() if isinstance(now, datetime) and now.tzinfo else (
+        now.date() if isinstance(now, datetime) else None)
 
 
 # ---------------------------------------------------------------- scope
@@ -264,7 +278,8 @@ def _kind_scope_predicate(store, project_id: str, ctx, kind: str
     if compiled.time_dependent:
         return CompileError((SCOPE_NOT_TIMED,))
     return compiled.matches, scope_hash(cond, ctx.tag_sets, ctx.catalog.version,
-                                        ctx.connection_user_id)
+                                        ctx.connection_user_id, nya=ctx.nya,
+                                        today=_ctx_day(ctx))
 
 
 def scope_predicate(store, project_id: str, ctx: ConditionContext | None = None, *,
@@ -287,7 +302,8 @@ def scope_predicate(store, project_id: str, ctx: ConditionContext | None = None,
     if compiled.time_dependent:
         return CompileError((SCOPE_NOT_TIMED,))
     return compiled.matches, scope_hash(cond, ctx.tag_sets, ctx.catalog.version,
-                                        ctx.connection_user_id)
+                                        ctx.connection_user_id, nya=ctx.nya,
+                                        today=_ctx_day(ctx))
 
 
 def ensure_scope(store, project_id: str, ctx: ConditionContext | None = None, *,
@@ -413,6 +429,34 @@ def rederive_received_dry_run(store, project_id: str, ctx: ConditionContext | No
     return out
 
 
+def preview_marks(store, project_id: str, ctx: ConditionContext, *, defn: dict
+                  ) -> tuple[list[str], list[str]] | CompileError:
+    """What applying `defn` in `ctx` would mark, writing nothing (the NYA-parties preview):
+    `(newly, moved)`. `newly`: the unmarked live RFIs the apply's two passes would mark: a
+    received date found in history (re-derived, else the stored one: `set_received_v2`
+    marks every date it writes) or the rule on current data (`refresh_involvement`).
+    `moved`: RFIs whose stored received date would change. Sorted ids."""
+    rule = _received_rule(store, project_id, ctx, defn)
+    if isinstance(rule, CompileError):
+        return rule
+    diff = rederive_received_dry_run(store, project_id, ctx, defn=defn)
+    if isinstance(diff, CompileError):
+        return diff
+    rows = store.list_rfis(project_id)
+    derived = store.get_rfi_derived(project_id, [d["id"] for d in rows]) if rows else {}
+    newly = []
+    for data in rows:
+        rid = data["id"]
+        e = derived.get(rid) or {}
+        if e.get("nyaFirstSeenAt") is not None:
+            continue
+        received = diff[rid][1] if rid in diff else e.get("receivedAtV2")
+        if received is not None or rule[0].matches(copy.deepcopy(data)):
+            newly.append(rid)
+    moved = sorted(r for r, (b, _a) in diff.items() if b is not None)
+    return sorted(newly), moved
+
+
 def rederive_received(store, project_id: str, limit: int | None = REDERIVE_BATCH,
                       ctx: ConditionContext | None = None, *, dry_run: bool = False,
                       defn: dict | None = None):
@@ -485,7 +529,7 @@ def involvement_hash(received: str, ctx: ConditionContext) -> str:
     hash only while "What counts as NYA" is saved (`ctx.nya`; absent: today's value, so no
     project regroups for this release)."""
     h = f"{received}{GROUP_RULE_TAG}"
-    return h if ctx.nya is None else f"{h}:n{ctx.nya.hash()[:16]}"
+    return h if ctx.nya is None else f"{h}:n{ctx.nya.hash(_ctx_day(ctx))[:16]}"
 
 
 def involvement_current(store, project_id: str, ctx: ConditionContext | None = None, *,

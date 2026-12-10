@@ -156,11 +156,10 @@ def preview(store, pid: str, doc, *, version: int | None = None) -> dict:
         new_defn, switched = nya_ref_rule(defn)
         uses = switched or nya_parties.uses_nya_ref(defn.get("condition"))
         ctx = cproject.context(store, pid, nya=nya)
-        diff = cproject.rederive_received_dry_run(store, pid, ctx, defn=new_defn)
-        if not isinstance(diff, dict):
+        got = cproject.preview_marks(store, pid, ctx, defn=new_defn)
+        if not isinstance(got, tuple):
             raise Refused("received_rule_invalid", 409)
-        newly = sorted(r for r, (b, a) in diff.items() if b is None and a is not None)
-        moved = sorted(r for r, (b, a) in diff.items() if b is not None)
+        newly, moved = got
         rfi_ids = [newly, moved]
         out["kinds"]["rfi"] = {
             "newlyMarked": len(newly), "receivedChanged": len(moved),
@@ -178,7 +177,7 @@ def preview(store, pid: str, doc, *, version: int | None = None) -> dict:
                                      if isinstance(v, (int, bool))}
     out.update(_resolved(store, pid, doc, nya))
     out["note"] = CANT_SEE
-    raw = json.dumps({"n": nya.hash(), "r": rfi_ids, "s": out["kinds"].get("submittal"),
+    raw = json.dumps({"n": nya.hash(nya_parties.today_pt()), "r": rfi_ids, "s": out["kinds"].get("submittal"),
                       "v": version}, sort_keys=True, default=str)
     out["previewHash"] = hashlib.sha256(raw.encode()).hexdigest()
     out["version"] = version
@@ -194,8 +193,11 @@ def apply(store, pid: str, doc, *, version: int, preview_hash: str | None, by: s
     with sync_core.waiting_sync_lock(store, pid, sleep, wait, LOCK_RETRY) as rfi_lock:
         if rfi_lock is None:
             raise Refused("sync_running")
+        # the submittal lock on the RFI lock's own session: a CLI's two-connection pool
+        # keeps one working connection
         with sync_core.waiting_sync_lock(store, pid, sleep, wait, LOCK_RETRY,
-                                         kind=item_kinds.SUBMITTAL) as sub_lock:
+                                         kind=item_kinds.SUBMITTAL,
+                                         share=rfi_lock) as sub_lock:
             if sub_lock is None:
                 raise Refused("sync_running")
             stored = nya_parties.stored_doc(store, pid)
@@ -214,6 +216,10 @@ def apply(store, pid: str, doc, *, version: int, preview_hash: str | None, by: s
                 if type(e).__name__ == "StaleSettings":
                     raise Refused("stale_settings") from None
                 raise
+            # the PM just saw the members: remember them, so the rule pass below never audits
+            # them as found (`nya_member_found` is for members found later)
+            nya_parties.seed_known(store, pid, nya_parties.load(
+                store, pid, doc=clean), today=nya_parties.today_pt())
             switched = False
             if item_kinds.RFI in kinds:
                 rdoc = store.get_settings_doc(pid, RECEIVED_KEY)

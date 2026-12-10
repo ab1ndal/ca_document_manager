@@ -185,3 +185,87 @@ def test_received_hash_unchanged_without_nya_ref(store):
         defn, ctx.tag_sets, ctx.catalog.version, ctx.connection_user_id)
     assert cp.received_hash_for(NYA_RECEIVED, ctx) != cp.received_hash(
         NYA_RECEIVED, ctx.tag_sets, ctx.catalog.version, ctx.connection_user_id)
+
+
+# ---------------------------------------------------------------- PR #68 review (part A)
+
+def _confirm(store, doc, version=0):
+    from backend import nya_settings
+    got = nya_settings.preview(store, P, copy.deepcopy(doc))
+    out = nya_settings.apply(store, P, copy.deepcopy(doc), version=version,
+                             preview_hash=got["previewHash"], by=BY, sleep=lambda s: None,
+                             wait=0)
+    return got, out
+
+
+def test_apply_works_on_a_two_connection_pool_and_preview_equals_apply(store):
+    # pg_store's pool has two connections, as a CLI's `open_store`: both sync locks share one
+    seed(store)
+    store.merge_people(P, {MEMBER: "Mia Member"}, "activity", companies={MEMBER: "NYA"})
+    # assigned to a member now, no stored history: the apply marks it (current data)
+    now_only = fx.make_rfi(status="open", assignedTo=[{"id": MEMBER, "type": "user"}])
+    # found in history only
+    hist = fx.make_rfi(status="closed", assignedTo=[{"id": OTHER, "type": "user"}])
+    none = fx.make_rfi(status="closed", assignedTo=[{"id": OTHER, "type": "user"}])
+    store.upsert_search_rows(P, [now_only, hist, none])
+    store.set_activity_log(P, {hist["id"]: ("s", None, [
+        _entry("2026-03-03T10:00:00Z", assigned=[{"id": MEMBER, "type": "user"}])])})
+    cp.apply_rules(store, P, rederive_limit=None)
+    got, out = _confirm(store, nya_doc())
+    assert got["kinds"]["rfi"]["newlyMarked"] == 2
+    marked = {rid for rid, d in store.get_rfi_derived(
+        P, [now_only["id"], hist["id"], none["id"]]).items() if d["nyaFirstSeenAt"]}
+    assert marked == {now_only["id"], hist["id"]}
+    assert out["applied"]["rfi"]["marked"] + out["applied"]["rfi"]["received_rederived"] >= 1
+    # the confirm seeds the members it showed: nobody is audited as found
+    assert set(npm.known_members(store, P)["members"]) == {MEMBER}
+    assert not [a for a in store.list_audit(P) if a["action"] == "nya_member_found"]
+    # a second preview of the same document: nothing new to mark
+    from backend import nya_settings
+    again = nya_settings.preview(store, P, nya_doc())
+    assert again["kinds"]["rfi"]["newlyMarked"] == 0
+
+
+def test_upsert_with_answers_by_people_under_a_held_lock_never_waits_for_a_connection(store):
+    import time
+    seed(store)
+    doc = {**nya_doc(), "answersByPeople": True}
+    store.merge_people(P, {MEMBER: "Mia Member"}, "activity", companies={MEMBER: "NYA"})
+    store.put_settings_doc(P, "nya_parties", doc, 0, BY)
+    rfi = fx.make_rfi(status="open", coReviewers=[{"id": ME, "type": "user"}])
+    with store.try_sync_lock(P) as lock:
+        assert lock is not None
+        t0 = time.monotonic()
+        store.upsert_search_rows(P, [rfi])
+        store.refresh_involvement(P, lambda d: True, "h")
+        assert time.monotonic() - t0 < 5
+
+
+def test_answers_set_read_errors_propagate(store, monkeypatch):
+    seed(store)
+    store.put_settings_doc(P, "nya_parties", {**nya_doc(), "answersByPeople": True}, 0, BY)
+
+    def boom(*a, **k):
+        raise RuntimeError("read failed")
+    monkeypatch.setattr(npm, "load", boom)
+    with pytest.raises(RuntimeError):
+        store.upsert_search_rows(P, [fx.make_rfi(status="open")])
+
+
+def test_removal_day_passing_changes_hashes_and_answerers():
+    from datetime import date
+    nya = npm.NyaSet(connection=ME, users={MEMBER: date(2026, 12, 9), OTHER: None},
+                     answers=True)
+    assert nya.hash(date(2026, 12, 9)) == nya.hash(date(2026, 12, 8))
+    assert nya.hash(date(2026, 12, 10)) != nya.hash(date(2026, 12, 9))
+    assert MEMBER in npm.answerers(nya, ME, date(2026, 12, 9))
+    assert MEMBER not in npm.answerers(nya, ME, date(2026, 12, 10))
+    cond = {"v": 1, "kind": "rfi", "root": {"field": "assignedTo", "op": "includes",
+                                            "value": {"ref": "nya"}}}
+    a = cp.scope_hash(cond, {}, 1, ME, nya=nya, today=date(2026, 12, 9))
+    b = cp.scope_hash(cond, {}, 1, ME, nya=nya, today=date(2026, 12, 10))
+    c = cp.scope_hash(cond, {}, 1, ME, nya=npm.connection_only(ME), today=date(2026, 12, 9))
+    assert len({a, b, c}) == 3
+    # a scope without the NYA reference keeps today's hash
+    plain = {"v": 1, "kind": "rfi", "root": {"field": "status", "op": "is", "value": "open"}}
+    assert cp.scope_hash(plain, {}, 1, ME, nya=nya) == cp.scope_hash(plain, {}, 1, ME)

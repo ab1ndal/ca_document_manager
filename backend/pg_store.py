@@ -18,7 +18,7 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool, PoolTimeout
 
 from backend import cell_locks as cl
-from backend import db, item_kinds, rfi_rounds, submittal_revisions
+from backend import db, item_kinds, nya_parties, rfi_rounds, submittal_revisions
 from backend.history import last_open_round_at, log_is_current
 from backend import firm_rules as fr
 from backend import internal_columns as ic
@@ -5162,6 +5162,9 @@ class PostgresStore:
             RETURNING id
         """
         written = 0
+        # D5's set, read once before any transaction (a third connection inside one would
+        # exhaust a CLI's two-connection pool); errors propagate
+        answer_set = nya_parties.answers_set(self, project_id) if ids else None
         for start in range(0, len(ids), BATCH_SIZE):
             batch = ids[start:start + BATCH_SIZE]
             with self._tx() as conn:
@@ -5187,7 +5190,7 @@ class PostgresStore:
                 orr = [None if rid not in old else reopen_stamp(
                     old[rid].status, c["status"], old[rid].written_at, old[rid].open_round_at)
                     for rid, c in zip(batch, cols)]
-                answerers = _answerers(self, project_id, user_id)
+                answerers = nya_parties.answerers(answer_set, user_id)
                 grp = [view_group(c["status"], i, i and answered_as_reviewer(
                     merged[rid], answerers,
                     round_start(old[rid].received_at if rid in old else None, o)))
@@ -5513,12 +5516,13 @@ class PostgresStore:
 
     def refresh_involvement(self, project_id, involved, involvement_hash) -> dict:
         now = self.now()
+        answer_set = nya_parties.answers_set(self, project_id)  # before the transaction
         with self._tx() as conn:
             if conn.execute("SELECT 1 FROM projects WHERE id = %s FOR UPDATE",
                             (project_id,)).fetchone() is None:
                 raise KeyError(project_id)
             user_id = self._identity_user(conn, project_id)
-            answerers = _answerers(self, project_id, user_id)
+            answerers = nya_parties.answerers(answer_set, user_id)
             # the activity log only where it may fill a missing round start (#53): open rows
             rows = conn.execute(
                 "SELECT r.id, r.data, r.status, d.view_group, d.nya_first_seen_at IS NOT NULL,"
@@ -6424,12 +6428,28 @@ class PostgresStore:
     # ------------------------------------------------------------ locks
 
     @contextmanager
-    def try_sync_lock(self, project_id, *, timeout: float | None = None, kind: str = "rfi"):
+    def try_sync_lock(self, project_id, *, timeout: float | None = None, kind: str = "rfi",
+                      share=None):
         try:
             lock_class = _SYNC_LOCK_CLASSES[kind]
         except (KeyError, TypeError):
             raise ValueError(f"unknown item kind: {kind!r}") from None
         key = _lock_key(project_id)
+        if share is not None:  # another kind's lock on the held lock's own connection
+            conn = share._conn
+            (got,) = conn.execute("SELECT pg_try_advisory_lock(%s, %s)",
+                                  (lock_class, key)).fetchone()
+            if not got:
+                yield None
+                return
+            try:
+                yield PgSyncLock(conn)
+            finally:
+                try:
+                    conn.execute("SELECT pg_advisory_unlock(%s, %s)", (lock_class, key))
+                except Exception:
+                    conn.close()  # the outer lock's release returns it to the pool
+            return
         if timeout is None:
             conn = self._pool.getconn()  # dedicated to this lock until released
         else:
@@ -6486,17 +6506,3 @@ def open_from_env() -> tuple[PostgresStore, ConnectionPool]:
     from backend.settings import Settings
 
     return open_store(Settings.from_env(require_entra=False))
-
-
-def _answerers(store, project_id: str, user_id):
-    """D5: whose responses are NYA's answer in the #53 group rule (the account alone unless
-    "What counts as NYA" turns `answersByPeople` on; never fails the pass)."""
-    from backend import nya_parties
-
-    try:
-        return nya_parties.store_answerers(store, project_id, user_id)
-    except Exception:  # noqa: BLE001 - today's rule
-        import logging
-        logging.getLogger(__name__).warning("project %s: NYA answerers not read", project_id,
-                                            exc_info=True)
-        return user_id
