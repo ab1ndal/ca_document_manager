@@ -134,6 +134,7 @@ from backend.store import (
     SUBMITTAL_DERIVED_COLS,
     SUBMITTAL_SCOPE_KEY,
     SUBMITTAL_SYNC_EXTRA_COLS,
+    AUDIT_PER_KEY,
     SETTINGS_REQUIRED,
     StoredSubmittal,
     SubmittalUpsert,
@@ -3213,26 +3214,38 @@ class PostgresStore:
             return self._settings_doc(conn, project_id, key, lock=False)
 
     def put_settings_doc(self, project_id, key, value, expected_version, by) -> int:
-        check_settings_key(key)
-        if key in SETTINGS_REQUIRED and value is None:
-            raise ValueError("scope cannot be empty")
+        return self.put_settings_docs(project_id, [(key, value, expected_version)], by)[0]
+
+    def put_settings_docs(self, project_id, writes, by, *, audit=AUDIT_PER_KEY) -> list[int]:
+        for key, value, _ in writes:
+            check_settings_key(key)
+            if key in SETTINGS_REQUIRED and value is None:
+                raise ValueError("scope cannot be empty")
+        out = []
         with self._tx() as conn:
             self._lock_project(conn, project_id)
-            cur = self._settings_doc(conn, project_id, key, lock=True)
-            if cur["version"] != expected_version:
-                raise StaleSettings(cur["version"], cur["value"])
-            version = cur["version"] + 1
-            if key == "scope":
-                conn.execute("UPDATE projects SET scope = %s, scope_version = %s WHERE id = %s",
-                             (Jsonb(value), version, project_id))
-            elif key == SUBMITTAL_SCOPE_KEY:
-                self._set_kind_state(conn, project_id, "submittal",
-                                     {"scope": value, "scope_version": version}, by)
-            else:
-                self._put_config(conn, project_id, key, {"version": version, "value": value})
-            self._audit(conn, project_id, by, SETTINGS_AUDIT_ACTIONS[key],
-                        {"before": cur["value"], "after": value})
-        return version
+            for key, value, expected_version in writes:
+                cur = self._settings_doc(conn, project_id, key, lock=True)
+                if cur["version"] != expected_version:
+                    raise StaleSettings(cur["version"], cur["value"])
+                version = cur["version"] + 1
+                if key == "scope":
+                    conn.execute("UPDATE projects SET scope = %s, scope_version = %s"
+                                 " WHERE id = %s", (Jsonb(value), version, project_id))
+                elif key == SUBMITTAL_SCOPE_KEY:
+                    self._set_kind_state(conn, project_id, "submittal",
+                                         {"scope": value, "scope_version": version}, by)
+                else:
+                    self._put_config(conn, project_id, key,
+                                     {"version": version, "value": value})
+                if audit is AUDIT_PER_KEY:
+                    self._audit(conn, project_id, by, SETTINGS_AUDIT_ACTIONS[key],
+                                {"before": cur["value"], "after": value})
+                out.append(version)
+            if audit is not AUDIT_PER_KEY and audit is not None:
+                action, detail = audit  # a SETTINGS_AUDIT_ACTIONS value (callers)
+                self._audit(conn, project_id, by, action, detail)
+        return out
 
     # ------------------------------------------------------------ saved views
 

@@ -654,7 +654,8 @@ def apply_submittal_rules(store, project_id: str, ctx: ConditionContext | None =
     responded dates and scope flag from its stored parties and revisions, with NYA's parties
     = the stored account parties ∪ the setup parties (`setup`: a new setup value, else the
     stored config). `removed_setup`: setup parties just removed (their marks are undone where
-    nothing else holds them). Then stores the party-set and scope hashes. `dry_run`: counts
+    nothing else holds them); a real pass on the stored setup adds the stored
+    `pendingRemovals` and clears them once done. Then stores the party-set and scope hashes. `dry_run`: counts
     only, nothing written. **The caller holds the submittal sync lock** (class 4) unless
     `dry_run`. Returns `{"marked", "unmarked", "regrouped", "rescoped", "revisionRows"}`
     (`revisionRows`: the revision rows planned, migration 26)."""
@@ -662,6 +663,12 @@ def apply_submittal_rules(store, project_id: str, ctx: ConditionContext | None =
     from backend.sync_submittals import rederive_submittals
 
     _project(store, project_id)
+    pending = frozenset()
+    if not dry_run and setup is None:
+        # removed picks a confirm stored (`pendingRemovals`): undone here, then cleared
+        pending = nya_parties.pending_removals(nya_parties.stored_doc(store, project_id)
+                                               .get("value"))
+        removed_setup = frozenset(removed_setup) | pending
     if setup is None:
         setup_set = submittal_parties.setup_parties(store, project_id)
         nya = submittal_parties.stored_nya_parties(store, project_id)
@@ -677,6 +684,8 @@ def apply_submittal_rules(store, project_id: str, ctx: ConditionContext | None =
         if h is not None:
             fields["scope_hash"] = h
         store.set_kind_state(project_id, SUBMITTAL, **fields)
+        if pending:
+            nya_parties.clear_pending(store, project_id, pending)
     return {k: int(out.get(k, 0))
             for k in ("marked", "unmarked", "regrouped", "rescoped", "revisionRows")}
 

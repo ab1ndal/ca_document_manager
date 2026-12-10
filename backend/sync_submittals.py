@@ -58,8 +58,8 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Callable, Iterable
 from zoneinfo import ZoneInfo
 
-from backend import (item_kinds, submittal_parties, submittal_revisions, submittal_rules,
-                     sync_core)
+from backend import (item_kinds, nya_parties, submittal_parties, submittal_revisions,
+                     submittal_rules, sync_core)
 from backend.errors import AccAuthExpired
 from backend.sources.paging import page_verified
 from backend.sources.submittals import (SourceError, SubmittalRecord, parties_json,
@@ -606,12 +606,19 @@ class _Run:
         self.ctx = NyaContext(nya, frozenset(acct.parties) & nya, setup,
                               scope_predicate(self.store, self.pid))
         h = submittal_parties.party_hash(nya)
-        if (self.store.get_kind_state(self.pid, KIND).get("involvement_hash") != h
+        # picks a "What counts as NYA" confirm removed whose marks no pass undid yet (it
+        # failed, or submittals were off)
+        pending = nya_parties.pending_removals(
+            nya_parties.stored_doc(self.store, self.pid).get("value"))
+        if (pending or self.store.get_kind_state(self.pid, KIND).get("involvement_hash") != h
                 or self.store.item_health(self.pid, KIND).get("revision_rows_missing", 0) > 0):
             out = rederive_submittals(self.store, self.pid, nya=nya, setup_parties=setup,
-                                      scope_pred=self.ctx.scope_pred, now=self.now)
+                                      scope_pred=self.ctx.scope_pred, now=self.now,
+                                      removed_setup=pending)
             self.count("rederived", out.get("items", 0))
             self.store.set_kind_state(self.pid, KIND, involvement_hash=h)
+            if pending:
+                nya_parties.clear_pending(self.store, self.pid, pending)
         for note in acct.notes:
             if note in EXPECTED_ACCOUNT_NOTES:
                 self.count(note)  # expected (A11): counted, never a warning

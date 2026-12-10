@@ -130,3 +130,95 @@ def test_cli_save_preview_apply_and_rollback(env, tmp_path):
         cproject.received_definition(env.store, P)["condition"])
     with pytest.raises(ValueError):
         cli.nya_parties_cmd(env.store, P, "preview", src=str(tmp_path / "missing.json"))
+
+
+def _confirm(env, doc):
+    got = _get(env)
+    prev = env.http.post(f"{BASE}/settings/nya/preview", json={"doc": doc},
+                         headers=AUTH).json()
+    r = env.http.put(f"{BASE}/settings/nya", json={
+        "version": got["version"], "doc": doc, "previewHash": prev["previewHash"]},
+        headers=AUTH)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def _actions(env):
+    return [a["action"] for a in env.store.list_audit(P, limit=500)]
+
+
+def test_confirm_writes_one_audit_row_with_the_rule_switch(env):
+    before = _actions(env)
+    out = _confirm(env, DOC)
+    assert out["ruleSwitched"] is True
+    new = _actions(env)[:len(_actions(env)) - len(before)]
+    assert new.count("nya_parties_updated") == 1 and "received_updated" not in new
+    row = next(a for a in env.store.list_audit(P, limit=500)
+               if a["action"] == "nya_parties_updated")
+    assert row["detail"]["ruleSwitched"] is True and "receivedAfter" in row["detail"]
+
+
+def test_rfis_off_still_switches_the_received_rule(env):
+    env.store.set_item_kinds(P, ["submittal"], "pm@x")
+    out = _confirm(env, DOC)
+    assert out["ruleSwitched"] is True and "rfi" not in out["applied"]
+    assert nya_parties.uses_nya_ref(cproject.received_definition(env.store, P)["condition"])
+
+
+def test_removed_picks_wait_until_a_submittal_pass(env, monkeypatch):
+    _confirm(env, DOC)
+    real = cproject.apply_submittal_rules
+
+    def boom(*a, **k):
+        if not k.get("dry_run"):
+            raise RuntimeError("down")
+        return real(*a, **k)
+    monkeypatch.setattr(cproject, "apply_submittal_rules", boom)
+    out = _confirm(env, {**DOC, "picks": [], "names": {}})
+    assert out["applied"]["submittal"] == {"warning": "rules_not_applied"}
+    stored = nya_parties.stored_doc(env.store, P)["value"]
+    assert nya_parties.pending_removals(stored) == {("company", "273700666")}
+    # the browser's copy of the list is never trusted; a re-pick drops it
+    monkeypatch.setattr(cproject, "apply_submittal_rules", real)
+    cproject.apply_rules(env.store, P, rederive_limit=None, kind="submittal")
+    assert nya_parties.pending_removals(nya_parties.stored_doc(env.store, P)["value"]) \
+        == frozenset()
+    assert _get(env)["version"] == out["version"] + 1
+
+
+def test_old_submittal_routes_move_to_the_shared_setting(env):
+    old = f"{BASE}/settings/nya-parties"
+    before = env.http.get(old, params={"kind": "submittal"}, headers=AUTH)
+    assert before.status_code == 200 and before.json()["movedToShared"] is False
+    _confirm(env, DOC)
+    got = env.http.get(old, params={"kind": "submittal"}, headers=AUTH).json()
+    assert got["movedToShared"] is True and len(got["parties"]) == 1
+    assert got["version"] == _get(env)["version"]
+    r = env.http.put(old, params={"kind": "submittal"}, json={"version": 0, "refs": []},
+                     headers=AUTH)
+    assert r.status_code == 409 and r.json()["error"] == "moved_to_shared"
+    r = env.http.get(old + "/preview", params={"kind": "submittal", "refs": ""},
+                     headers=AUTH)
+    assert r.status_code == 409 and r.json()["error"] == "moved_to_shared"
+
+
+def test_lock_waits_share_one_budget(env):
+    import threading
+
+    from backend import nya_settings
+    from tests.test_app_conditions_submittal import _hold
+
+    slept = []
+    release = threading.Event()
+    t = _hold(env.store, release, "submittal")
+    try:
+        with pytest.raises(nya_settings.Refused) as e:
+            nya_settings.apply(env.store, P, DOC, version=0, preview_hash=None, by="pm@x",
+                               sleep=slept.append, wait=5.0)
+        assert e.value.code == "sync_running"
+        assert sum(slept) <= 5.0
+        assert nya_settings.LOCK_WAIT * 2 < 120
+    finally:
+        release.set()
+        t.join(5)
+    assert nya_parties.stored_doc(env.store, P)["value"] is None

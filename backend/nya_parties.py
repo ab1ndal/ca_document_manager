@@ -25,6 +25,7 @@ from __future__ import annotations
 import contextvars
 import hashlib
 import json
+import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -33,6 +34,7 @@ from zoneinfo import ZoneInfo
 from backend.fields import norm_label
 
 PT = ZoneInfo("America/Los_Angeles")
+logger = logging.getLogger(__name__)
 
 
 def today_pt() -> date:
@@ -223,7 +225,24 @@ def check_doc(doc) -> dict:
     for k in ("confirmedHash",):
         if isinstance(doc.get(k), str):
             out[k] = doc[k]
+    pending = _pending(doc.get("pendingRemovals"))
+    if pending:
+        out["pendingRemovals"] = [{"kind": k, "id": i} for k, i in sorted(pending)]
     return out
+
+
+def _pending(raw) -> frozenset[tuple[str, str]]:
+    if not isinstance(raw, list):
+        return frozenset()
+    return frozenset((p["kind"], p["id"]) for p in raw
+                     if isinstance(p, dict) and p.get("kind") in PICK_KINDS
+                     and isinstance(p.get("id"), str) and p["id"])
+
+
+def pending_removals(doc) -> frozenset[tuple[str, str]]:
+    """The picks a confirm removed whose submittal marks are still to be undone (stored with
+    the document as `pendingRemovals`; cleared after a successful submittal pass)."""
+    return _pending((doc or {}).get("pendingRemovals")) if isinstance(doc, dict) else frozenset()
 
 
 def resolve(doc, companies: Mapping[str, str], connection_id: str | None, *,
@@ -304,6 +323,27 @@ def stored_doc(store, project_id: str) -> dict:
     """`{"version", "value"}` of the shared document (value None = never saved)."""
     return store.get_settings_doc(project_id, DOC_KEY)
 
+
+
+def clear_pending(store, project_id: str, done) -> None:
+    """After a submittal pass undid the marks of `done` picks: take them off the stored
+    `pendingRemovals` (a compare-and-set, no audit row: bookkeeping of an audited save; a save
+    meanwhile keeps its own list). Never fails the pass."""
+    try:
+        stored = stored_doc(store, project_id)
+        value = stored.get("value")
+        pending = pending_removals(value)
+        left = pending - frozenset(done)
+        if not pending or left == pending:
+            return
+        new = {k: v for k, v in value.items() if k != "pendingRemovals"}
+        if left:
+            new["pendingRemovals"] = [{"kind": k, "id": i} for k, i in sorted(left)]
+        store.put_settings_docs(project_id, [(DOC_KEY, new, stored["version"])], "sync",
+                                audit=None)
+    except Exception:  # noqa: BLE001 - kept: the next pass undoes them again (idempotent)
+        logger.warning("project %s: pending NYA pick removals not cleared", project_id,
+                       exc_info=True)
 
 def known_members(store, project_id: str) -> dict | None:
     """The rule pass's `KNOWN_KEY` value (`{"members": {uid: {"found", "how", "left"?}}}`), or

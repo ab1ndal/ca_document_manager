@@ -269,3 +269,26 @@ def test_removal_day_passing_changes_hashes_and_answerers():
     # a scope without the NYA reference keeps today's hash
     plain = {"v": 1, "kind": "rfi", "root": {"field": "status", "op": "is", "value": "open"}}
     assert cp.scope_hash(plain, {}, 1, ME, nya=nya) == cp.scope_hash(plain, {}, 1, ME)
+
+
+def test_put_settings_docs_is_one_transaction_with_one_audit_row(store):
+    from backend.errors import StaleSettings
+
+    seed(store)
+    n0 = len(store.list_audit(P, limit=500))
+    with pytest.raises(StaleSettings):
+        store.put_settings_docs(P, [(npm.DOC_KEY, nya_doc(), 0),
+                                    ("received:rfi", NYA_RECEIVED, 7)], "pm@x",
+                                audit=("nya_parties_updated", {"x": 1}))
+    assert store.get_settings_doc(P, npm.DOC_KEY)["value"] is None
+    assert len(store.list_audit(P, limit=500)) == n0
+    versions = store.put_settings_docs(P, [(npm.DOC_KEY, nya_doc(), 0),
+                                           ("received:rfi", NYA_RECEIVED, 0)], "pm@x",
+                                       audit=("nya_parties_updated", {"x": 1}))
+    assert versions == [1, 1]
+    rows = store.list_audit(P, limit=500)
+    assert len(rows) == n0 + 1 and rows[0]["action"] == "nya_parties_updated"
+    store.put_settings_docs(P, [(npm.DOC_KEY, nya_doc(members=False), 1)], "sync",
+                            audit=None)
+    assert len(store.list_audit(P, limit=500)) == n0 + 1
+    assert store.get_settings_doc(P, npm.DOC_KEY)["version"] == 2

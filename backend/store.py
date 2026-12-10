@@ -172,6 +172,8 @@ SETTINGS_AUDIT_ACTIONS = {"scope": "scope_updated", "received:rfi": "received_up
                           "tag_sets:submittal": "tag_sets_updated",
                           "nya_parties:submittal": "nya_parties_updated",
                           "nya_parties": "nya_parties_updated"}
+# `put_settings_docs(audit=...)` default: one row per document (SETTINGS_AUDIT_ACTIONS)
+AUDIT_PER_KEY = object()
 # settings documents that cannot be emptied (a scope always has a condition)
 SETTINGS_REQUIRED = ("scope", SUBMITTAL_SCOPE_KEY)
 ScopeFn = Callable[[dict], bool]
@@ -2412,6 +2414,14 @@ class Store(Protocol):
         StaleSettings(current version, current value), nothing written; else write `value`
         with version + 1 and audit SETTINGS_AUDIT_ACTIONS[key] `{before, after}`. A
         SETTINGS_REQUIRED document (`scope`, `scope:submittal`) of None -> ValueError. Unknown project -> KeyError. Returns the new version."""
+        ...
+
+    def put_settings_docs(self, project_id: str, writes: list[tuple[str, Any, int]], by: str,
+                          *, audit: Any = AUDIT_PER_KEY) -> list[int]:
+        """`put_settings_doc` for several documents `(key, value, expected_version)` in ONE
+        transaction: any stale version -> StaleSettings, nothing written. `audit`: the default
+        writes each key's own row; `(action, detail)` writes that one row instead; None writes
+        none (bookkeeping on a document already audited). Returns the new versions."""
         ...
 
     # received-by v2 (beside the legacy `receivedAt`, which it never touches)

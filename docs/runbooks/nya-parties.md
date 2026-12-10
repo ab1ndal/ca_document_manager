@@ -34,9 +34,14 @@ an assignee / co-reviewer (RFIs) or ball in court / manager / reviewer (submitta
 
 - `GET /api/projects/{pid}/settings/nya`, `POST .../settings/nya/preview` `{doc}`,
   `PUT .../settings/nya` `{version, doc, previewHash}` (`edit_settings`; 409 `preview_stale`,
-  `stale_settings`, `sync_running`; 422 `bad_settings`). The old
-  `.../settings/nya-parties?kind=submittal` routes still answer (old key; unread once the shared
-  doc is saved).
+  `stale_settings`, `sync_running` (both lock waits share 45 s, inside the browser's 120 s);
+  422 `bad_settings`). A confirm writes the document and the received rule's switch to the NYA
+  people in one transaction with one `nya_parties_updated` audit row, whatever kinds are on.
+  Removed picks wait in the document's `pendingRemovals` until a submittal pass undid their
+  marks (the confirm's own, else the next sync's). The old
+  `.../settings/nya-parties?kind=submittal` routes answer until the shared doc is saved; then
+  GET reads the shared picks (`movedToShared: true`) and PUT / preview answer 409
+  `moved_to_shared`.
 - `python -m backend.conditions_cli nya-parties save --project <id> --out <file>` /
   `preview --project <id> --from <file>` / `apply --project <id> --from <file> [--confirm]
   [--by <upn>] [--backup <file>]`. The file is `{"doc": {...}}`; `save` / backups also carry the

@@ -139,6 +139,7 @@ from backend.store import (
     SUBMITTAL_DERIVED_COLS,
     SUBMITTAL_SCOPE_KEY,
     SUBMITTAL_SYNC_EXTRA_COLS,
+    AUDIT_PER_KEY,
     SETTINGS_REQUIRED,
     StoredSubmittal,
     check_kind_state_fields,
@@ -3591,27 +3592,42 @@ class InMemoryStore:
             return self._settings_doc(project_id, key)
 
     def put_settings_doc(self, project_id, key, value, expected_version, by) -> int:
-        check_settings_key(key)
-        if key in SETTINGS_REQUIRED and value is None:
-            raise ValueError("scope cannot be empty")
+        return self._put_settings_docs(project_id, [(key, value, expected_version)], by)[0]
+
+    def put_settings_docs(self, project_id, writes, by, *, audit=AUDIT_PER_KEY) -> list[int]:
+        return self._put_settings_docs(project_id, writes, by, audit=audit)
+
+    def _put_settings_docs(self, project_id, writes, by, *, audit=AUDIT_PER_KEY) -> list[int]:
+        for key, value, _ in writes:
+            check_settings_key(key)
+            if key in SETTINGS_REQUIRED and value is None:
+                raise ValueError("scope cannot be empty")
         with self._lock:
             self._need_project(project_id)
-            cur = self._settings_doc(project_id, key)
-            if cur["version"] != expected_version:
-                raise StaleSettings(cur["version"], cur["value"])
-            version = cur["version"] + 1
-            if key == "scope":
-                p = self._projects[project_id]
-                p["scope"], p["scope_version"] = copy.deepcopy(value), version
-            elif key == SUBMITTAL_SCOPE_KEY:
-                self._put_kind_state(project_id, "submittal",
-                                     {"scope": value, "scope_version": version}, by)
-            else:
-                self._config[(project_id, key)] = {"version": version,
-                                                   "value": copy.deepcopy(value)}
-            self._audit_add(project_id, by, SETTINGS_AUDIT_ACTIONS[key],
-                            {"before": cur["value"], "after": value})
-            return version
+            for key, _, expected_version in writes:  # all checked before any write
+                cur = self._settings_doc(project_id, key)
+                if cur["version"] != expected_version:
+                    raise StaleSettings(cur["version"], cur["value"])
+            out = []
+            for key, value, _ in writes:
+                cur = self._settings_doc(project_id, key)
+                version = cur["version"] + 1
+                if key == "scope":
+                    p = self._projects[project_id]
+                    p["scope"], p["scope_version"] = copy.deepcopy(value), version
+                elif key == SUBMITTAL_SCOPE_KEY:
+                    self._put_kind_state(project_id, "submittal",
+                                         {"scope": value, "scope_version": version}, by)
+                else:
+                    self._config[(project_id, key)] = {"version": version,
+                                                       "value": copy.deepcopy(value)}
+                if audit is AUDIT_PER_KEY:
+                    self._audit_add(project_id, by, SETTINGS_AUDIT_ACTIONS[key],
+                                    {"before": cur["value"], "after": value})
+                out.append(version)
+            if audit is not AUDIT_PER_KEY and audit is not None:
+                self._audit_add(project_id, by, audit[0], copy.deepcopy(audit[1]))
+            return out
 
     def open_without_detail(self, project_id) -> list[str]:
         with self._lock:
@@ -5148,6 +5164,11 @@ def _settings_kind(store, args, kwargs) -> str:
     return kind_config_key(str(_arg(args, kwargs, 1, "key"))) or "rfi"
 
 
+def _settings_docs_kind(store, args, kwargs) -> str:
+    kinds = {kind_config_key(str(w[0])) or "rfi" for w in (_arg(args, kwargs, 1, "writes") or ())}
+    return kinds.pop() if len(kinds) == 1 else "rfi"
+
+
 # The item kind a write belongs to (read before it runs): a non-RFI kind's write never moves
 # the RFI counters (Task 3; its own generation is a content digest). Other writes are RFI.
 _WRITE_KIND = {
@@ -5159,6 +5180,7 @@ _WRITE_KIND = {
                      "replace_view_decisions"), _view_kind),
     "update_views": _views_kind,
     "put_settings_doc": _settings_kind,
+    "put_settings_docs": _settings_docs_kind,
 }
 
 

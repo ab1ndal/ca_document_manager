@@ -9,10 +9,12 @@
   re-derivation of "Received by NYA" over the stored activity logs with the received rule's
   `{"ref": "connection"}` people values switched to `{"ref": "nya"}`; submittals from the
   rule pass's dry run. `previewHash` pins the result.
-- `apply`: under the RFI sync lock, then the submittal sync lock (busy -> `sync_running`,
-  nothing written); recomputes the preview (a different hash -> `preview_stale`), writes the
-  document (`stale_settings` on another version), switches the received rule on the first
-  confirm, applies both kinds' rules and audits `nya_parties_updated`.
+- `apply`: under the RFI sync lock, then the submittal sync lock (one wait budget; busy ->
+  `sync_running`, nothing written); recomputes the preview (a different hash ->
+  `preview_stale`), writes the document (`stale_settings` on another version) and, on the
+  first confirm, the received rule's switch in one transaction with one `nya_parties_updated`
+  audit row, then applies the enabled kinds' rules. Removed picks wait in the document's
+  `pendingRemovals` until a submittal pass undid their marks.
 
 Marks stay: an RFI or submittal that starts counting stays listed even if the setting changes
 later (only a removed pick undoes submittal marks it alone made, as before).
@@ -32,7 +34,7 @@ from backend.conditions.history import nya_ref_rule
 logger = logging.getLogger(__name__)
 
 RECEIVED_KEY = "received:rfi"
-LOCK_WAIT = 60.0
+LOCK_WAIT = 45.0  # both locks together (the browser gives up at 120 s)
 LOCK_RETRY = 1.0
 EXAMPLES = 10
 CANT_SEE = ("ACC doesn't let this app read a company's full member list. People are added "
@@ -187,16 +189,27 @@ def preview(store, pid: str, doc, *, version: int | None = None) -> dict:
 def apply(store, pid: str, doc, *, version: int, preview_hash: str | None, by: str,
           sleep=time.sleep, wait: float | None = None) -> dict:
     """Confirm (see the module doc). `preview_hash` None: no check (the CLI's `--confirm`
-    after printing its own preview). Returns `{version, applied, ruleSwitched, at}`."""
-    wait = LOCK_WAIT if wait is None else wait
+    after printing its own preview). The two lock waits share one budget (`wait`, default
+    `LOCK_WAIT`), so a confirm answers `sync_running` well inside the browser's 120 s timeout
+    instead of saving after it gave up. The document, its `pendingRemovals` and the received
+    rule's switch to the NYA people are written in ONE transaction with one audit row
+    (whatever kinds are on: the rule never stays on the connection alone once the setting is
+    saved). Returns `{version, applied, ruleSwitched, at}`."""
+    budget = LOCK_WAIT if wait is None else wait
+    slept = [0.0]
+
+    def counted(sec: float) -> None:
+        slept[0] += sec
+        sleep(sec)
+
     kinds = item_kinds.enabled_kinds(store.get_project(pid) or {})
-    with sync_core.waiting_sync_lock(store, pid, sleep, wait, LOCK_RETRY) as rfi_lock:
+    with sync_core.waiting_sync_lock(store, pid, counted, budget, LOCK_RETRY) as rfi_lock:
         if rfi_lock is None:
             raise Refused("sync_running")
         # the submittal lock on the RFI lock's own session: a CLI's two-connection pool
         # keeps one working connection
-        with sync_core.waiting_sync_lock(store, pid, sleep, wait, LOCK_RETRY,
-                                         kind=item_kinds.SUBMITTAL,
+        with sync_core.waiting_sync_lock(store, pid, counted, max(0.0, budget - slept[0]),
+                                         LOCK_RETRY, kind=item_kinds.SUBMITTAL,
                                          share=rfi_lock) as sub_lock:
             if sub_lock is None:
                 raise Refused("sync_running")
@@ -209,9 +222,34 @@ def apply(store, pid: str, doc, *, version: int, preview_hash: str | None, by: s
             before_doc = stored.get("value")
             old_picks = {(p["kind"], p["id"]) for p in nya_parties.check_doc(
                 before_doc or seeded_doc(store, pid))["picks"]}
-            clean = {**nya_parties.check_doc(doc), "confirmedHash": got["previewHash"]}
+            clean = {k: v for k, v in nya_parties.check_doc(doc).items()
+                     if k != "pendingRemovals"}
+            clean["confirmedHash"] = got["previewHash"]
+            new_picks = {(p["kind"], p["id"]) for p in clean["picks"]}
+            # removed picks wait here until a submittal pass undid their marks (this one, or
+            # the next sync's when it fails or submittals are off)
+            pending = (nya_parties.pending_removals(before_doc) | (old_picks - new_picks)) \
+                - new_picks
+            if pending:
+                clean["pendingRemovals"] = [{"kind": k, "id": i} for k, i in sorted(pending)]
+            rdoc = store.get_settings_doc(pid, RECEIVED_KEY)
+            defn = cproject.received_definition(store, pid)
+            new_defn, switched = nya_ref_rule(defn)
+            writes = [(nya_parties.DOC_KEY, clean, version)]
+            if switched:
+                writes.append((RECEIVED_KEY, new_defn, rdoc["version"]))
+            detail = {
+                "shared": True, "before": before_doc, "after": clean,
+                "names": [p["name"] for p in got["picks"]],
+                "preview": got["kinds"] and {k: {kk: vv for kk, vv in v.items()
+                                                 if isinstance(vv, int)}
+                                             for k, v in got["kinds"].items()},
+                "ruleSwitched": switched}
+            if switched:
+                detail["receivedBefore"], detail["receivedAfter"] = rdoc["value"], new_defn
             try:
-                new_version = store.put_settings_doc(pid, nya_parties.DOC_KEY, clean, version, by)
+                new_version = store.put_settings_docs(
+                    pid, writes, by, audit=("nya_parties_updated", detail))[0]
             except Exception as e:  # noqa: BLE001 - StaleSettings and friends
                 if type(e).__name__ == "StaleSettings":
                     raise Refused("stale_settings") from None
@@ -220,36 +258,19 @@ def apply(store, pid: str, doc, *, version: int, preview_hash: str | None, by: s
             # them as found (`nya_member_found` is for members found later)
             nya_parties.seed_known(store, pid, nya_parties.load(
                 store, pid, doc=clean), today=nya_parties.today_pt())
-            switched = False
-            if item_kinds.RFI in kinds:
-                rdoc = store.get_settings_doc(pid, RECEIVED_KEY)
-                defn = cproject.received_definition(store, pid)
-                new_defn, switched = nya_ref_rule(defn)
-                if switched:
-                    store.put_settings_doc(pid, RECEIVED_KEY, new_defn, rdoc["version"], by)
             counts = {}
             for kind in kinds:
-                kw = {}
-                if kind == item_kinds.SUBMITTAL:
-                    kw["removed_setup"] = frozenset(
-                        old_picks - {(p["kind"], p["id"]) for p in clean["picks"]})
+                # submittals: the pass reads the stored `pendingRemovals` and clears them
                 try:
                     counts[kind] = {k: int(v) for k, v in (cproject.apply_rules(
-                        store, pid, rederive_limit=None, kind=kind, **kw) or {}).items()
+                        store, pid, rederive_limit=None, kind=kind) or {}).items()
                         if isinstance(v, (int, bool))}
                 except Exception:  # noqa: BLE001 - the save stands; the next sync applies
                     logger.warning("project %s: %s rules not applied after the NYA save",
                                    pid, kind, exc_info=True)
                     counts[kind] = {"warning": "rules_not_applied"}
-    try:
-        store.add_audit(pid, by, "nya_parties_updated", {
-            "shared": True, "before": before_doc, "after": clean,
-            "names": [p["name"] for p in got["picks"]],
-            "preview": got["kinds"] and {k: {kk: vv for kk, vv in v.items()
-                                             if isinstance(vv, int)}
-                                         for k, v in got["kinds"].items()},
-            "applied": counts, "ruleSwitched": switched})
-    except Exception:  # noqa: BLE001 - the save stands
-        logger.warning("project %s: nya_parties audit not written", pid, exc_info=True)
+            new_version = nya_parties.stored_doc(store, pid)["version"]
+    logger.info("project %s: NYA parties saved, rules applied %s", pid,
+                json.dumps(counts, sort_keys=True))
     return {"version": new_version, "ruleSwitched": switched, "applied": counts,
             "at": datetime.now().isoformat(timespec="seconds")}
