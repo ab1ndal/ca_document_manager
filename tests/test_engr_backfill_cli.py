@@ -368,3 +368,88 @@ def test_bulk_batches_and_refused_batch_falls_back(store, tmp_path, monkeypatch,
     assert actions.count("internal_values_bulk_set") == 2  # batches 1 and 3 (01005 alone)
     assert actions.count("internal_value_set") == 1  # 01003 of the refused batch
     assert len(_ids(rfis, people, store, col)) == 4
+
+
+FIVE = [("01001", "AM"), ("01002", "AG"), ("01003", "AZ"), ("01004", "YH"), ("01005", "JP")]
+
+
+def _run_audit(store):
+    return next(a for a in store.search_audit(AuditQuery(project_id=P), 200)
+                if a["action"] == "engr_backfill")
+
+
+def test_bulk_batch_error_listed_and_next_batch_runs(store, tmp_path, monkeypatch, capsys):
+    """A batch lost to an error (a deadlock, a dropped connection) lists its RFIs as failed;
+    the run goes on, reports and audits."""
+    rfis, people, col = setup(store)
+    monkeypatch.setattr(eb, "BULK_BATCH", 2)
+    path = write_log(tmp_path / "l.xlsx", FIVE)
+    real = store.set_internal_values_bulk
+    calls = []
+
+    def bulk(*a, **k):
+        calls.append(1)
+        if len(calls) == 2:
+            raise RuntimeError("deadlock detected")
+        return real(*a, **k)
+
+    monkeypatch.setattr(store, "set_internal_values_bulk", bulk)
+    code, body, _text, _err = _run(monkeypatch, store, ["--project", P, "--xlsx", path,
+                                                        "--confirm", "--by", BY], capsys)
+    assert code == 1 and body["written"] == 3
+    assert body["failed"] == [{"rfi": n, "error": "RuntimeError: deadlock detected"}
+                              for n in ("01003", "01004")]
+    assert _run_audit(store)["detail"]["written"] == 3
+
+
+def test_bulk_column_archived_mid_run_stops(store, tmp_path, monkeypatch, capsys):
+    rfis, people, col = setup(store)
+    monkeypatch.setattr(eb, "BULK_BATCH", 2)
+    path = write_log(tmp_path / "l.xlsx", FIVE)
+    real = store.set_internal_values_bulk
+    calls = []
+
+    def bulk(*a, **k):
+        calls.append(1)
+        if len(calls) == 2:
+            store.set_internal_column_archived(P, col["id"], True,
+                                               expected_version=col["version"], by=BY)
+        return real(*a, **k)
+
+    monkeypatch.setattr(store, "set_internal_values_bulk", bulk)
+    code, body, _text, _err = _run(monkeypatch, store, ["--project", P, "--xlsx", path,
+                                                        "--confirm", "--by", BY], capsys)
+    assert code == 1 and body["written"] == 2 and len(calls) == 2
+    assert [f["rfi"] for f in body["failed"]] == ["01003", "01004", "01005"]
+    assert {f["error"] for f in body["failed"]} == {"column archived"}
+    assert _run_audit(store)["detail"]["failed"] == 3
+
+
+def test_per_cell_error_still_reports_and_audits(store, tmp_path, monkeypatch, capsys):
+    rfis, people, col = setup(store)
+    path = write_log(tmp_path / "l.xlsx", FIVE)
+    real = store.set_internal_value
+    calls = []
+
+    def one(*a, **k):
+        calls.append(1)
+        if len(calls) == 3:
+            raise RuntimeError("connection lost")
+        return real(*a, **k)
+
+    monkeypatch.setattr(store, "set_internal_value", one)
+    code, body, _text, _err = _run(monkeypatch, store, ["--project", P, "--xlsx", path,
+                                                        "--confirm", "--by", BY, "--per-cell"],
+                                   capsys)
+    assert code == 1 and body["written"] == 2
+    assert body["stopped"] == "RuntimeError: connection lost"
+    run = _run_audit(store)["detail"]
+    assert run["written"] == 2 and run["stopped"] == "RuntimeError: connection lost"
+
+
+def test_conflicts_at_write_alone_exit_1():
+    counts = {k: 0 for k in ("conflictsStored", "conflictsDuplicateRows", "unmatched",
+                             "ambiguous", "tooMany", "numberMatchesSeveralRfis")}
+    assert not eb.listed({"counts": counts})
+    assert eb.listed({"counts": counts, "conflictsAtWrite": ["01002"]})
+    assert eb.listed({"counts": counts, "stopped": "RuntimeError"})

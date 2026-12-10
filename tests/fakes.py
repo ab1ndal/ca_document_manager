@@ -2648,20 +2648,21 @@ class InMemoryStore:
             locked = {i for i, _ in normalized
                       if (lk := self._cell_locks.get((project_id, column_id, i))) is not None
                       and lk["expires_at"] > now}
-            writes, skipped, held, inactive = ic.plan_bulk(
+            writes, skipped, held = ic.plan_bulk(
                 col, normalized, stored, locked, people, allow_inactive=allow_inactive)
-            for item_id, value, row in writes:
+            for item_id, value, row, _ in writes:
                 self._internal_vals[(project_id, column_id, item_id)] = {
                     "value": copy.deepcopy(value), "version": (row["version"] if row else 0) + 1,
                     "updatedAt": now, "updatedBy": by, "updatedByName": by_name}
             if writes:
                 self._audit_add(project_id, by, "internal_values_bulk_set", ic.bulk_audit(
                     col, requested=len(normalized), written=len(writes), skipped=len(skipped),
-                    locked=len(held), inactive=inactive, audit_run=audit_run))
+                    locked=len(held), inactive=ic.bulk_inactive(writes, {w[0] for w in writes}),
+                    audit_run=audit_run))
                 self._ibump(project_id, col.get("itemKind") or "rfi")
                 events.append(cl.columns_notify(project_id, col["scope"], col.get("viewId")))
         self._emit(events)
-        return {"written": [i for i, _, _ in writes], "skipped_not_empty": skipped,
+        return {"written": [w[0] for w in writes], "skipped_not_empty": skipped,
                 "locked": held}
 
     # ------------------------------------------------------------ cell locks + live (24)

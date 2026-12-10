@@ -3702,21 +3702,25 @@ class PostgresStore:
             people = self._team_people(conn, project_id, team) if team else {}
             ids = sorted(i for i, _ in normalized)
             q = {"p": project_id, "c": column_id, "ids": ids}
-            # the existing cells, locked in id order (lock order as the single write:
-            # column -> people -> cell lock rows -> values)
+            # lock order as the single write (`_value_lock`): column -> people -> the cells'
+            # lock rows (expired ones too, FOR UPDATE in id order, so an `acquire_cell_lock`
+            # taking over an expired row waits for this transaction, or this one sees its
+            # live lease) -> values (FOR UPDATE in id order)
             locked = {x[0] for x in conn.execute(
-                "SELECT item_id FROM cell_locks WHERE project_id = %(p)s AND column_id = %(c)s"
-                " AND item_id = ANY(%(ids)s) AND expires_at > now()", q).fetchall()}
+                "SELECT item_id, expires_at > now() FROM cell_locks WHERE project_id = %(p)s"
+                " AND column_id = %(c)s AND item_id = ANY(%(ids)s) ORDER BY item_id"
+                " FOR UPDATE", q).fetchall() if x[1]}
             stored = {x[0]: {"value": x[1], "version": x[2]} for x in conn.execute(
                 "SELECT item_id, value, version FROM internal_values WHERE project_id = %(p)s"
                 " AND column_id = %(c)s AND item_id = ANY(%(ids)s) ORDER BY item_id"
                 " FOR UPDATE", q).fetchall()}
-            writes, skipped, held, inactive = ic.plan_bulk(
+            writes, skipped, held = ic.plan_bulk(
                 col, normalized, stored, locked, people, allow_inactive=allow_inactive)
             now = self.now()
             base = {"p": project_id, "c": column_id, "now": now, "by": by, "name": by_name}
-            new_rows = [(i, v) for i, v, row in writes if row is None]
-            cleared = [(i, v) for i, v, row in writes if row is not None]
+            # id order for every write, so concurrent bulk calls never wait in a cycle
+            new_rows = sorted((i, v) for i, v, row, _ in writes if row is None)
+            cleared = [(i, v) for i, v, row, _ in writes if row is not None]
             written: set[str] = set()
             if new_rows:
                 got = conn.execute(
@@ -3735,12 +3739,13 @@ class PostgresStore:
                         "SELECT item_id, value FROM internal_values WHERE project_id = %(p)s"
                         " AND column_id = %(c)s AND item_id = ANY(%(ids)s) ORDER BY item_id"
                         " FOR UPDATE", {**q, "ids": sorted(i for i, _ in lost)}).fetchall()}
-                    for i, v in lost:
+                    for i, v in lost:  # id order (new_rows is)
                         if again.get(i) is None:
                             cleared.append((i, v))
                         else:
                             skipped.append(i)
             if cleared:
+                cleared.sort()
                 got = conn.execute(
                     "UPDATE internal_values AS t SET value = u.v::jsonb,"
                     " version = t.version + 1, updated_at = %(now)s, updated_by = %(by)s,"
@@ -3754,14 +3759,15 @@ class PostgresStore:
                 skipped.extend(i for i, _ in cleared if i not in done)
                 written.update(done)
             order = [i for i, _ in normalized]
+            skipped_set = set(skipped)
             out = {"written": [i for i in order if i in written],
-                   "skipped_not_empty": [i for i in order if i in set(skipped)],
+                   "skipped_not_empty": [i for i in order if i in skipped_set],
                    "locked": held}
             if written:
                 self._audit(conn, project_id, by, "internal_values_bulk_set", ic.bulk_audit(
                     col, requested=len(normalized), written=len(written),
                     skipped=len(out["skipped_not_empty"]), locked=len(held),
-                    inactive=inactive, audit_run=audit_run))
+                    inactive=ic.bulk_inactive(writes, written), audit_run=audit_run))
                 _notify(conn, cl.columns_notify(project_id, col["scope"], col.get("viewId")))
         return out
 

@@ -322,7 +322,9 @@ def listed(report: dict) -> bool:
     c = report["counts"]
     return any(c[k] for k in ("conflictsStored", "conflictsDuplicateRows", "unmatched",
                               "ambiguous", "tooMany", "numberMatchesSeveralRfis")) \
-        or bool(report.get("locked")) or bool(report.get("failed"))
+        or bool(report.get("locked")) or bool(report.get("failed")) \
+        or bool(report.get("conflictsAtWrite")) or bool(report.get("stopped")) \
+        or bool(report.get("auditFailed"))
 
 
 # ------------------------------------------------------------------ the store
@@ -394,11 +396,12 @@ def _planned(the_plan: dict) -> list[tuple[str, list[str]]]:
 
 
 def write(store, project_id: str, column: dict, the_plan: dict, *, by: str,
-          progress=None) -> dict:
+          progress=None, out: dict | None = None) -> dict:
     """`--per-cell`: every planned cell through `set_internal_value` (its own transaction,
     `internal_value_set` audit and live `cell` event), BATCH at a time.
-    -> {written, alreadySame, conflicts, locked, failed} (lists by RFI number)."""
-    out = _new_result()
+    -> {written, alreadySame, conflicts, locked, failed} (lists by RFI number; filled into
+    `out` when given, so a run stopped by an error still reports what it wrote)."""
+    out = out if out is not None else _new_result()
     items = _planned(the_plan)
     allow = bool(the_plan["inactive"])
     for start in range(0, len(items), BATCH):
@@ -410,22 +413,34 @@ def write(store, project_id: str, column: dict, the_plan: dict, *, by: str,
     return out
 
 
+def _reason(e: BaseException) -> str:
+    return f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+
+
 def write_bulk(store, project_id: str, column: dict, the_plan: dict, *, by: str,
-               run_info: dict | None = None, progress=None) -> dict:
+               run_info: dict | None = None, progress=None, out: dict | None = None) -> dict:
     """`--bulk` (the default): the planned cells through `Store.set_internal_values_bulk`,
     BULK_BATCH per call (one transaction, one `internal_values_bulk_set` audit and one live
     `columns` event each; empty cells only, cells under a live lock skipped). A cell found
     filled is `alreadySame` when it holds the planned team, else a conflict. A batch the
     store refuses as a whole (a person no longer assignable, a value refused) is retried cell
-    by cell, so only the refused cells are listed under `failed`. Same result shape as
-    `write`."""
+    by cell, so only the refused cells are listed under `failed`. Any other error of a batch
+    (a deadlock, a dropped connection) lists that batch's RFIs under `failed` with the reason
+    and the next batch is tried; the column archived or gone lists every remaining RFI and
+    stops. Same result shape as `write` (filled into `out` when given)."""
     from backend.internal_columns import InvalidValue
     from backend.store import PersonNotAssignable, UnknownPerson
 
-    out = _new_result()
+    out = out if out is not None else _new_result()
     items = _planned(the_plan)
     allow = bool(the_plan["inactive"])
     numbers = the_plan["numbers"]
+    column_now: dict | None = None  # the column's values, read at the first skip
+
+    def read_column() -> dict:
+        return {c["rfiId"]: c["value"]
+                for c in store.internal_column_values(project_id, column["id"])}
+
     for start in range(0, len(items), BULK_BATCH):
         batch = items[start:start + BULK_BATCH]
         try:
@@ -438,15 +453,29 @@ def write_bulk(store, project_id: str, column: dict, the_plan: dict, *, by: str,
             for rfi_id, team in batch:
                 _write_cell(store, project_id, column, rfi_id, team, numbers[rfi_id],
                             by=by, allow=allow, out=out)
+        except (KeyError, ValueError) as e:  # the column archived or gone: nothing more
+            if isinstance(e, KeyError):
+                reason = "column not found"
+            elif str(e) == "archived":
+                reason = "column archived"
+            else:
+                reason = _reason(e)
+            out["failed"].extend({"rfi": numbers[i], "error": reason}
+                                 for i, _ in items[start:])
+            break
+        except Exception as e:  # noqa: BLE001 - one batch lost; earlier ones are committed
+            out["failed"].extend({"rfi": numbers[i], "error": _reason(e)} for i, _ in batch)
         else:
             out["written"] += len(got["written"])
             out["locked"].extend(numbers[i] for i in got["locked"])
             if got["skipped_not_empty"]:
-                now = {c["rfiId"]: c["value"]
-                       for c in store.internal_column_values(project_id, column["id"])}
                 planned = dict(batch)
+                if column_now is None:
+                    column_now = read_column()
+                elif any(column_now.get(i) is None for i in got["skipped_not_empty"]):
+                    column_now = read_column()  # filled since the last read
                 for i in got["skipped_not_empty"]:
-                    have = now.get(i)
+                    have = column_now.get(i)
                     have = have if isinstance(have, list) or have is None else [have]
                     if have == planned[i]:
                         out["alreadySame"] += 1
@@ -513,18 +542,35 @@ def run(store, settings, *, project: str, xlsx: str, sheet: str, column_name: st
         return 1 if listed(report) else 0
     print(f"database: {getattr(settings, 'pg_host', '?')} / {getattr(settings, 'pg_db', '?')}")
     progress = lambda done, total: _err(f"written {done} / {total}")  # noqa: E731
-    if bulk:
-        result = write_bulk(store, project, column, the_plan, by=by,
-                            run_info={"file": path.name, "sheet": sheet}, progress=progress)
-    else:
-        result = write(store, project, column, the_plan, by=by, progress=progress)
-    store.add_audit(project, by, "engr_backfill",
-                    {**audit_detail(column, the_plan["report"], result, sheet, path.name),
-                     "mode": "bulk" if bulk else "per_cell"})
-    report.update(dryRun=False, mode="bulk" if bulk else "per_cell", written=result["written"],
+    mode = "bulk" if bulk else "per_cell"
+    result = _new_result()
+    stopped = None
+    try:
+        if bulk:
+            write_bulk(store, project, column, the_plan, by=by, out=result,
+                       run_info={"file": path.name, "sheet": sheet}, progress=progress)
+        else:
+            write(store, project, column, the_plan, by=by, progress=progress, out=result)
+    except Exception as e:  # noqa: BLE001 - report and audit what was written, then exit 1
+        stopped = _reason(e)
+    # always: the run's audit row and the JSON report, also after an error
+    detail = {**audit_detail(column, the_plan["report"], result, sheet, path.name),
+              "mode": mode}
+    if stopped:
+        detail["stopped"] = stopped[:300]
+    audit_failed = None
+    try:
+        store.add_audit(project, by, "engr_backfill", detail)
+    except Exception as e:  # noqa: BLE001
+        audit_failed = _reason(e)
+    report.update(dryRun=False, mode=mode, written=result["written"],
                   alreadySameAtWrite=result["alreadySame"],
                   conflictsAtWrite=result["conflicts"], locked=result["locked"],
                   failed=result["failed"])
+    if stopped:
+        report["stopped"] = stopped
+    if audit_failed:
+        report["auditFailed"] = audit_failed
     if result["conflicts"]:
         report["counts"]["conflictsStored"] += len(result["conflicts"])
     print(json.dumps(report, indent=2, ensure_ascii=False))

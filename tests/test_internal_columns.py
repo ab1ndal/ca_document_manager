@@ -453,3 +453,16 @@ def test_plan_view_columns_refuses_other_kind():
         ic.plan_view_columns(row, [rfi_col])
     kept, dropped = ic.plan_view_columns(row, [rfi_col], strip_foreign=True)
     assert kept["columns"] == [] and dropped == ["Hot"]
+
+
+def test_bulk_inactive_counts_only_written_cells():
+    """The bulk audit's inactive people come from the cells really written, not the plan (a
+    cell lost to a concurrent first writer names nobody)."""
+    writes = [("r1", ["j"], None, [("j", "inactive")]),
+              ("r2", ["j", "f"], None, [("j", "inactive"), ("f", "former")]),
+              ("r3", ["j"], None, [("j", "inactive")]),
+              ("r4", ["a"], None, [])]
+    assert ic.bulk_inactive(writes, {"r1", "r2", "r3", "r4"}) == {
+        "j": ("inactive", 3), "f": ("former", 1)}
+    assert ic.bulk_inactive(writes, {"r1", "r4"}) == {"j": ("inactive", 1)}
+    assert ic.bulk_inactive(writes, set()) == {}

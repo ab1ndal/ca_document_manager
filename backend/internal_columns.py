@@ -875,12 +875,11 @@ def plan_bulk(column: dict, normalized: list[tuple[str, object]], stored: dict[s
               locked: set[str], people: dict[str, dict], *, allow_inactive: bool):
     """The fill of one call, given the cells as locked (`stored`: item id -> {value, version}
     of the rows that exist) and the items under a live cell lock: -> (writes [(item id,
-    normalized, stored row or None)], skipped_not_empty [ids], locked [ids], inactive
-    {person id: (status, cells)}). An empty cell is no row or a null (cleared) row; a locked
-    cell is skipped whatever it holds. Person values are judged by `check_team` against the
+    normalized, stored row or None, added inactive [(person id, status)])],
+    skipped_not_empty [ids], locked [ids]). An empty cell is no row or a null (cleared) row;
+    a locked cell is skipped whatever it holds. Person values are judged by `check_team` against the
     (empty) stored team: UnknownPerson / PersonNotAssignable fail the whole call."""
     writes, skipped, held = [], [], []
-    inactive: dict[str, tuple[str, int]] = {}
     for item_id, value in normalized:
         if item_id in locked:
             held.append(item_id)
@@ -889,11 +888,21 @@ def plan_bulk(column: dict, normalized: list[tuple[str, object]], stored: dict[s
         if row is not None and row.get("value") is not None:
             skipped.append(item_id)
             continue
-        for pid, status in check_team(column, people, value, row,
-                                      allow_inactive=allow_inactive):
-            inactive[pid] = (status, inactive.get(pid, (status, 0))[1] + 1)
-        writes.append((item_id, value, row))
-    return writes, skipped, held, inactive
+        added = check_team(column, people, value, row, allow_inactive=allow_inactive)
+        writes.append((item_id, value, row, added))
+    return writes, skipped, held
+
+
+def bulk_inactive(writes, written) -> dict[str, tuple[str, int]]:
+    """{person id: (status, cells)} over the planned writes that were really written (ids in
+    `written`): a cell lost to a concurrent writer names nobody."""
+    out: dict[str, tuple[str, int]] = {}
+    for item_id, _value, _row, added in writes:
+        if item_id not in written:
+            continue
+        for pid, status in added:
+            out[pid] = (status, out.get(pid, (status, 0))[1] + 1)
+    return out
 
 
 def bulk_audit(column: dict, *, requested: int, written: int, skipped: int, locked: int,

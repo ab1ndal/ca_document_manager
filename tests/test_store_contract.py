@@ -12295,3 +12295,22 @@ def test_bulk_fill_person_rules(store, clock):
     [a] = _ic_audits(store, "internal_values_bulk_set")
     assert a["detail"]["inactivePeople"] == [{"person": jane, "status": "inactive", "cells": 2}]
     assert a["detail"]["itemKind"] == "rfi"
+    # inactive people counted over the written cells only (r1 is filled: skipped)
+    out = _bulk(store, engr, [("r1", [jane]), ("r4", [jane]), ("r5", [es])], allow=True)
+    assert (out["written"], out["skipped_not_empty"]) == (["r4", "r5"], ["r1"])
+    last = _ic_audits(store, "internal_values_bulk_set")[0]["detail"]
+    assert last["inactivePeople"] == [{"person": jane, "status": "inactive", "cells": 1}]
+
+
+def test_bulk_fill_takes_over_expired_lock_rows(store, clock):
+    """An expired lock row does not hold the cell (it is written); a live one does."""
+    hot = _lk_setup(store)
+    _lk(store, "r1", key=LK_B, name="Bo", session=S_B, ttl=1)
+    _lk(store, "r2", key=LK_A, name="Ann", session=S_A, ttl=60)
+    clock.advance(seconds=5)
+    if hasattr(store, "_pool"):  # Postgres judges expiry by its own now()
+        with store._pool.connection() as conn:
+            conn.execute("UPDATE cell_locks SET expires_at = now() - interval '1 second'"
+                         " WHERE project_id = %s AND item_id = 'r1'", (P,))
+    out = _bulk(store, hot, [("r1", "A"), ("r2", "B")])
+    assert (out["written"], out["locked"]) == (["r1"], ["r2"])

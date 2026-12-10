@@ -58,7 +58,12 @@ Two write modes:
   update per cell, `internal_value_set` / `inactive_person_assigned` audits), progress per 200.
   Slow against Azure (about 100 cells a minute); use it only when per-cell audit rows matter.
 
-Either way one `engr_backfill` audit row records the run (with its `mode`).
+Either way one `engr_backfill` audit row records the run (with its `mode`), and the JSON report
+is printed, also when the run hits an error: in `--bulk` a batch lost to an error (a deadlock, a
+dropped connection) lists its RFIs under `failed` with the reason and the next batch runs; the
+column archived or gone lists every remaining RFI and stops; in `--per-cell` an unexpected error
+stops the run and is named under `stopped`. Earlier batches stay written; re-run to fill the
+rest (exit 1). Conflicts found at write time (`conflictsAtWrite`) also exit 1.
 
 Re-running is safe: written cells count as `alreadySame`; only cells still empty are filled.
 
