@@ -4023,7 +4023,7 @@ def test_migration_11_attachment_files_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[10] == (11, db._MIGRATION_ATTACHMENT_FILES)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28, 30]
     sql = db._MIGRATION_ATTACHMENT_FILES
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "NOT NULL"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -4051,7 +4051,7 @@ def test_migration_14_history_inaccessible_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[13] == (14, db._MIGRATION_HISTORY_INACCESSIBLE)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28, 30]
     sql = db._MIGRATION_HISTORY_INACCESSIBLE
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -4064,7 +4064,7 @@ def test_migration_16_history_attempts_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[15] == (16, db._MIGRATION_HISTORY_ATTEMPTS)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28, 30]
     sql = db._MIGRATION_HISTORY_ATTEMPTS
     # older code still running during a deploy keeps writing rfi_derived.history_attempted_at
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER"):
@@ -4083,7 +4083,7 @@ def test_migration_17_audit_append_only_shape():
 
     sql = db._MIGRATION_AUDIT_APPEND_ONLY
     assert db.MIGRATIONS[16] == (17, sql)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28, 30]
     assert problems(sql) == []
     for part in ("BEFORE UPDATE OR DELETE ON audit_log", "FOR EACH ROW",
                  "BEFORE TRUNCATE ON audit_log", "FOR EACH STATEMENT",
@@ -4107,7 +4107,7 @@ def test_migration_12_closed_rfis_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[11] == (12, db._MIGRATION_CLOSED_RFIS)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28, 30]
     sql = db._MIGRATION_CLOSED_RFIS
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -6524,7 +6524,7 @@ def test_migrations_list_includes_sync_runs():
     from backend import db
     from tests.test_migrations_lint import problems
     assert db.MIGRATIONS[18] == (19, db._MIGRATION_SYNC_RUNS)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28, 30]
     assert problems(db._MIGRATION_SYNC_RUNS) == []
     from backend.pg_store import _VIEW_GENERATION_SQL
     assert "sync_runs" not in _VIEW_GENERATION_SQL
@@ -6790,7 +6790,7 @@ def test_migration_20_audit_search_shape():
 
     sql = db._MIGRATION_AUDIT_SEARCH
     assert dict(db.MIGRATIONS)[20] == sql
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28, 30]
     assert problems(sql) == []
     for name in AUDIT_SEARCH_INDEXES:
         assert f"CREATE INDEX {name} ON audit_log" in sql
@@ -6826,7 +6826,7 @@ def test_migration_20_lock_timeout_fails_fast_and_retries():
             assert holder.execute(
                 "SELECT max(version) FROM schema_migrations").fetchone()[0] == 19
             holder.rollback()
-        assert db.migrate(pool) == [20, 22, 23, 24, 25, 26, 27, 28]
+        assert db.migrate(pool) == [20, 22, 23, 24, 25, 26, 27, 28, 30]
         with pool.connection() as conn:
             assert _audit_indexes(conn) == set(AUDIT_SEARCH_INDEXES)
 
@@ -7011,7 +7011,7 @@ def test_migration_22_shape():
     sql = dict(db.MIGRATIONS)[22]
     assert sql is db._MIGRATION_SUBMITTALS
     assert sql.startswith("SET LOCAL lock_timeout")
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28, 30]
     assert problems(sql) == []
     assert "REFERENCES" not in sql  # no foreign keys on the new tables
     for t in ("submittals", "submittal_derived", "submittal_crawl", "submittal_lookups",
@@ -9024,7 +9024,7 @@ def test_migration_25_is_additive():
 
     sql = db._MIGRATION_PEOPLE_DIRECTORY
     assert dict(db.MIGRATIONS)[25] is sql
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28, 30]
     assert problems(sql) == []
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE FROM", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"\b{word}\b", sql, re.I) is None, word
@@ -9037,7 +9037,7 @@ def test_migration_25_is_additive():
     assert "ADD COLUMN firm_person_id text REFERENCES firm_people (id)" in sql
     tables = ("firm_people", "firm_initials", "firm_directory_sync", "directory_people",
               "directory_initials")
-    assert db.DATA_TABLES[-6:-1] == tables  # migration 26 appended submittal_revisions
+    assert db.DATA_TABLES[-7:-2] == tables  # 26 appended submittal_revisions, 30 rfi_rounds
     assert "directory_people" in PROJECT_DATA_TABLES
     assert "directory_initials" in PROJECT_DATA_TABLES
     assert "firm_people" not in PROJECT_DATA_TABLES  # firm tables have no project_id
@@ -12314,3 +12314,76 @@ def test_bulk_fill_takes_over_expired_lock_rows(store, clock):
                          " WHERE project_id = %s AND item_id = 'r1'", (P,))
     out = _bulk(store, hot, [("r1", "A"), ("r2", "B")])
     assert (out["written"], out["locked"]) == (["r1"], ["r2"])
+
+
+# ---------------------------------------------------------------- review rounds (migration 30)
+
+def _round_rfi(store, rfi_factory, clock):
+    """An RFI NYA answered, then ACC reopened (the sync sees the status move)."""
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    r = rfi_factory(status="open")
+    store.upsert_detail_rows(P, [r], scope=_all)
+    answered = clock.advance(hours=1)
+    store.upsert_detail_rows(P, [{**r, "status": "answered"}], scope=_all)
+    clock.advance(hours=5)
+    store.upsert_detail_rows(P, [{**r, "status": "open"}], scope=_all)
+    return r, answered
+
+
+def test_reopen_observed_writes_rounds_at_the_previous_write(store, clock, rfi_factory):
+    from backend.rfi_rounds import RfiRound
+    r, answered = _round_rfi(store, rfi_factory, clock)
+    got = store.get_rfi(P, r["id"]).rounds
+    assert [(x.round_no, x.started_at, x.start_source) for x in got] == [
+        (1, None, "first"), (2, answered, "sync")]
+    assert store.rfi_round_ids(P) == [r["id"]]
+    assert store.rfi_round_ids(P, since=clock.advance(hours=1)) == []
+    assert store.rfi_rounds_health(P) == {"unsplit": 1}
+    # the same reopen again (an edit while open) adds nothing
+    store.upsert_detail_rows(P, [{**r, "status": "open", "title": "edited"}], scope=_all)
+    assert len(store.get_rfi(P, r["id"]).rounds) == 2
+    assert isinstance(got[0], RfiRound)
+
+
+def test_single_round_rfi_stores_no_rounds(store, rfi_factory):
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    r = rfi_factory(status="open")
+    store.upsert_detail_rows(P, [r], scope=_all)
+    store.upsert_detail_rows(P, [{**r, "status": "answered"}], scope=_all)
+    store.upsert_detail_rows(P, [{**r, "status": "closed"}], scope=_all)
+    assert store.get_rfi(P, r["id"]).rounds == ()
+    assert store.rfi_round_ids(P) == [] and store.rfi_rounds_health(P) == {"unsplit": 0}
+
+
+def test_upsert_rfi_rounds_moves_keeps_first_seen_and_is_quiet(store, clock, rfi_factory):
+    from backend.rfi_rounds import RfiRound
+    r, answered = _round_rfi(store, rfi_factory, clock)
+    stored = store.get_rfi(P, r["id"]).rounds
+    log_at = answered + timedelta(hours=4)
+    plan = [stored[0], RfiRound(2, log_at, "log", log_at, log_at)]
+    gen = store.view_generation(P)
+    assert store.upsert_rfi_rounds(P, {r["id"]: plan}) == 1
+    assert store.view_generation(P) != gen
+    got = store.get_rfi(P, r["id"]).rounds
+    assert (got[1].started_at, got[1].start_source, got[1].nya_first_seen_at) == (
+        log_at, "log", log_at)
+    assert got[1].first_seen_at == stored[1].first_seen_at
+    gen = store.view_generation(P)
+    assert store.upsert_rfi_rounds(P, {r["id"]: plan}) == 0  # unchanged: nothing written
+    assert store.view_generation(P) == gen
+    assert store.rfi_rounds_health(P) == {"unsplit": 0}
+    with pytest.raises(ValueError):
+        store.upsert_rfi_rounds(P, {r["id"]: [RfiRound(2, None, "log")]})
+
+
+def test_rfi_round_inputs(store, clock, rfi_factory):
+    r, _ = _round_rfi(store, rfi_factory, clock)
+    entries = [{"id": "a1", "model": "rfi", "published": "2026-11-01T12:00:00Z",
+                "differences": []}]
+    store.set_activity_log(P, {r["id"]: ("sig", None, entries)})
+    got = store.rfi_round_inputs(P, [r["id"], "missing"])
+    assert set(got) == {r["id"]}
+    one = got[r["id"]]
+    assert one["data"]["status"] == "open" and one["log"] == entries
+    assert one["logCurrent"] is True and len(one["rounds"]) == 2
+    assert one["nyaFirstSeenAt"] is not None and one["firstSeenAt"] is not None

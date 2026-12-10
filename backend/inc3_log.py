@@ -19,6 +19,7 @@ from backend.named_fields import CCD_NUMBERS, TRADE_PARTNER, NamedField, find_fi
 from backend.review_time import DEFAULTS as REVIEW_TIME_DEFAULTS
 from backend.review_time import ReviewTime, due_date
 from backend.rfi_columns import parse_ts
+from backend.rfi_rounds import round_label
 
 PT = ZoneInfo("America/Los_Angeles")
 # the due column's key in a log row: the master sheet's header slot, whatever the project's
@@ -136,6 +137,14 @@ def rounds_note(n: int) -> str | None:
             "round, Response and Engr from the latest.")
 
 
+def round_note(n: int) -> str | None:
+    """The note of a review round NYA answered `n` > 1 times inside the round (else None)."""
+    if n <= 1:
+        return None
+    return (f"NYA answered this round {n} times: Returned is the first answer, Response and "
+            "Engr the latest.")
+
+
 def returned_at(data: dict, received: datetime | None, user_id: str | None) -> datetime | None:
     """First response by `user_id` (NYA) created at/after `received`, else `answeredAt`."""
     return first_response_at(data, received, user_id) or _ts(data.get("answeredAt"))
@@ -219,14 +228,32 @@ def _iso(d: date | None) -> str | None:
     return d.isoformat() if d else None
 
 
+def _window(data: dict, start: datetime | None, end: datetime | None) -> dict:
+    """`data` with only the responses created in `[start, end)` (a review round's)."""
+    def inside(r) -> bool:
+        at = _ts(r.get("createdAt")) if isinstance(r, dict) else None
+        return at is not None and (start is None or at >= start) and (end is None or at < end)
+    return {**data, "responses": [r for r in data.get("responses") or [] if inside(r)]}
+
+
 def log_row(row: dict, *, user_id: str | None, received: datetime | None,
             attachment_names, fields: LogFields,
-            review_time: ReviewTime | None = None) -> dict:
+            review_time: ReviewTime | None = None, round_no: int | None = None,
+            round_start: datetime | None = None, round_end: datetime | None = None,
+            responses: list | None = None) -> dict:
     """One sheet row. `row` is the flattened view row with the raw RFI fields (responses,
     answeredAt, officialResponse, dueDate, locations as names, custom attributes as labels);
     `received` is the "received by NYA" time (activity log, else openedAt/createdAt);
     `fields`: the project's custom fields the log reads (`log_fields`); `review_time`: the
-    project's RFI review time for the due column (None = the default, 7 calendar days)."""
+    project's RFI review time for the due column (None = the default, 7 calendar days).
+    A review round's row (`round_no`, a reopened RFI, `rfi_rounds`): the RFI's `responses`
+    cut to the round's window `[round_start, round_end)` (Returned, Response, Engr and the
+    answered-twice note read only the round's), the RFI Number "4487.1 (reopened)" from round
+    2 on; an earlier round's row has no ACC answer date or official response (blanked on the
+    row)."""
+    if round_no is not None:
+        row = _window({**row, "responses": responses if responses is not None
+                       else row.get("responses")}, round_start, round_end)
     rec = pt_date(received)
     returned = pt_date(returned_at(row, received, user_id))
     text = response_text(row, user_id)
@@ -235,7 +262,8 @@ def log_row(row: dict, *, user_id: str | None, received: datetime | None,
     trade = row.get(trade_key) if trade_key else None
     out = {c: "" for c in COLUMNS}
     out.update({
-        "RFI Number": rfi_number(row.get("customIdentifier")),
+        "RFI Number": (rfi_number(row.get("customIdentifier")) if not round_no
+                       else round_label(rfi_number(row.get("customIdentifier")), round_no)),
         "Description": str(row.get("title") or ""),
         "SEQ": seq_text(row.get("locations"), row.get("title")),
         # an unnamed option shows as such ("Unnamed option 2"): a blank would read as "none"
@@ -255,7 +283,7 @@ def log_row(row: dict, *, user_id: str | None, received: datetime | None,
     out["_suggested"] = [SUGGESTED_COLUMN] if out[SUGGESTED_COLUMN] else []
     out["_blank"] = fields.blank()
     out["_rounds"] = rounds = nya_rounds(row, received, user_id)
-    note = rounds_note(rounds)
+    note = rounds_note(rounds) if not round_no else round_note(rounds)
     if note is not None:
         out["_roundsNote"] = note
     return out

@@ -180,6 +180,21 @@ describe("Excel exports, as written", () => {
     expect(await readBack(wb)).toMatchSnapshot();
   });
 
+  it("INC 3 log of a reopened RFI: one row per review round, older round first", async () => {
+    const log = (over = {}) => ({
+      "Hot RFIs": "", "RFI Number": "4487.1", Description: "INC 3 - NMA", "RFI Rec'd": "2026-08-24", "Due (+7 days)": "2026-08-31",
+      Returned: "2026-08-26", "Days Held": 2, Response: "[AG] NMA required.", Engr: "AG, AM, AZ", "INFO/NMA/ACD/RFI": "NMA", ...over,
+    });
+    const items = [
+      { id: "abc~2", rfiId: "abc", round: 2, roundCount: 2, isCurrentRound: true,
+        inc3Log: log({ "RFI Number": "4487.1 (reopened)", "RFI Rec'd": "2026-09-08", "Due (+7 days)": "2026-09-15", Returned: "2026-09-08", "Days Held": 0, Response: "[AG] No NMA required.", Engr: "AG, VK" }) },
+      { id: "abc", rfiId: "abc", round: 1, roundCount: 2, isCurrentRound: false, inc3Log: log() },
+    ];
+    const rows = buildInc3LogRows(items);
+    const wb = buildInc3LogWorkbook(Excel, rows, AT, { group: "all", blank: blankInc3LogColumns(items), rounds: roundsSummary(rows) });
+    expect(await readBack(wb)).toMatchSnapshot();
+  });
+
   it("Submittals log: OVERDUE, dates, header notes, subject", async () => {
     const layout = {
       id: "inc3-submittals", name: "Submittals log", headers: [...SUBMITTAL_LOG_HEADERS],

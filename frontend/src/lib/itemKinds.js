@@ -42,11 +42,15 @@ export const KIND_UI = freeze({
       open: freeze({ background: "#ecfdf5" }),
       openrev1: freeze({ background: "#fffbeb" }),
       openrev2: freeze({ background: "#fffbeb" }),
+      // an earlier review round of a reopened RFI (as a superseded submittal revision)
+      earlierround: freeze({ background: "#f1f5f9" }),
     }),
     legend: freeze([
       freeze({ label: "Open", swatch: "border-emerald-300 bg-emerald-50" }),
       freeze({ label: "Revision requested (Open Rev. 1/2)", swatch: "border-amber-300 bg-amber-50" }),
     ]),
+    // shown only when the rows hold an earlier round (`legendFor`)
+    earlierLegend: freeze({ label: "Earlier round: a reopened RFI's earlier review round; its newer round is its own row", swatch: "border-slate-300 bg-slate-100" }),
     // the row key that tells whether there are files to download
     downloadKey: "virtualFolderUrn",
     // the title of the group switch: what its counts count
@@ -124,13 +128,17 @@ export function rowTint(kind, row) {
 
 /**
  * How a row is named anywhere in the UI (cells, lists, toasts, errors, file names). RFIs: the
- * number as today ("" without one). A submittal revision row: the number + "rev" + its
+ * number as today ("" without one); a later review round of a reopened RFI adds the server's
+ * words ("4487.1 (reopened)", "4487.1 (reopened 2)"). A submittal revision row: the number + "rev" + its
  * revision ("03 30 00-12 rev 2", "No number rev 0"), so two rows of one submittal never read
  * alike; a row without a revision (an older answer) reads as its number. Never the row id.
  */
 export function numberLabel(row, ui = KIND_UI[DEFAULT_KIND]) {
   const number = row?.[ui.numberKey];
-  if (ui.kind === DEFAULT_KIND) return number || "";
+  if (ui.kind === DEFAULT_KIND) {
+    const suffix = roundSuffix(row);
+    return suffix ? `${number || ui.noNumber}${suffix}` : number || "";
+  }
   const rev = row?.revision;
   if (!Number.isInteger(rev) || rev < 0) return number || "";
   return `${number || ui.noNumber} rev ${rev}`;
@@ -138,6 +146,73 @@ export function numberLabel(row, ui = KIND_UI[DEFAULT_KIND]) {
 
 /** An earlier revision row (the server's `isCurrentRevision: false`); never an RFI. */
 export const isSuperseded = (row) => row?.isCurrentRevision === false;
+
+/**
+ * A review round row of a reopened RFI: its round (1-based) when the server sent one, else
+ * null (an RFI never reopened carries no round keys).
+ */
+export const roundOf = (row) => (Number.isInteger(row?.round) && row.round >= 1 ? row.round : null);
+
+/** An earlier review round row of a reopened RFI (the server's `isCurrentRound: false`). */
+export const isEarlierRound = (row) => row?.isCurrentRound === false && roundOf(row) !== null;
+
+/**
+ * The words a later round adds to the RFI number, as the server's `round_label` and NYA's log:
+ * round 2 " (reopened)", round 3 " (reopened 2)"; round 1 (and an RFI without rounds) "".
+ */
+export function roundSuffix(row) {
+  const n = roundOf(row);
+  if (n === null || n < 2) return "";
+  return n === 2 ? " (reopened)" : ` (reopened ${n - 1})`;
+}
+
+/**
+ * The quiet second line under a round row's number: "Earlier round · 1 of 2" on an earlier
+ * round, "Round 2 of 2" on the current one; "" for an RFI without rounds.
+ */
+export function roundHint(row) {
+  const n = roundOf(row);
+  if (n === null) return "";
+  const of = Number.isInteger(row?.roundCount) && row.roundCount >= n ? ` of ${row.roundCount}` : "";
+  return isEarlierRound(row) ? `Earlier round · ${n}${of}` : `Round ${n}${of}`;
+}
+
+/**
+ * The table row key of round `round` of RFI `rfiId` (backend `rfi_rounds.row_key`): round 1 is
+ * the bare RFI id, a later round "<rfi id>~<n>". Used only to open a round's row (detail panel,
+ * a link's `round`); never shown. Not an id or a bad round -> null.
+ */
+export function roundRowKey(rfiId, round) {
+  if (typeof rfiId !== "string" || !rfiId || rfiId.includes("~") || !Number.isInteger(round) || round < 1) return null;
+  return round === 1 ? rfiId : `${rfiId}~${round}`;
+}
+
+// "round" must follow a space: "4487-round2" stays a number
+const ROUND_TAIL = /^(.*?)\s+round\s*(\d{1,3})$/i;
+// the row's own name, copied from the table: "4487.1 (reopened)" = round 2, "(reopened 2)" = 3
+const REOPENED_TAIL = /^(.*?)\s*\(\s*reopened(?:\s+(\d{1,3}))?\s*\)$/i;
+
+/**
+ * Typed text with a trailing review round -> {number, round}: "4487.1 round 2" (round 2),
+ * "4487.1 (reopened)" (round 2), "4487.1 (reopened 2)" (round 3); anything else -> {number:
+ * text (trimmed), round: null}. The number alone is what Find searches.
+ */
+export function splitRound(text) {
+  const s = String(text ?? "").trim();
+  const m = ROUND_TAIL.exec(s);
+  if (m && m[1].trim() && Number(m[2]) >= 1) return { number: m[1].trim(), round: Number(m[2]) };
+  const r = REOPENED_TAIL.exec(s);
+  if (r && r[1].trim() && (r[2] === undefined || Number(r[2]) >= 1)) {
+    return { number: r[1].trim(), round: r[2] === undefined ? 2 : Number(r[2]) + 1 };
+  }
+  return { number: s, round: null };
+}
+
+/** The kind's legend for the rows shown:RFIs add "Earlier round" only when a row is one. */
+export function legendFor(ui, rows) {
+  if (!ui?.earlierLegend || !(rows || []).some(isEarlierRound)) return ui?.legend ?? [];
+  return [...ui.legend, ui.earlierLegend];
+}
 
 // "rev" must follow a space: "033100-REV2" is a number, never number "033100-" + rev 2
 const REV_TAIL = /^(.*?)\s+rev(?:ision)?\.?\s*(\d{1,4})$/i;

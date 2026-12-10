@@ -1,5 +1,395 @@
 // Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
 
+exports[`Excel exports, as written > INC 3 log of a reopened RFI: one row per review round, older round first 1`] = `
+{
+  "created": "2026-12-06T18:00:00.000Z",
+  "creator": "CA Document Manager",
+  "sheets": [
+    {
+      "columns": [
+        {
+          "width": 16,
+        },
+        {
+          "width": 16,
+        },
+        {
+          "width": 60,
+        },
+        {
+          "width": 16,
+        },
+        {
+          "width": 16,
+        },
+        {
+          "width": 16,
+        },
+        {
+          "width": 13,
+        },
+        {
+          "width": 13,
+        },
+        {
+          "width": 13,
+        },
+        {
+          "width": 13,
+        },
+        {
+          "width": 16,
+        },
+        {
+          "width": 16,
+        },
+        {
+          "width": 60,
+        },
+        {
+          "width": 16,
+        },
+        {
+          "width": 16,
+        },
+        {
+          "width": 16,
+        },
+        {
+          "width": 16,
+        },
+        {
+          "width": 16,
+        },
+        {
+          "width": 16,
+        },
+        {
+          "width": 16,
+        },
+        {
+          "width": 16,
+        },
+      ],
+      "frozen": 1,
+      "name": "RFIs",
+      "rows": [
+        {
+          "cells": [
+            {
+              "c": 1,
+              "font": {
+                "bold": true,
+              },
+              "value": "Hot RFIs",
+            },
+            {
+              "c": 2,
+              "font": {
+                "bold": true,
+              },
+              "value": "RFI Number",
+            },
+            {
+              "c": 3,
+              "font": {
+                "bold": true,
+              },
+              "value": "Description",
+            },
+            {
+              "c": 4,
+              "font": {
+                "bold": true,
+              },
+              "value": "Detail Ref",
+            },
+            {
+              "c": 5,
+              "font": {
+                "bold": true,
+              },
+              "value": "SEQ",
+            },
+            {
+              "c": 6,
+              "font": {
+                "bold": true,
+              },
+              "value": "Trade Partner",
+            },
+            {
+              "c": 7,
+              "font": {
+                "bold": true,
+              },
+              "value": "RFI Rec'd",
+            },
+            {
+              "c": 8,
+              "font": {
+                "bold": true,
+              },
+              "value": "Due (+7 days)",
+            },
+            {
+              "c": 9,
+              "font": {
+                "bold": true,
+              },
+              "value": "Due (ACC)",
+            },
+            {
+              "c": 10,
+              "font": {
+                "bold": true,
+              },
+              "value": "Returned",
+            },
+            {
+              "c": 11,
+              "font": {
+                "bold": true,
+              },
+              "value": "Days Held",
+            },
+            {
+              "c": 12,
+              "font": {
+                "bold": true,
+              },
+              "value": "Critical enough to merit R&R request or Review in Schuff Record shops? (Y/N)",
+            },
+            {
+              "c": 13,
+              "font": {
+                "bold": true,
+              },
+              "value": "Response",
+            },
+            {
+              "c": 14,
+              "font": {
+                "bold": true,
+              },
+              "value": "Engr",
+            },
+            {
+              "c": 15,
+              "font": {
+                "bold": true,
+              },
+              "value": "SSK#",
+            },
+            {
+              "c": 16,
+              "font": {
+                "bold": true,
+              },
+              "value": "version",
+            },
+            {
+              "c": 17,
+              "font": {
+                "bold": true,
+              },
+              "value": "Addl Notes",
+            },
+            {
+              "c": 18,
+              "font": {
+                "bold": true,
+              },
+              "value": "Drawing / Spec Impact",
+            },
+            {
+              "c": 19,
+              "font": {
+                "bold": true,
+              },
+              "value": "INFO/NMA/ACD/RFI",
+            },
+            {
+              "c": 20,
+              "font": {
+                "bold": true,
+              },
+              "value": "CCD #",
+            },
+            {
+              "c": 21,
+              "font": {
+                "bold": true,
+              },
+              "value": "NMA/ACD #",
+            },
+          ],
+          "height": null,
+          "n": 1,
+        },
+        {
+          "cells": [
+            {
+              "c": 2,
+              "value": "4487.1",
+            },
+            {
+              "c": 3,
+              "value": "INC 3 - NMA",
+            },
+            {
+              "c": 7,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "numFmt": "mm/dd/yyyy",
+              "value": {
+                "date": "2026-08-24T00:00:00.000Z",
+              },
+            },
+            {
+              "c": 8,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "numFmt": "mm/dd/yyyy",
+              "value": {
+                "date": "2026-08-31T00:00:00.000Z",
+              },
+            },
+            {
+              "c": 10,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "numFmt": "mm/dd/yyyy",
+              "value": {
+                "date": "2026-08-26T00:00:00.000Z",
+              },
+            },
+            {
+              "c": 11,
+              "value": 2,
+            },
+            {
+              "c": 13,
+              "value": "[AG] NMA required.",
+            },
+            {
+              "c": 14,
+              "value": "AG, AM, AZ",
+            },
+            {
+              "c": 19,
+              "value": "NMA",
+            },
+          ],
+          "height": null,
+          "n": 2,
+        },
+        {
+          "cells": [
+            {
+              "c": 2,
+              "value": "4487.1 (reopened)",
+            },
+            {
+              "c": 3,
+              "value": "INC 3 - NMA",
+            },
+            {
+              "c": 7,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "numFmt": "mm/dd/yyyy",
+              "value": {
+                "date": "2026-09-08T00:00:00.000Z",
+              },
+            },
+            {
+              "c": 8,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "numFmt": "mm/dd/yyyy",
+              "value": {
+                "date": "2026-09-15T00:00:00.000Z",
+              },
+            },
+            {
+              "c": 10,
+              "font": {
+                "color": {
+                  "theme": 1,
+                },
+                "family": 2,
+                "name": "Calibri",
+                "scheme": "minor",
+                "size": 11,
+              },
+              "numFmt": "mm/dd/yyyy",
+              "value": {
+                "date": "2026-09-08T00:00:00.000Z",
+              },
+            },
+            {
+              "c": 11,
+              "value": 0,
+            },
+            {
+              "c": 13,
+              "value": "[AG] No NMA required.",
+            },
+            {
+              "c": 14,
+              "value": "AG, VK",
+            },
+            {
+              "c": 19,
+              "value": "NMA",
+            },
+          ],
+          "height": null,
+          "n": 3,
+        },
+      ],
+    },
+  ],
+  "subject": "Show: All",
+}
+`;
+
 exports[`Excel exports, as written > INC 3 log: master headers, dates, suggested italic + note, rounds bold + notes, blank and team notes 1`] = `
 {
   "created": "2026-12-06T18:00:00.000Z",

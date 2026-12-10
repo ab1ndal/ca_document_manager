@@ -18,8 +18,8 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool, PoolTimeout
 
 from backend import cell_locks as cl
-from backend import db, item_kinds, submittal_revisions
-from backend.history import last_open_round_at
+from backend import db, item_kinds, rfi_rounds, submittal_revisions
+from backend.history import last_open_round_at, log_is_current
 from backend import firm_rules as fr
 from backend import internal_columns as ic
 from backend import people_directory as pd
@@ -174,8 +174,13 @@ _RFI_FIELDS = (("r", "data"), ("r", "first_seen_at"), ("r", "became_candidate_at
                ("r", "acc_updated_at"), ("r", "has_detail"), ("r", "deleted_at"),
                ("d", "view_group"), ("d", "nya_first_seen_at"), ("d", "nya_seen_source"),
                ("d", "history_inaccessible_at"), ("d", "nya_observed_at"))
-_RFI_NAMES = ", ".join(col for _, col in _RFI_FIELDS)
-_RFI_COLS = ", ".join(f"{alias}.{col}" for alias, col in _RFI_FIELDS)
+# + the RFI's stored review rounds (migration 30) as one JSON array (NULL = none), round order
+_RFI_ROUNDS_SQL = ("(SELECT jsonb_agg(jsonb_build_array(x.round_no, x.started_at, x.start_source,"
+                   " x.received_at, x.nya_first_seen_at, x.first_seen_at) ORDER BY x.round_no)"
+                   " FROM rfi_rounds x WHERE x.project_id = r.project_id AND x.rfi_id = r.id)")
+_RFI_NAMES = ", ".join(col for _, col in _RFI_FIELDS) + ", rfi_rounds_json"
+_RFI_COLS = (", ".join(f"{alias}.{col}" for alias, col in _RFI_FIELDS)
+             + f", {_RFI_ROUNDS_SQL} AS rfi_rounds_json")
 _RFI_FROM = ("rfis r LEFT JOIN rfi_derived d"
              " ON d.project_id = r.project_id AND d.rfi_id = r.id")
 # An activity log stored before entries kept `model`, or not a JSON array (old format: counts
@@ -307,11 +312,12 @@ def _like_prefix(text: str) -> str:
 
 def _rfi(row) -> StoredRfi:
     (data, first_seen, became, updated, has_detail, deleted, group, nya_first, nya_src,
-     hidden_at, observed_at) = row
+     hidden_at, observed_at, rounds) = row
     return StoredRfi(data=data, first_seen_at=first_seen, became_candidate_at=became,
                      acc_updated_at=updated, has_detail=has_detail, deleted_at=deleted,
                      view_group=group, nya_first_seen_at=nya_first, nya_seen_source=nya_src,
-                     history_inaccessible_at=hidden_at, nya_observed_at=observed_at)
+                     history_inaccessible_at=hidden_at, nya_observed_at=observed_at,
+                     rounds=rfi_rounds.rounds_from_json(rounds) if rounds else ())
 
 
 def _creds(row, box: SecretBox) -> Credentials | None:
@@ -467,6 +473,7 @@ _GEN_PART = ("(SELECT count(*) || ':' || COALESCE(sum(xmin::text::bigint), 0)"
 _RFI_KIND = "item_kind = 'rfi'"
 _GEN_ROWS = (("rfis", "project_id = %(p)s"),
              ("rfi_derived", "project_id = %(p)s"),
+             ("rfi_rounds", "project_id = %(p)s"),
              ("view_decisions", "project_id = %(p)s AND view_id NOT IN (SELECT id FROM views"
                                 " WHERE project_id = %(p)s AND item_kind <> 'rfi')"))
 _GEN_CONTEXT = (("review_decisions", "project_id = %(p)s"),
@@ -1065,7 +1072,11 @@ def _sub_row_rev(row) -> SubmittalRow:
 
 
 # `rfi_versions`: the row versions of the rfis row and its derived row
-_ROW_VERSION_SQL = "r.xmin::text || '.' || COALESCE(d.xmin::text, '-')"
+# + the xmin of the RFI's stored rounds (migration 30) when it has any (unchanged otherwise)
+_ROW_VERSION_SQL = ("r.xmin::text || '.' || COALESCE(d.xmin::text, '-')"
+                    " || COALESCE('.' || (SELECT string_agg(x.xmin::text, ',' ORDER BY"
+                    " x.round_no) FROM rfi_rounds x WHERE x.project_id = r.project_id"
+                    " AND x.rfi_id = r.id), '')")
 
 
 class PostgresStore:
@@ -5207,11 +5218,119 @@ class PostgresStore:
                         "ids": [batch[k] for k in at], "g": [grp[k] for k in at],
                         "inv": [inv[k] for k in at], "ds": [ds[k] for k in at],
                         "orr": [orr[k] for k in at]})
+                # review rounds (migration 30): a reopen the sync saw starts a round at the
+                # row's previous write (`rfi_rounds.observe_reopen`)
+                reopened = {batch[k]: old[batch[k]].written_at for k in at
+                            if batch[k] in old and rfi_rounds.is_reopen(
+                                old[batch[k]].status, cols[k]["status"])
+                            and old[batch[k]].written_at is not None}
+                if reopened:
+                    self._observe_reopens(conn, project_id, reopened, now)
                 if detail:  # a detail read clears the flag, identical payloads included
                     conn.execute(
                         "UPDATE rfi_derived SET detail_stale = false WHERE project_id = %s"
                         " AND rfi_id = ANY(%s) AND detail_stale", (project_id, batch))
         return written
+
+    # ------------------------------------------------------------ review rounds (migration 30)
+
+    @staticmethod
+    def _stored_rounds(conn, project_id, ids) -> dict[str, list]:
+        got: dict[str, list] = {}
+        for r in conn.execute(
+                "SELECT rfi_id, round_no, started_at, start_source, received_at,"
+                " nya_first_seen_at, first_seen_at FROM rfi_rounds"
+                " WHERE project_id = %s AND rfi_id = ANY(%s) ORDER BY rfi_id, round_no",
+                (project_id, sorted(ids))).fetchall():
+            got.setdefault(r[0], []).append(rfi_rounds.RfiRound(*r[1:]))
+        return got
+
+    def _observe_reopens(self, conn, project_id, starts: dict, now) -> None:
+        """In the upsert's transaction (rfis rows locked): the rounds after each observed
+        reopen, new rows only (`rfi_rounds.observe_reopen`)."""
+        stored = self._stored_rounds(conn, project_id, starts)
+        plans = {}
+        for rid, start in starts.items():
+            have = stored.get(rid) or []
+            after = rfi_rounds.observe_reopen(have, start, now)
+            if len(after) > len(have):
+                plans[rid] = after[len(have):]
+        if plans:
+            self._write_rounds(conn, project_id, plans, now)
+
+    _ROUNDS_UPSERT = (
+        "INSERT INTO rfi_rounds (project_id, rfi_id, round_no, started_at, start_source,"
+        "  received_at, nya_first_seen_at, first_seen_at, updated_at)"
+        " SELECT %(pid)s, x.r, x.n, x.s, x.src, x.rec, x.mark, COALESCE(x.fs, %(now)s), %(now)s"
+        " FROM unnest(%(r)s::text[], %(n)s::int[], %(s)s::timestamptz[], %(src)s::text[],"
+        "  %(rec)s::timestamptz[], %(mark)s::timestamptz[], %(fs)s::timestamptz[])"
+        "  AS x(r, n, s, src, rec, mark, fs)"
+        " ON CONFLICT (project_id, rfi_id, round_no) DO UPDATE SET"
+        "  started_at = excluded.started_at, start_source = excluded.start_source,"
+        "  received_at = excluded.received_at, nya_first_seen_at = excluded.nya_first_seen_at,"
+        "  updated_at = excluded.updated_at"
+        " WHERE (rfi_rounds.started_at, rfi_rounds.start_source, rfi_rounds.received_at,"
+        "  rfi_rounds.nya_first_seen_at) IS DISTINCT FROM (excluded.started_at,"
+        "  excluded.start_source, excluded.received_at, excluded.nya_first_seen_at)"
+        " RETURNING 1")
+
+    def _write_rounds(self, conn, project_id, plans: dict, now) -> int:
+        items = [(str(rid), r) for rid, rounds in sorted(plans.items()) for r in rounds]
+        if not items:
+            return 0
+        rows = conn.execute(self._ROUNDS_UPSERT, {
+            "pid": project_id, "now": now, "r": [i[0] for i in items],
+            "n": [i[1].round_no for i in items], "s": [i[1].started_at for i in items],
+            "src": [i[1].start_source for i in items],
+            "rec": [i[1].received_at for i in items],
+            "mark": [i[1].nya_first_seen_at for i in items],
+            "fs": [i[1].first_seen_at for i in items]}).fetchall()
+        return len(rows)
+
+    def upsert_rfi_rounds(self, project_id, rounds) -> int:
+        plans = {str(rid): list(v) for rid, v in (rounds or {}).items() if v}
+        rfi_rounds.check_plans(plans)  # a bad id, round or source: ValueError, nothing written
+        if not plans:
+            return 0
+        with self._tx() as conn:
+            return self._write_rounds(conn, project_id, plans, self.now())
+
+    def rfi_round_inputs(self, project_id, ids) -> dict[str, dict]:
+        ids = sorted({str(i) for i in ids})
+        if not ids:
+            return {}
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT r.id, r.data, d.activity_entries, d.received_at_v2,"
+                "  d.nya_first_seen_at, r.first_seen_at FROM rfis r LEFT JOIN rfi_derived d"
+                "  ON d.project_id = r.project_id AND d.rfi_id = r.id"
+                " WHERE r.project_id = %s AND r.id = ANY(%s)", (project_id, ids)).fetchall()
+            stored = self._stored_rounds(conn, project_id, [r[0] for r in rows])
+        return {r[0]: {"data": r[1], "log": r[2], "logCurrent": log_is_current(r[2]),
+                       "receivedAt": r[3], "nyaFirstSeenAt": r[4], "firstSeenAt": r[5],
+                       "rounds": tuple(stored.get(r[0]) or ())} for r in rows}
+
+    def rfi_round_ids(self, project_id, since=None) -> list[str]:
+        sql = ("SELECT DISTINCT x.rfi_id COLLATE \"C\" AS rid FROM rfi_rounds x JOIN rfis r"
+               " ON r.project_id = x.project_id AND r.id = x.rfi_id"
+               " WHERE x.project_id = %s")
+        params: tuple = (project_id,)
+        if since is not None:
+            sql += " AND r.row_updated_at >= %s"
+            params = (project_id, since)
+        with self._tx() as conn:
+            rows = conn.execute(sql + " ORDER BY rid", params).fetchall()
+        return [r[0] for r in rows]
+
+    def rfi_rounds_health(self, project_id) -> dict:
+        with self._tx() as conn:
+            (n,) = conn.execute(
+                f"SELECT count(*) FROM {_RFI_FROM} WHERE r.project_id = %s"
+                " AND r.deleted_at IS NULL AND d.nya_first_seen_at IS NOT NULL"
+                f" AND NOT {_IGNORED_SQL} AND EXISTS (SELECT 1 FROM rfi_rounds x"
+                " WHERE x.project_id = r.project_id AND x.rfi_id = r.id"
+                " AND x.start_source = 'sync')", (project_id,)).fetchone()
+        return {"unsplit": int(n)}
 
     def upsert_search_rows(self, project_id, rows, *, scope=None, involved=None) -> int:
         return self._upsert(project_id, rows, detail=False, scope=scope, involved=involved)

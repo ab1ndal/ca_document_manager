@@ -1,5 +1,5 @@
-import React, { useEffect, useId, useState } from "react";
-import { Download } from "lucide-react";
+import React, { useCallback, useEffect, useId, useRef, useState } from "react";
+import { Copy, Download } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/Badges";
 import ItemDetailShell from "@/components/detail/ItemDetailShell";
@@ -14,7 +14,7 @@ import {
   Section,
   When,
 } from "@/components/detail/DetailParts";
-import { AccDisconnectedError, NotFoundError, TimeoutError, isAbortError, unavailableText } from "@/lib/api";
+import { AccDisconnectedError, NotFoundError, TimeoutError, carryForward, isAbortError, unavailableText, undoCarryForward } from "@/lib/api";
 import {
   attachmentList,
   downloadErrorText,
@@ -30,6 +30,8 @@ import {
 } from "@/lib/attachments";
 import { formatCalendarDate, formatDate, formatDateTime } from "@/lib/dates";
 import { statusLabel, userName } from "@/lib/labels";
+import { isEarlierRound, numberLabel, roundOf, roundRowKey } from "@/lib/itemKinds";
+import { CARRY_HELP, carriedText, carryButtonText, carryErrorText, carryUndoneText } from "@/lib/internalColumnsPanel";
 import {
   attachmentSummary,
   changeText,
@@ -43,11 +45,19 @@ import {
   involvementText,
   peopleRows,
   rfiDetailPath,
+  previousNyaRound,
+  responsesByRound,
+  roundOfDetail,
+  roundStartText,
+  roundsNewestFirst,
   sortResponses,
 } from "@/lib/rfiDetail";
 
 // shared with every kind's panel (DetailParts); still importable from here
 export { DownloadMessage };
+
+// an earlier review round row: ACC keeps its due date only for the current round
+const EARLIER_ACC_NOTE = "Earlier round: ACC keeps this only for the current round";
 
 const DUE_TONE = {
   overdue: "border-rose-200 bg-rose-50 text-rose-800",
@@ -110,9 +120,9 @@ function ResponseFiles({ files, canDownload, api, rfiId }) {
   );
 }
 
-function Responses({ responses, people, detail, canDownload, api, rfiId }) {
+function Responses({ responses, people, detail, canDownload, api, rfiId, empty = "No responses yet." }) {
   const list = sortResponses(responses);
-  if (!list.length) return <Muted>No responses yet.</Muted>;
+  if (!list.length) return <Muted>{empty}</Muted>;
   return (
     <ol className="space-y-4">
       {list.map((r, i) => {
@@ -281,12 +291,150 @@ function Attachments({ rfi, detail, canDownload, api }) {
   );
 }
 
+const reducedMotion = () => !!window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+
+/** A quiet link-style button that opens another review round row of the same RFI. */
+function OpenRound({ round, onOpen }) {
+  return (
+    <button
+      type="button"
+      onClick={() => onOpen(round)}
+      className="rounded-sm text-xs font-semibold text-sky-700 underline underline-offset-2 hover:text-sky-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600"
+    >
+      Open round {round.round}
+    </button>
+  );
+}
+
+/**
+ * A reopened RFI's responses, one block per review round, newest round first (as the submittal
+ * panel's review rounds): its dates, then the responses created in it. `focus` (the round the
+ * panel opened on) reads "This row", is set off by a sky border and scrolls into view; another
+ * round NYA took part in offers "Open round N" (`onOpenRound(round)`). `responded` = NYA's
+ * first response of the focus round (the detail knows it for that round only).
+ */
+function RoundResponses({ rounds, focus, responded, responses, onOpenRound, ...rest }) {
+  const list = roundsNewestFirst(rounds);
+  const byRound = responsesByRound(responses, rounds);
+  const focusRef = useRef(null);
+  useEffect(() => {
+    focusRef.current?.scrollIntoView?.({ block: "nearest", behavior: reducedMotion() ? "auto" : "smooth" });
+  }, [focus]);
+  return (
+    <ol aria-label="Review rounds" className="space-y-4">
+      {list.map((r) => {
+        const isFocus = r.round === focus;
+        const dates = [
+          roundStartText(r),
+          r.receivedByNyaAt ? `Received by NYA ${formatDate(r.receivedByNyaAt)}` : r.nyaPart ? "" : "NYA not involved",
+          isFocus && responded ? `Responded by NYA ${formatDate(responded)}` : "",
+        ].filter(Boolean).join(" · ");
+        return (
+          <li
+            key={r.round}
+            ref={isFocus ? focusRef : undefined}
+            aria-current={isFocus ? "true" : undefined}
+            className={`scroll-mt-4 rounded-xl border px-4 py-3 ${isFocus ? "border-sky-300 bg-sky-50/50" : "border-slate-200 bg-white"}`}
+          >
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <h4 className="text-sm font-semibold text-slate-900">
+                Round {r.round}
+                {r.isCurrent ? <span className="ml-1.5 font-medium text-slate-600">current</span> : null}
+              </h4>
+              {isFocus ? <Badge className="border-sky-200 bg-white text-sky-800">This row</Badge> : null}
+              {!isFocus && r.nyaPart && onOpenRound ? <span className="ml-auto"><OpenRound round={r} onOpen={onOpenRound} /></span> : null}
+            </div>
+            {dates ? <p className="mt-0.5 text-xs text-slate-600 tabular-nums">{dates}</p> : null}
+            <div className="mt-3">
+              <Responses responses={byRound.get(r.round)} empty="No responses in this round." {...rest} />
+            </div>
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
+/**
+ * "Copy empty NYA fields from round N" (edit_internal, a later review round row with an earlier
+ * round NYA took part in): the server copies into empty cells only; the toast says what
+ * happened, with Undo.
+ */
+function CarryForward({ api, viewId, itemId, from, onToast, onCarried }) {
+  const [busy, setBusy] = useState(false);
+  const run = async () => {
+    setBusy(true);
+    try {
+      const out = await carryForward(api, viewId, itemId);
+      const cells = Array.isArray(out?.copied) ? out.copied : [];
+      onCarried?.();
+      const fromRound = Number.isInteger(out?.fromRound) ? out.fromRound : from.round;
+      const text = carriedText({ ...(out || {}), fromRound });
+      const undo = async () => {
+        try {
+          const back = await undoCarryForward(api, viewId, itemId, cells);
+          onCarried?.();
+          onToast?.(carryUndoneText(back || {}), "info");
+        } catch (e) {
+          onToast?.(carryErrorText(e, { undo: true, round: true }), "error");
+        }
+      };
+      onToast?.(text, cells.length ? "success" : "info", cells.length ? { action: { label: "Undo", ariaLabel: `Undo: ${text}`, onClick: undo } } : undefined);
+    } catch (e) {
+      onToast?.(carryErrorText(e, { round: true }), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+      <Button type="button" variant="outline" size="sm" onClick={run} disabled={busy} aria-busy={busy || undefined}>
+        <Copy aria-hidden="true" />
+        {busy ? "Copying…" : carryButtonText({ round: from.round })}
+      </Button>
+      <p className="text-xs text-slate-600">{CARRY_HELP}</p>
+    </div>
+  );
+}
+
 /**
  * The RFI's sections under the shared header: due / days open / created / received, question,
- * responses, comments, NYA fields, people, details, attachments and history.
+ * responses, comments, NYA fields, people, details, attachments and history. A reopened RFI
+ * (the detail's `rounds`) groups its responses by review round, opened on the row's round
+ * (`focusRound`); `onOpenRound(target)` opens another round's row ({id, round, rfiId}), `carry`
+ * ({api, viewId, canEdit, onToast, onCarried}) offers the NYA carry-forward on a later round,
+ * and `wantRound` (a link or Find asked for "round N") switches to that round's row once known.
  */
-function RfiBody({ item: rfi, detail, row, error, itemId: rfiId, api, lookups, canDownload, nyaFields }) {
+function RfiBody({
+  item: rfi, detail, row, error, itemId: rfiId, api, lookups, canDownload, nyaFields, onOpenRound = null, wantRound = null, carry = null,
+}) {
   const people = lookups?.people;
+  // a reopened RFI: its rounds and the one this row is (absent: the RFI reads as before)
+  const rounds = Array.isArray(detail?.rounds) && detail.rounds.length ? detail.rounds : null;
+  const focusRound = rounds ? (Number.isInteger(detail.focusRound) ? detail.focusRound : 1) : null;
+  const focusInfo = rounds ? roundOfDetail(rounds, focusRound) : null;
+  const earlier = rounds ? focusInfo?.isCurrent === false : isEarlierRound(row);
+  // the RFI's own id (a round row's key opens the panel; files belong to the RFI)
+  const bareId = detail?.rfi?.id ?? row?.rfiId ?? rfi.id;
+  const from = rounds && carry?.canEdit && carry.viewId ? previousNyaRound(rounds, focusRound) : null;
+  const openRound = useCallback(
+    (r) => {
+      const id = roundRowKey(bareId, r.round);
+      if (id && onOpenRound) onOpenRound({ id, round: r.round, rfiId: bareId });
+    },
+    [bareId, onOpenRound]
+  );
+  // a link or Find asked for another round of this RFI: open that round's row once the detail
+  // names the rounds (once per opened item; a round NYA took no part in has no row: stays here)
+  const asked = useRef(null);
+  useEffect(() => {
+    if (!Number.isInteger(wantRound) || !rounds || !onOpenRound) return;
+    const key = `${rfiId}|${wantRound}`;
+    if (asked.current === key) return;
+    asked.current = key;
+    const target = roundOfDetail(rounds, wantRound);
+    if (target?.nyaPart && target.round !== focusRound) openRound(target);
+  }, [wantRound, rounds, focusRound, rfiId, onOpenRound, openRound]);
   // Due chips only while the RFI is awaiting NYA (the server's `nyaAwaiting`: "With NYA now"
   // and not answered this round); unknown until the stored RFI arrives -> no chip
   const awaiting = typeof detail?.nyaAwaiting === "boolean" ? detail.nyaAwaiting : null;
@@ -320,7 +468,9 @@ function RfiBody({ item: rfi, detail, row, error, itemId: rfiId, api, lookups, c
           ) : null}
         </Fact>
         <Fact label="Due (ACC)">
-          {rfi.dueDate ? formatCalendarDate(rfi.dueDate) : "None"}
+          {earlier ? (
+            <span className="text-slate-600" title={EARLIER_ACC_NOTE}>—<span className="sr-only"> ({EARLIER_ACC_NOTE})</span></span>
+          ) : rfi.dueDate ? formatCalendarDate(rfi.dueDate) : "None"}
           {due ? (
             <span className={`mt-1 flex w-fit rounded-full border px-2 py-0.5 text-[11px] font-semibold ${DUE_TONE[due.kind]}`}>{due.text}</span>
           ) : null}
@@ -334,8 +484,25 @@ function RfiBody({ item: rfi, detail, row, error, itemId: rfiId, api, lookups, c
         {missing("question") ? <Muted>{gap}</Muted> : rfi.question ? <LongText>{rfi.question}</LongText> : <Muted>No question text.</Muted>}
       </Section>
 
-      <Section title="Responses" count={Array.isArray(rfi.responses) ? rfi.responses.length : undefined}>
-        {missing("responses") ? <Muted>{gap}</Muted> : <Responses responses={rfi.responses} people={people} detail={detail} canDownload={canDownload} api={api} rfiId={rfi.id} />}
+      <Section title={rounds ? "Responses by review round" : "Responses"} count={Array.isArray(rfi.responses) ? rfi.responses.length : undefined}>
+        {missing("responses") ? (
+          <Muted>{gap}</Muted>
+        ) : rounds ? (
+          <RoundResponses
+            rounds={rounds}
+            focus={focusRound}
+            responded={detail?.respondedByNyaAt ?? null}
+            responses={rfi.responses}
+            onOpenRound={onOpenRound ? openRound : null}
+            people={people}
+            detail={detail}
+            canDownload={canDownload}
+            api={api}
+            rfiId={bareId}
+          />
+        ) : (
+          <Responses responses={rfi.responses} people={people} detail={detail} canDownload={canDownload} api={api} rfiId={bareId} />
+        )}
       </Section>
 
       {rfi.officialResponse ? (
@@ -359,7 +526,16 @@ function RfiBody({ item: rfi, detail, row, error, itemId: rfiId, api, lookups, c
         )}
       </Section>
 
-      {nyaFields ? <Section title="NYA fields">{nyaFields}</Section> : null}
+      {nyaFields ? (
+        <Section title="NYA fields">
+          {from ? (
+            <div className="mb-3">
+              <CarryForward api={carry.api} viewId={carry.viewId} itemId={rfiId} from={from} onToast={carry.onToast} onCarried={carry.onCarried} />
+            </div>
+          ) : null}
+          {nyaFields}
+        </Section>
+      ) : null}
       <Section title="People">
         {peopleList.length ? <FieldList rows={peopleList} /> : <Muted>{detail ? "No people recorded." : gap}</Muted>}
       </Section>
@@ -408,11 +584,23 @@ function RfiBody({ item: rfi, detail, row, error, itemId: rfiId, api, lookups, c
 }
 
 /** The RFI header: "RFI 05221", its status, the title and why the views list it. */
-function rfiHeader({ item: rfi, detail }) {
-  const ident = rfi.customIdentifier || "";
+function rfiHeader({ item: rfi, detail, row }) {
+  // a review round row names its round ("RFI 4487.1 (reopened)"): the detail's focus round, else
+  // the table row's; an earlier round says so next to the RFI's (current) status
+  const focus = Number.isInteger(detail?.focusRound) ? detail.focusRound : roundOf(row);
+  const info = roundOfDetail(detail?.rounds, focus);
+  const ident = numberLabel({ customIdentifier: rfi.customIdentifier || row?.customIdentifier, round: focus }) || "";
+  const earlier = info ? info.isCurrent === false : isEarlierRound(row);
   return {
     label: `RFI ${ident || "—"}`,
-    badges: rfi.status ? <Badge className="border-slate-200 bg-slate-50 text-slate-700">{statusLabel(rfi.status)}</Badge> : null,
+    badges: earlier ? (
+      <>
+        <Badge className="border-slate-300 bg-slate-100 text-slate-700">Earlier round</Badge>
+        {rfi.status && rfi.status !== "earlierRound" ? <Badge className="border-slate-200 bg-slate-50 text-slate-700">{statusLabel(rfi.status)}</Badge> : null}
+      </>
+    ) : rfi.status ? (
+      <Badge className="border-slate-200 bg-slate-50 text-slate-700">{statusLabel(rfi.status)}</Badge>
+    ) : null,
     title: rfi.title || "Untitled RFI",
     // why the views list it: NYA's first sighting (conditions mode only; none -> no line)
     note: involvementText(detail?.involvement),

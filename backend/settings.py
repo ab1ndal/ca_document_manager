@@ -165,6 +165,10 @@ class Settings:
     # NYA cell locks (docs/superpowers/plans/2026-12-06-cell-lock-live-updates.md). Off: both
     # answer 503 live_off, no live pool or listener is started and value writes ignore locks.
     live_updates: bool = True
+    # RFI_ROUNDS (default on; "0" / "false" / "off" / "no" = off): reopened RFIs as one table
+    # row per review round (docs/runbooks/rfi-review-rounds.md). Off: one row per RFI exactly
+    # as before (views, exports, dashboard, tally); the sync keeps writing `rfi_rounds`.
+    rfi_rounds: bool = True
     # The NYA firm list's Microsoft Entra refresh (docs/runbooks/firm-directory.md):
     # FIRM_DIRECTORY_SOURCE "off" (default: no Graph call ever; CSV upload and manual adds
     # still work) | "graph" (the daily loop and "Refresh now" read Entra);
@@ -279,6 +283,8 @@ class Settings:
             pg_password=pg_password,
             log_format=log_format,
             live_updates=(_get("LIVE_UPDATES") or "1").strip().lower()
+            not in ("0", "false", "off", "no"),
+            rfi_rounds=(_get("RFI_ROUNDS") or "1").strip().lower()
             not in ("0", "false", "off", "no"),
             firm_directory_source=firm_source,
             firm_directory_refresh_hour=firm_hour,

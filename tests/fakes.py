@@ -14,6 +14,7 @@ import threading
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
+from dataclasses import replace as dc_replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable
 
@@ -21,7 +22,7 @@ import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 from backend import cell_locks as cl
-from backend import db
+from backend import db, rfi_rounds
 from backend import firm_rules as fr
 from backend import people_directory as pd
 from backend import internal_columns as ic
@@ -224,6 +225,7 @@ class _Row:
             nya_seen_source=derived.get("nya_seen_source"),
             history_inaccessible_at=derived.get("inaccessible_at"),
             nya_observed_at=derived.get("nya_observed_at"),
+            rounds=tuple(derived.get("rounds") or ()),
         )
 
 
@@ -3190,6 +3192,7 @@ class InMemoryStore:
                 continue
             prev = derived.get(rid) or {}
             was_deleted = old.deleted_at is not None
+            prev_status, prev_written = old.columns["status"], old.row_updated_at
             stale = detail_stale_after(
                 detail=detail, is_new=False, prev_status=old.columns["status"],
                 new_status=cols["status"], prev_stale=bool(prev.get("detail_stale")))
@@ -3204,10 +3207,86 @@ class InMemoryStore:
                 old.became_candidate_at = now
             self._write_involvement(derived, rid, inv, grp, user, now, stale=stale,
                                     open_round_at=orr)
+            if rfi_rounds.is_reopen(prev_status, cols["status"]) and prev_written is not None:
+                # review rounds (migration 30): the reopen starts a round at the row's
+                # previous write (`rfi_rounds.observe_reopen`), new rows only
+                e = self._derived_row(derived, rid)
+                have = list(e.get("rounds") or ())
+                after = rfi_rounds.observe_reopen(have, prev_written, now)
+                if len(after) > len(have):
+                    e["rounds"] = tuple(after)
             written += 1
         if written:
             self._moved(rows=True)  # unchanged rows write nothing (Postgres: IS DISTINCT FROM)
         return written
+
+    # ------------------------------------------------------------ review rounds (migration 30)
+
+    def upsert_rfi_rounds(self, project_id, rounds) -> int:
+        plans = {str(rid): list(v) for rid, v in (rounds or {}).items() if v}
+        rfi_rounds.check_plans(plans)
+        with self._lock:
+            d = self._derived.setdefault(project_id, {})
+            now = self.now()
+            written = 0
+            for rid, planned in sorted(plans.items()):
+                e = self._derived_row(d, rid)
+                have = {r.round_no: r for r in e.get("rounds") or ()}
+                mine = 0
+                for r in planned:
+                    old = have.get(r.round_no)
+                    if old is None:
+                        have[r.round_no] = dc_replace(r, first_seen_at=r.first_seen_at or now)
+                    elif not old.same_values(r):
+                        have[r.round_no] = dc_replace(r, first_seen_at=old.first_seen_at)
+                    else:
+                        continue
+                    mine += 1
+                if mine:
+                    e["rounds"] = tuple(have[n] for n in sorted(have))
+                    written += mine
+            if written:
+                self._moved(rows=True)
+            return written
+
+    def rfi_round_inputs(self, project_id, ids) -> dict[str, dict]:
+        with self._lock:
+            d = self._derived.get(project_id, {})
+            out = {}
+            for rid in sorted({str(i) for i in ids}):
+                r = self._rfis.get((project_id, rid))
+                if r is None:
+                    continue
+                e = d.get(rid) or {}
+                log = copy.deepcopy(e.get("acts")) if e.get("acts") is not None else None
+                out[rid] = {"data": copy.deepcopy(r.data), "log": log,
+                            "logCurrent": log_is_current(log),
+                            "receivedAt": e.get("received_v2"),
+                            "nyaFirstSeenAt": e.get("nya_first_seen_at"),
+                            "firstSeenAt": r.first_seen_at,
+                            "rounds": tuple(e.get("rounds") or ())}
+            return out
+
+    def rfi_round_ids(self, project_id, since=None) -> list[str]:
+        with self._lock:
+            d = self._derived.get(project_id, {})
+            out = [rid for rid, e in d.items() if e.get("rounds")
+                   and (project_id, rid) in self._rfis
+                   and (since is None or (self._rfis[(project_id, rid)].row_updated_at
+                                          or datetime.min.replace(tzinfo=UTC)) >= since)]
+            return sorted(out, key=lambda x: x.encode("utf-8"))
+
+    def rfi_rounds_health(self, project_id) -> dict:
+        with self._lock:
+            d = self._derived.get(project_id, {})
+            n = 0
+            for (p, rid), r in self._rfis.items():
+                e = d.get(rid) or {}
+                if (p != project_id or r.deleted_at is not None
+                        or e.get("nya_first_seen_at") is None or self._ignored(r, e)):
+                    continue
+                n += any(x.start_source == "sync" for x in e.get("rounds") or ())
+            return {"unsplit": n}
 
     def _write_involvement(self, derived, rid, inv, grp, user, now, *, stale,
                            observed=True, open_round_at=...) -> None:
@@ -4924,6 +5003,8 @@ _GENERATION_NEUTRAL = frozenset({
     "prune_sync_runs",
     "try_sync_lock", "view_generation", "rfi_versions",
     "rfi_rows_versioned",
+    # review rounds (migration 30): reads
+    "rfi_round_inputs", "rfi_round_ids", "rfi_rounds_health",
     # response dashboard reads
     "rfi_received", "nya_seen_accounts", "conditions_since",
     # writes no view reads
@@ -4969,6 +5050,7 @@ _GENERATION_SELF = frozenset({
     "mark_history_stale",
     "set_received_v2", "record_discovered", "set_catalog_names", "upsert_search_rows",
     "upsert_detail_rows", "create_internal_column", "add_internal_columns",
+    "upsert_rfi_rounds",
     # Text -> Person conversion (Task 5b): rewrites views only when one lists a source
     "convert_internal_columns_to_person",
 })

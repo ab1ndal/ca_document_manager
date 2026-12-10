@@ -58,7 +58,7 @@ from pydantic import BaseModel, Field
 
 from backend import attachments, db, item_kinds, live
 from backend.access import allowed, permissions, resolve_access
-from backend import firm_refresh, obs, review_time
+from backend import firm_refresh, obs, review_time, rfi_rounds
 from backend.entra_directory import GraphDirectory
 from backend.acc.client import authorize_url, safe_filename
 from backend.app_conditions import VIEW_DECISION_ERRORS, add_condition_routes, stored_view
@@ -412,6 +412,8 @@ def create_app(settings: Settings | None = None, store=None, client_factory=None
     (default `AccClient`). `sync_every` / `full_sync_every` default to env `SYNC_EVERY_SECONDS`
     (600; 0 disables the scheduler) / `FULL_SYNC_EVERY_SECONDS` (86400)."""
     settings = settings or Settings.from_env()
+    # the review-rounds kill switch (RFI_ROUNDS): process-wide, read by the view paths
+    rfi_rounds.ENABLED = bool(getattr(settings, "rfi_rounds", True))
     # ACC tokens are sealed at rest; built up front so a missing key fails startup, not a
     # later connect or refresh (only needed when the lifespan builds the Postgres stores)
     box = SecretBox.from_settings(settings) if store is None else None

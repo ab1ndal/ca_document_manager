@@ -68,9 +68,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Callable
+from typing import Callable, Iterable
 
-from backend import history_names, item_kinds, obs
+from backend import history_names, item_kinds, obs, rounds_pass
 from backend.acc import stats as acc_stats
 from backend.version import APP_VERSION
 from backend.activity import activity_signature, harvest_people, received_at
@@ -390,6 +390,8 @@ class _Run:
         self._comments_strikes = 0  # consecutive refused comment reads (breaker)
         self._comments_off = False
         self.inaccessible: set[str] = set()  # RFIs ACC refused as not visible (this run)
+        # RFIs whose activity log this run stored (the review-rounds pass reads them)
+        self.logs_saved: set[str] = set()
         # project scope (condition builder), set by load_scope at run start. scope_fn None =
         # the scope could not be used: the stores' fallback rule (open + assigned to the
         # identity user) and a warning; only `scoped` runs add the in-scope detail backlog and
@@ -500,6 +502,44 @@ class _Run:
                            error_text(e, limit=200))
             self.warn("scope, NYA marks and received dates not refreshed")
         self.timed("scope", t)
+
+    def plan_rounds(self, since: datetime | None, ids: Iterable[str] = ()) -> None:
+        """Review rounds (migration 30, `rounds_pass`): DB only, lock held. The RFIs with stored
+        rounds whose row this run wrote (`since`: the run start; None = none), the RFIs whose
+        activity log it stored, and `ids`. A rule pass that re-derived received dates or
+        regrouped re-plans every RFI with rounds. Fenced first; any other failure is one
+        warning (the next sync retries)."""
+        self.guard()
+        t = time.monotonic()
+        try:
+            want = set(ids) | set(self.logs_saved)
+            if since is not None:
+                want |= set(self.store.rfi_round_ids(self.pid, since))
+            if any(self.counts.get(k) for k in ("received_rederived", "marked", "regrouped")):
+                want |= set(self.store.rfi_round_ids(self.pid))
+            if not want:
+                return
+            user_id = (self.store.get_acc_identity(self.pid) or {}).get("user_id")
+            rule = None
+            if self.received is not None:
+                compiled = self.received[0]
+                rule = lambda entries: chistory.received_at(entries, compiled)  # noqa: E731
+            got = rounds_pass.plan_rfis(self.store, self.pid, want, received_rule=rule,
+                                        involved=self.involved_fn, user_id=user_id,
+                                        now=self.now())
+            for k, v in got.counts().items():
+                if v:
+                    self.add(k, v)
+            for line in got.warning_lines():
+                self.warn(line)
+        except Fenced:
+            raise
+        except Exception as e:  # noqa: BLE001 - next sync retries
+            logger.warning("sync %s %s: review rounds not planned: %s", self.pid, self.kind,
+                           error_text(e, limit=200))
+            self.warn("review rounds not refreshed (retried next run)")
+        finally:
+            self.timed("rounds", t)
 
     # ------------------------------------------------------------ helpers
 
@@ -1698,6 +1738,8 @@ class _Run:
                     elif kind != "skipped":
                         comments[rid] = (com_sig, json_safe(data) if kind == "ok" else [])
             if self._save_history(people, companies, results, comments):
+                with self._mu:
+                    self.logs_saved.update(results)
                 done += len(results)
                 com_done += len(comments)
                 found += sum(1 for _, at, _ in results.values() if at is not None)
@@ -1895,6 +1937,7 @@ def _run_body(acc: AccLike, store: Store, project_id: str, kind: str, lock: Sync
         run.record_fields(run_start)  # DB only and cheap: also on the on-open refresh
         run.record_history_names()  # after the fields: names land on rows recorded just now
         run.refresh_scope()  # re-scope on a changed scope hash, then received v2 re-derivation
+        run.plan_rounds(run_start)  # review rounds of the RFIs this run wrote (DB only)
         run.guard()  # still the same connection before publishing a watermark
     except ProjectGone:
         logger.info("sync %s %s stopped: project deleted", project_id, kind)
@@ -2226,6 +2269,7 @@ def backfill_history(acc: AccLike, store: Store, project_id: str, *, expect_plat
                 tried.update(read)
                 hidden |= run.inaccessible
                 run.record_history_names()
+                run.plan_rounds(None)  # review rounds from the logs this batch stored
             except Fenced as e:
                 error = "fenced"
                 logger.error("history backfill %s fenced: %s", project_id, e)

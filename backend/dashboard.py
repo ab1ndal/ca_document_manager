@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 from backend import internal_columns as ic
-from backend import review_time
+from backend import review_time, rfi_rounds
 from backend import views as views_mod
 from backend.dashboard_metrics import (ACC_ASSIGNEE, BAD_PERSON_VALUE, RESPONDER_INITIALS,
                                        WEEK_CHOICES, build_fact, summarize)
@@ -30,6 +30,36 @@ DASHBOARD_MEMOS = RowMemoCache(DASHBOARD_MEMO_MAX)
 DASHBOARD_FACTS_MAX = 4
 DASHBOARD_FACTS = GroupResultCache(DASHBOARD_FACTS_MAX)
 _FALLBACK_WAIT_MAX_SECONDS = 60.0
+
+
+def _row_id(rfi) -> str | None:
+    """The table row id of a (possibly review-round) row: the round's row key
+    (`rfi_rounds.row_key`; round 1 = the bare RFI id), else the RFI id."""
+    rv = getattr(rfi, "round_view", None)
+    return rv.key if rv is not None else rfi.data.get("id")
+
+
+def _round_inputs(rfi, received: dict, spec) -> tuple[dict, Any, Any]:
+    """(data, received at, reason) one fact is built from. A review-round row (`rfi_rounds`):
+    its own Received (round 2 on: the round's; round 1: the RFI's), the row's data with only
+    the responses created in the round's window (so Responded / response time are the
+    round's), `id` = the row key (facts and side-sheet links name the row). Any other RFI:
+    unchanged."""
+    rv = getattr(rfi, "round_view", None)
+    if rv is None:
+        at, why = ViewService.received_source(rfi.data, received, spec)
+        return rfi.data, at, why
+    if rv.round_no > 1:
+        at, why = rv.received, None
+    else:
+        at, why = ViewService.received_source(rv.rfi_data, received, spec)
+    resp = [r for r in rv.rfi_data.get("responses") or [] if isinstance(r, dict)
+            and rfi_rounds.in_window(r.get("createdAt"), rv.start, rv.end)]
+    number = rfi.data.get("customIdentifier")
+    if rv.round_no > 1 and number:  # the row's name in the side sheets: "4487.1 (reopened)"
+        number = rfi_rounds.round_label(number, rv.round_no)
+    return ({**rfi.data, "id": rv.key, "responses": resp, "customIdentifier": number},
+            at, why)
 
 
 class _Facts:
@@ -115,10 +145,10 @@ class DashboardService:
         todo: list[int] = []
         keys: dict[int, tuple] = {}
         for i, rfi in enumerate(inp.rows):
-            rid = rfi.data.get("id")
+            rid = _row_id(rfi)
             got = views_mod._MISS
             if memo is not None and rid and versions.get(rid) is not None:
-                d = inp.decisions.get(rid)
+                d = inp.decisions.get(rfi.data.get("id"))  # decisions are per RFI
                 rkey = (versions[rid], None if d is None else (d.decision, d.version, d.signature))
                 got = memo.get(rid, rkey)
                 if got is views_mod._MISS:
@@ -137,14 +167,13 @@ class DashboardService:
             chosen.append(i)
         if chosen:
             received = self.store.rfi_received(self.project_id,
-                                               [inp.rows[i].data["id"] for i in chosen])
+                                               sorted({inp.rows[i].data["id"] for i in chosen}))
             people = self.store.get_people(self.project_id) or {}
             for i in chosen:
                 rfi = inp.rows[i]
-                at, why = ViewService.received_source(
-                    rfi.data, received.get(rfi.data["id"]) or {}, spec)
+                data, at, why = _round_inputs(rfi, received.get(rfi.data["id"]) or {}, spec)
                 results[i] = build_fact(
-                    rfi.data, received_at=at, received_reason=why, view_group=rfi.view_group,
+                    data, received_at=at, received_reason=why, view_group=rfi.view_group,
                     became_candidate_at=rfi.became_candidate_at,
                     first_seen_at=rfi.first_seen_at, conditions_since=since, user_id=user_id,
                     people=people, earlier_accounts=earlier, overdue_by=overdue_by,

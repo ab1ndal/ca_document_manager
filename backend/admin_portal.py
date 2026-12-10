@@ -60,6 +60,7 @@ SETTINGS_ALLOWED: tuple[str, ...] = (
     "viewPrewarm", "prewarmPoolSize", "groupBuildWaitSeconds",
     "fieldCatalogSourceIgnored",
     "firmDirectorySource", "firmDirectoryRefreshHourPt", "firmEmailDomains",
+    "rfiRounds",
 )
 
 
@@ -104,6 +105,7 @@ def settings_overview(settings: Settings, *, app_version: str, scheduler: dict |
         "firmDirectorySource": getattr(settings, "firm_directory_source", "off"),
         "firmDirectoryRefreshHourPt": int(getattr(settings, "firm_directory_refresh_hour", 5)),
         "firmEmailDomains": sorted(getattr(settings, "firm_email_domains", ()) or ()),
+        "rfiRounds": bool(getattr(settings, "rfi_rounds", True)),
     }
     return {k: out[k] for k in SETTINGS_ALLOWED}
 
@@ -245,6 +247,7 @@ AUDIT_LABELS: dict[str, str] = {
     "internal_column_converted": "NYA Text columns converted to Person",
     "internal_value_set": "NYA value set",
     "engr_backfill": "NYA Person column filled from the Excel log",
+    "rfi_rounds_backfilled": "Reopened RFIs split into review rounds",
     "internal_values_bulk_set": "NYA values filled in bulk",
     "inactive_person_assigned": "Inactive person assigned",
     "cell_lock_taken_over": "NYA cell edit taken over",
@@ -357,7 +360,7 @@ AUDIT_GROUPS: dict[str, tuple[str, ...]] = {
         "field_updated", "option_updated", "fields_imported", "internal_column_created",
         "internal_column_updated",
         "internal_column_archived", "internal_column_restored", "internal_column_converted",
-        "internal_value_set", "internal_values_bulk_set", "engr_backfill",
+        "internal_value_set", "internal_values_bulk_set", "engr_backfill", "rfi_rounds_backfilled",
         "inactive_person_assigned",
         "cell_lock_taken_over"),
     "Members and access": (

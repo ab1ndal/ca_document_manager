@@ -63,6 +63,8 @@ export function toExcelDate(value) {
 
 const empty = (v) => v === undefined || v === null || v === "";
 const NUMBER_HEADER = "RFI Number";
+// the server's round words after a later round's number ("4487.1 (reopened)", "(reopened 2)")
+const ROUND_WORDS = /\s*\(reopened(?:\s+\d+)?\)\s*$/;
 const YN_HEADER = /\(Y\/N\)\s*$/i;
 
 /**
@@ -115,6 +117,7 @@ export function buildInc3LogRows(rows, { layout = null, columns = null, people =
   const headers = layout?.headers?.length ? layout.headers : INC3_LOG_COLUMNS;
   const byKey = new Map((columns || []).map((c) => [c.key, c]));
   const out = [];
+  const sortKeys = new Map(); // index in `out` -> {base, round}: kept off the built rows
   for (const r of rows || []) {
     const log = r?.[INC3_LOG_FIELD];
     if (!log || typeof log !== "object") continue;
@@ -147,6 +150,8 @@ export function buildInc3LogRows(rows, { layout = null, columns = null, people =
       return merged.value ?? null;
     });
     const rounds = Number(log._rounds);
+    // a review round row of a reopened RFI sorts by its RFI's number, then round (older first)
+    sortKeys.set(out.length, { base: r.customIdentifier ?? null, round: Number.isInteger(r.round) ? r.round : 1 });
     out.push({
       values,
       suggested,
@@ -161,11 +166,22 @@ export function buildInc3LogRows(rows, { layout = null, columns = null, people =
       backSince: r._backWithNya ? formatDate(r._backWithNya) : null,
     });
   }
-  const num = (row) => {
-    const n = parseFloat(row.number ?? "");
+  // the RFI's own number (a round row's "RFI Number" reads "4487.1 (reopened)"): its rounds
+  // stay next to each other, round 1 first, whatever the round words compare as
+  const keyed = out.map((row, i) => {
+    const k = sortKeys.get(i);
+    if (k.round < 2) return { row, number: row.number, round: k.round };
+    // the rows request may leave the number column out: the label without its round words
+    const base = k.base != null && k.base !== "" ? String(k.base) : String(row.number ?? "").replace(ROUND_WORDS, "");
+    return { row, number: base, round: k.round };
+  });
+  const num = (e) => {
+    const n = parseFloat(e.number ?? "");
     return Number.isNaN(n) ? Infinity : n;
   };
-  return out.sort((a, b) => num(a) - num(b) || String(a.number).localeCompare(String(b.number)));
+  return keyed
+    .sort((a, b) => num(a) - num(b) || String(a.number).localeCompare(String(b.number)) || a.round - b.round)
+    .map((e) => e.row);
 }
 
 /**

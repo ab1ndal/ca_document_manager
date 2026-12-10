@@ -366,9 +366,12 @@ export default function MainPage({
     // link asks for that revision, opened once the detail names its rows
     if (Number.isInteger(found.revision)) row.revision = found.revision;
     const wantRevision = Number.isInteger(found.wantRevision) ? found.wantRevision : null;
-    setOpenRfi({ id: found.id, row, list: [row], seq: openSeqRef.current, byNumber: true, wantRevision });
+    // an RFI's "round N" typed or in the link: that review round's row, once the detail names
+    // the rounds (the RFI opens on its own row first)
+    const wantRound = Number.isInteger(found.wantRound) ? found.wantRound : null;
+    setOpenRfi({ id: found.id, row, list: [row], seq: openSeqRef.current, byNumber: true, wantRevision, wantRound });
     // a link only for a numbered item (an unnumbered submittal has nothing to link by)
-    writeItemParam(found.number || "", ui.kind, wantRevision ?? row.revision ?? null);
+    writeItemParam(found.number || "", ui.kind, wantRevision ?? row.revision ?? null, wantRound);
   }, [ui.numberKey, ui.kind]);
   const closeDetail = useCallback(() => {
     setOpenRfi(null);
@@ -772,20 +775,27 @@ export default function MainPage({
     const all = [...(data.items || []), ...(data.review || []), ...(data.rejected || [])];
     return all.find((r) => r?.id === openRfi.id) || null;
   }, [openRfi, data]);
-  // Another revision row of the open submittal ("Open rev N", a link's rev): the loaded row
-  // when the view lists it (Previous / Next keep the list), else the row by its id.
+  // Another revision row of the open submittal ("Open rev N", a link's rev), or another review
+  // round row of the open RFI ("Open round N", a link's round; target {id, round, rfiId}): the
+  // loaded row when the view lists it (Previous / Next keep the list), else the row by its id.
   const openRevision = useCallback(
     (target) => {
       if (!target?.id || !openRfi) return;
       const all = data ? [...(data.items || []), ...(data.review || []), ...(data.rejected || [])] : [];
       const loaded = all.find((r) => r?.id === target.id);
       const base = openRfi.row || {};
-      const row = loaded || { id: target.id, [ui.numberKey]: base[ui.numberKey], title: base.title, revision: target.revision };
+      const round = Number.isInteger(target.round) ? target.round : null;
+      const row = loaded || {
+        id: target.id,
+        [ui.numberKey]: base[ui.numberKey],
+        title: base.title,
+        ...(round !== null ? { round, rfiId: target.rfiId } : { revision: target.revision }),
+      };
       const inList = Array.isArray(openRfi.list) && openRfi.list.some((r) => r?.id === target.id);
       stopTableEditing();
       openSeqRef.current += 1;
       setOpenRfi({ id: row.id, row, list: inList ? openRfi.list : [row], seq: openSeqRef.current, byNumber: !loaded && !!openRfi.byNumber });
-      if (openRfi.byNumber) writeItemParam(row[ui.numberKey] || "", ui.kind, target.revision);
+      if (openRfi.byNumber) writeItemParam(row[ui.numberKey] || "", ui.kind, target.revision ?? null, round);
     },
     [openRfi, data, ui.numberKey, ui.kind, stopTableEditing]
   );
@@ -807,6 +817,7 @@ export default function MainPage({
   const companyUnknown = data?.notices?.companyUnknown === true;
   const goneFromAcc = Number(data?.notices?.goneFromAcc ?? 0);
   const detailWaiting = Number(data?.notices?.detailWaiting ?? 0);
+  const roundsUnsplit = Number(data?.notices?.roundsUnsplit ?? 0);
   const ungrouped = Number(data?.notices?.ungrouped ?? 0);
   const offline = v.fromCache && !!v.error;
   const canDecide = isInc && !!data && !v.fromCache;
@@ -1086,8 +1097,9 @@ export default function MainPage({
         detailFailing,
         filesFailing,
         companyUnknown,
+        roundsUnsplit,
       }),
-    [warnings, historyUnread, goneFromAcc, ungrouped, detailWaiting, unlisted, managerNotices, kind, sourceName, detailUnread, detailFailing, filesFailing, companyUnknown]
+    [warnings, historyUnread, goneFromAcc, ungrouped, detailWaiting, unlisted, managerNotices, kind, sourceName, detailUnread, detailFailing, filesFailing, companyUnknown, roundsUnsplit]
   );
 
   const header = (
@@ -1711,25 +1723,26 @@ export default function MainPage({
         onDismissToast={dismissToast}
         focusFallbacks={detailFocusFallbacks}
         notInView={openRfi?.byNumber && data && !openListedRow ? shownView || "" : null}
-        {...(isRfi
-          ? {}
-          : {
-              bodyProps: {
+        bodyProps={{
+          ...(isRfi
+            ? { onOpenRound: openRevision, wantRound: openRfi?.wantRound ?? null }
+            : {
                 onOpenRevision: openRevision,
                 wantRevision: openRfi?.wantRevision ?? null,
                 reviewDays: data?.meta?.reviewBusinessDays ?? null,
-                carry: {
-                  api,
-                  viewId: selectedView?.id,
-                  canEdit: allowEditInternal && !v.fromCache && !(openRfi?.byNumber && data && !openListedRow),
-                  onToast: toast,
-                  onCarried: () => {
-                    setNyaReadSeq((n) => n + 1);
-                    v.reloadQuietly();
-                  },
-                },
-              },
-            })}
+              }),
+          // the NYA carry-forward: a submittal revision row, or a later RFI review round row
+          carry: {
+            api,
+            viewId: selectedView?.id,
+            canEdit: allowEditInternal && !v.fromCache && !(openRfi?.byNumber && data && !openListedRow),
+            onToast: toast,
+            onCarried: () => {
+              setNyaReadSeq((n) => n + 1);
+              v.reloadQuietly();
+            },
+          },
+        }}
         nyaFields={
           openRfi && viewNyaColumns.length ? (
             <InternalFields

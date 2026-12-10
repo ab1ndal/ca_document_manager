@@ -63,7 +63,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from backend import cell_locks as cl
 from backend import internal_columns as ic
-from backend import item_kinds, submittal_revisions
+from backend import item_kinds, rfi_rounds, submittal_revisions
 from backend import log_layouts as LL
 from backend import people_tally
 from backend import person_convert as pconv
@@ -291,9 +291,15 @@ def _item_number(store, pid: str, kind: str, item_id: str) -> tuple[bool, str | 
     submittal table row: its revision label ("03 30 00-12 rev 2"), so audits name the row;
     a malformed key is not stored."""
     if kind == "rfi":
-        rfi = store.get_rfi(pid, item_id)
-        return rfi is not None, ((rfi.data or {}).get("customIdentifier")
-                                 if rfi is not None else None)
+        try:  # a review round's row (`rfi_rounds.row_key`): its RFI, named "4487.1 (reopened)"
+            bare, n = rfi_rounds.parse_row_key(item_id)
+        except ValueError:
+            return False, None
+        rfi = store.get_rfi(pid, bare)
+        if rfi is None:
+            return False, None
+        number = (rfi.data or {}).get("customIdentifier")
+        return True, (rfi_rounds.round_label(number, n) if n > 1 else number)
     try:
         row = store.get_submittal_row(pid, item_id)
     except ValueError:
@@ -329,7 +335,16 @@ def _empty_value(value) -> bool:
 def _carry_source(store, ctx: ProjectCtx, saved: dict, item_id: str) -> str:
     """The row key carry-forward copies from: the highest revision below `item_id`'s that the
     view lists (not necessarily the one just before). None listed -> 409
-    `no_previous_revision`."""
+    `no_previous_revision`. An RFI view: the highest earlier review round the view lists
+    (`rfi_rounds`; none -> 409 `no_previous_round`)."""
+    if _view_kind(saved) == "rfi":
+        rid, n = rfi_rounds.parse_row_key(item_id)
+        views = _views_of(ctx, "rfi")
+        for r in range(n - 1, 0, -1):
+            key = rfi_rounds.row_key(rid, r)
+            if views.listed_in_view(saved, key):
+                return key
+        raise CellTargetRefused("no_previous_round", 409)
     sid, rev = submittal_revisions.parse_row_key(item_id)
     marks = store.submittal_revision_marks(ctx.pid, [sid]).get(sid) or {}
     views = _views_of(ctx, "submittal")
@@ -763,11 +778,21 @@ def add_internal_routes(app: FastAPI) -> None:
         people = _people(store, ctx.pid, [(column, c["value"]) for c in cells])
         values = []
         if ic.kind_of(column) == "rfi":
-            rfis = store.get_rfis(ctx.pid, [c["rfiId"] for c in cells])
+            # a review round's cell (`rfi_rounds.row_key`) names its RFI "4487.1 (reopened)"
+            keys = {}
+            for c in cells:
+                try:
+                    keys[c["rfiId"]] = rfi_rounds.parse_row_key(c["rfiId"])
+                except ValueError:
+                    keys[c["rfiId"]] = (c["rfiId"], 1)
+            rfis = store.get_rfis(ctx.pid, sorted({b for b, _ in keys.values()}))
             for cell in cells:
-                rfi = rfis.get(cell["rfiId"])
+                bare, n = keys[cell["rfiId"]]
+                rfi = rfis.get(bare)
                 data = rfi.data if rfi is not None else {}
-                values.append({"rfiNumber": data.get("customIdentifier") or "",
+                number = data.get("customIdentifier") or ""
+                values.append({"rfiNumber": rfi_rounds.round_label(number, n) if n > 1
+                               else number,
                                "title": data.get("title") or "",
                                "viewName": view["name"] if view is not None else None,
                                "value": cell["value"],
@@ -978,12 +1003,21 @@ def add_internal_routes(app: FastAPI) -> None:
     def _carry_target(request: Request, ctx: ProjectCtx, view: str, item_id: str, *,
                       shown_only: bool):
         """(store, view, item number, columns) of a carry-forward on a submittal view's
-        revision row; an RFI view -> 404, a bare id or an unlisted row -> 409 `not_in_view`.
-        `shown_only`: the columns the view shows (a copy never fills a hidden cell)."""
+        revision row, or an RFI view's later review round row (`rfi_rounds`: round 2 on; round
+        1 / a bare id -> 409 `no_previous_round`); another kind -> 404, an unlisted row -> 409
+        `not_in_view`. `shown_only`: the columns the view shows (a copy never fills a hidden
+        cell)."""
         store = store_of(request)
         saved = _visible_view(store, ctx, view)
-        if _view_kind(saved) != "submittal":
+        if _view_kind(saved) not in ("submittal", "rfi"):
             raise NotFound()
+        if _view_kind(saved) == "rfi":
+            try:
+                _, n = rfi_rounds.parse_row_key(item_id)
+            except ValueError:
+                raise CellTargetRefused("not_in_view", 409) from None
+            if n < 2:
+                raise CellTargetRefused("no_previous_round", 409)
         _, number = _check_cell_target(store, ctx, saved, None, item_id)
         return store, saved, number, _listable_on(store, ctx.pid, saved,
                                                   shown_only=shown_only)
@@ -1000,7 +1034,9 @@ def add_internal_routes(app: FastAPI) -> None:
         store, saved, number, columns = _carry_target(request, ctx, view, body.itemId,
                                                       shown_only=True)
         source = _carry_source(store, ctx, saved, body.itemId)
-        _, from_rev = submittal_revisions.parse_row_key(source)
+        kind = _view_kind(saved)
+        _, from_rev = (rfi_rounds.parse_row_key(source) if kind == "rfi"
+                       else submittal_revisions.parse_row_key(source))
         ids = [c["id"] for c in columns]
         src = store.get_internal_cell(ctx.pid, ids, source) if ids else {}
         dst = store.get_internal_cell(ctx.pid, ids, body.itemId) if ids else {}
@@ -1019,7 +1055,7 @@ def add_internal_routes(app: FastAPI) -> None:
             except ic.InvalidValue:
                 invalid += 1
                 continue
-            audit = {**_audit_target(saved, column, "submittal", body.itemId, number),
+            audit = {**_audit_target(saved, column, kind, body.itemId, number),
                      "copiedFrom": source}
             try:
                 # strict: a cell someone filled meanwhile, even with the same value, is a
@@ -1043,7 +1079,7 @@ def add_internal_routes(app: FastAPI) -> None:
         if copied:
             forget_internal_stamp(ctx.pid)
         out = {"copied": copied, "skippedFilled": filled, "skippedLocked": locked,
-               "fromRevision": from_rev}
+               ("fromRound" if kind == "rfi" else "fromRevision"): from_rev}
         if invalid:
             out["skippedInvalid"] = invalid
         return json_response(out)
@@ -1066,7 +1102,7 @@ def add_internal_routes(app: FastAPI) -> None:
             if column is None:  # no longer listed on the view: left alone
                 changed += 1
                 continue
-            audit = {**_audit_target(saved, column, "submittal", body.itemId, number),
+            audit = {**_audit_target(saved, column, _view_kind(saved), body.itemId, number),
                      "undoCarryForward": True}
             try:
                 cell = store.set_internal_value(

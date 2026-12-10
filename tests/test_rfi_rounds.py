@@ -1,0 +1,249 @@
+"""Pure review-round rules (`backend/rfi_rounds.py`; plan 2026-12-09-rfi-review-rounds.md,
+Task 1)."""
+from __future__ import annotations
+
+import itertools
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from backend import rfi_rounds as rr
+from backend.rfi_rounds import RfiRound
+
+UTC = timezone.utc
+T0 = datetime(2026, 8, 24, 15, 0, tzinfo=UTC)
+NYA = "NYAUSER00001"
+OTHER = "OTHER0001"
+
+
+def at(days: float) -> datetime:
+    return T0 + timedelta(days=days)
+
+
+def iso(days: float) -> str:
+    return at(days).isoformat().replace("+00:00", "Z")
+
+
+def status_entry(days: float, old: str, new: str, **extra) -> dict:
+    return {"published": iso(days), "model": "rfi",
+            "differences": [{"propertyName": "status", "oldValue": old, "newValue": new}],
+            **extra}
+
+
+def assign_entry(days: float, who: str = NYA) -> dict:
+    return {"published": iso(days), "model": "rfi",
+            "differences": [{"propertyName": "assignedTo", "oldValue": None,
+                             "newValue": [{"id": who, "type": "user"}]}]}
+
+
+def response(days: float, who: str = NYA, text: str = "answer") -> dict:
+    return {"id": f"r{days}", "createdBy": who, "createdAt": iso(days), "text": text}
+
+
+# ---------------------------------------------------------------- keys and labels
+
+def test_row_key_round_one_is_the_bare_id():
+    assert rr.row_key("abc", 1) == "abc"
+    assert rr.row_key("abc", 2) == "abc~2"
+    assert rr.parse_row_key("abc") == ("abc", 1)
+    assert rr.parse_row_key(rr.row_key("abc", 3)) == ("abc", 3)
+
+
+@pytest.mark.parametrize("key", ["abc~1", "abc~0", "abc~02", "abc~+2", "~2", "a~b~2", "",
+                                 "abc~", "abc~２"])
+def test_parse_row_key_refuses_keys_row_key_never_writes(key):
+    with pytest.raises(ValueError):
+        rr.parse_row_key(key)
+
+
+@pytest.mark.parametrize("rid,n", [("a~b", 1), ("", 1), ("abc", 0)])
+def test_row_key_refuses_bad_input(rid, n):
+    with pytest.raises(ValueError):
+        rr.row_key(rid, n)
+
+
+def test_round_label():
+    assert rr.round_label("4487.1", 1) == "4487.1"
+    assert rr.round_label("4487.1", 2) == "4487.1 (reopened)"
+    assert rr.round_label("4487.1", 3) == "4487.1 (reopened 2)"
+
+
+def test_is_reopen():
+    assert rr.is_reopen("answered", "open")
+    assert rr.is_reopen("answeredRev1", "openRev2")
+    assert rr.is_reopen("closed", "openRev1")
+    assert not rr.is_reopen("openRev1", "openRev2")  # same round
+    assert not rr.is_reopen("submitted", "open")  # the first opening
+    assert not rr.is_reopen("draft", "open")
+    assert not rr.is_reopen("answered", "closed")
+
+
+# ---------------------------------------------------------------- detection and planning
+
+def test_reopen_starts_reads_only_reopens():
+    log = [status_entry(0, "submitted", "open"), status_entry(2, "open", "answered"),
+           status_entry(15, "answered", "open"), status_entry(15.5, "openRev1", "openRev2"),
+           {"published": "not a date", "differences": [
+               {"propertyName": "status", "oldValue": "closed", "newValue": "open"}]},
+           status_entry(20, {"name": "answered"}, {"name": "openRev1"})]
+    assert rr.reopen_starts(log) == [at(15), at(20)]
+
+
+def test_plan_without_stored_rounds_numbers_from_the_log():
+    plan = rr.plan_rounds([], [at(15)])
+    assert [(r.round_no, r.started_at, r.start_source) for r in plan.rounds] == [
+        (1, None, "first"), (2, at(15), "log")]
+    assert plan.added == 2
+
+
+def test_plan_single_round_writes_nothing():
+    assert rr.plan_rounds([], []).rounds == []
+    assert rr.plan_rounds([], None).rounds == []
+
+
+def test_sync_round_moves_to_the_log_time_and_keeps_its_number():
+    stored = rr.observe_reopen([], at(14))  # the row's previous write: before the reopen
+    assert [(r.round_no, r.start_source) for r in stored] == [(1, "first"), (2, "sync")]
+    plan = rr.plan_rounds(stored, [at(15)])
+    assert [(r.round_no, r.started_at, r.start_source) for r in plan.rounds] == [
+        (1, None, "first"), (2, at(15), "log")]
+    assert plan.moved == 1 and plan.added == 0 and not plan.warnings
+
+
+def test_unread_log_keeps_stored_rounds():
+    stored = rr.observe_reopen([], at(14))
+    assert rr.plan_rounds(stored, None).rounds == stored
+
+
+def test_observe_reopen_is_idempotent():
+    one = rr.observe_reopen([], at(14))
+    assert rr.observe_reopen(one, at(14)) == one
+    assert rr.observe_reopen(one, at(10)) == one  # not after the latest start: counted
+    two = rr.observe_reopen(one, at(30))
+    assert [r.round_no for r in two] == [1, 2, 3]
+
+
+def test_late_log_start_between_rounds_is_folded_with_a_warning():
+    stored = [RfiRound(1, None, "first"), RfiRound(2, at(15), "log"),
+              RfiRound(3, at(30), "log")]
+    plan = rr.plan_rounds(stored, [at(15), at(20), at(30)])
+    assert [r.round_no for r in plan.rounds] == [1, 2, 3]
+    assert plan.warnings == [rr.ROUND_INSERTED_LATE]
+
+
+def test_vanished_round_is_kept_with_a_warning():
+    stored = [RfiRound(1, None, "first"), RfiRound(2, at(15), "log")]
+    plan = rr.plan_rounds(stored, [])
+    assert plan.rounds == stored
+    assert plan.warnings == [f"{rr.ROUND_VANISHED}:2"]
+
+
+def test_new_reopen_after_stored_rounds_is_the_next_number():
+    stored = [RfiRound(1, None, "first"), RfiRound(2, at(15), "log")]
+    plan = rr.plan_rounds(stored, [at(15), at(40)])
+    assert [(r.round_no, r.started_at) for r in plan.rounds] == [
+        (1, None), (2, at(15)), (3, at(40))]
+
+
+@pytest.mark.parametrize("order", list(itertools.permutations([0, 1, 2])))
+def test_plan_is_order_independent_and_idempotent(order):
+    starts = [at(15), at(40), at(60)]
+    log = [starts[i] for i in order]
+    first = rr.plan_rounds([], log)
+    again = rr.plan_rounds(first.rounds, list(reversed(log)))
+    assert again.rounds == first.rounds and again.added == 0 and again.moved == 0
+    assert [r.round_no for r in first.rounds] == [1, 2, 3, 4]
+
+
+def test_plan_never_renumbers_or_drops():
+    stored = [RfiRound(1, None, "first"), RfiRound(2, at(14), "sync"),
+              RfiRound(3, at(50), "sync")]
+    for starts in ([], [at(15)], [at(55)], [at(1), at(15), at(55), at(70)], None):
+        plan = rr.plan_rounds(stored, starts)
+        nums = [r.round_no for r in plan.rounds]
+        assert nums[:3] == [1, 2, 3] and nums == sorted(nums)
+
+
+# ---------------------------------------------------------------- values (the 4487.1 shape)
+
+def _rule(entries):
+    """The received rule: an entry assigning NYA (its earliest `published`)."""
+    best = None
+    for e in entries:
+        for d in e.get("differences") or []:
+            if d.get("propertyName") == "assignedTo" and any(
+                    (v or {}).get("id") == NYA for v in d.get("newValue") or []):
+                t = datetime.fromisoformat(e["published"].replace("Z", "+00:00"))
+                best = t if best is None or t < best else best
+    return best
+
+
+def test_two_rounds_dates_and_responses_split():
+    # round 1 received 8/24, returned 8/26 ("NMA required"); reopened 9/8, returned 9/8
+    log = [assign_entry(0), status_entry(0, "submitted", "open"),
+           status_entry(2, "open", "answered"), status_entry(15, "answered", "open"),
+           assign_entry(15)]
+    data = {"responses": [response(2, text="NMA required"), response(15.2, text="no NMA")]}
+    plan = rr.plan_rounds([], rr.reopen_starts(log))
+    got = rr.derive_values(plan.rounds, data=data, log=log, received_rule=_rule,
+                           involved_now=False, accounts={NYA}, rfi_received=at(0),
+                           rfi_mark=at(0), now=at(30))
+    r1, r2 = got
+    assert (r1.received_at, r1.nya_first_seen_at) == (at(0), at(0))
+    assert (r2.received_at, r2.nya_first_seen_at) == (at(15), at(15))
+    assert rr.round_responded(data, r1.received_at, r2.started_at, NYA) == at(2)
+    assert rr.round_responded(data, r2.received_at, None, NYA) == at(15.2)
+    assert [x["text"] for x in rr.round_responses(data, NYA, None, at(15))] == ["NMA required"]
+
+
+def test_no_log_round_two_from_the_sync_with_nya_involved_now():
+    stored = rr.observe_reopen([], at(14))
+    got = rr.derive_values(stored, data={"responses": [response(2)]}, log=None,
+                           received_rule=None, involved_now=True, accounts={NYA},
+                           rfi_received=at(0), rfi_mark=at(0), now=at(16))
+    assert got[0].nya_first_seen_at == at(0)
+    assert got[1].received_at == at(14) and got[1].nya_first_seen_at == at(14)
+
+
+def test_reopen_with_nya_no_longer_a_party_has_no_mark():
+    log = [assign_entry(0), status_entry(2, "open", "answered"),
+           status_entry(15, "answered", "open"), assign_entry(15, OTHER)]
+    plan = rr.plan_rounds([], rr.reopen_starts(log))
+    got = rr.derive_values(plan.rounds, data={"responses": [response(2)]}, log=log,
+                           received_rule=_rule, involved_now=False, accounts={NYA},
+                           rfi_received=at(0), rfi_mark=at(0), now=at(30))
+    assert got[1].nya_first_seen_at is None
+    views = rr.listed_rounds("x", got)
+    assert [v.round_no for v in views] == [1]  # no row for round 2
+
+
+def test_mark_is_sticky():
+    stored = [RfiRound(1, None, "first", at(0), at(0)), RfiRound(2, at(15), "log", at(15),
+                                                                  at(15))]
+    got = rr.derive_values(stored, data={}, log=[], received_rule=_rule, involved_now=False,
+                           accounts={NYA}, rfi_received=None, rfi_mark=None, now=at(30))
+    assert [r.nya_first_seen_at for r in got] == [at(0), at(15)]
+    assert got[1].received_at == at(15)
+
+
+def test_listed_rounds_and_overlay():
+    rounds = [RfiRound(1, None, "first", at(0), at(0)), RfiRound(2, at(15), "log", at(15),
+                                                                  at(15))]
+    v1, v2 = rr.listed_rounds("abc", rounds)
+    assert (v1.key, v1.is_current, v1.end, v1.received) == ("abc", False, at(15), None)
+    assert (v2.key, v2.is_current, v2.start, v2.count) == ("abc~2", True, at(15), 2)
+    data = {"id": "abc", "status": "open", "dueDate": "2026-09-10", "assignedTo": [{"id": NYA}],
+            "title": "t"}
+    out = rr.overlay_data(data)
+    assert out["status"] == rr.EARLIER_STATUS and out["dueDate"] is None
+    assert out["assignedTo"] == [] and out["title"] == "t" and out["id"] == "abc"
+    assert set(rr.blank_reasons(data)) == {"dueDate", "assignedTo"}
+    assert rr.listed_rounds("abc", rounds[:1]) == []
+
+
+def test_check_plans():
+    rr.check_plans({"a": [RfiRound(2, at(1), "log")]})
+    for bad in ({"a~b": [RfiRound(1, None, "first")]}, {"a": [RfiRound(2, None, "log")]},
+                {"a": [RfiRound(2, at(1), "guess")]}):
+        with pytest.raises(ValueError):
+            rr.check_plans(bad)

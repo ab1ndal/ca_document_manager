@@ -135,6 +135,32 @@ function withoutPending(pending, id) {
   return next;
 }
 
+// the decision keys every review round row of one RFI shares (Accept / Reject is per RFI)
+const DECISION_KEYS = ["decision", "decisionVersion", "decisionStale"];
+
+/**
+ * After a decision on one review round row of a reopened RFI (`row.rfiId`), its other round
+ * rows (same `rfiId`) take the same decision and land in the same bucket: the decision is the
+ * RFI's, so they move together. A row without `rfiId` (an RFI never reopened) changes nothing.
+ */
+function withRoundSiblings(data, row, bucket) {
+  const rid = row?.rfiId;
+  if (rid == null || !data) return data;
+  let next = data;
+  for (const b of BUCKETS) {
+    for (const r of data[b] || []) {
+      if (r?.rfiId !== rid || r.id === row.id) continue;
+      const sib = { ...r };
+      for (const k of DECISION_KEYS) {
+        if (k in row) sib[k] = row[k];
+        else delete sib[k];
+      }
+      next = placeRow(next, r.id, sib, BUCKETS.includes(bucket) ? bucket : undefined);
+    }
+  }
+  return next;
+}
+
 /**
  * Put `row` (id `id`) where the server says it belongs.
  * - row null or bucket null: no longer visible in this view -> removed from every bucket.
@@ -283,9 +309,10 @@ export function viewReducer(state, action) {
       const old = state.data[current].find((r) => r.id === action.rfiId);
       const row = { ...old, decision: action.decision, decisionStale: false };
       // `bucket` (optional): where the row is expected to land, so it moves at once.
-      const data = action.bucket
+      const placed = action.bucket
         ? placeRow(state.data, action.rfiId, row, action.bucket)
         : mapRows(state.data, (r) => (r.id === action.rfiId ? row : r));
+      const data = withRoundSiblings(placed, row, action.bucket);
       return { ...state, data, pending };
     }
     case "decide/settled": {
@@ -293,7 +320,10 @@ export function viewReducer(state, action) {
       const id = action.row?.id ?? action.rfiId;
       const pending = withoutPending(state.pending, id);
       if (id == null) return { ...state, pending };
-      return { ...state, data: withPeople(placeRow(state.data, id, action.row ?? null, action.bucket), action.people), pending };
+      const placed = placeRow(state.data, id, action.row ?? null, action.bucket);
+      // the RFI's other round rows follow (a row gone from the view leaves them to a reload)
+      const data = action.row ? withRoundSiblings(placed, action.row, action.bucket) : placed;
+      return { ...state, data: withPeople(data, action.people), pending };
     }
     case "decide/failed":
       if (action.viewGen !== state.viewGen) return state;

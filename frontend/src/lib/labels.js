@@ -28,10 +28,15 @@ export function humanize(value) {
   return words ? words[0].toUpperCase() + words.slice(1) : "";
 }
 
+// not an ACC status: an earlier review round row of a reopened RFI (backend
+// rfi_rounds.EARLIER_STATUS); kept outside STATUS, which mirrors ACC's options exactly
+const ROUND_STATUS = { earlierround: "Earlier round" };
+
 /** ACC RFI / response status: "openRev1" -> "Open (Rev. 1)". */
 export function statusLabel(value) {
   if (value === null || value === undefined || value === "") return "";
-  return STATUS[String(value).toLowerCase()] ?? humanize(value);
+  const key = String(value).toLowerCase();
+  return STATUS[key] ?? ROUND_STATUS[key] ?? humanize(value);
 }
 
 // Classifier evidence sources (backend/classify.py SOURCES).

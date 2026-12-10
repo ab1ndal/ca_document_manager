@@ -84,6 +84,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from backend import rfi_rounds
 from backend.auth import User
 from backend.conditions import project as cproject
 from backend.conditions.fields import RECEIVED_KEY
@@ -250,9 +251,16 @@ class _Groups:
                 else "coreviewer" if co else "neither")
 
     def number(self, rid: str) -> str:
-        stored = self.store.get_rfi(self.pid, rid)
-        return str((stored.data if stored is not None else {}).get("customIdentifier")
-                   or "").strip()
+        """The RFI number of a row id; a review round's row (`rfi_rounds.row_key`, round 2
+        on) is named "4487.1 (reopened)"."""
+        try:
+            bare, n = rfi_rounds.parse_row_key(rid)
+        except ValueError:
+            bare, n = rid, 1
+        stored = self.store.get_rfi(self.pid, bare)
+        number = str((stored.data if stored is not None else {}).get("customIdentifier")
+                     or "").strip()
+        return rfi_rounds.round_label(number, n) if number and n > 1 else number
 
 
 def snapshot(views_service, user, project_id: str | None = None) -> dict:
@@ -953,6 +961,21 @@ class NotComparable(ValueError):
     mode): `moves` can't see moves outside the default group (exit 2), never a silent pass."""
 
 
+def _later_round(rid: str) -> str | None:
+    """The RFI id of a later review round's row (`rfi_rounds.row_key`, round 2 on), else
+    None (an RFI id, round 1 included, or a submittal key)."""
+    try:
+        bare, n = rfi_rounds.parse_row_key(rid)
+    except ValueError:
+        return None
+    return bare if n > 1 else None
+
+
+def _rfi_ids(ids) -> set[str]:
+    """Row ids folded to their RFI ids (a later review round's row -> its RFI)."""
+    return {_later_round(r) or r for r in ids}
+
+
 def _placements(entry: dict) -> dict[str, tuple[str, str]]:
     """{rfi id: (group words, bucket)} over every group of a conditions snapshot view entry;
     NotComparable without `groupIds` + `groupBuckets` for every other group."""
@@ -998,6 +1021,11 @@ def moves(before: dict, after: dict, labels: Labels | None = None,
         for rid in set(pa) | set(pb):
             ga, ba = pa.get(rid, (None, _NOT_LISTED))
             gb, bb = pb.get(rid, (None, _NOT_LISTED))
+            if ba != bb and rid not in pa and _later_round(rid) in set(pa) | set(pb):
+                # a reopened RFI's new review-round row (RFI_ROUNDS): its own row, a note
+                lines.append(f"note: {view}, {gb}: + {labels.rfi(rid)} (new review round "
+                             f"row, {bb})")
+                continue
             if ba != bb:
                 found.setdefault((gb or ga, (ba, bb)), []).append(labels.rfi(rid))
         for group, move in sorted(found):
@@ -1097,7 +1125,10 @@ def gate(before: dict, after: dict, labels: Labels | None = None
             failures.append(f"{view}: no co-reviewer expectation in the after snapshot (take "
                             "it in conditions mode)")
             continue
-        was, now, expected = _listed(b), _listed(a), set(a["expectedCoreviewer"])
+        # review rounds: a reopened RFI's current round row counts as the RFI (only the
+        # current round is ever "With NYA now")
+        was, now = _rfi_ids(_listed(b)), _rfi_ids(_listed(a))
+        expected = _rfi_ids(a["expectedCoreviewer"])
         for r in sorted(now - was - expected, key=order):
             if _arrived_after(r, before, after):
                 notes.append(f"note: {view}: + {labels.rfi(r)} (arrived after the "
@@ -1213,10 +1244,11 @@ def _reconcile_log(project_id: str, xlsx: str, sheet: str) -> int:
         print(f"no file {xlsx!r}", file=sys.stderr)
         return 2
     try:
-        numbers = log_reconcile.read_log_numbers(path, sheet)
+        rows = log_reconcile.read_log_rows(path, sheet)
     except ValueError as e:
         print(str(e), file=sys.stderr)
         return 2
+    numbers = list(dict.fromkeys(rows))
     pool = None
     try:
         store, pool = _store_from_env()
@@ -1224,6 +1256,8 @@ def _reconcile_log(project_id: str, xlsx: str, sheet: str) -> int:
             print(f"project {project_id!r} not found", file=sys.stderr)
             return 2
         got = log_reconcile.reconcile(store, project_id, numbers)
+        rounds = (log_reconcile.reconcile_rounds(store, project_id, rows)
+                  if rfi_rounds.enabled() else None)
     finally:
         if pool is not None:
             pool.close()
@@ -1233,6 +1267,12 @@ def _reconcile_log(project_id: str, xlsx: str, sheet: str) -> int:
     for cls in log_reconcile.CLASSES:
         if cls != "in_all" and got[cls]:
             print(f"{log_reconcile.WORDS[cls]}: {', '.join(got[cls])}")
+    if rounds is not None and any(rounds.values()):  # review rounds: informational
+        print("review rounds (log rows of one number = its rounds, oldest first):")
+        for cls in log_reconcile.ROUND_CLASSES:
+            if rounds[cls]:
+                print(f"  {log_reconcile.ROUND_WORDS[cls]} ({len(rounds[cls])}): "
+                      f"{', '.join(rounds[cls])}")
     return 1 if got["unexplained"] else 0
 
 
