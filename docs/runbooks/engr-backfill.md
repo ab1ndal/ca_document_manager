@@ -67,13 +67,62 @@ rest (exit 1). Conflicts found at write time (`conflictsAtWrite`) also exit 1.
 
 Re-running is safe: written cells count as `alreadySame`; only cells still empty are filled.
 
+## Submittals (`--kind submittal`)
+
+The same backfill for the log's "Submittals" sheet, one cell per **submittal revision row**
+(the table lists one row per revision; see CLAUDE.md "Submittals: one row per revision").
+
+- Default sheet `Submittals`. Header row: the first of the first 15 rows holding a submittal
+  number header ("Submittal No.", "Submittal #", "Submittal Number") and an Engr header; the
+  same row must have a version column ("version", "rev", "revision").
+- Each (Submittal No., version) pair is matched to a revision row exactly as
+  `snapshot_cli reconcile-log --kind submittal` does (same code,
+  `log_reconcile.classify_submittal_pairs`): number folded for case and spacing, "1 (reopened)"
+  is version 1. Only pairs that are a revision row of the All group are written.
+- Pairs that are not are reported under `notListed`, by reconcile-log's reason ("not in ACC",
+  "unofficial number", "revision not read yet", "NYA not a party in that revision",
+  "void, draft or private"); they do not fail the run. Two classes do fail (exit 1, as in
+  reconcile-log, so an Engr value is never dropped quietly), each in its own list:
+  `pairsUnexplained` (a revision row NYA took part in that is not in All) and
+  `versionUnreadable`. Rows with no number are counted (`counts.noNumber`), not failing.
+- Several log rows of one pair (a reopened row too) are its rounds: different teams are listed
+  under `conflictsDuplicateRows` unless `--merge-rounds`, as for RFIs. A pair matching
+  several submittals (`pairMatchesSeveralRows`) fails.
+- Initials matching, `--alias`, empty cells only, `--bulk` / `--per-cell` work as for RFIs; the
+  per-cell audit names the row by `itemKind` + `itemNumber`.
+- Every label is "03 30 00-12 rev 2"; no id or row key is printed.
+
+The column must be a project-scope Person column of the **submittal** kind. The RFI "Engineer
+assigned" is a different column (columns have an item kind; same-name columns of two kinds are
+allowed) and is never used for submittals. `--create-column` creates the submittal column when
+missing (Person, project scope, submittal kind, same name; audited `internal_column_created`)
+and adds it, shown, to every saved submittal view not listing it yet, shared and private (one
+`update_views`, versioned; shared views audited `view_updated`). An existing listing is left
+alone: one hidden on purpose stays hidden (reported `"listed (hidden)"`). The dry run says
+`"column": "would create"` and lists the views that would change (by name and visibility);
+with `--confirm` the column and the views are written before any cell. Views not updated (a
+view changed or gone meanwhile, a view column refused): `viewsError`, no cell written, the
+report and the run's audit row still written, exit 1 (run it again). Idempotent: a second run
+says `"exists"`, writes no view, and reports each view `"current"` / `"listed (hidden)"`.
+
+```bash
+poetry run python -m backend.engr_backfill_cli --project <id> --kind submittal \
+  --xlsx "<log>.xlsx" --create-column            # dry run
+ENV_FILE=.env.production PG_ALLOW_REMOTE=1 poetry run python -m backend.engr_backfill_cli \
+  --project <id> --kind submittal --xlsx "<log>.xlsx" --create-column --confirm --by <your upn>
+```
+
 ## Exit codes
 
 - 0: everything planned was written (or nothing to do).
 - 1: something is listed: conflicts, unmatched / ambiguous / too many people, an RFI number
-  matching several RFIs, locked or failed writes. Not-found RFI numbers alone do not fail.
+  matching several RFIs (a submittal pair matching several submittals), locked or failed
+  writes, unexplained or version-unreadable submittal pairs, views not updated by
+  `--create-column`. Not-found RFI numbers and the other not-listed submittal pairs alone do
+  not fail.
 - 2: missing file, no such sheet, no header row, unknown project or column, `--confirm`
-  without `--by`.
+  without `--by`, `--create-column` without `--kind submittal`, submittals turned off for the
+  project.
 
 ## Undo
 

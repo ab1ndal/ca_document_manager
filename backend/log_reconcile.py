@@ -367,12 +367,17 @@ def _sub_item_class(item, derived: dict, marks: dict, version: int, nya,
     return "unexplained" if took else "nya_not_party"
 
 
-def reconcile_submittals(store, project_id: str, pairs: list[LogPair]) -> dict:
-    """`{class: [label]}` (`SUB_CLASSES`, labels by `pair_label`, the log's order) of each
-    log pair by the stored items with that number (`fold_submittal_number`) and their
-    revision rows. One read of the items (`submittal_rederive_rows`, deleted ones left out:
-    "not in ACC" covers deleted there) and one of the revision rows."""
+def classify_submittal_pairs(store, project_id: str, pairs: list[LogPair]
+                             ) -> list[tuple[LogPair, str, list[tuple[str, str]]]]:
+    """Per log pair (given order): `(pair, class, listed)` with class in `SUB_CLASSES` by the
+    stored items with that number (`fold_submittal_number`) and their revision rows, and
+    `listed` = `[(row key, stored number)]` of the items whose revision row is in the All
+    group (non-empty only for "in_all"; more than one when several items share the number).
+    One read of the items (`submittal_rederive_rows`, deleted ones left out: "not in ACC"
+    covers deleted there) and one of the revision rows. Shared by `reconcile_submittals` and
+    `engr_backfill_cli --kind submittal`."""
     from backend import submittal_parties
+    from backend.submittal_revisions import row_key
 
     items = store.submittal_rederive_rows(project_id)
     marks = store.submittal_revision_marks(project_id, [item.id for item, _ in items])
@@ -382,9 +387,10 @@ def reconcile_submittals(store, project_id: str, pairs: list[LogPair]) -> dict:
             (item, derived or {}))
     nya = submittal_parties.stored_nya_parties(store, project_id)
     groups = set(VIEW_GROUPS.values())
-    out: dict[str, list[str]] = {c: [] for c in SUB_CLASSES}
+    out: list[tuple[LogPair, str, list[tuple[str, str]]]] = []
     for pair in pairs:
         folded = fold_submittal_number(pair.number)
+        listed: list[tuple[str, str]] = []
         if not folded or not any(ch.isdigit() for ch in folded):
             cls = "unofficial_number"
         elif pair.version is None:
@@ -392,10 +398,23 @@ def reconcile_submittals(store, project_id: str, pairs: list[LogPair]) -> dict:
         elif folded not in by_number:
             cls = "not_in_acc"
         else:
-            found = [_sub_item_class(item, derived, marks.get(item.id) or {}, pair.version,
-                                     nya, groups)
-                     for item, derived in by_number[folded]]
+            found = []
+            for item, derived in by_number[folded]:
+                c = _sub_item_class(item, derived, marks.get(item.id) or {}, pair.version,
+                                    nya, groups)
+                found.append(c)
+                if c == "in_all":
+                    listed.append((row_key(item.id, pair.version), item.number or pair.number))
             cls = ("in_all" if "in_all" in found
                    else "unexplained" if "unexplained" in found else found[0])
+        out.append((pair, cls, listed))
+    return out
+
+
+def reconcile_submittals(store, project_id: str, pairs: list[LogPair]) -> dict:
+    """`{class: [label]}` (`SUB_CLASSES`, labels by `pair_label`, the log's order) of each
+    log pair (`classify_submittal_pairs`)."""
+    out: dict[str, list[str]] = {c: [] for c in SUB_CLASSES}
+    for pair, cls, _listed in classify_submittal_pairs(store, project_id, pairs):
         out[cls].append(pair_label(pair))
     return out
