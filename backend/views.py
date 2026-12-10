@@ -33,7 +33,7 @@ from dataclasses import replace as dc_replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
-from backend import (highlights, inc3_log, item_kinds, memtrim, nya_ball, obs, people_tally,
+from backend import (highlights, inc3_log, item_kinds, memtrim, nya_ball, nya_parties, obs, people_tally,
                      review_time, rfi_rounds, submittal_parties, submittal_revisions,
                      submittal_rows, submittal_rules)
 from backend.internal_columns import NOTES_PREVIEW, parse_key, split_fields
@@ -2026,6 +2026,10 @@ class ViewService:
         return {
             "identity": identity,
             "user_id": identity.get("user_id") if identity else None,
+            # D5: whose responses are NYA's answer ("Responded by NYA"); the account alone
+            # unless "What counts as NYA" turns `answersByPeople` on
+            "answerers": nya_parties.store_answerers(
+                self.store, self.project_id, identity.get("user_id") if identity else None),
             "types": types,
             "locations": self.store.get_locations(self.project_id),
             "option_map": option_map,
@@ -2170,11 +2174,11 @@ class ViewService:
                 # blank without a receipt date ("at/after Received by NYA"); a round: before
                 # its end
                 if rv is None:
-                    responded = (inc3_log.first_response_at(rfi.data, received, ctx["user_id"])
+                    responded = (inc3_log.first_response_at(rfi.data, received, ctx["answerers"])
                                  if received is not None else None)
                 else:
                     responded = rfi_rounds.round_responded(rv.rfi_data, received, rv.end,
-                                                           ctx["user_id"])
+                                                           ctx["answerers"])
                 row[RESPONDED_FIELD] = responded.isoformat() if responded else None
             rt = ctx.get("review_time")
             due_iso = self.review_due_iso(received, rt)
@@ -3659,7 +3663,8 @@ class ViewService:
         ball_ctx = {"user_id": cctx.connection_user_id,
                     "conditions_since": self.store.conditions_since(self.project_id)}
         awaiting = bool(self.highlight_data(rfi, received, None, ball_ctx)[NYA_AWAITING_KEY])
-        responded = (inc3_log.first_response_at(data, received, cctx.connection_user_id)
+        answerers = nya_parties.answerers(cctx.nya, cctx.connection_user_id)
+        responded = (inc3_log.first_response_at(data, received, answerers)
                      if received is not None else None)
         # review rounds: the rounds (words and times, no ids) and the round the row opened;
         # its own Received / Responded by NYA, and awaiting only on the current round
@@ -3672,15 +3677,14 @@ class ViewService:
                 if r["round"] == 1 and received is not None:
                     r["receivedByNyaAt"] = received.isoformat()
                 end = rfi_rounds.round_from_iso(r["endsAt"])
-                at = rfi_rounds.round_responded(data, got, end, cctx.connection_user_id)
+                at = rfi_rounds.round_responded(data, got, end, answerers)
                 r["respondedByNyaAt"] = at.isoformat() if at else None
             row = round_row(rfi, rfi_rounds.row_key(rfi_id, focus)) if focus else None
             if row is not None and row.round_view is not None:
                 rv = row.round_view
                 if rv.round_no > 1:
                     received = rv.received
-                responded = rfi_rounds.round_responded(data, received, rv.end,
-                                                       cctx.connection_user_id)
+                responded = rfi_rounds.round_responded(data, received, rv.end, answerers)
                 awaiting = awaiting and rv.is_current
             elif focus != 1:
                 raise NotFound()

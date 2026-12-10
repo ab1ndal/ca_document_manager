@@ -36,7 +36,7 @@ from datetime import datetime
 from typing import Any, Callable, Iterable
 
 from backend.rfi_columns import parse_ts
-from backend.rfi_rules import OPEN_STATUSES
+from backend.rfi_rules import OPEN_STATUSES, answer_ids
 
 SEP = "~"
 # the `RFI_ROUNDS` kill switch (backend.settings: default on); the app sets it at startup
@@ -385,14 +385,14 @@ def round_responded(data: dict, received: datetime | None, end: datetime | None,
     `end`; None without a received date or a response."""
     if received is None or not user_id:
         return None
-    got = responses_in(data, (user_id,), received, end)
+    got = responses_in(data, tuple(answer_ids(user_id)), received, end)
     return _ts(got[0].get("createdAt")) if got else None
 
 
 def round_responses(data: dict, user_id: str | None, start: datetime | None,
                     end: datetime | None) -> list[dict]:
     """NYA's (`user_id`) responses created in the round window, oldest first."""
-    return responses_in(data, (user_id,), start, end) if user_id else []
+    return responses_in(data, tuple(answer_ids(user_id)), start, end) if user_id else []
 
 
 # ---------------------------------------------------------------- the view rows

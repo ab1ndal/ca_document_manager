@@ -1969,6 +1969,7 @@ def _add_review_days_routes(app: FastAPI) -> None:
 
 
 def _add_nya_parties_routes(app: FastAPI) -> None:
+    _add_shared_nya_routes(app)
     path = "/api/projects/{pid}/settings/nya-parties"
 
     @app.get(path)
@@ -2036,3 +2037,48 @@ def _add_nya_parties_routes(app: FastAPI) -> None:
         if warning is not None:
             out["warning"] = warning
         return _json(out)
+
+
+def _add_shared_nya_routes(app: FastAPI) -> None:
+    """"What counts as NYA" (`backend/nya_settings.py`), shared by RFIs and submittals:
+    GET the setting, POST `/preview` with a proposed `{doc}` (nothing written), PUT
+    `{version, doc, previewHash}` (409 `preview_stale` / `stale_settings` / `sync_running`,
+    422 `bad_settings`). PM / Admin (`edit_settings`)."""
+    from backend import nya_settings
+
+    path = "/api/projects/{pid}/settings/nya"
+
+    def refused(e: "nya_settings.Refused") -> JSONResponse:
+        return _err(e.code, e.status, **({"detail": e.message} if e.message != e.code else {}))
+
+    @app.get(path)
+    def get_shared_nya(request: Request,
+                       ctx: ProjectCtx = Depends(project_access("edit_settings"))):
+        return _json(nya_settings.current(request.app.state.store, ctx.pid))
+
+    @app.post(path + "/preview")
+    def preview_shared_nya(request: Request, body: Any = Body(None),
+                           ctx: ProjectCtx = Depends(project_access("edit_settings"))):
+        if not isinstance(body, dict) or not isinstance(body.get("doc"), dict):
+            return _bad("doc is required")
+        try:
+            return _json(nya_settings.preview(request.app.state.store, ctx.pid, body["doc"]))
+        except nya_settings.Refused as e:
+            return refused(e)
+
+    @app.put(path)
+    def put_shared_nya(request: Request, body: Any = Body(None),
+                       ctx: ProjectCtx = Depends(project_access("edit_settings"))):
+        if (not isinstance(body, dict) or not isinstance(body.get("doc"), dict)
+                or not _is_int(body.get("version"))
+                or not isinstance(body.get("previewHash"), str)):
+            return _bad("version, doc and previewHash are required")
+        store = request.app.state.store
+        try:
+            out = nya_settings.apply(store, ctx.pid, body["doc"], version=body["version"],
+                                     preview_hash=body["previewHash"], by=ctx.user.upn,
+                                     sleep=lambda sec: _settings_sleep(sec))
+        except nya_settings.Refused as e:
+            return refused(e)
+        forget_generation(ctx.pid)
+        return _json({**out, "setting": nya_settings.current(store, ctx.pid)})

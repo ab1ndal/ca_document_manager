@@ -66,6 +66,7 @@ class NyaSet:
     groups: frozenset = frozenset()
     picks: frozenset = frozenset()
     how: Mapping[str, str] = field(default_factory=dict)
+    answers: bool = False  # D5 (`answersByPeople`, off by default): NYA people's responses count
 
     def active_users(self, day: date | None) -> frozenset:
         """Users (not the connection) who count on `day` (None: every user)."""
@@ -83,7 +84,8 @@ class NyaSet:
     def hash(self) -> str:
         raw = json.dumps({"c": self.connection, "g": sorted(map(list, self.groups)),
                           "u": sorted([u, d.isoformat() if d else None]
-                                      for u, d in self.users.items())},
+                                      for u, d in self.users.items()),
+                          **({"a": 1} if self.answers else {})},
                          sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
@@ -199,6 +201,11 @@ def check_doc(doc) -> dict:
            "people": {"added": added,
                       "removed": [{"id": u, "at": removed[u]} for u in sorted(removed)]},
            "names": dict(sorted(clean_names.items()))}
+    answers = doc.get("answersByPeople", False)
+    if not isinstance(answers, bool):
+        raise BadDoc("This setting could not be read")
+    if answers:
+        out["answersByPeople"] = True
     for k in ("confirmedHash",):
         if isinstance(doc.get(k), str):
             out[k] = doc[k]
@@ -257,7 +264,7 @@ def resolve(doc, companies: Mapping[str, str], connection_id: str | None, *,
             have = users[uid]
             users[uid] = day if have is None else min(have, day)
     return NyaSet(connection=connection_id or None, users=users, groups=groups, picks=picks,
-                  how=how)
+                  how=how, answers=bool(doc.get("answersByPeople")))
 
 
 def connection_only(connection_id: str | None) -> NyaSet:
@@ -392,3 +399,27 @@ def uses_nya_ref(cond) -> bool:
 def parties_of(nya: NyaSet | None, today: date | None) -> frozenset:
     return nya.parties(today) if nya is not None else frozenset()
 
+
+
+def answerers(nya: NyaSet | None, connection_id: str | None):
+    """Whose responses count as NYA's answer (#53 "answered as reviewer", "Responded by NYA"):
+    the connected account (a str, today's rule) unless "What counts as NYA" is saved with
+    `answersByPeople` on (D5, off by default): then the connection + every NYA person (a
+    frozenset; `rfi_rules.answer_ids` accepts both)."""
+    if nya is None or not nya.answers:
+        return connection_id
+    out = set(nya.active_users(None))
+    conn = connection_id or nya.connection
+    if conn:
+        out.add(conn)
+    return frozenset(out)
+
+
+def store_answerers(store, project_id: str, connection_id: str | None):
+    """`answerers` for a store's group pass: the connection alone (one config read) unless the
+    saved document turns `answersByPeople` on."""
+    doc = stored_doc(store, project_id).get("value")
+    if not isinstance(doc, dict) or doc.get("answersByPeople") is not True:
+        return connection_id
+    return answerers(load(store, project_id, doc=doc, connection_id=connection_id,
+                          identity_read=False), connection_id)

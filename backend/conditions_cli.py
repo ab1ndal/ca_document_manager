@@ -593,6 +593,63 @@ def _rules_cmd(store, args) -> tuple[int, dict]:
                         backup=args.backup)
 
 
+def nya_parties_cmd(store, pid: str, action: str, *, out: str | None = None,
+                    src: str | None = None, confirm: bool = False, by: str = RULES_BY,
+                    backup: str | None = None, sleep=time.sleep) -> tuple[int, dict]:
+    """`conditions_cli nya-parties` (plan D3): `save` writes `{doc, receivedRule}` (the
+    current setting, or today's as a document, and the received rule) to `out`; `preview`
+    prints what `src`'s `doc` would change; `apply` = preview without `confirm`, else backs up
+    to `backup` (default `backups/nya-parties-<id>-<UTC stamp>.json`) and saves `src`'s doc
+    (and, from a backup, its received rule) through `nya_settings.apply`. ValueError (exit 2)
+    for a missing / bad file."""
+    from backend import nya_settings
+
+    def snapshot() -> dict:
+        cur = nya_settings.current(store, pid)
+        return {"projectId": pid, "doc": cur["doc"], "saved": cur["saved"],
+                "receivedRule": cp.received_definition(store, pid)}
+
+    if action == "save":
+        if not out:
+            raise ValueError("save needs --out")
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        Path(out).write_text(json.dumps(snapshot(), indent=2, ensure_ascii=False),
+                             encoding="utf-8")
+        return 0, {"saved": out}
+    if not src:
+        raise ValueError(f"{action} needs --from")
+    try:
+        data = json.loads(Path(src).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        raise ValueError(f"can't read {src}: {e}") from None
+    doc = data.get("doc") if isinstance(data, dict) else None
+    if not isinstance(doc, dict):
+        raise ValueError(f"{src} has no doc")
+    try:
+        got = nya_settings.preview(store, pid, doc)
+    except nya_settings.Refused as e:
+        raise ValueError(e.message) from None
+    if action == "preview" or not confirm:
+        return 0, {"preview": got, "confirmed": False}
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    path = Path(backup or f"backups/nya-parties-{pid}-{stamp}.json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(snapshot(), indent=2, ensure_ascii=False), encoding="utf-8")
+    try:
+        done = nya_settings.apply(store, pid, doc, version=got["version"], preview_hash=None,
+                                  by=by, sleep=sleep)
+        rule = data.get("receivedRule")
+        if isinstance(rule, dict) and data.get("projectId") == pid and "saved" in data:
+            # a backup: put its received rule back too (rollback; marks stay)
+            cur = store.get_settings_doc(pid, nya_settings.RECEIVED_KEY)
+            if cp.received_definition(store, pid) != rule:
+                store.put_settings_doc(pid, nya_settings.RECEIVED_KEY, rule, cur["version"], by)
+                done["receivedRuleRestored"] = True
+    except nya_settings.Refused as e:
+        return 1, {"refused": e.code, "backup": str(path)}
+    return 0, {"preview": got, "confirmed": True, "backup": str(path), **done}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m backend.conditions_cli",
@@ -661,6 +718,22 @@ def main(argv: list[str] | None = None) -> int:
     pre.add_argument("--project", required=True, help="the project id")
     pre.add_argument("--confirm", action="store_true", help="really update the views")
     pre.add_argument("--by", default=PRESETS_BY, help="audit name (e.g. your upn)")
+    nya = sub.add_parser(
+        "nya-parties", help='"What counts as NYA": save / preview / apply (DB only)',
+        description="save: write the current setting to a file. preview: print what a file's "
+                    "setting would change (counts + examples; nothing written). apply: dry run "
+                    "without --confirm; with it, backs up the current setting and received "
+                    "rule, then saves the file's setting under the RFI and submittal sync "
+                    "locks (the route's path). Rollback: apply --from <backup> --confirm "
+                    "(marks stay). Exit 1: a sync held a lock, or the setting changed "
+                    "meanwhile. Exit 2: unknown project or a bad file.")
+    nya.add_argument("action", choices=("save", "preview", "apply"))
+    nya.add_argument("--project", required=True, help="the project id")
+    nya.add_argument("--out", help="save: the file to write")
+    nya.add_argument("--from", dest="src", help="preview / apply: the setting file")
+    nya.add_argument("--confirm", action="store_true", help="apply: really save")
+    nya.add_argument("--by", default=RULES_BY, help="audit name (e.g. your upn)")
+    nya.add_argument("--backup", help="apply: backup file (default backups/nya-parties-...)")
     args = parser.parse_args(argv)
 
     pool = None
@@ -682,6 +755,10 @@ def main(argv: list[str] | None = None) -> int:
                                     by=args.by)
         elif args.cmd == "rules":
             code, out = _rules_cmd(store, args)
+        elif args.cmd == "nya-parties":
+            code, out = nya_parties_cmd(store, args.project, args.action, out=args.out,
+                                        src=args.src, confirm=args.confirm, by=args.by,
+                                        backup=args.backup)
         else:
             client = _client_for(store, args.project) if args.live else None
             lines = received_check(store, args.project, live_client=client, sample=args.sample)

@@ -88,11 +88,14 @@ def engineer_initials(text) -> str:
     return m.group(1) if m else ""
 
 
-def _responses(data: dict, user_id: str | None) -> list[dict]:
-    if not user_id:
+def _responses(data: dict, user_id) -> list[dict]:
+    from backend.rfi_rules import answer_ids
+
+    ids = answer_ids(user_id)
+    if not ids:
         return []
     out = [r for r in data.get("responses") or []
-           if isinstance(r, dict) and r.get("createdBy") == user_id and _ts(r.get("createdAt"))]
+           if isinstance(r, dict) and r.get("createdBy") in ids and _ts(r.get("createdAt"))]
     return sorted(out, key=lambda r: _ts(r.get("createdAt")))
 
 

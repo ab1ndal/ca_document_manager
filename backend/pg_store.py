@@ -5187,8 +5187,9 @@ class PostgresStore:
                 orr = [None if rid not in old else reopen_stamp(
                     old[rid].status, c["status"], old[rid].written_at, old[rid].open_round_at)
                     for rid, c in zip(batch, cols)]
+                answerers = _answerers(self, project_id, user_id)
                 grp = [view_group(c["status"], i, i and answered_as_reviewer(
-                    merged[rid], user_id,
+                    merged[rid], answerers,
                     round_start(old[rid].received_at if rid in old else None, o)))
                     for rid, c, i, o in zip(batch, cols, inv, orr)]
                 bn, ds = [], []
@@ -5517,6 +5518,7 @@ class PostgresStore:
                             (project_id,)).fetchone() is None:
                 raise KeyError(project_id)
             user_id = self._identity_user(conn, project_id)
+            answerers = _answerers(self, project_id, user_id)
             # the activity log only where it may fill a missing round start (#53): open rows
             rows = conn.execute(
                 "SELECT r.id, r.data, r.status, d.view_group, d.nya_first_seen_at IS NOT NULL,"
@@ -5532,7 +5534,7 @@ class PostgresStore:
                 filled = orr is None and log is not None and (
                     orr := last_open_round_at(log)) is not None
                 grp = view_group(status, inv, inv and answered_as_reviewer(
-                    data, user_id, round_start(received, orr)))
+                    data, answerers, round_start(received, orr)))
                 marked += inv and not was_marked
                 regrouped += grp != old_group
                 if inv or grp != old_group or filled:
@@ -6484,3 +6486,17 @@ def open_from_env() -> tuple[PostgresStore, ConnectionPool]:
     from backend.settings import Settings
 
     return open_store(Settings.from_env(require_entra=False))
+
+
+def _answerers(store, project_id: str, user_id):
+    """D5: whose responses are NYA's answer in the #53 group rule (the account alone unless
+    "What counts as NYA" turns `answersByPeople` on; never fails the pass)."""
+    from backend import nya_parties
+
+    try:
+        return nya_parties.store_answerers(store, project_id, user_id)
+    except Exception:  # noqa: BLE001 - today's rule
+        import logging
+        logging.getLogger(__name__).warning("project %s: NYA answerers not read", project_id,
+                                            exc_info=True)
+        return user_id

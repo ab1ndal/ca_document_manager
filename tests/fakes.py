@@ -505,6 +505,12 @@ class InMemoryStore:
         ident = c["identity"] if c else None
         return ident["user_id"] if ident else None
 
+    def _answerers(self, project_id, user_id):
+        """D5: as `pg_store._answerers` (the account alone unless `answersByPeople` is on)."""
+        from backend import nya_parties
+
+        return nya_parties.store_answerers(self, project_id, user_id)
+
     def _candidate_user(self, project_id) -> str | None:
         """The connected user of the row's own project."""
         return self._identity_user(project_id)
@@ -3175,7 +3181,7 @@ class InMemoryStore:
                 old.columns["status"], cols["status"], old.row_updated_at,
                 stored.get("open_round_at"))
             grp = view_group(cols["status"], inv, inv and answered_as_reviewer(
-                data, user, round_start(None if old is None else stored.get("received_v2"), orr)))
+                data, self._answerers(project_id, user), round_start(None if old is None else stored.get("received_v2"), orr)))
             if old is None:
                 became = now if (sc if scope is None else enters_with_nya(
                     grp, is_new=True, prev_group=None, prev_deleted=False)) else None
@@ -3536,7 +3542,7 @@ class InMemoryStore:
                 if orr is None and r.columns["status"] in OPEN_STATUSES:
                     orr = last_open_round_at(e.get("acts"))  # #53: as Postgres
                 grp = view_group(r.columns["status"], inv, inv and answered_as_reviewer(
-                    r.data, user, round_start(e.get("received_v2"), orr)))
+                    r.data, self._answerers(project_id, user), round_start(e.get("received_v2"), orr)))
                 if inv and e.get("nya_first_seen_at") is None:
                     marked += 1
                 if e.get("view_group") != grp:
