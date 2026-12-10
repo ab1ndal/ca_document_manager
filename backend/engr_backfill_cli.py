@@ -440,9 +440,11 @@ def plan_submittals(rows: list[SubLogRow], classified: dict, people: list[dict],
                     merge_rounds: bool = False, no_number: int = 0) -> dict:
     """`--kind submittal`: the plan per (number, version) pair. `classified` = {pair key:
     (class, [(row key, stored number)])} from `log_reconcile.classify_submittal_pairs`; only
-    "in_all" pairs (a listed revision row) are written, every other class is reported under
-    `notListed` by reconcile-log's words (not failing); a pair listed in several submittals
-    is `pairMatchesSeveralRows` (failing). Several log rows of one pair (a reopened round
+    "in_all" pairs (a listed revision row) are written. "unexplained" and "bad_version" pairs
+    are listed under `pairsUnexplained` / `versionUnreadable` (failing, as in reconcile-log:
+    an Engr value is never dropped quietly); every other class is reported under `notListed`
+    by reconcile-log's words (not failing); a pair listed in several submittals is
+    `pairMatchesSeveralRows` (failing). Several log rows of one pair (a reopened round
     too) are its rounds, as RFI rounds. Same shape as `plan`, keyed by revision row key,
     labelled "03 30 00-12 rev 2"."""
     from backend.submittal_revisions import submittal_revision_label
@@ -451,11 +453,19 @@ def plan_submittals(rows: list[SubLogRow], classified: dict, people: list[dict],
     for r in rows:
         grouped.setdefault(r.key, []).append(r)
     not_listed: dict[str, list[str]] = {}
+    unexplained: list[str] = []
+    bad_version: list[str] = []
     several: list[str] = []
     entries: list[tuple[str, str, list[SubLogRow]]] = []
     for key, group in grouped.items():
         pair = group[0].pair
         cls, listed_rows = classified.get(key, ("unexplained", []))
+        if cls == "unexplained":
+            unexplained.append(pair_label(pair))
+            continue
+        if cls == "bad_version":
+            bad_version.append(pair_label(pair))
+            continue
         if cls != "in_all":
             not_listed.setdefault(SUB_WORDS[cls], []).append(pair_label(pair))
             continue
@@ -470,13 +480,18 @@ def plan_submittals(rows: list[SubLogRow], classified: dict, people: list[dict],
         "rowsRead": len(rows),
         "logPairs": len(grouped),
         "counts": {
-            "revisionRowsMatched": len(grouped) - unlisted - len(several),
+            "revisionRowsMatched": (len(grouped) - unlisted - len(unexplained)
+                                    - len(bad_version) - len(several)),
             "noNumber": no_number,
             "notListed": unlisted,
+            "pairsUnexplained": len(unexplained),
+            "versionUnreadable": len(bad_version),
             "pairMatchesSeveralRows": len(several),
             **cells["counts"],
         },
         "notListed": not_listed,
+        "pairsUnexplained": unexplained,
+        "versionUnreadable": bad_version,
         "pairMatchesSeveralRows": several,
         **cells["lists"],
     }
@@ -489,7 +504,8 @@ def listed(report: dict) -> bool:
     c = report["counts"]
     return any(c.get(k) for k in ("conflictsStored", "conflictsDuplicateRows", "unmatched",
                                   "ambiguous", "tooMany", "numberMatchesSeveralRfis",
-                                  "pairMatchesSeveralRows")) \
+                                  "pairMatchesSeveralRows", "pairsUnexplained",
+                                  "versionUnreadable")) \
         or bool(report.get("locked")) or bool(report.get("failed")) \
         or bool(report.get("viewsError")) \
         or bool(report.get("conflictsAtWrite")) or bool(report.get("stopped")) \
@@ -524,29 +540,25 @@ def find_column(store, project_id: str, wanted: str, kind: str = "rfi") -> dict:
     return hit[0]
 
 
-def _with_column(columns, column: dict | None) -> tuple[list[dict], list[str]]:
-    """The view's columns with `column` listed and shown (as `conditions_cli
-    add-due-columns`): missing -> appended last, saved hidden -> switched on. `column` None
-    (a dry run before it exists): every view would get it. -> (columns, what changed)."""
+def _with_column(columns, column: dict | None) -> tuple[list[dict] | None, str]:
+    """`column` for one view: a view not listing its `nya:` key gets it appended last, shown;
+    an existing listing is left alone (a hidden one stays hidden: someone chose that).
+    `column` None (a dry run before it exists): every view would get it. -> (the new columns
+    or None when the view is not changed, "added" | "current" | "listed (hidden)")."""
     from backend import internal_columns as ic
     from backend.store import normalize_view_columns
 
-    cols = normalize_view_columns(columns)
     if column is None:
-        return cols, ["added"]
+        return None, "added"
+    cols = normalize_view_columns(columns)
     key = ic.column_key(column["id"])
-    at = next((i for i, c in enumerate(cols) if c["key"] == key), None)
+    at = next((c for c in cols if c["key"] == key), None)
     if at is not None:
-        if cols[at]["enabled"]:
-            return cols, []
-        cols[at] = {**cols[at], "enabled": True}
-        changed = ["shown"]
-    else:
-        cols.append(ic.nya_entry(column))
-        changed = ["added"]
+        return None, ("current" if at["enabled"] else "listed (hidden)")
+    cols.append(ic.nya_entry(column))
     for i, c in enumerate(cols, start=1):
         c["order"] = i
-    return cols, changed
+    return cols, "added"
 
 
 def _view_label(view: dict) -> str:
@@ -558,13 +570,15 @@ def ensure_column(store, project_id: str, name: str, kind: str, *, confirm: bool
                   by: str | None) -> tuple[dict | None, dict]:
     """`--create-column`: the `kind` Person column `name` (created when missing: Person,
     project scope, that kind, audited `internal_column_created` by the store as the app's
-    create route), then listed and shown in every saved view of `kind`, shared and private,
-    in ONE `update_views` (versioned; shared views audited `view_updated`). Without
-    `confirm` nothing is written: "would create" and the views that would change. Idempotent.
-    -> (column or None in a dry run before it exists, report part); a view changed meanwhile
-    -> report `error: view_changed` (nothing of the views written)."""
+    create route), then added (shown) to every saved view of `kind` not listing it yet,
+    shared and private, in ONE `update_views` (versioned; shared views audited
+    `view_updated`); existing listings are left alone. Without `confirm` nothing is written:
+    "would create" and the views that would change. Idempotent (a re-run writes no view).
+    -> (column or None in a dry run before it exists, report part); `update_views` refused
+    (a view changed or gone meanwhile, a view column refused) -> report `error` + `note`,
+    no view written (the caller writes no cell, reports and audits)."""
     from backend import internal_columns as ic
-    from backend.errors import DuplicateName, StaleView
+    from backend.errors import DuplicateName, StaleView, ViewHasInternalColumns
 
     out: dict = {}
     try:
@@ -587,18 +601,24 @@ def ensure_column(store, project_id: str, name: str, kind: str, *, confirm: bool
     due: list[tuple[str, dict, int]] = []
     views: dict[str, object] = {}
     for v in store.list_all_views(project_id, kind):
-        cols, changed = _with_column(v.get("columns"), column)
-        views[_view_label(v)] = changed or "current"
-        if changed:
+        cols, state = _with_column(v.get("columns"), column)
+        views[_view_label(v)] = state
+        if cols is not None:
             due.append((v["id"], {"columns": cols}, v["version"]))
     out["views"] = views
-    out["viewsDue"] = len(due)
+    out["viewsDue"] = sum(1 for state in views.values() if state == "added")
     if confirm and due:
         try:
             store.update_views(project_id, due, by)
         except (StaleView, KeyError):
             out["error"] = "view_changed"
             out["note"] = "a view changed meanwhile; no view changed; run it again"
+            return column, out
+        except (ValueError, ViewHasInternalColumns) as e:
+            out["error"] = "view_refused"
+            # a ValueError names a code ("unknown_internal_column"); never print a view id
+            why = _reason(e) if isinstance(e, ValueError) else type(e).__name__
+            out["note"] = f"the views were not updated: {why}"[:300]
             return column, out
         out["viewsUpdated"] = len(due)
     return column, out
@@ -844,11 +864,7 @@ def run(store, settings, *, project: str, xlsx: str, sheet: str | None, column_n
         report["dryRun"] = True
         print(json.dumps(report, indent=2, ensure_ascii=False))
         return 1 if listed(report) else 0
-    if setup is not None and setup.get("error"):
-        # the views were not updated: no cell is written either (run it again)
-        report.update(dryRun=False, viewsError=setup["error"], written=0)
-        print(json.dumps(report, indent=2, ensure_ascii=False))
-        return 1
+    views_error = setup.get("error") if setup is not None else None
     if not create_column:
         print(db_line)
     progress = lambda done, total: _err(f"written {done} / {total}")  # noqa: E731
@@ -856,7 +872,9 @@ def run(store, settings, *, project: str, xlsx: str, sheet: str | None, column_n
     result = _new_result()
     stopped = None
     try:
-        if bulk:
+        if views_error:
+            pass  # the views were not updated: no cell is written either (run it again)
+        elif bulk:
             write_bulk(store, project, column, the_plan, by=by, out=result,
                        run_info={"file": path.name, "sheet": sheet}, progress=progress)
         else:
@@ -869,6 +887,8 @@ def run(store, settings, *, project: str, xlsx: str, sheet: str | None, column_n
     if setup is not None:
         detail["columnCreated"] = setup.get("column") == "created"
         detail["viewsUpdated"] = setup.get("viewsUpdated", 0)
+        if views_error:
+            detail["viewsError"] = views_error
     if stopped:
         detail["stopped"] = stopped[:300]
     audit_failed = None
@@ -882,6 +902,8 @@ def run(store, settings, *, project: str, xlsx: str, sheet: str | None, column_n
                   failed=result["failed"])
     if stopped:
         report["stopped"] = stopped
+    if views_error:
+        report["viewsError"] = views_error
     if audit_failed:
         report["auditFailed"] = audit_failed
     if result["conflicts"]:

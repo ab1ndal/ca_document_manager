@@ -575,6 +575,8 @@ SUB_LOG = [
     ("05 12 00-3", "rev B", "AM"),           # version unreadable
     (None, 1, "AM"),                         # no number
 ]
+# without the version-unreadable row (that one fails the run)
+SUB_LOG_OK = [r for r in SUB_LOG if r[1] != "rev B"]
 
 
 def test_submittal_dry_run_pairs_reasons_and_rounds(store, clock, tmp_path, monkeypatch,
@@ -588,7 +590,9 @@ def test_submittal_dry_run_pairs_reasons_and_rounds(store, clock, tmp_path, monk
     assert body["kind"] == "submittal" and body["sheet"] == "Submittals"
     c = body["counts"]
     assert body["rowsRead"] == 13 and body["logPairs"] == 11
-    assert c["noNumber"] == 1 and c["notListed"] == 6
+    assert c["noNumber"] == 1 and c["notListed"] == 5
+    assert c["versionUnreadable"] == 1 and c["pairsUnexplained"] == 0
+    assert body["versionUnreadable"] == ["05 12 00-3 (version unreadable)"]
     assert c["revisionRowsMatched"] == 5 and c["cellsToWrite"] == 4
     assert c["conflictsDuplicateRows"] == 1 and c["roundsMerged"] == 0
     assert body["notListed"] == {
@@ -596,8 +600,7 @@ def test_submittal_dry_run_pairs_reasons_and_rounds(store, clock, tmp_path, monk
         "void, draft or private": ["07 92 00-1 rev 0"],
         "revision not read yet": ["08 71 00-4 rev 2"],
         "unofficial number": ["TBD rev 0"],
-        "not in ACC (never synced, or deleted there)": ["99 99 99-9 rev 1"],
-        "version unreadable": ["05 12 00-3 (version unreadable)"]}
+        "not in ACC (never synced, or deleted there)": ["99 99 99-9 rev 1"]}
     assert body["conflictsDuplicateRows"] == [
         {"submittal": "08 71 00-4 rev 0", "engr": ["CB", "AM"], "rows": [15, 16]}]
     _no_ids(text, people)
@@ -609,7 +612,7 @@ def test_submittal_confirm_writes_revision_rows(store, clock, tmp_path, monkeypa
 
     pid, people, rfi_col = sub_setup(store, clock)
     col = sub_column(store, pid)
-    path = write_sub_log(tmp_path / "s.xlsx", SUB_LOG)
+    path = write_sub_log(tmp_path / "s.xlsx", SUB_LOG_OK)
     argv = ["--project", pid, "--kind", "submittal", "--xlsx", path, "--merge-rounds",
             "--confirm", "--by", BY]
     code, body, text, _err = _run(monkeypatch, store, argv, capsys)
@@ -685,8 +688,8 @@ def test_create_column_dry_run_then_confirm_idempotent(store, clock, tmp_path, m
     assert code == 0 and body["dryRun"] is True
     setup = body["createColumn"]
     assert setup["column"] == "would create" and setup["viewsDue"] == len(before)
-    assert setup["views"]["Synthetic submittals (shared)"] == ["added"]
-    assert setup["views"]["My submittals (private)"] == ["added"]
+    assert setup["views"] == {"Synthetic submittals (shared)": "added",
+                              "My submittals (private)": "added"}
     assert body["counts"]["cellsToWrite"] == 1
     assert "database:" not in text
     assert store.list_internal_columns(pid, kind="submittal") == []
@@ -721,20 +724,93 @@ def test_create_column_dry_run_then_confirm_idempotent(store, clock, tmp_path, m
     assert set(body["createColumn"]["views"].values()) == {"current"}
     assert len(store.list_internal_columns(pid, kind="submittal")) == 1
     actions = [a["action"] for a in store.search_audit(AuditQuery(project_id=pid), 200)]
-    assert actions.count("view_updated") == 1
+    assert actions.count("view_updated") == 1  # no view written by the re-run
+    assert "viewsUpdated" not in body["createColumn"]
 
 
-def test_create_column_shows_a_hidden_listing(store, clock, tmp_path, monkeypatch, capsys):
+def test_create_column_leaves_a_hidden_listing_alone(store, clock, tmp_path, monkeypatch,
+                                                    capsys):
     pid, _people, _rfi_col = sub_setup(store, clock)
     col = sub_column(store, pid)
     shared, _private = _sub_views(store, pid)
     hidden = {**ic.nya_entry(col), "enabled": False}
-    store.update_view(pid, shared["id"], {"columns": [*shared["columns"], hidden]},
-                      shared["version"], BY)
+    shared = store.update_view(pid, shared["id"], {"columns": [*shared["columns"], hidden]},
+                               shared["version"], BY)
     path = write_sub_log(tmp_path / "s.xlsx", [("03 30 00-12", 2, "AM")])
-    code, body, _text, _err = _run(monkeypatch, store, [
-        "--project", pid, "--kind", "submittal", "--xlsx", path, "--create-column"], capsys)
+    argv = ["--project", pid, "--kind", "submittal", "--xlsx", path, "--create-column",
+            "--confirm", "--by", BY]
+    code, body, _text, _err = _run(monkeypatch, store, argv, capsys)
     assert code == 0
     assert body["createColumn"]["column"] == "exists"
-    assert body["createColumn"]["views"] == {"Synthetic submittals (shared)": ["shown"],
-                                             "My submittals (private)": ["added"]}
+    assert body["createColumn"]["views"] == {"Synthetic submittals (shared)": "listed (hidden)",
+                                             "My submittals (private)": "added"}
+    assert body["createColumn"]["viewsUpdated"] == 1
+    views = {v["id"]: v for v in store.list_all_views(pid, "submittal")}
+    assert views["syn-subs"]["version"] == shared["version"]  # untouched
+    entry = next(c for c in views["syn-subs"]["columns"] if c["key"] == ic.column_key(col["id"]))
+    assert entry["enabled"] is False  # stays hidden
+    assert any(c["key"] == ic.column_key(col["id"]) and c["enabled"]
+               for c in views["my-subs"]["columns"])
+    versions = {k: v["version"] for k, v in views.items()}
+    audits = len(store.search_audit(AuditQuery(project_id=pid), 200))
+    # again: no view written, no view audit
+    code, body, _text, _err = _run(monkeypatch, store, argv, capsys)
+    assert code == 0 and body["createColumn"]["viewsDue"] == 0
+    assert body["createColumn"]["views"] == {"Synthetic submittals (shared)": "listed (hidden)",
+                                             "My submittals (private)": "current"}
+    assert {v["id"]: v["version"] for v in store.list_all_views(pid, "submittal")} == versions
+    new = store.search_audit(AuditQuery(project_id=pid), 200)[:-audits or None]
+    assert [a["action"] for a in new] == ["engr_backfill"]
+
+
+@pytest.mark.parametrize("error", ["unknown_internal_column", "has_columns"])
+def test_create_column_views_refused_reports_and_audits(store, clock, tmp_path, monkeypatch,
+                                                         capsys, error):
+    """`update_views` refusing (a view column refused, a private view owning columns): no
+    traceback, no cell written, the report and the run audit still written, exit 1."""
+    from backend.errors import ViewHasInternalColumns
+
+    pid, _people, _rfi_col = sub_setup(store, clock)
+    _sub_views(store, pid)
+
+    def refuse(*_a, **_k):
+        if error == "has_columns":
+            raise ViewHasInternalColumns("my-subs", ["Notes"])
+        raise ValueError(error)
+
+    monkeypatch.setattr(store, "update_views", refuse)
+    path = write_sub_log(tmp_path / "s.xlsx", [("03 30 00-12", 2, "AM")])
+    code, body, text, _err = _run(monkeypatch, store, [
+        "--project", pid, "--kind", "submittal", "--xlsx", path, "--create-column",
+        "--confirm", "--by", BY], capsys)
+    assert code == 1 and body["viewsError"] == "view_refused" and body["written"] == 0
+    assert body["createColumn"]["column"] == "created"
+    assert "my-subs" not in text
+    [col] = store.list_internal_columns(pid, kind="submittal")
+    assert _values(store, pid, col) == {}
+    run = _run_audit_of(store, pid)["detail"]
+    assert run["viewsError"] == "view_refused" and run["written"] == 0
+
+
+def test_submittal_unexplained_pair_fails(store, clock, tmp_path, monkeypatch, capsys):
+    """A revision row NYA took part in that is not in All (a broken mark): listed under
+    `pairsUnexplained`, nothing written for it, exit 1 (as reconcile-log)."""
+    pid, _people, _rfi_col = sub_setup(store, clock)
+    col = sub_column(store, pid)
+    real = store.submittal_revision_marks
+
+    def unmarked(project_id, ids):
+        out = real(project_id, ids)
+        out["s-b"][1] = {**out["s-b"][1], "nya_first_seen_at": None}
+        return out
+
+    monkeypatch.setattr(store, "submittal_revision_marks", unmarked)
+    path = write_sub_log(tmp_path / "s.xlsx", [("05 12 00-3", 1, "AM"),
+                                               ("03 30 00-12", 2, "AG")])
+    code, body, _text, _err = _run(monkeypatch, store, [
+        "--project", pid, "--kind", "submittal", "--xlsx", path, "--confirm", "--by", BY],
+        capsys)
+    assert code == 1 and body["pairsUnexplained"] == ["05 12 00-3 rev 1"]
+    assert body["counts"]["pairsUnexplained"] == 1 and body["written"] == 1
+    assert "unexplained" not in body["notListed"]
+    assert len(_values(store, pid, col)) == 1
