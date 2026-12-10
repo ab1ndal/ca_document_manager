@@ -3019,12 +3019,24 @@ class Store(Protocol):
         """`{"unsplit": n}`: live, NYA-marked, not ignored RFIs whose **current** (latest
         stored) round is one the sync saw reopen (source 'sync', `rfi_rounds.
         current_unconfirmed`) and the activity log has not confirmed yet (the group payload's
-        `roundsUnconfirmed`, for every viewer: kept in "With NYA now" until confirmed)."""
+        `roundsUnconfirmed`, for every viewer), counted only in "With NYA now" (group 1).
+        Never once the RFI's current-format activity log was stored at/after the round was
+        first seen (`RfiRound.log_read`)."""
         ...
 
     def unconfirmed_round_ids(self, project_id: str) -> list[str]:
         """Ids (byte order) of live RFIs whose current round is still only the sync's
         (`rfi_rounds.current_unconfirmed`): the activity crawl reads their logs first."""
+        ...
+
+    def write_rounds_and_regroup(self, project_id: str, rounds: dict[str, list[RfiRound]],
+                                 ids: Iterable[str], *,
+                                 involved: Callable[[dict], bool] | None = None
+                                 ) -> tuple[int, int]:
+        """`upsert_rfi_rounds(rounds)` then `regroup_after_rounds(ids)` in **one**
+        transaction (the rfis rows of both locked first, as the upsert): a failure writes
+        nothing, so the RFIs stay pending and the next pass retries. -> (rounds written,
+        RFIs regrouped); both guarded."""
         ...
 
     def regroup_after_rounds(self, project_id: str, ids: Iterable[str], *,

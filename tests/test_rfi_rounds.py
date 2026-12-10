@@ -2,6 +2,7 @@
 Task 1)."""
 from __future__ import annotations
 
+import dataclasses
 import itertools
 from datetime import datetime, timedelta, timezone
 
@@ -371,3 +372,31 @@ def test_dashboard_round_inputs_drop_answers_of_an_unconfirmed_round():
 def _with_data(view, data):
     from dataclasses import replace
     return replace(view, rfi_data=data)
+
+
+def test_sync_stamp_after_the_logs_reopen_adopts_it():
+    """Our stamp (10:05, the previous write / our clock) is after ACC's reopen (10:02): the
+    round takes the log's reopen, source 'log', no phantom round."""
+    sync_at = T0.replace(hour=10, minute=5)
+    log_at = T0.replace(hour=10, minute=2)
+    stored = [RfiRound(1, None, "first"), RfiRound(2, sync_at, "sync")]
+    plan = rr.plan_rounds(stored, [log_at])
+    assert [(r.round_no, r.started_at, r.start_source) for r in plan.rounds] == [
+        (1, None, "first"), (2, log_at, "log")]
+    assert not plan.warnings
+    # never a reopen of an earlier round's window
+    three = [*plan.rounds, RfiRound(3, at(1), "sync")]
+    got = rr.plan_rounds(three, [log_at])
+    assert got.rounds[2].start_source == "sync"
+
+
+def test_unconfirmed_ends_once_the_log_is_read_after_the_round():
+    first = RfiRound(1, None, "first")
+    two = RfiRound(2, at(1), "sync", first_seen_at=at(2))
+    assert rr.current_unconfirmed([first, two])
+    assert rr.current_unconfirmed([first, two], log_read_at=at(1.5))  # read before: stale
+    assert not rr.current_unconfirmed([first, two], log_read_at=at(2))
+    assert not rr.current_unconfirmed(rr.with_log_read([first, two], at(3)))
+    assert rr.listed_rounds("x", rr.with_log_read(
+        [dataclasses.replace(first, nya_first_seen_at=at(0)),
+         dataclasses.replace(two, nya_first_seen_at=at(2))], at(3)))[1].confirmed

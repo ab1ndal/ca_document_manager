@@ -179,8 +179,13 @@ _RFI_FIELDS = (("r", "data"), ("r", "first_seen_at"), ("r", "became_candidate_at
                ("d", "view_group"), ("d", "nya_first_seen_at"), ("d", "nya_seen_source"),
                ("d", "history_inaccessible_at"), ("d", "nya_observed_at"))
 # + the RFI's stored review rounds (migration 30) as one JSON array (NULL = none), round order
+# a round's log read (`RfiRound.log_read`): the RFI's activity log (current format) stored
+# at/after the round was first seen; over `rfis r` + `rfi_derived d` and a round `x`
+_LOG_READ_SQL = ("COALESCE(NOT d.history_unread AND d.activity_crawled_at >= x.first_seen_at,"
+                 " false)")
 _RFI_ROUNDS_SQL = ("(SELECT jsonb_agg(jsonb_build_array(x.round_no, x.started_at, x.start_source,"
-                   " x.received_at, x.nya_first_seen_at, x.first_seen_at) ORDER BY x.round_no)"
+                   " x.received_at, x.nya_first_seen_at, x.first_seen_at, "
+                   + _LOG_READ_SQL + ") ORDER BY x.round_no)"
                    " FROM rfi_rounds x WHERE x.project_id = r.project_id AND x.rfi_id = r.id)")
 _RFI_NAMES = ", ".join(col for _, col in _RFI_FIELDS) + ", rfi_rounds_json"
 _RFI_COLS = (", ".join(f"{alias}.{col}" for alias, col in _RFI_FIELDS)
@@ -201,13 +206,14 @@ _IGNORED_SQL = ("(COALESCE(r.status IN ("
                 + "), false) OR d.history_inaccessible_at IS NOT NULL)")
 # The RFI's current (latest stored) round is only the sync's (`rfi_rounds.current_unconfirmed`)
 _UNCONFIRMED_SQL = ("COALESCE((SELECT x.round_no > 1 AND x.start_source = 'sync'"
+                    f" AND NOT {_LOG_READ_SQL}"
                     " FROM rfi_rounds x WHERE x.project_id = r.project_id AND x.rfi_id = r.id"
                     " ORDER BY x.round_no DESC LIMIT 1), false)")
 # One project's (`%s`) RFIs whose latest stored round is only the sync's, as `l`
 # (project_id, rfi_id): read from `rfi_rounds` only (rare rows), then joined
 _LATEST_SYNC_ROUND = (
     "(SELECT * FROM (SELECT DISTINCT ON (x.rfi_id) x.project_id, x.rfi_id, x.round_no,"
-    "  x.start_source FROM rfi_rounds x WHERE x.project_id = %s"
+    "  x.start_source, x.first_seen_at FROM rfi_rounds x WHERE x.project_id = %s"
     "  ORDER BY x.rfi_id, x.round_no DESC) y"
     " WHERE y.round_no > 1 AND y.start_source = 'sync') l")
 # `view_health` (every manager view request): counts only, never reads the activity logs
@@ -5284,11 +5290,12 @@ class PostgresStore:
     def _stored_rounds(conn, project_id, ids) -> dict[str, list]:
         got: dict[str, list] = {}
         for r in conn.execute(
-                "SELECT rfi_id, round_no, started_at, start_source, received_at,"
-                " nya_first_seen_at, first_seen_at FROM rfi_rounds"
-                " WHERE project_id = %s AND rfi_id = ANY(%s) ORDER BY rfi_id, round_no",
+                "SELECT x.rfi_id, x.round_no, x.started_at, x.start_source, x.received_at,"
+                f" x.nya_first_seen_at, x.first_seen_at, {_LOG_READ_SQL} FROM rfi_rounds x"
+                " LEFT JOIN rfi_derived d ON d.project_id = x.project_id AND d.rfi_id = x.rfi_id"
+                " WHERE x.project_id = %s AND x.rfi_id = ANY(%s) ORDER BY x.rfi_id, x.round_no",
                 (project_id, sorted(ids))).fetchall():
-            got.setdefault(r[0], []).append(rfi_rounds.RfiRound(*r[1:]))
+            got.setdefault(r[0], []).append(rfi_rounds.RfiRound(*r[1:7], log_read=r[7]))
         return got
 
     def _observe_reopens(self, conn, project_id, starts: dict, now) -> None:
@@ -5379,68 +5386,88 @@ class PostgresStore:
                 f"SELECT count(*) FROM {_LATEST_SYNC_ROUND} JOIN {_RFI_FROM}"
                 "  ON r.project_id = l.project_id AND r.id = l.rfi_id"
                 " WHERE r.deleted_at IS NULL AND d.nya_first_seen_at IS NOT NULL"
-                f" AND NOT {_IGNORED_SQL}", (project_id,)).fetchone()
+                " AND d.view_group = 1"
+                f" AND NOT {_IGNORED_SQL} AND NOT {_LOG_READ_SQL.replace('x.', 'l.')}",
+                (project_id,)).fetchone()
         return {"unsplit": int(n)}
 
     def unconfirmed_round_ids(self, project_id) -> list[str]:
         with self._tx() as conn:
             rows = conn.execute(
-                f"SELECT r.id FROM {_LATEST_SYNC_ROUND} JOIN rfis r"
+                f"SELECT r.id FROM {_LATEST_SYNC_ROUND} JOIN {_RFI_FROM}"
                 "  ON r.project_id = l.project_id AND r.id = l.rfi_id"
-                " WHERE r.deleted_at IS NULL ORDER BY r.id COLLATE \"C\"",
+                f" WHERE r.deleted_at IS NULL AND NOT {_LOG_READ_SQL.replace('x.', 'l.')}"
+                " ORDER BY r.id COLLATE \"C\"",
                 (project_id,)).fetchall()
         return [r[0] for r in rows]
 
+    @staticmethod
+    def _regroup_ids(ids) -> list[str]:
+        return sorted({str(i) for i in ids or () if i and rfi_rounds.SEP not in str(i)})
+
     def regroup_after_rounds(self, project_id, ids, *, involved=None) -> int:
-        ids = sorted({str(i) for i in ids or () if i and rfi_rounds.SEP not in str(i)})
-        if not ids:
-            return 0
+        return self.write_rounds_and_regroup(project_id, {}, ids, involved=involved)[1]
+
+    def write_rounds_and_regroup(self, project_id, rounds, ids, *,
+                                 involved=None) -> tuple[int, int]:
+        plans = {str(rid): list(v) for rid, v in (rounds or {}).items() if v}
+        rfi_rounds.check_plans(plans)  # a bad id, round or source: ValueError, nothing written
+        ids = self._regroup_ids(ids)
+        if not plans and not ids:
+            return 0, 0
         now = self.now()
-        # D5's set, read once before any transaction (as `_upsert`)
-        answer_set = nya_parties.answers_set(self, project_id)
-        written = 0
-        for start in range(0, len(ids), BATCH_SIZE):
-            batch = ids[start:start + BATCH_SIZE]
-            with self._tx() as conn:
-                rows = conn.execute(
-                    "SELECT r.id, r.data, r.status, d.view_group, d.received_at_v2,"
-                    "  d.open_round_at"
-                    f" FROM {_RFI_FROM} WHERE r.project_id = %s AND r.id = ANY(%s)"
-                    " AND r.deleted_at IS NULL AND d.view_group IS NOT NULL"
-                    " ORDER BY r.id FOR UPDATE OF r", (project_id, batch)).fetchall()
-                if not rows:
-                    continue
-                stored = self._stored_rounds(conn, project_id, [r[0] for r in rows])
-                user_id = self._identity_user(conn, project_id)
-                answerers = nya_parties.answerers(answer_set, user_id)
-                todo = []
-                for rid, data, status, old_group, received, old_orr in rows:
-                    got = rfi_rounds.regroup_plan(
-                        stored.get(rid), data, status, received, old_orr, involved=involved,
-                        user_id=user_id, answerers=answerers)
-                    if got is not None and got != (old_group, old_orr):
-                        todo.append((rid, *got, old_group))
-                if todo:
-                    done = {r[0] for r in conn.execute(
-                        "UPDATE rfi_derived d SET view_group = x.g, open_round_at = x.o,"
-                        "  row_updated_at = %(now)s"
-                        " FROM unnest(%(ids)s::text[], %(g)s::smallint[],"
-                        "  %(o)s::timestamptz[]) AS x(id, g, o)"
-                        " WHERE d.project_id = %(pid)s AND d.rfi_id = x.id"
-                        " AND (d.view_group, d.open_round_at) IS DISTINCT FROM (x.g, x.o)"
-                        " RETURNING d.rfi_id",
-                        {"pid": project_id, "now": now, "ids": [t[0] for t in todo],
-                         "g": [t[1] for t in todo], "o": [t[2] for t in todo]}).fetchall()}
-                    written += len(done)
-                    # an entry into "With NYA now" is stamped as the upsert does
-                    # (`enters_with_nya`): "awaiting" is measured from it (`nya_ball`)
-                    entered = [t[0] for t in todo if t[0] in done and enters_with_nya(
-                        t[1], is_new=False, prev_group=t[3], prev_deleted=False)]
-                    if entered:
-                        conn.execute(
-                            "UPDATE rfis SET became_candidate_at = %s WHERE project_id = %s"
-                            " AND id = ANY(%s)", (now, project_id, entered))
-        return written
+        # D5's set, read once before the transaction (as `_upsert`)
+        answer_set = nya_parties.answers_set(self, project_id) if ids else None
+        with self._tx() as conn:
+            # the upsert's lock order: the rfis rows first, then their rounds / derived rows
+            conn.execute("SELECT 1 FROM rfis WHERE project_id = %s AND id = ANY(%s)"
+                         " ORDER BY id FOR UPDATE", (project_id, sorted(set(ids) | set(plans))))
+            wrote = self._write_rounds(conn, project_id, plans, now) if plans else 0
+            regrouped = 0
+            for start in range(0, len(ids), BATCH_SIZE):
+                regrouped += self._regroup_in(conn, project_id, ids[start:start + BATCH_SIZE],
+                                              involved, answer_set, now)
+        return wrote, regrouped
+
+    def _regroup_in(self, conn, project_id, batch, involved, answer_set, now) -> int:
+        """`regroup_after_rounds` of `batch` in the caller's transaction."""
+        rows = conn.execute(
+            "SELECT r.id, r.data, r.status, d.view_group, d.received_at_v2, d.open_round_at"
+            f" FROM {_RFI_FROM} WHERE r.project_id = %s AND r.id = ANY(%s)"
+            " AND r.deleted_at IS NULL AND d.view_group IS NOT NULL"
+            " ORDER BY r.id FOR UPDATE OF r", (project_id, batch)).fetchall()
+        if not rows:
+            return 0
+        stored = self._stored_rounds(conn, project_id, [r[0] for r in rows])
+        user_id = self._identity_user(conn, project_id)
+        answerers = nya_parties.answerers(answer_set, user_id)
+        todo = []
+        for rid, data, status, old_group, received, old_orr in rows:
+            got = rfi_rounds.regroup_plan(
+                stored.get(rid), data, status, received, old_orr, involved=involved,
+                user_id=user_id, answerers=answerers)
+            if got is not None and got != (old_group, old_orr):
+                todo.append((rid, *got, old_group))
+        if not todo:
+            return 0
+        done = {r[0] for r in conn.execute(
+            "UPDATE rfi_derived d SET view_group = x.g, open_round_at = x.o,"
+            "  row_updated_at = %(now)s"
+            " FROM unnest(%(ids)s::text[], %(g)s::smallint[], %(o)s::timestamptz[])"
+            "  AS x(id, g, o)"
+            " WHERE d.project_id = %(pid)s AND d.rfi_id = x.id"
+            " AND (d.view_group, d.open_round_at) IS DISTINCT FROM (x.g, x.o)"
+            " RETURNING d.rfi_id",
+            {"pid": project_id, "now": now, "ids": [t[0] for t in todo],
+             "g": [t[1] for t in todo], "o": [t[2] for t in todo]}).fetchall()}
+        # an entry into "With NYA now" is stamped as the upsert does (`enters_with_nya`):
+        # "awaiting" is measured from it (`nya_ball`)
+        entered = [t[0] for t in todo if t[0] in done and enters_with_nya(
+            t[1], is_new=False, prev_group=t[3], prev_deleted=False)]
+        if entered:
+            conn.execute("UPDATE rfis SET became_candidate_at = %s WHERE project_id = %s"
+                         " AND id = ANY(%s)", (now, project_id, entered))
+        return len(done)
 
     def upsert_search_rows(self, project_id, rows, *, scope=None, involved=None) -> int:
         return self._upsert(project_id, rows, detail=False, scope=scope, involved=involved)

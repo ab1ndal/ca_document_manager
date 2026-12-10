@@ -139,7 +139,8 @@ describe("NyaPartiesSection answers by any NYA person", () => {
   });
 
   it("turning a saved on off drops the key; back on again is no change", async () => {
-    const on = { ...STATE, doc: { ...STATE.doc, answersByPeople: true } };
+    // the server writes answersByPeople before confirmedHash: off then on must not read as a change
+    const on = { ...STATE, doc: { ...STATE.doc, answersByPeople: true, confirmedHash: "h1" } };
     const api = apiWith({ get: vi.fn(() => Promise.resolve(on)) });
     render(<NyaPartiesSection api={api} onToast={vi.fn()} />);
     const sw = await screen.findByRole("switch", { name: LABEL });

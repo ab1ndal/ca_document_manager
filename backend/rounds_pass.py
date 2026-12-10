@@ -163,14 +163,16 @@ def plan_rfis(store, project_id: str, ids: Iterable[str], *,
                 out.added += sum(1 for r in changed if r.round_no not in have)
                 out.moved += sum(1 for r in changed if r.round_no in have
                                  and have[r.round_no].started_at != r.started_at)
-        if plans and write:
-            out.written += store.upsert_rfi_rounds(project_id, plans)
+        if write and (plans or multi):
+            # the rounds and the groups that follow them in one transaction (a failed regroup
+            # writes no round either, so the RFIs stay pending and the next pass retries): a
+            # round the log confirmed moves `open_round_at` to its start, a round only the sync
+            # saw counts as not answered (every multi-round RFI of the batch, written or not,
+            # so rows stored before this rule heal too; guarded: a quiet pass writes nothing)
+            wrote, regrouped = store.write_rounds_and_regroup(project_id, plans, multi,
+                                                              involved=involved)
+            out.written += wrote
+            out.regrouped += regrouped
         elif plans:
             out.written += sum(len(v) for v in plans.values())
-        if multi and write:
-            # the groups follow the rounds: a round the log confirmed moves `open_round_at` to
-            # its start, a round only the sync saw counts as not answered (every multi-round
-            # RFI of the batch, written or not, so rows stored before this rule heal too;
-            # guarded: a quiet pass writes nothing)
-            out.regrouped += store.regroup_after_rounds(project_id, multi, involved=involved)
     return out

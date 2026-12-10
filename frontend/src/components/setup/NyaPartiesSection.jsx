@@ -5,7 +5,7 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { Note, Section } from "@/components/setup/parts";
 import NyaPartiesPreviewSheet from "@/components/setup/NyaPartiesPreviewSheet";
-import { NYA_WORDS, answersByPeopleOn, describeNyaError, todayIso } from "@/lib/nyaParties";
+import { NYA_WORDS, answersByPeopleOn, describeNyaError, stableDocJson, todayIso } from "@/lib/nyaParties";
 
 const PATH = "/settings/nya";
 
@@ -42,7 +42,7 @@ export default function NyaPartiesSection({ api, onToast }) {
     load();
   }, [load]);
 
-  const dirty = useMemo(() => state && doc && JSON.stringify(doc) !== JSON.stringify(state.doc), [state, doc]);
+  const dirty = useMemo(() => state && doc && stableDocJson(doc) !== stableDocJson(state.doc), [state, doc]);
   const picked = useMemo(() => new Set((doc?.picks || []).map(pickKey)), [doc]);
   const added = useMemo(() => new Set(doc?.people?.added || []), [doc]);
   const removed = useMemo(() => new Map((doc?.people?.removed || []).map((r) => [r.id, r.at])), [doc]);

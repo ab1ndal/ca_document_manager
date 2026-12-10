@@ -78,3 +78,15 @@ export function previewLines(preview, { answers = null } = {}) {
   }
   return lines;
 }
+
+/** A settings doc as JSON with object keys sorted, so key order (e.g. a switch turned off and on
+ * again) never reads as a change; array order is kept (it is meaningful). */
+export function stableDocJson(value) {
+  const norm = (v) =>
+    Array.isArray(v)
+      ? v.map(norm)
+      : v && typeof v === "object"
+        ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, norm(v[k])]))
+        : v;
+  return JSON.stringify(norm(value));
+}

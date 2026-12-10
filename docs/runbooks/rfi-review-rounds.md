@@ -38,12 +38,23 @@ Plan: `docs/superpowers/plans/2026-12-09-rfi-review-rounds.md`. Migration 30 (`r
   reopen found later between two listed rounds folds into the round it falls in (warning
   `round_inserted_late`); a round the log no longer shows is kept (`round_vanished:<n>`).
 - Rounds are stored only for RFIs with two or more rounds; single-round RFIs have no `rfi_rounds` rows.
-- Unconfirmed current round (2.13.0): while the current round came from the sync only (log not read
-  yet, start = the row's previous write, earlier than the real reopen), NYA counts as not answered in it:
-  the RFI stays in "With NYA now" (awaiting / overdue) and the round's "Responded by NYA" is blank. The
-  sync reads those logs first; once the log confirms the round, `regroup_after_rounds` regroups it.
-  Everyone on an RFI view sees the count (`roundsUnconfirmed`: "N reopened RFIs are kept in With NYA now
-  until their new round is confirmed from the ACC activity log."); it replaced the managers' `roundsUnsplit`.
+- Unconfirmed current round (2.13.0): while the current round came from the sync only (`sync`, start =
+  the row's previous write) **and** the RFI's activity log was not stored since the sync saw the reopen,
+  NYA counts as not answered in it: the RFI stays in "With NYA now" (awaiting / overdue) and the round's
+  "Responded by NYA" (rows, detail, dashboard, INC 3 log) is blank, also on the RFI's plain row before
+  the rounds pass marked any round. Once the log is read after the reopen the round is never unconfirmed:
+  the pass moves it to the log's reopen (the nearest unused reopen of the round's window, also one just
+  before our stamp, e.g. log 10:02 / sync 10:05: no phantom round), else the sync's start stays the best
+  known. The pass writes the rounds and regroups their RFIs in one transaction
+  (`Store.write_rounds_and_regroup`: a failure writes nothing and the next pass retries); the regroup
+  uses the project's received rule (the fallback "assigned to the connected account" when it does not
+  compile). Incremental crawls read unconfirmed RFIs first (within the reserved half); full crawls and
+  `--backfill-history` keep oldest-attempt order. Everyone on an RFI view sees the count of such RFIs in
+  "With NYA now" (`roundsUnconfirmed`: "N reopened RFIs are kept in With NYA now until their new round is
+  confirmed from the ACC activity log."); it replaced the managers' `roundsUnsplit`.
+- `RFI_ROUNDS=0`: the stored group still follows the rule (an unconfirmed RFI is in "With NYA now"), but
+  awaiting and "Responded by NYA" follow `nya_ball` / today's single row (no unconfirmed blanking) and
+  `roundsUnconfirmed` is not sent.
 
 - Round 1 stays listed whenever its row (the bare id, today's single row) holds an NYA value or a
   decision, even when NYA joined only after the reopen: nothing typed before the split is hidden.

@@ -2169,6 +2169,7 @@ class ViewService:
             row[BACK_FIELD] = back_iso
         due_iso = None
         rv = rfi.round_view  # a round row of a reopened RFI (`expand_rounds`), else None
+        unknown = rfi_rounds.row_answer_unknown(rfi)  # its NYA answer can't count yet
         if derived is not None:
             extra = derived.get(rfi.data.get("id")) or {}
             received = self._round_received(rfi, extra, ctx.get("received"))
@@ -2177,11 +2178,11 @@ class ViewService:
             if self._wants(fields, RESPONDED_FIELD):
                 # blank without a receipt date ("at/after Received by NYA"); a round: before
                 # its end
-                if rv is None:
+                if unknown:  # a current round the log has not confirmed yet: not answered
+                    responded = None  # (it stays with NYA until confirmed)
+                elif rv is None:
                     responded = (inc3_log.first_response_at(rfi.data, received, ctx["answerers"])
                                  if received is not None else None)
-                elif rv.answer_unknown:  # a current round the log has not confirmed yet:
-                    responded = None     # not answered (it stays with NYA until confirmed)
                 else:
                     responded = rfi_rounds.round_responded(rv.rfi_data, received, rv.end,
                                                            ctx["answerers"])
@@ -2198,7 +2199,7 @@ class ViewService:
                     round_no=rv.round_no if rv is not None else None,
                     round_start=rv.start if rv is not None else None,
                     round_end=rv.end if rv is not None else None,
-                    answer_unknown=rv is not None and rv.answer_unknown)
+                    answer_unknown=unknown)
         if hl_due:  # a rule reads "NYA due (calculated)": the value the column shows
             row["flags"] = ctx["highlights"].row(self.highlight_data(
                 rfi, received if derived is not None else None, due_iso, ctx))
@@ -2259,7 +2260,7 @@ class ViewService:
             first_seen_at=rfi.first_seen_at, conditions_since=ctx.get("conditions_since"),
             user_id=user_id,
             earlier_accounts=self._earlier_accounts(ctx, user_id)) == "awaiting"
-        if rfi.view_group == 1 and rfi.round_view is not None and rfi.round_view.answer_unknown:
+        if rfi.view_group == 1 and rfi_rounds.row_answer_unknown(rfi):
             awaiting = True  # a current round the log has not confirmed: not answered yet
         return {**rfi.data, NYA_REVIEW_FIELD: due_iso, NYA_AWAITING_KEY: awaiting}
 
@@ -3714,6 +3715,8 @@ class ViewService:
                             ) and rv.is_current
             elif focus != 1:
                 raise NotFound()
+            elif unconfirmed:  # the plain row (no round marked yet): not answered either
+                responded = None
         elif focus != 1:
             raise NotFound()
         timeline_ctx = {"people": people, "locations": locations,

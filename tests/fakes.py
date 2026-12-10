@@ -229,8 +229,15 @@ class _Row:
             nya_seen_source=derived.get("nya_seen_source"),
             history_inaccessible_at=derived.get("inaccessible_at"),
             nya_observed_at=derived.get("nya_observed_at"),
-            rounds=tuple(derived.get("rounds") or ()),
+            rounds=_read_rounds(derived),
         )
+
+
+def _read_rounds(e: dict) -> tuple:
+    """A derived row's stored rounds as the stores read them (`RfiRound.log_read`: the
+    current-format log stored at/after the round was first seen; Postgres alike)."""
+    return rfi_rounds.with_log_read(e.get("rounds") or (),
+                                    e.get("crawled_at") if e.get("log_current") else None)
 
 
 class InMemoryLock:
@@ -3191,7 +3198,7 @@ class InMemoryStore:
             unconfirmed = old is not None and (
                 (old.row_updated_at is not None
                  and rfi_rounds.is_reopen(old.columns["status"], cols["status"]))
-                or rfi_rounds.current_unconfirmed(stored.get("rounds")))
+                or rfi_rounds.current_unconfirmed(_read_rounds(stored)))
             grp = view_group(cols["status"], inv, inv and answered_as_reviewer(
                 data, nya_parties.answerers(answer_set, user),
                 None if unconfirmed else round_start(
@@ -3287,7 +3294,7 @@ class InMemoryStore:
                             "receivedAt": e.get("received_v2"),
                             "nyaFirstSeenAt": e.get("nya_first_seen_at"),
                             "firstSeenAt": r.first_seen_at,
-                            "rounds": tuple(e.get("rounds") or ())}
+                            "rounds": _read_rounds(e)}
             return out
 
     def rfi_round_ids(self, project_id, since=None, *, pending=False) -> list[str]:
@@ -3311,7 +3318,8 @@ class InMemoryStore:
                 if (p != project_id or r.deleted_at is not None
                         or e.get("nya_first_seen_at") is None or self._ignored(r, e)):
                     continue
-                n += rfi_rounds.current_unconfirmed(e.get("rounds"))
+                n += (e.get("view_group") == 1
+                      and rfi_rounds.current_unconfirmed(_read_rounds(e)))
             return {"unsplit": n}
 
     def unconfirmed_round_ids(self, project_id) -> list[str]:
@@ -3319,8 +3327,32 @@ class InMemoryStore:
             d = self._derived.get(project_id, {})
             out = [rid for (p, rid), r in self._rfis.items()
                    if p == project_id and r.deleted_at is None
-                   and rfi_rounds.current_unconfirmed((d.get(rid) or {}).get("rounds"))]
+                   and rfi_rounds.current_unconfirmed(_read_rounds(d.get(rid) or {}))]
             return sorted(out, key=lambda x: x.encode("utf-8"))
+
+    def write_rounds_and_regroup(self, project_id, rounds, ids, *,
+                                 involved=None) -> tuple[int, int]:
+        plans = {str(rid): list(v) for rid, v in (rounds or {}).items() if v}
+        rfi_rounds.check_plans(plans)
+        with self._lock:  # one transaction: a failure leaves nothing written (Postgres alike)
+            d = self._derived.setdefault(project_id, {})
+            keys = set(plans) | {str(i) for i in ids or ()}
+            saved = {k: copy.deepcopy(d[k]) for k in keys if k in d}
+            became = {k: self._rfis[(project_id, k)].became_candidate_at for k in keys
+                      if (project_id, k) in self._rfis}
+            try:
+                wrote = self.upsert_rfi_rounds(project_id, plans) if plans else 0
+                regrouped = self.regroup_after_rounds(project_id, ids, involved=involved)
+            except BaseException:
+                for k in keys:
+                    if k in saved:
+                        d[k] = saved[k]
+                    else:
+                        d.pop(k, None)
+                for k, at in became.items():
+                    self._rfis[(project_id, k)].became_candidate_at = at
+                raise
+            return wrote, regrouped
 
     def regroup_after_rounds(self, project_id, ids, *, involved=None) -> int:
         from backend import nya_parties
@@ -3340,7 +3372,7 @@ class InMemoryStore:
                 if r is None or r.deleted_at is not None or not e or e.get("view_group") is None:
                     continue
                 got = rfi_rounds.regroup_plan(
-                    e.get("rounds"), copy.deepcopy(r.data), r.columns["status"],
+                    _read_rounds(e), copy.deepcopy(r.data), r.columns["status"],
                     e.get("received_v2"), e.get("open_round_at"), involved=involved,
                     user_id=user, answerers=answerers)
                 if got is None or got == (e.get("view_group"), e.get("open_round_at")):
@@ -3601,7 +3633,7 @@ class InMemoryStore:
                 # a current round only the sync saw: not answered until the log confirms it
                 grp = view_group(r.columns["status"], inv, inv and answered_as_reviewer(
                     r.data, nya_parties.answerers(answer_set, user),
-                    None if rfi_rounds.current_unconfirmed(e.get("rounds"))
+                    None if rfi_rounds.current_unconfirmed(_read_rounds(e))
                     else round_start(e.get("received_v2"), orr)))
                 if inv and e.get("nya_first_seen_at") is None:
                     marked += 1
@@ -4719,6 +4751,7 @@ class InMemoryStore:
                 e["sig"], e["received"] = str(sig), received
                 e["acts"] = acts
                 e["log_current"] = log_is_current(e["acts"])  # PG: history_unread (trigger)
+                e["crawled_at"] = self.now()  # PG: activity_crawled_at
                 e["received_def_hash"] = None  # re-derived from the new entries
                 e["inaccessible_at"] = None  # read: the account can see it
 
@@ -5149,7 +5182,7 @@ _GENERATION_SELF = frozenset({
     "mark_history_stale",
     "set_received_v2", "record_discovered", "set_catalog_names", "upsert_search_rows",
     "upsert_detail_rows", "create_internal_column", "add_internal_columns",
-    "upsert_rfi_rounds", "regroup_after_rounds",
+    "upsert_rfi_rounds", "regroup_after_rounds", "write_rounds_and_regroup",
     # Text -> Person conversion (Task 5b): rewrites views only when one lists a source
     "convert_internal_columns_to_person",
 })

@@ -48,6 +48,8 @@ def _round_inputs(rfi, received: dict, spec) -> tuple[dict, Any, Any]:
     rv = getattr(rfi, "round_view", None)
     if rv is None:
         at, why = ViewService.received_source(rfi.data, received, spec)
+        if rfi_rounds.row_answer_unknown(rfi):  # an unconfirmed current round's plain row
+            return {**rfi.data, "responses": []}, at, why
         return rfi.data, at, why
     if rv.round_no > 1:
         at, why = rv.received, None

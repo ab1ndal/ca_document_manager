@@ -259,8 +259,8 @@ def log_row(row: dict, *, user_id: str | None, received: datetime | None,
     if round_no is not None:
         row = _window({**row, "responses": responses if responses is not None
                        else row.get("responses")}, round_start, round_end)
-        if answer_unknown:  # nor ACC's answer date / official response (an earlier answer)
-            row = {**row, "responses": [], "answeredAt": None, "officialResponse": None}
+    if answer_unknown:  # nor ACC's answer date / official response (an earlier answer)
+        row = {**row, "responses": [], "answeredAt": None, "officialResponse": None}
     rec = pt_date(received)
     returned = pt_date(returned_at(row, received, user_id))
     text = response_text(row, user_id)

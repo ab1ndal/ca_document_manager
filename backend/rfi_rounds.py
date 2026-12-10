@@ -125,6 +125,9 @@ class RfiRound:
     received_at: datetime | None = None
     nya_first_seen_at: datetime | None = None
     first_seen_at: datetime | None = None
+    # read side only (never written): the RFI's activity log (current format) was stored
+    # at/after this round was first seen, so a 'sync' round is as confirmed as it gets
+    log_read: bool = field(default=False, compare=False)
 
     def same_values(self, other: "RfiRound") -> bool:
         return (self.started_at, self.start_source, self.received_at,
@@ -132,14 +135,39 @@ class RfiRound:
                                             other.received_at, other.nya_first_seen_at)
 
 
-def current_unconfirmed(rounds: Iterable[RfiRound] | None) -> bool:
+def current_unconfirmed(rounds: Iterable[RfiRound] | None,
+                        log_read_at: datetime | None = None) -> bool:
     """Whether an RFI's current (latest stored) round is only the sync's (`start_source`
     'sync': its start is the row's previous write, not yet confirmed by the activity log).
     Until the log confirms it the round counts as not answered by NYA (it stays in "With NYA
     now", awaiting / overdue, its Responded by NYA blank), so nobody skips an RFI they think
-    was already answered."""
+    was already answered.
+    Once the RFI's activity log was read after the round was first seen (`log_read`, or
+    `log_read_at` at/after its `first_seen_at`) it is never unconfirmed: the sync's start is
+    the best known (ACC's log may lag, or our stamp be later than ACC's reopen)."""
     latest = max(rounds or (), key=lambda r: r.round_no, default=None)
-    return latest is not None and latest.round_no > 1 and latest.start_source == "sync"
+    if latest is None or latest.round_no < 2 or latest.start_source != "sync" or latest.log_read:
+        return False
+    return not (log_read_at is not None and latest.first_seen_at is not None
+                and log_read_at >= latest.first_seen_at)
+
+
+def with_log_read(rounds, log_read_at: datetime | None) -> tuple:
+    """`rounds` with `log_read` set from the time the RFI's (current-format) activity log was
+    last stored (None: not read / old format)."""
+    return tuple(replace(r, log_read=log_read_at is not None and r.first_seen_at is not None
+                         and log_read_at >= r.first_seen_at) for r in rounds or ())
+
+
+def row_answer_unknown(rfi) -> bool:
+    """A table row (`StoredRfi`) whose NYA answer can't count yet: its round row's
+    `RoundView.answer_unknown`, or the plain row of an RFI whose current round is unconfirmed
+    (no round marked yet, so `listed_rounds` lists none); `RFI_ROUNDS` on only."""
+    rv = getattr(rfi, "round_view", None)
+    if rv is not None:
+        return rv.answer_unknown
+    rounds = getattr(rfi, "rounds", None)
+    return bool(rounds) and enabled() and current_unconfirmed(rounds)
 
 
 def regroup_plan(rounds: Iterable[RfiRound] | None, data: dict, status: str | None,
@@ -189,7 +217,7 @@ def round_from_json(item) -> RfiRound | None:
     except (TypeError, ValueError):
         return None
     return RfiRound(n, _ts(item[1]), str(item[2] or "log"), _ts(item[3]), _ts(item[4]),
-                    _ts(item[5]))
+                    _ts(item[5]), log_read=bool(item[6]) if len(item) > 6 else False)
 
 
 def rounds_from_json(items) -> tuple[RfiRound, ...]:
@@ -296,6 +324,12 @@ def plan_rounds(stored: Iterable[RfiRound], log_starts: list[datetime] | None, *
         if r.start_source == "sync":
             match = next((s for s in starts if s not in used and s >= r.started_at
                           and (nxt is None or s < nxt)), None)
+            if match is None:  # our stamp after ACC's reopen (clock / index lag): the
+                # nearest unused reopen of the window (after the previous round's start)
+                prev = next((x.started_at for x in reversed(out) if x.started_at is not None),
+                            None)
+                match = max((s for s in starts if s not in used and s <= r.started_at
+                             and (prev is None or s > prev)), default=None)
             if match is not None:
                 used.add(match)
                 moved += match != r.started_at or r.start_source != "log"
@@ -479,7 +513,7 @@ def listed_rounds(rfi_id: str, rounds: Iterable[RfiRound]) -> list[RoundView]:
                              round_end(rounds, i),
                              (r.received_at or r.started_at) if r.round_no > 1 else None,
                              i == len(rounds) - 1, row_key(rfi_id, r.round_no),
-                             r.nya_first_seen_at, confirmed=r.start_source != "sync"))
+                             r.nya_first_seen_at, confirmed=r.start_source != "sync" or r.log_read))
     return out
 
 

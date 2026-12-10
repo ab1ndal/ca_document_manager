@@ -12479,6 +12479,54 @@ def test_regroup_after_rounds_heals_a_stored_group(store, clock, rfi_factory):
     assert store.regroup_after_rounds(P, [], involved=_widened) == 0
 
 
+def test_unconfirmed_ends_when_the_log_is_read_after_the_round(store, clock, rfi_factory):
+    """Once the RFI's activity log is stored after the sync saw the reopen, the round is never
+    unconfirmed (the sync's start is the best known): counts, ids and the upsert's group."""
+    r, _ = _round_rfi(store, rfi_factory, clock)
+    assert store.unconfirmed_round_ids(P) == [r["id"]]
+    store.set_activity_log(P, {r["id"]: ("sig-old", None, [])})  # read in the same instant
+    clock.advance(minutes=1)
+    store.set_activity_log(P, {r["id"]: ("sig-new", None, [
+        {"id": "a1", "model": "rfi", "published": "2026-11-01T12:00:00Z",
+         "differences": []}])})
+    assert store.unconfirmed_round_ids(P) == []
+    assert store.rfi_rounds_health(P) == {"unsplit": 0}
+    assert store.get_rfi(P, r["id"]).rounds[-1].log_read
+    assert store.rfi_round_inputs(P, [r["id"]])[r["id"]]["rounds"][-1].log_read
+
+
+def test_unconfirmed_count_is_only_with_nya_now(store, clock, rfi_factory):
+    r, _ = _round_rfi(store, rfi_factory, clock)
+    assert _d(store, r["id"])["viewGroup"] == 1
+    assert store.rfi_rounds_health(P) == {"unsplit": 1}
+    store.upsert_detail_rows(P, [{**r, "status": "answered"}], scope=_all)  # group 2
+    assert store.rfi_rounds_health(P) == {"unsplit": 0}
+    assert store.unconfirmed_round_ids(P) == [r["id"]]  # the crawl order still reads it
+
+
+def test_write_rounds_and_regroup_is_one_transaction(store, clock, rfi_factory, monkeypatch):
+    from backend import rfi_rounds as rr
+    from backend.rfi_rounds import RfiRound
+    r, answered = _round_rfi(store, rfi_factory, clock)
+    at = answered + timedelta(hours=4)
+    plan = {r["id"]: [RfiRound(2, at, "log", at, at)]}
+    real = rr.regroup_plan
+
+    def boom(*a, **k):
+        raise RuntimeError("regroup failed")
+    monkeypatch.setattr(rr, "regroup_plan", boom)
+    before = (store.get_rfi(P, r["id"]).rounds, _d(store, r["id"]))
+    with pytest.raises(RuntimeError):
+        store.write_rounds_and_regroup(P, plan, [r["id"]])
+    assert (store.get_rfi(P, r["id"]).rounds, _d(store, r["id"])) == before  # nothing
+    assert store.rfi_round_ids(P, pending=True) == [r["id"]]  # retried by the next pass
+    monkeypatch.setattr(rr, "regroup_plan", real)
+    assert store.write_rounds_and_regroup(P, plan, [r["id"]]) == (1, 1)
+    assert store.get_rfi(P, r["id"]).rounds[1].start_source == "log"
+    assert _d(store, r["id"])["openRoundAt"] == at
+    assert store.write_rounds_and_regroup(P, plan, [r["id"]]) == (0, 0)  # quiet
+
+
 def test_rfi_round_inputs(store, clock, rfi_factory):
     r, _ = _round_rfi(store, rfi_factory, clock)
     entries = [{"id": "a1", "model": "rfi", "published": "2026-11-01T12:00:00Z",

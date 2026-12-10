@@ -506,3 +506,30 @@ def test_inc3_log_blanks_the_answer_of_an_unconfirmed_round(clock):
                           user_id=NYA, now=clock())
     got = logged()
     assert got["Returned"] is not None and "No NMA required" in got["Response"]
+
+
+def test_plain_row_of_an_unconfirmed_round_before_the_rounds_pass(clock):
+    """Right after the reopening upsert (no round marked yet: the RFI's plain row, no
+    RoundView) the previous round's answer never shows: Responded blank, awaiting, no NYA
+    response in the dashboard or the INC 3 log."""
+    env = conditions(make(clock, views=False, rfis=[*fx.real_rfis(), _rfi("open", [])]))
+    cp.apply_rules(env.store, P, rederive_limit=None)
+    first = _response(1, clock.advance(days=2), "NMA required")
+    env.store.upsert_detail_rows(P, [_rfi("answered", [first])], scope=_ALL)
+    clock.advance(days=13)
+    env.store.upsert_detail_rows(P, [_rfi("open", [first])], scope=_ALL)  # reopen (sync)
+    rounds = env.store.get_rfi(P, RID).rounds
+    assert len(rounds) == 2 and all(r.nya_first_seen_at is None for r in rounds)
+    views_mod.forget_generation(P)
+    body = env.http.get(f"{BASE}/views/inc-3/rows?group=with_nya&fields={FIELDS},inc3Log",
+                        headers=AUTH).json()
+    row = _row(body, RID)
+    assert row is not None and "round" not in row  # the plain row
+    assert body["roundsUnconfirmed"] == 1
+    assert row["respondedByNyaAt"] is None
+    assert (row["inc3Log"]["Returned"], row["inc3Log"]["Response"]) == (None, "")
+    detail = env.http.get(f"{BASE}/rfis/{RID}", headers=AUTH).json()
+    assert detail["respondedByNyaAt"] is None and detail["nyaAwaiting"] is True
+    dash = env.http.get(f"{BASE}/dashboard?view=inc-3&weeks=13&detail=1", headers=PM_AUTH)
+    mine = next(x for x in dash.json()["rfis"] if x["number"] == "04487.1")
+    assert mine["awaitingNya"] is True
