@@ -3684,6 +3684,93 @@ class PostgresStore:
             self._lock_saved(conn, mine, new["version"])
         return ic.cell_out(new)
 
+    def set_internal_values_bulk(self, project_id, *, column_id, items, by, by_name,
+                                 audit_run, allow_inactive=False) -> dict:
+        with self._tx() as conn:
+            r = conn.execute(f"SELECT {_ICOL_SQL_COLS} FROM internal_columns"
+                             " WHERE project_id = %s AND id = %s FOR SHARE",
+                             (project_id, column_id)).fetchone()
+            if r is None:
+                raise KeyError(column_id)
+            col = _icol_row(r)
+            if col["archivedAt"] is not None:
+                raise ValueError("archived")
+            normalized = ic.bulk_normalize(col, items)  # InvalidValue before any lock
+            if not normalized:
+                return {"written": [], "skipped_not_empty": [], "locked": []}
+            team = ic.bulk_team_ids(col, normalized)
+            people = self._team_people(conn, project_id, team) if team else {}
+            ids = sorted(i for i, _ in normalized)
+            q = {"p": project_id, "c": column_id, "ids": ids}
+            # lock order as the single write (`_value_lock`): column -> people -> the cells'
+            # lock rows (expired ones too, FOR UPDATE in id order, so an `acquire_cell_lock`
+            # taking over an expired row waits for this transaction, or this one sees its
+            # live lease) -> values (FOR UPDATE in id order)
+            locked = {x[0] for x in conn.execute(
+                "SELECT item_id, expires_at > now() FROM cell_locks WHERE project_id = %(p)s"
+                " AND column_id = %(c)s AND item_id = ANY(%(ids)s) ORDER BY item_id"
+                " FOR UPDATE", q).fetchall() if x[1]}
+            stored = {x[0]: {"value": x[1], "version": x[2]} for x in conn.execute(
+                "SELECT item_id, value, version FROM internal_values WHERE project_id = %(p)s"
+                " AND column_id = %(c)s AND item_id = ANY(%(ids)s) ORDER BY item_id"
+                " FOR UPDATE", q).fetchall()}
+            writes, skipped, held = ic.plan_bulk(
+                col, normalized, stored, locked, people, allow_inactive=allow_inactive)
+            now = self.now()
+            base = {"p": project_id, "c": column_id, "now": now, "by": by, "name": by_name}
+            # id order for every write, so concurrent bulk calls never wait in a cycle
+            new_rows = sorted((i, v) for i, v, row, _ in writes if row is None)
+            cleared = [(i, v) for i, v, row, _ in writes if row is not None]
+            written: set[str] = set()
+            if new_rows:
+                got = conn.execute(
+                    "INSERT INTO internal_values (project_id, column_id, item_id, value,"
+                    " version, updated_at, updated_by, updated_by_name)"
+                    " SELECT %(p)s, %(c)s, u.i, u.v::jsonb, 1, %(now)s, %(by)s, %(name)s"
+                    " FROM unnest(%(i)s::text[], %(v)s::text[]) AS u(i, v)"
+                    " ON CONFLICT DO NOTHING RETURNING item_id",
+                    {**base, "i": [i for i, _ in new_rows],
+                     "v": [orjson.dumps(v).decode() for _, v in new_rows]}).fetchall()
+                written.update(x[0] for x in got)
+                # a first writer won meanwhile: its row is judged as any stored one
+                lost = [(i, v) for i, v in new_rows if i not in written]
+                if lost:
+                    again = {x[0]: x[1] for x in conn.execute(
+                        "SELECT item_id, value FROM internal_values WHERE project_id = %(p)s"
+                        " AND column_id = %(c)s AND item_id = ANY(%(ids)s) ORDER BY item_id"
+                        " FOR UPDATE", {**q, "ids": sorted(i for i, _ in lost)}).fetchall()}
+                    for i, v in lost:  # id order (new_rows is)
+                        if again.get(i) is None:
+                            cleared.append((i, v))
+                        else:
+                            skipped.append(i)
+            if cleared:
+                cleared.sort()
+                got = conn.execute(
+                    "UPDATE internal_values AS t SET value = u.v::jsonb,"
+                    " version = t.version + 1, updated_at = %(now)s, updated_by = %(by)s,"
+                    " updated_by_name = %(name)s"
+                    " FROM unnest(%(i)s::text[], %(v)s::text[]) AS u(i, v)"
+                    " WHERE t.project_id = %(p)s AND t.column_id = %(c)s AND t.item_id = u.i"
+                    " AND t.value IS NULL RETURNING t.item_id",
+                    {**base, "i": [i for i, _ in cleared],
+                     "v": [orjson.dumps(v).decode() for _, v in cleared]}).fetchall()
+                done = {x[0] for x in got}
+                skipped.extend(i for i, _ in cleared if i not in done)
+                written.update(done)
+            order = [i for i, _ in normalized]
+            skipped_set = set(skipped)
+            out = {"written": [i for i in order if i in written],
+                   "skipped_not_empty": [i for i in order if i in skipped_set],
+                   "locked": held}
+            if written:
+                self._audit(conn, project_id, by, "internal_values_bulk_set", ic.bulk_audit(
+                    col, requested=len(normalized), written=len(written),
+                    skipped=len(out["skipped_not_empty"]), locked=len(held),
+                    inactive=ic.bulk_inactive(writes, written), audit_run=audit_run))
+                _notify(conn, cl.columns_notify(project_id, col["scope"], col.get("viewId")))
+        return out
+
     # ------------------------------------------------------------ cell locks + live (24)
 
     @staticmethod

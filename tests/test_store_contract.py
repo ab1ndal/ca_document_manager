@@ -12217,3 +12217,100 @@ def test_new_revision_rows_not_new(store, clock):
             assert row.rev_first_seen_at == row.rev_nya_first_seen_at == clock()
             seen += 1
     assert seen == 1
+
+
+# ---------------------------------------------------------------- bulk fill (2.8.0)
+
+def _bulk(store, col, items, *, allow=False, run=None):
+    return store.set_internal_values_bulk(P, column_id=col["id"], items=items, by=IC_BY,
+                                          by_name=IC_NAME, audit_run=run or {"source": "t"},
+                                          allow_inactive=allow)
+
+
+def _vals(store, col) -> dict:
+    return {c["rfiId"]: (c["value"], c["version"])
+            for c in store.internal_column_values(P, col["id"])}
+
+
+def test_bulk_fill_empty_only_one_audit_one_notify(store, clock, live):
+    hot = _lk_setup(store)
+    _ic_set(store, hot, "r1", "A")
+    _ic_set(store, hot, "r2", "A")
+    _ic_set(store, hot, "r2", "", expected=1)  # cleared: tombstone at version 2
+    _lk(store, "r4", key=LK_B, name="Bo", session=S_B)
+    live.take()
+    n_set = len(_ic_audits(store, "internal_value_set"))
+    out = _bulk(store, hot, [("r1", "X"), ("r2", "B"), ("r3", "C"), ("r4", "D"),
+                             ("s1~2", "E")], run={"source": "engr_backfill", "file": "a.xlsx"})
+    assert out == {"written": ["r2", "r3", "s1~2"], "skipped_not_empty": ["r1"],
+                   "locked": ["r4"]}
+    assert _vals(store, hot) == {"r1": ("A", 1), "r2": ("B", 3), "r3": ("C", 1),
+                                 "s1~2": ("E", 1)}
+    [a] = _ic_audits(store, "internal_values_bulk_set")
+    d = a["detail"]
+    assert (d["column"], d["count"], d["requested"], d["skippedNotEmpty"], d["locked"]) == (
+        "hot", 3, 5, 1, 1)
+    assert d["run"] == {"source": "engr_backfill", "file": "a.xlsx"}
+    assert len(_ic_audits(store, "internal_value_set")) == n_set  # no per-cell audit
+    assert _kinds(live.take()) == [("columns", "inc-3", None)]
+    # all filled now: nothing written, no audit, no notify
+    again = _bulk(store, hot, [("r2", "Z"), ("r3", "C")])
+    assert again == {"written": [], "skipped_not_empty": ["r2", "r3"], "locked": []}
+    assert len(_ic_audits(store, "internal_values_bulk_set")) == 1
+    assert live.take() == []
+
+
+def test_bulk_fill_validates_all_before_writing(store, clock):
+    from backend.internal_columns import InvalidValue
+
+    hot = _lk_setup(store)
+    with pytest.raises(InvalidValue):
+        _bulk(store, hot, [("r1", "ok"), ("r2", "x" * 501)])
+    with pytest.raises(InvalidValue) as e:
+        _bulk(store, hot, [("r1", "ok"), ("r2", "  ")])
+    assert e.value.code == "empty"
+    with pytest.raises(ValueError, match="duplicate_item"):
+        _bulk(store, hot, [("r1", "a"), ("r1", "b")])
+    with pytest.raises(KeyError):
+        _bulk(store, {"id": "nope"}, [("r1", "a")])
+    assert _vals(store, hot) == {}
+    assert _ic_audits(store, "internal_values_bulk_set") == []
+    _ic_archive(store, "hot", True, 1)
+    with pytest.raises(ValueError, match="archived"):
+        _bulk(store, hot, [("r1", "a")])
+
+
+def test_bulk_fill_person_rules(store, clock):
+    from backend.store import PersonNotAssignable, UnknownPerson
+
+    engr, es, jane = _person_setup(store)
+    with pytest.raises(PersonNotAssignable):
+        _bulk(store, engr, [("r1", [es]), ("r2", [es, jane])])
+    with pytest.raises(UnknownPerson):
+        _bulk(store, engr, [("r1", [es, "ffffffffffff"])])
+    assert _vals(store, engr) == {}
+    out = _bulk(store, engr, [("r1", [es]), ("r2", [jane, es]), ("r3", [jane])], allow=True)
+    assert out["written"] == ["r1", "r2", "r3"]
+    assert _vals(store, engr) == {"r1": ([es], 1), "r2": ([jane, es], 1), "r3": ([jane], 1)}
+    [a] = _ic_audits(store, "internal_values_bulk_set")
+    assert a["detail"]["inactivePeople"] == [{"person": jane, "status": "inactive", "cells": 2}]
+    assert a["detail"]["itemKind"] == "rfi"
+    # inactive people counted over the written cells only (r1 is filled: skipped)
+    out = _bulk(store, engr, [("r1", [jane]), ("r4", [jane]), ("r5", [es])], allow=True)
+    assert (out["written"], out["skipped_not_empty"]) == (["r4", "r5"], ["r1"])
+    last = _ic_audits(store, "internal_values_bulk_set")[0]["detail"]
+    assert last["inactivePeople"] == [{"person": jane, "status": "inactive", "cells": 1}]
+
+
+def test_bulk_fill_takes_over_expired_lock_rows(store, clock):
+    """An expired lock row does not hold the cell (it is written); a live one does."""
+    hot = _lk_setup(store)
+    _lk(store, "r1", key=LK_B, name="Bo", session=S_B, ttl=1)
+    _lk(store, "r2", key=LK_A, name="Ann", session=S_A, ttl=60)
+    clock.advance(seconds=5)
+    if hasattr(store, "_pool"):  # Postgres judges expiry by its own now()
+        with store._pool.connection() as conn:
+            conn.execute("UPDATE cell_locks SET expires_at = now() - interval '1 second'"
+                         " WHERE project_id = %s AND item_id = 'r1'", (P,))
+    out = _bulk(store, hot, [("r1", "A"), ("r2", "B")])
+    assert (out["written"], out["locked"]) == (["r1"], ["r2"])

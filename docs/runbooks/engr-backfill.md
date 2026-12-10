@@ -41,11 +41,29 @@ ENV_FILE=.env.production PG_ALLOW_REMOTE=1 poetry run python -m backend.engr_bac
   --project <id> --xlsx "<log>.xlsx" --confirm --by <your upn>
 ```
 
-It prints the database host first, then progress per batch of 200 on stderr, then the JSON
-report with `written`, `locked` (cells someone was editing: skipped) and `conflictsAtWrite`
-(cells filled by someone between the plan and the write). Each cell goes through the normal NYA
-cell write (compare-and-set, live update to open tables, `internal_value_set` audit), and one
-`engr_backfill` audit row records the run.
+It prints the database host first, then progress on stderr, then the JSON report with `mode`,
+`written`, `locked` (cells someone was editing: skipped) and `conflictsAtWrite` (cells filled by
+someone between the plan and the write; never overwritten).
+
+Two write modes:
+
+- `--bulk` (the default): 500 cells per `Store.set_internal_values_bulk` call, each call one
+  transaction that fills **empty** cells only (a cleared cell counts as empty), skips cells under
+  a live cell lock, validates every value as a single save does (a refused batch is retried cell
+  by cell so only the refused cells are listed as `failed`), writes one
+  `internal_values_bulk_set` audit row (column, count, skipped, locked, inactive people used,
+  the run's file / sheet / batch) and sends one live `columns` event so open tables reload once.
+  No per-cell `internal_value_set` audit rows or live `cell` events.
+- `--per-cell`: the old path, each cell through the normal NYA cell write (compare-and-set, live
+  update per cell, `internal_value_set` / `inactive_person_assigned` audits), progress per 200.
+  Slow against Azure (about 100 cells a minute); use it only when per-cell audit rows matter.
+
+Either way one `engr_backfill` audit row records the run (with its `mode`), and the JSON report
+is printed, also when the run hits an error: in `--bulk` a batch lost to an error (a deadlock, a
+dropped connection) lists its RFIs under `failed` with the reason and the next batch runs; the
+column archived or gone lists every remaining RFI and stops; in `--per-cell` an unexpected error
+stops the run and is named under `stopped`. Earlier batches stay written; re-run to fill the
+rest (exit 1). Conflicts found at write time (`conflictsAtWrite`) also exit 1.
 
 Re-running is safe: written cells count as `alreadySame`; only cells still empty are filled.
 

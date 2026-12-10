@@ -1989,6 +1989,30 @@ class Store(Protocol):
         transaction as the `internal_value_set` row (a refused write leaves neither)."""
         ...
 
+    def set_internal_values_bulk(self, project_id: str, *, column_id: str,
+                                 items: list[tuple[str, object]], by: str,
+                                 by_name: str | None, audit_run: dict | None,
+                                 allow_inactive: bool = False) -> dict:
+        """Fill many EMPTY cells of one NYA column in one transaction (the Excel-log
+        backfills; item-kind agnostic: RFI ids or submittal row keys). `items` = [(item id,
+        value)], distinct ids (ValueError("duplicate_item")), at most
+        `internal_columns.BULK_MAX` (ValueError("too_many_items")).
+        Every value is validated as `set_internal_value` validates it, before anything is
+        written: InvalidValue (also "empty": a fill never clears); Person teams under the same
+        people locks and rules (UnknownPerson; an inactive / left person PersonNotAssignable
+        unless `allow_inactive`). Any refusal fails the whole call (nothing written). Unknown
+        column -> KeyError; archived -> ValueError("archived").
+        Per cell: a live cell lock of anyone (no lease is held here) -> listed `locked`,
+        untouched; a stored non-null value -> `skipped_not_empty` (never compared, never
+        changed); else written: a new row at version 1, a cleared row (tombstone) at its
+        version + 1. One `internal_values_bulk_set` audit row per call that wrote anything
+        (`internal_columns.bulk_audit`: column, count, skipped, locked, the inactive people
+        used, `run` = `audit_run`) and ONE `columns` live notify for the column's scope (open
+        tables reload their columns and rows), in the same transaction; no per-cell
+        `internal_value_set` / `cell` events. -> {"written": [ids], "skipped_not_empty":
+        [ids], "locked": [ids]} (the call's item order)."""
+        ...
+
     def get_internal_value_times(self, project_id: str, column_ids: list[str],
                                  rfi_ids: list[str]) -> dict[tuple[str, str], datetime]:
         """updated_at of the non-null values of those columns and RFIs."""
