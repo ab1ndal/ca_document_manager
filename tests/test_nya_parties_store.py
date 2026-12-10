@@ -4,6 +4,7 @@ Postgres (`-m db`, local test database only)."""
 from __future__ import annotations
 
 import copy
+import threading
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -292,3 +293,89 @@ def test_put_settings_docs_is_one_transaction_with_one_audit_row(store):
                             audit=None)
     assert len(store.list_audit(P, limit=500)) == n0 + 1
     assert store.get_settings_doc(P, npm.DOC_KEY)["version"] == 2
+
+
+# ---------------------------------------------------------------- PR #68 review: rollback
+
+def _backup(store):
+    from backend import nya_settings
+    cur = nya_settings.current(store, P)
+    return {"projectId": P, "doc": cur["doc"], "saved": cur["saved"],
+            "receivedRule": cp.received_definition(store, P)}
+
+
+def _rollback(store, backup):
+    from backend import nya_settings
+    return nya_settings.rollback(store, P, copy.deepcopy(backup), by=BY,
+                                 sleep=lambda s: None, wait=0)
+
+
+def test_rollback_to_no_setting_clears_the_doc_and_rule_in_one_audit_row(store):
+    seed(store)
+    before = _backup(store)
+    assert before["saved"] is False
+    _confirm(store, nya_doc())
+    assert npm.stored_doc(store, P)["value"] is not None
+    assert npm.uses_nya_ref(cp.received_definition(store, P)["condition"])
+    v_saved = npm.stored_doc(store, P)["version"]
+    n0 = len(store.list_audit(P, limit=500))
+    out = _rollback(store, before)
+    assert out["docRestored"] is True and out["receivedRuleRestored"] is True
+    stored = npm.stored_doc(store, P)
+    # cleared, not reset: the version moves on so an old writer stays stale
+    assert stored["value"] is None and stored["version"] == v_saved + 1
+    assert cp.received_definition(store, P) == before["receivedRule"]
+    new = store.list_audit(P, limit=500)[:len(store.list_audit(P, limit=500)) - n0]
+    acts = [a["action"] for a in new]
+    assert acts.count("nya_parties_updated") == 1 and "received_updated" not in acts
+    row = next(a for a in new if a["action"] == "nya_parties_updated")
+    assert row["detail"]["rollback"] is True and row["detail"]["after"] is None
+    assert "receivedAfter" in row["detail"]
+    # a second rollback of the same backup writes nothing
+    n1 = len(store.list_audit(P, limit=500))
+    again = _rollback(store, before)
+    assert again["docRestored"] is False and again["receivedRuleRestored"] is False
+    assert len(store.list_audit(P, limit=500)) == n1
+
+
+def test_rollback_to_a_saved_doc_keeps_removed_picks_pending(store):
+    seed(store)
+    _confirm(store, nya_doc())
+    saved = _backup(store)
+    assert saved["saved"] is True
+    other = {"v": 1, "picks": [{"kind": "company", "id": "999", "members": True}],
+             "people": {"added": [], "removed": []}, "names": {"company:999": "Other"}}
+    _confirm(store, other, version=npm.stored_doc(store, P)["version"])
+    out = _rollback(store, saved)
+    assert out["docRestored"] is True and out["receivedRuleRestored"] is False
+    doc = npm.stored_doc(store, P)["value"]
+    assert [(p["kind"], p["id"]) for p in doc["picks"]] == [("company", CO)]
+    # the pick the backup lacks waits in pendingRemovals until a submittal pass undid its
+    # marks (the rollback's own pass clears it when submittals are on)
+    from backend import item_kinds
+    sub_on = item_kinds.SUBMITTAL in item_kinds.enabled_kinds(store.get_project(P) or {})
+    assert (("company", "999") in npm.pending_removals(doc)) is not sub_on
+
+
+def test_rollback_refused_while_a_sync_holds_a_lock_and_bad_backups(store):
+    from backend import nya_settings
+    seed(store)
+    before = _backup(store)
+    _confirm(store, nya_doc())
+    from tests.test_app_conditions_submittal import _hold
+    for kind in ("rfi", "submittal"):
+        release = threading.Event()
+        t = _hold(store, release, kind)
+        try:
+            with pytest.raises(nya_settings.Refused) as e:
+                _rollback(store, before)
+            assert e.value.code == "sync_running"
+        finally:
+            release.set()
+            t.join(5)
+        assert npm.stored_doc(store, P)["value"] is not None
+    for bad in ({**before, "projectId": "other"}, {k: v for k, v in before.items()
+                                                    if k != "saved"},
+                {**before, "receivedRule": None}, {**before, "saved": True, "doc": {"v": 9}}):
+        with pytest.raises(ValueError):
+            nya_settings.check_backup(bad, P)

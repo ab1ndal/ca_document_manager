@@ -44,9 +44,16 @@ an assignee / co-reviewer (RFIs) or ball in court / manager / reviewer (submitta
   `moved_to_shared`.
 - `python -m backend.conditions_cli nya-parties save --project <id> --out <file>` /
   `preview --project <id> --from <file>` / `apply --project <id> --from <file> [--confirm]
-  [--by <upn>] [--backup <file>]`. The file is `{"doc": {...}}`; `save` / backups also carry the
-  received rule. Rollback: `apply --from <backup> --confirm` (restores the doc and the received
-  rule; marks stay).
+  [--by <upn>] [--backup <file>]` (`apply` is for an edited proposal only). The file is
+  `{"doc": {...}}`; `save` / backups are `{projectId, saved, doc, receivedRule}`.
+- Rollback: `rollback --project <id> --from <backup> [--confirm] [--by <upn>] [--backup <file>]`.
+  Without `--confirm` it prints what would change; with it, it backs up the current state, then
+  under the RFI and submittal sync locks (one connection, as `apply`) writes the backup's doc and
+  received rule in one transaction with one `nya_parties_updated` audit row (`rollback: true`)
+  and re-derives each enabled kind. A backup with `saved: false` clears the setting (back to "no
+  setting": today's behaviour, the old submittal picks; the version moves on). Picks the backup
+  lacks wait in `pendingRemovals` (saved backups). Marks stay. A file that is not a backup of
+  this project: exit 2; a sync held a lock / changed meanwhile: exit 1.
 - Party names: `python -m backend.catalog_cli party-names --project <id> [--dry-run]` fills company
   / role names from stored RFI activity (the sync's activity crawl keeps them current).
 

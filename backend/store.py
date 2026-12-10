@@ -2421,7 +2421,10 @@ class Store(Protocol):
         """`put_settings_doc` for several documents `(key, value, expected_version)` in ONE
         transaction: any stale version -> StaleSettings, nothing written. `audit`: the default
         writes each key's own row; `(action, detail)` writes that one row instead; None writes
-        none (bookkeeping on a document already audited). Returns the new versions."""
+        none (bookkeeping on a document already audited). A value of None (not for
+        SETTINGS_REQUIRED keys) clears the document: read back as "never saved" (value None)
+        with its version still moving on, so a stale writer stays stale (the NYA-parties
+        rollback to no setting). Returns the new versions."""
         ...
 
     # received-by v2 (beside the legacy `receivedAt`, which it never touches)

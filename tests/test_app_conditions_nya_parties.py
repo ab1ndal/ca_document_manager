@@ -123,11 +123,19 @@ def test_cli_save_preview_apply_and_rollback(env, tmp_path):
                                     backup=str(backup), sleep=lambda s: None)
     assert code == 0 and out["confirmed"] and backup.exists()
     assert nya_parties.uses_nya_ref(cproject.received_definition(env.store, P)["condition"])
-    code, out = cli.nya_parties_cmd(env.store, P, "apply", src=str(backup), confirm=True,
+    # apply is for edited proposals: a backup goes back through rollback (dry run first)
+    code, out = cli.nya_parties_cmd(env.store, P, "rollback", src=str(backup))
+    assert code == 0 and out["confirmed"] is False and out["rollback"]["savedBack"] is False
+    assert nya_parties.stored_doc(env.store, P)["value"] is not None
+    code, out = cli.nya_parties_cmd(env.store, P, "rollback", src=str(backup), confirm=True,
                                     backup=str(tmp_path / "b2.json"), sleep=lambda s: None)
-    assert code == 0 and out.get("receivedRuleRestored") is True
+    assert code == 0 and out["receivedRuleRestored"] is True and out["docRestored"] is True
+    assert (tmp_path / "b2.json").exists()
+    assert nya_parties.stored_doc(env.store, P)["value"] is None
     assert not nya_parties.uses_nya_ref(
         cproject.received_definition(env.store, P)["condition"])
+    with pytest.raises(ValueError):  # a proposal is not a backup
+        cli.nya_parties_cmd(env.store, P, "rollback", src=str(proposal), confirm=True)
     with pytest.raises(ValueError):
         cli.nya_parties_cmd(env.store, P, "preview", src=str(tmp_path / "missing.json"))
 
