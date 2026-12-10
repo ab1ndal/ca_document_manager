@@ -1,6 +1,6 @@
 // The setup rail's "On this page" list and its scroll-spy, and the one warning row it shows
-// once the project is set up. Pure: the page says which sections it renders, the component
-// feeds the IntersectionObserver entries in.
+// once the project is set up. Pure except `sectionOf` (reads the DOM): the page says which
+// sections it renders, the component feeds the sections' screen positions in.
 import { kindUi } from "./itemKinds.js";
 import { kindStatuses } from "./syncStatus.js";
 
@@ -78,14 +78,44 @@ export function pageSections(shown) {
   return PAGE_SECTIONS.filter((s) => set.has(s.id));
 }
 
+// The spy's reading line, as a share of the viewport height from its top.
+export const SPY_LINE = 0.3;
+
 /**
- * The section in view: of the sections now intersecting the spy's band (the top 40% of the
- * viewport), the first in page order; else `previous` (a section taller than the band keeps
- * its mark while it scrolls through). `visible`: a Set of ids intersecting now.
+ * The section in view, from where each section is on screen: `boxes` in page order, each
+ * `{id, top, bottom}` (viewport pixels, `getBoundingClientRect`) or null (not on the page).
+ * The last section whose top has passed the reading line (`SPY_LINE` of `viewportHeight`);
+ * none yet: the first one; at the bottom of the page (`atBottom`, nothing can scroll further)
+ * the last section whose top is on screen, so short closing sections still get the mark.
+ * Null when no section is on the page.
  */
-export function activeSection(order, visible, previous = null) {
-  const hit = order.find((id) => visible.has(id));
-  return hit || previous;
+export function sectionAt(boxes, viewportHeight, atBottom = false) {
+  const shown = (boxes || []).filter(Boolean);
+  if (!shown.length) return null;
+  if (atBottom) {
+    const onScreen = shown.filter((b) => b.top < viewportHeight && b.bottom > 0);
+    if (onScreen.length) return onScreen[onScreen.length - 1].id;
+  }
+  const line = viewportHeight * SPY_LINE;
+  let hit = shown[0].id;
+  for (const b of shown) if (b.top <= line) hit = b.id;
+  return hit;
+}
+
+/**
+ * The page section that holds element `id` (a step's target may sit inside a section, e.g.
+ * "connection" in "acc"): `id` itself when it is one of `sectionIds`, else its nearest
+ * ancestor with one of them; null when neither.
+ */
+export function sectionOf(id, sectionIds) {
+  const ids = new Set(sectionIds || []);
+  if (ids.has(id)) return id;
+  let el = typeof document === "undefined" ? null : document.getElementById(id)?.parentElement;
+  while (el) {
+    if (el.id && ids.has(el.id)) return el.id;
+    el = el.parentElement;
+  }
+  return null;
 }
 
 /**

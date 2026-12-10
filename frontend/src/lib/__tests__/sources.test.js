@@ -1,6 +1,7 @@
+// @vitest-environment jsdom
 import { describe, it, expect } from "vitest";
 import { DEFAULT_SOURCE, SOURCES, findSource, isPickable, knownSource, projectSource } from "../sources.js";
-import { activeSection, pageSections, railWarning } from "../setupRail.js";
+import { pageSections, railWarning, sectionAt, sectionOf } from "../setupRail.js";
 
 describe("sources", () => {
   it("lists ACC (pickable), then Procore, Email / PDF, Excel log as coming later", () => {
@@ -37,11 +38,32 @@ describe("setup rail helpers", () => {
     expect(pageSections(new Set(["acc"])).map((s) => s.label)).toEqual(["ACC"]);
   });
 
-  it("marks the first section in the band, else keeps the previous one", () => {
-    const order = ["details", "acc", "people"];
-    expect(activeSection(order, new Set(["people", "acc"]))).toBe("acc");
-    expect(activeSection(order, new Set(), "acc")).toBe("acc");
-    expect(activeSection(order, new Set())).toBeNull();
+  it("marks the last section whose top passed the reading line (30% down)", () => {
+    const box = (id, top, h = 500) => ({ id, top, bottom: top + h });
+    // viewport 1000 px: line at 300
+    expect(sectionAt([box("details", -800), box("acc", 250), box("people", 900)], 1000)).toBe("acc");
+    expect(sectionAt([box("details", -800), box("acc", 350), box("people", 900)], 1000)).toBe("details");
+    // above the first section's top: the first one
+    expect(sectionAt([box("details", 400), box("acc", 1200)], 1000)).toBe("details");
+    // a section missing from the page is skipped
+    expect(sectionAt([null, box("acc", 0)], 1000)).toBe("acc");
+    expect(sectionAt([null, null], 1000)).toBeNull();
+  });
+
+  it("at the bottom of the page marks the last section on screen", () => {
+    const box = (id, top, h) => ({ id, top, bottom: top + h });
+    const boxes = [box("views", -600, 900), box("project-status", 500, 200), box("delete-project", 750, 150)];
+    expect(sectionAt(boxes, 1000)).toBe("views");
+    expect(sectionAt(boxes, 1000, true)).toBe("delete-project");
+  });
+
+  it("finds the section holding a step's target", () => {
+    document.body.innerHTML = '<section id="acc"><div><div id="connection"></div></div></section><div id="loose"></div>';
+    expect(sectionOf("acc", ["acc"])).toBe("acc");
+    expect(sectionOf("connection", ["details", "acc"])).toBe("acc");
+    expect(sectionOf("loose", ["acc"])).toBeNull();
+    expect(sectionOf("missing", ["acc"])).toBeNull();
+    document.body.innerHTML = "";
   });
 
   it("warns on an active project whose ACC connection is gone, in words", () => {
