@@ -32,7 +32,20 @@ Output: one JSON object (counts + lists by RFI number and initials / names, neve
 Exit 0 ok; 1 when anything was listed (conflicts, unmatched / ambiguous / too many, RFI
 numbers matching several RFIs, locked or failed writes); 2 bad file / sheet / header, unknown
 project or column. RFI numbers not found (or only void / draft / private / deleted RFIs) are
-reported but do not change the exit code."""
+reported but do not change the exit code.
+
+Submittals (`--kind submittal`, default sheet `Submittals`): one cell per submittal revision
+row (`<submittal id>~<revision>`). Header row: the first of the first HEADER_SCAN_ROWS rows
+holding a "Submittal No." header and an Engr header (plus a version column). Each (Submittal
+No., version) pair is matched to a revision row exactly as `snapshot_cli reconcile-log --kind
+submittal` does (`log_reconcile.classify_submittal_pairs`; "1 (reopened)" is 1); only pairs
+in the All group are written, the rest are reported under `notListed` with reconcile-log's
+reasons (not failing), rows with no number are counted (`noNumber`). Several log rows of one
+pair are its rounds, as above. The column must be a project-scope Person column of the
+submittal kind (the RFI "Engineer assigned" is another column); `--create-column` creates it
+when missing (audited `internal_column_created`) and lists it, shown, in every saved
+submittal view (one `update_views`); a dry run says "would create" and which views would
+change. Labels everywhere are "03 30 00-12 rev 2", never an id."""
 from __future__ import annotations
 
 import argparse
@@ -44,7 +57,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from backend import people_directory as pd
-from backend.log_reconcile import NUMBER_HEADERS, _fold, _number_text
+from backend.log_reconcile import (NUMBER_HEADERS, SUB_NUMBER_HEADERS, SUB_VERSION_HEADERS,
+                                   SUB_WORDS, LogPair, _fold, _log_version, _number_text,
+                                   fold_submittal_number, pair_label)
 from backend.store import fold_name, number_key
 
 HEADER_SCAN_ROWS = 15
@@ -56,6 +71,8 @@ EXAMPLES = 5  # example RFI numbers per unmatched token
 AUDIT_LIST_MAX = 200
 AUDIT_ACTION = "engr_backfill"
 FAILED = ("unmatched", "ambiguous", "too_many")
+KINDS = ("rfi", "submittal")
+DEFAULT_SHEETS = {"rfi": "RFIs", "submittal": "Submittals"}
 _SPACES = re.compile(r"\s+")
 _SEPARATORS = re.compile(r"[,;/]")
 
@@ -129,6 +146,86 @@ def read_log(path: Path, sheet: str = "RFIs") -> list[LogRow]:
         wb.close()
 
 
+@dataclass(frozen=True)
+class SubLogRow:
+    row: int        # the sheet's row number (1-based)
+    pair: LogPair   # (number as the log shows it, version, reopened)
+    engr: str       # the Engr cell as text ("" when blank)
+
+    @property
+    def key(self) -> tuple[str, int | None]:
+        """The pair's identity: the folded number and the version ("1 (reopened)" is 1)."""
+        return fold_submittal_number(self.pair.number), self.pair.version
+
+
+def read_submittal_log(path: Path, sheet: str = "Submittals") -> tuple[list[SubLogRow], int]:
+    """`--kind submittal`: (every data row with a submittal number, sheet order; the count of
+    rows holding something but no number). Header row: the first of the first
+    HEADER_SCAN_ROWS rows holding a submittal number header (`log_reconcile`: "Submittal
+    No." / "Submittal #" / "Submittal Number") and an Engr header; its version column
+    ("version" / "rev" / "revision") must be there too. Versions read as `reconcile-log
+    --kind submittal` reads them ("1 (reopened)" is 1; unreadable = None). ValueError: not
+    a workbook, no such sheet, no such header row, no version column."""
+    import openpyxl
+
+    try:
+        wb = openpyxl.load_workbook(Path(path), read_only=True, data_only=True)
+    except Exception as e:  # not a workbook
+        raise ValueError(f"cannot open {str(path)!r} as a workbook: {e}") from None
+    try:
+        if sheet not in wb.sheetnames:
+            raise ValueError(f"no sheet {sheet!r} (sheets: {', '.join(wb.sheetnames)})")
+        rows = wb[sheet].iter_rows(values_only=True)
+        seen: list[str] = []
+        num_col = ver_col = engr_col = None
+        at = 0
+        for i, row in enumerate(rows):
+            if i >= HEADER_SCAN_ROWS:
+                break
+            folded = [_fold(c) for c in row]
+            n = next((j for j, f in enumerate(folded) if f in SUB_NUMBER_HEADERS), None)
+            e = next((j for j, f in enumerate(folded) if f in ENGR_HEADERS), None)
+            if n is not None and e is not None:
+                ver_col = next((j for j, f in enumerate(folded) if f in SUB_VERSION_HEADERS),
+                               None)
+                if ver_col is None:
+                    shown = ", ".join(repr(str(c).strip()) for c in row
+                                      if c is not None and str(c).strip())
+                    raise ValueError(f"no version column in the header row of sheet "
+                                     f"{sheet!r} (headers seen: {shown})")
+                num_col, engr_col, at = n, e, i + 1
+                break
+            seen.extend(str(c).strip() for c in row if c is not None and str(c).strip())
+        if num_col is None:
+            shown = ", ".join(repr(s) for s in seen[:40])
+            raise ValueError(f"no header row with a submittal number and an Engr column in "
+                             f"the first {HEADER_SCAN_ROWS} rows of sheet {sheet!r} "
+                             f"(cells seen: {shown})")
+        out: list[SubLogRow] = []
+        no_number = 0
+        for i, row in enumerate(rows, start=at + 1):  # Excel row numbers, after the header
+            number = _text(row[num_col]) if num_col < len(row) else ""
+            if not number:
+                if any(_text(c) for c in row):
+                    no_number += 1
+                continue
+            version, reopened = _log_version(row[ver_col] if ver_col < len(row) else None)
+            engr = _text(row[engr_col]) if engr_col < len(row) else ""
+            out.append(SubLogRow(i, LogPair(number, version, reopened), engr))
+        return out, no_number
+    finally:
+        wb.close()
+
+
+def log_pairs(rows: list[SubLogRow]) -> list[LogPair]:
+    """One `LogPair` per pair of `rows` (first occurrence order), as
+    `log_reconcile.classify_submittal_pairs` takes them."""
+    out: dict[tuple, LogPair] = {}
+    for r in rows:
+        out.setdefault(r.key, r.pair)
+    return list(out.values())
+
+
 # ------------------------------------------------------------------ matching (pure)
 
 def match_engr(people: list[dict], text: str) -> pd.CellMatch:
@@ -178,30 +275,17 @@ def _team_label(ids, labels: dict[str, str]) -> str:
     return "; ".join(labels.get(i, "Unknown person") for i in ids or [])
 
 
-def plan(rows: list[LogRow], marks: list[dict], people: list[dict],
-         stored: dict[str, object], aliases: dict[str, str] | None = None,
-         merge_rounds: bool = False) -> dict:
-    """The backfill plan. `marks` = `store.rfi_marks` (id, number, deleted, ignored);
-    `people` = `store.list_directory`; `stored` = {rfi id: stored non-null value} of the
-    target column. -> {"writes": {rfi id: [person ids]}, "numbers": {rfi id: number},
-    "inactive": {person id}, "report": JSON-able counts + lists (labels only)}."""
-    by_key: dict[str, list[dict]] = {}
-    for m in marks:
-        by_key.setdefault(number_key(m["number"]), []).append(m)
+def _plan_cells(entries, people: list[dict], stored: dict[str, object],
+                aliases: dict[str, str] | None, merge_rounds: bool, key: str) -> dict:
+    """The Engr cells of `entries` = [(item id, label, log rows of that item)] against the
+    people and the stored values ({item id: non-null value}): what to write and what is
+    listed. Report entries name the item by its label under `key` ("rfi" / "submittal")."""
     labels = {str(p["id"]): pd.person_label(p) for p in people}
     status = {str(p["id"]): p.get("status") or "active" for p in people}
-
-    grouped: dict[str, list[LogRow]] = {}
-    for r in rows:
-        grouped.setdefault(r.key, []).append(r)
-
-    not_found: list[str] = []
-    not_listed: list[str] = []  # only void / draft / private / deleted RFIs
-    several: list[str] = []
     blank = 0
     cell_failed: dict[str, list[dict]] = {k: [] for k in FAILED}
     tokens: dict[str, dict] = {}
-    dup_conflicts: list[dict] = []  # kept for the report's shape; rounds are merged now
+    dup_conflicts: list[dict] = []
     merged: list[dict] = []
     conflicts: list[dict] = []
     same = 0
@@ -209,17 +293,7 @@ def plan(rows: list[LogRow], marks: list[dict], people: list[dict],
     numbers: dict[str, str] = {}
     inactive: Counter = Counter()
 
-    for key, group in grouped.items():
-        shown = group[0].number
-        live = [m for m in by_key.get(key, []) if not m["deleted"] and not m.get("ignored")]
-        if not live:
-            (not_listed if by_key.get(key) else not_found).append(shown)
-            continue
-        if len(live) > 1:
-            several.append(shown)
-            continue
-        rfi = live[0]
-        number = rfi["number"] or shown
+    for item_id, number, group in entries:
         texts = list(dict.fromkeys(apply_aliases(r.engr, aliases or {})
                                    for r in group if r.engr.strip()))
         if not texts:
@@ -236,7 +310,7 @@ def plan(rows: list[LogRow], marks: list[dict], people: list[dict],
                 continue
             bad = bad or m.result
             parts = [p for p, how in m.parts if how not in ("initials", "name")]
-            cell_failed[m.result].append({"rfi": number, "engr": text, "parts": parts})
+            cell_failed[m.result].append({key: number, "engr": text, "parts": parts})
             if m.result == "unmatched":
                 for part, how in m.parts:
                     if how != "unmatched":
@@ -253,56 +327,47 @@ def plan(rows: list[LogRow], marks: list[dict], people: list[dict],
             continue
         team = list(dict.fromkeys(pid for t in teams for pid in t))
         if any(t != teams[0] for t in teams[1:]) and not merge_rounds:
-            # review rounds with different teams: they wait for per-round RFI rows
-            dup_conflicts.append({"rfi": number, "engr": texts,
+            # review rounds with different teams: they wait for per-round rows
+            dup_conflicts.append({key: number, "engr": texts,
                                   "rows": [r.row for r in group if r.engr.strip()]})
             continue
         if any(t != teams[0] for t in teams[1:]):
             if len(team) > pd.MAX_PERSONS_PER_VALUE:
-                cell_failed["too_many"].append({"rfi": number, "engr": "; ".join(texts),
+                cell_failed["too_many"].append({key: number, "engr": "; ".join(texts),
                                                 "parts": []})
                 continue
-            merged.append({"rfi": number, "engr": texts,
+            merged.append({key: number, "engr": texts,
                            "rows": [r.row for r in group if r.engr.strip()],
                            "team": _team_label(team, labels)})
-        have = stored.get(rfi["id"])
+        have = stored.get(item_id)
         if have is not None:
             have_ids = have if isinstance(have, list) else [have]
             if list(have_ids) == list(team):
                 same += 1
             else:
-                conflicts.append({"rfi": number, "engr": texts[0],
+                conflicts.append({key: number, "engr": texts[0],
                                   "log": _team_label(team, labels),
                                   "stored": _team_label(have_ids, labels)})
             continue
-        writes[rfi["id"]] = list(team)
-        numbers[rfi["id"]] = number
+        writes[item_id] = list(team)
+        numbers[item_id] = number
         for pid in team:
             if status.get(pid, "active") != "active":
                 inactive[pid] += 1
 
-    report = {
-        "rowsRead": len(rows),
-        "rfiNumbers": len(grouped),
-        "counts": {
-            "rfisMatched": len(grouped) - len(not_found) - len(not_listed) - len(several),
-            "notFound": len(not_found),
-            "voidDraftPrivateOrDeleted": len(not_listed),
-            "numberMatchesSeveralRfis": len(several),
-            "engrBlank": blank,
-            "cellsToWrite": len(writes),
-            "alreadySame": same,
-            "conflictsStored": len(conflicts),
-            "conflictsDuplicateRows": len(dup_conflicts),
-            "roundsMerged": len(merged),
-            "unmatched": len(cell_failed["unmatched"]),
-            "ambiguous": len(cell_failed["ambiguous"]),
-            "tooMany": len(cell_failed["too_many"]),
-            "inactivePeopleUsed": len(inactive),
-        },
-        "notFound": not_found,
-        "voidDraftPrivateOrDeleted": not_listed,
-        "numberMatchesSeveralRfis": several,
+    counts = {
+        "engrBlank": blank,
+        "cellsToWrite": len(writes),
+        "alreadySame": same,
+        "conflictsStored": len(conflicts),
+        "conflictsDuplicateRows": len(dup_conflicts),
+        "roundsMerged": len(merged),
+        "unmatched": len(cell_failed["unmatched"]),
+        "ambiguous": len(cell_failed["ambiguous"]),
+        "tooMany": len(cell_failed["too_many"]),
+        "inactivePeopleUsed": len(inactive),
+    }
+    lists = {
         "conflictsStored": conflicts,
         "conflictsDuplicateRows": dup_conflicts,
         "roundsMerged": merged,
@@ -314,48 +379,247 @@ def plan(rows: list[LogRow], marks: list[dict], people: list[dict],
             ({"person": labels.get(p, "Unknown person"), "status": status.get(p), "cells": n}
              for p, n in inactive.items()), key=lambda e: (-e["cells"], e["person"])),
     }
-    return {"writes": writes, "numbers": numbers, "inactive": set(inactive), "report": report}
+    return {"writes": writes, "numbers": numbers, "inactive": set(inactive),
+            "counts": counts, "lists": lists}
+
+
+def plan(rows: list[LogRow], marks: list[dict], people: list[dict],
+         stored: dict[str, object], aliases: dict[str, str] | None = None,
+         merge_rounds: bool = False) -> dict:
+    """The backfill plan. `marks` = `store.rfi_marks` (id, number, deleted, ignored);
+    `people` = `store.list_directory`; `stored` = {rfi id: stored non-null value} of the
+    target column. -> {"writes": {rfi id: [person ids]}, "numbers": {rfi id: number},
+    "inactive": {person id}, "kind": "rfi", "report": JSON-able counts + lists (labels
+    only)}."""
+    by_key: dict[str, list[dict]] = {}
+    for m in marks:
+        by_key.setdefault(number_key(m["number"]), []).append(m)
+
+    grouped: dict[str, list[LogRow]] = {}
+    for r in rows:
+        grouped.setdefault(r.key, []).append(r)
+
+    not_found: list[str] = []
+    not_listed: list[str] = []  # only void / draft / private / deleted RFIs
+    several: list[str] = []
+    entries: list[tuple[str, str, list[LogRow]]] = []
+    for key, group in grouped.items():
+        shown = group[0].number
+        live = [m for m in by_key.get(key, []) if not m["deleted"] and not m.get("ignored")]
+        if not live:
+            (not_listed if by_key.get(key) else not_found).append(shown)
+            continue
+        if len(live) > 1:
+            several.append(shown)
+            continue
+        rfi = live[0]
+        entries.append((rfi["id"], rfi["number"] or shown, group))
+    cells = _plan_cells(entries, people, stored, aliases, merge_rounds, "rfi")
+
+    report = {
+        "rowsRead": len(rows),
+        "rfiNumbers": len(grouped),
+        "counts": {
+            "rfisMatched": len(grouped) - len(not_found) - len(not_listed) - len(several),
+            "notFound": len(not_found),
+            "voidDraftPrivateOrDeleted": len(not_listed),
+            "numberMatchesSeveralRfis": len(several),
+            **cells["counts"],
+        },
+        "notFound": not_found,
+        "voidDraftPrivateOrDeleted": not_listed,
+        "numberMatchesSeveralRfis": several,
+        **cells["lists"],
+    }
+    return {"writes": cells["writes"], "numbers": cells["numbers"],
+            "inactive": cells["inactive"], "kind": "rfi", "report": report}
+
+
+def plan_submittals(rows: list[SubLogRow], classified: dict, people: list[dict],
+                    stored: dict[str, object], aliases: dict[str, str] | None = None,
+                    merge_rounds: bool = False, no_number: int = 0) -> dict:
+    """`--kind submittal`: the plan per (number, version) pair. `classified` = {pair key:
+    (class, [(row key, stored number)])} from `log_reconcile.classify_submittal_pairs`; only
+    "in_all" pairs (a listed revision row) are written, every other class is reported under
+    `notListed` by reconcile-log's words (not failing); a pair listed in several submittals
+    is `pairMatchesSeveralRows` (failing). Several log rows of one pair (a reopened round
+    too) are its rounds, as RFI rounds. Same shape as `plan`, keyed by revision row key,
+    labelled "03 30 00-12 rev 2"."""
+    from backend.submittal_revisions import submittal_revision_label
+
+    grouped: dict[tuple, list[SubLogRow]] = {}
+    for r in rows:
+        grouped.setdefault(r.key, []).append(r)
+    not_listed: dict[str, list[str]] = {}
+    several: list[str] = []
+    entries: list[tuple[str, str, list[SubLogRow]]] = []
+    for key, group in grouped.items():
+        pair = group[0].pair
+        cls, listed_rows = classified.get(key, ("unexplained", []))
+        if cls != "in_all":
+            not_listed.setdefault(SUB_WORDS[cls], []).append(pair_label(pair))
+            continue
+        if len(listed_rows) > 1:
+            several.append(pair_label(pair))
+            continue
+        row_key, number = listed_rows[0]
+        entries.append((row_key, submittal_revision_label(number, pair.version), group))
+    cells = _plan_cells(entries, people, stored, aliases, merge_rounds, "submittal")
+    unlisted = sum(len(v) for v in not_listed.values())
+    report = {
+        "rowsRead": len(rows),
+        "logPairs": len(grouped),
+        "counts": {
+            "revisionRowsMatched": len(grouped) - unlisted - len(several),
+            "noNumber": no_number,
+            "notListed": unlisted,
+            "pairMatchesSeveralRows": len(several),
+            **cells["counts"],
+        },
+        "notListed": not_listed,
+        "pairMatchesSeveralRows": several,
+        **cells["lists"],
+    }
+    return {"writes": cells["writes"], "numbers": cells["numbers"],
+            "inactive": cells["inactive"], "kind": "submittal", "report": report}
 
 
 def listed(report: dict) -> bool:
     """Anything that makes the run exit 1."""
     c = report["counts"]
-    return any(c[k] for k in ("conflictsStored", "conflictsDuplicateRows", "unmatched",
-                              "ambiguous", "tooMany", "numberMatchesSeveralRfis")) \
+    return any(c.get(k) for k in ("conflictsStored", "conflictsDuplicateRows", "unmatched",
+                                  "ambiguous", "tooMany", "numberMatchesSeveralRfis",
+                                  "pairMatchesSeveralRows")) \
         or bool(report.get("locked")) or bool(report.get("failed")) \
+        or bool(report.get("viewsError")) \
         or bool(report.get("conflictsAtWrite")) or bool(report.get("stopped")) \
         or bool(report.get("auditFailed"))
 
 
 # ------------------------------------------------------------------ the store
 
-def find_column(store, project_id: str, wanted: str) -> dict:
-    """The live project-scope RFI Person column whose id is `wanted` or whose folded name is
-    (Refused: none, or several with that name)."""
+class NoColumn(Refused):
+    """No such column (exit 2, unless `--create-column` creates it)."""
+
+
+def find_column(store, project_id: str, wanted: str, kind: str = "rfi") -> dict:
+    """The live project-scope Person column of item kind `kind` whose id is `wanted` or whose
+    folded name is (NoColumn: none; Refused: several with that name). The RFI and the
+    submittal "Engineer assigned" are two columns: one kind never finds the other's."""
     from backend import internal_columns as ic
 
-    cols = [c for c in store.list_internal_columns(project_id, kind="rfi")
+    cols = [c for c in store.list_internal_columns(project_id, kind=kind)
             if c.get("archivedAt") is None and c.get("type") == "person"
-            and c.get("scope") == "project" and ic.kind_of(c) == "rfi"]
+            and c.get("scope") == "project" and ic.kind_of(c) == kind]
     hit = [c for c in cols if c["id"] == wanted]
     if not hit:
         hit = [c for c in cols if fold_name(c["name"]) == fold_name(wanted)]
     if len(hit) != 1:
         names = ", ".join(repr(c["name"]) for c in cols) or "none"
-        what = "no" if not hit else "several"
-        raise Refused(f"{what} project Person column {wanted!r} (Person columns: {names})")
+        noun = "project Person column" if kind == "rfi" else f"{kind} project Person column"
+        if not hit:
+            hint = (" (--create-column creates it)" if kind != "rfi" else "")
+            raise NoColumn(f"no {noun} {wanted!r} (Person columns: {names}){hint}")
+        raise Refused(f"several {noun}s {wanted!r} (Person columns: {names})")
     return hit[0]
 
 
+def _with_column(columns, column: dict | None) -> tuple[list[dict], list[str]]:
+    """The view's columns with `column` listed and shown (as `conditions_cli
+    add-due-columns`): missing -> appended last, saved hidden -> switched on. `column` None
+    (a dry run before it exists): every view would get it. -> (columns, what changed)."""
+    from backend import internal_columns as ic
+    from backend.store import normalize_view_columns
+
+    cols = normalize_view_columns(columns)
+    if column is None:
+        return cols, ["added"]
+    key = ic.column_key(column["id"])
+    at = next((i for i, c in enumerate(cols) if c["key"] == key), None)
+    if at is not None:
+        if cols[at]["enabled"]:
+            return cols, []
+        cols[at] = {**cols[at], "enabled": True}
+        changed = ["shown"]
+    else:
+        cols.append(ic.nya_entry(column))
+        changed = ["added"]
+    for i, c in enumerate(cols, start=1):
+        c["order"] = i
+    return cols, changed
+
+
+def _view_label(view: dict) -> str:
+    """A view by name and visibility only (never its id)."""
+    return f"{view.get('name')} ({view.get('visibility')})"
+
+
+def ensure_column(store, project_id: str, name: str, kind: str, *, confirm: bool,
+                  by: str | None) -> tuple[dict | None, dict]:
+    """`--create-column`: the `kind` Person column `name` (created when missing: Person,
+    project scope, that kind, audited `internal_column_created` by the store as the app's
+    create route), then listed and shown in every saved view of `kind`, shared and private,
+    in ONE `update_views` (versioned; shared views audited `view_updated`). Without
+    `confirm` nothing is written: "would create" and the views that would change. Idempotent.
+    -> (column or None in a dry run before it exists, report part); a view changed meanwhile
+    -> report `error: view_changed` (nothing of the views written)."""
+    from backend import internal_columns as ic
+    from backend.errors import DuplicateName, StaleView
+
+    out: dict = {}
+    try:
+        column = find_column(store, project_id, name, kind)
+        out["column"] = "exists"
+    except NoColumn:
+        column = None
+        if not confirm:
+            out["column"] = "would create"
+        else:
+            try:
+                definition = ic.check_new_column({"name": name, "type": "person",
+                                                  "scope": "project", "itemKind": kind})
+                column, _ = store.create_internal_column(project_id, definition, by=by,
+                                                         by_name=None)
+            except (ic.InvalidColumn, DuplicateName, ValueError) as e:
+                raise Refused(f"cannot create the {kind} Person column {name!r}: "
+                              f"{_reason(e)}") from None
+            out["column"] = "created"
+    due: list[tuple[str, dict, int]] = []
+    views: dict[str, object] = {}
+    for v in store.list_all_views(project_id, kind):
+        cols, changed = _with_column(v.get("columns"), column)
+        views[_view_label(v)] = changed or "current"
+        if changed:
+            due.append((v["id"], {"columns": cols}, v["version"]))
+    out["views"] = views
+    out["viewsDue"] = len(due)
+    if confirm and due:
+        try:
+            store.update_views(project_id, due, by)
+        except (StaleView, KeyError):
+            out["error"] = "view_changed"
+            out["note"] = "a view changed meanwhile; no view changed; run it again"
+            return column, out
+        out["viewsUpdated"] = len(due)
+    return column, out
+
+
 def _write_cell(store, project_id: str, column: dict, rfi_id: str, team: list[str],
-                number: str, *, by: str, allow: bool, out: dict) -> None:
+                number: str, *, by: str, allow: bool, out: dict, kind: str = "rfi") -> None:
     """One planned cell through `set_internal_value` (from empty: expected version None; a
-    cleared cell's tombstone version is taken from the conflict it answers), counted in `out`."""
+    cleared cell's tombstone version is taken from the conflict it answers), counted in `out`.
+    `rfi_id` is the item id (a submittal revision row key for `kind` "submittal"); the audit
+    names it as the app's value route does (`rfiNumber`, else `itemKind` + `itemNumber`)."""
     from backend.errors import CellLocked, InternalValueConflict
     from backend.store import PersonNotAssignable, UnknownPerson
 
     audit = {"column": column["id"], "columnName": column["name"], "view": None,
-             "viewName": None, "rfi": rfi_id, "rfiNumber": number, "source": AUDIT_ACTION}
+             "viewName": None, "rfi": rfi_id, "source": AUDIT_ACTION}
+    if kind == "rfi":
+        audit["rfiNumber"] = number
+    else:
+        audit.update({"itemKind": kind, "itemNumber": number})
+    key = kind
     expected = None
     for _attempt in range(2):
         try:
@@ -378,7 +642,7 @@ def _write_cell(store, project_id: str, column: dict, rfi_id: str, team: list[st
             out["locked"].append(number)
             return
         except (UnknownPerson, PersonNotAssignable, ValueError, KeyError) as e:
-            out["failed"].append({"rfi": number, "error": type(e).__name__
+            out["failed"].append({key: number, "error": type(e).__name__
                                   if not str(e) else str(e)})
             return
         else:
@@ -404,10 +668,11 @@ def write(store, project_id: str, column: dict, the_plan: dict, *, by: str,
     out = out if out is not None else _new_result()
     items = _planned(the_plan)
     allow = bool(the_plan["inactive"])
+    kind = the_plan.get("kind", "rfi")
     for start in range(0, len(items), BATCH):
         for rfi_id, team in items[start:start + BATCH]:
             _write_cell(store, project_id, column, rfi_id, team, the_plan["numbers"][rfi_id],
-                        by=by, allow=allow, out=out)
+                        by=by, allow=allow, out=out, kind=kind)
         if progress is not None:
             progress(min(start + BATCH, len(items)), len(items))
     return out
@@ -435,6 +700,7 @@ def write_bulk(store, project_id: str, column: dict, the_plan: dict, *, by: str,
     items = _planned(the_plan)
     allow = bool(the_plan["inactive"])
     numbers = the_plan["numbers"]
+    kind = the_plan.get("kind", "rfi")
     column_now: dict | None = None  # the column's values, read at the first skip
 
     def read_column() -> dict:
@@ -452,7 +718,7 @@ def write_bulk(store, project_id: str, column: dict, the_plan: dict, *, by: str,
         except (UnknownPerson, PersonNotAssignable, InvalidValue):
             for rfi_id, team in batch:
                 _write_cell(store, project_id, column, rfi_id, team, numbers[rfi_id],
-                            by=by, allow=allow, out=out)
+                            by=by, allow=allow, out=out, kind=kind)
         except (KeyError, ValueError) as e:  # the column archived or gone: nothing more
             if isinstance(e, KeyError):
                 reason = "column not found"
@@ -460,11 +726,11 @@ def write_bulk(store, project_id: str, column: dict, the_plan: dict, *, by: str,
                 reason = "column archived"
             else:
                 reason = _reason(e)
-            out["failed"].extend({"rfi": numbers[i], "error": reason}
+            out["failed"].extend({kind: numbers[i], "error": reason}
                                  for i, _ in items[start:])
             break
         except Exception as e:  # noqa: BLE001 - one batch lost; earlier ones are committed
-            out["failed"].extend({"rfi": numbers[i], "error": _reason(e)} for i, _ in batch)
+            out["failed"].extend({kind: numbers[i], "error": _reason(e)} for i, _ in batch)
         else:
             out["written"] += len(got["written"])
             out["locked"].extend(numbers[i] for i in got["locked"])
@@ -490,17 +756,22 @@ def _cap(entries: list) -> list:
     return entries[:AUDIT_LIST_MAX]
 
 
-def audit_detail(column: dict, report: dict, result: dict, sheet: str, file_name: str) -> dict:
+def audit_detail(column: dict, report: dict, result: dict, sheet: str, file_name: str,
+                 kind: str = "rfi") -> dict:
     """The run's `engr_backfill` audit: the column, the file's name (no path), the counts and
-    the listed RFIs (numbers only, capped)."""
-    return {"column": column["id"], "columnName": column["name"], "file": file_name,
-            "sheet": sheet, "rowsRead": report["rowsRead"], **report["counts"],
-            "written": result["written"], "alreadySameAtWrite": result["alreadySame"],
-            "conflictsAtWrite": _cap(result["conflicts"]), "locked": _cap(result["locked"]),
-            "failed": len(result["failed"]),
-            "conflictRfis": _cap([c["rfi"] for c in report["conflictsStored"]]
-                                 + [c["rfi"] for c in report["conflictsDuplicateRows"]]),
-            "unmatchedRfis": _cap([c["rfi"] for c in report["unmatched"]])}
+    the listed items (RFI numbers / submittal revision labels only, capped)."""
+    plural = "Rfis" if kind == "rfi" else "Submittals"
+    out = {"column": column["id"], "columnName": column["name"], "file": file_name,
+           "sheet": sheet, "rowsRead": report["rowsRead"], **report["counts"],
+           "written": result["written"], "alreadySameAtWrite": result["alreadySame"],
+           "conflictsAtWrite": _cap(result["conflicts"]), "locked": _cap(result["locked"]),
+           "failed": len(result["failed"]),
+           f"conflict{plural}": _cap([c[kind] for c in report["conflictsStored"]]
+                                     + [c[kind] for c in report["conflictsDuplicateRows"]]),
+           f"unmatched{plural}": _cap([c[kind] for c in report["unmatched"]])}
+    if kind != "rfi":
+        out["kind"] = kind
+    return out
 
 
 # ------------------------------------------------------------------ wiring (tests replace this)
@@ -519,28 +790,67 @@ def _err(text: str) -> None:
     print(text, file=sys.stderr)
 
 
-def run(store, settings, *, project: str, xlsx: str, sheet: str, column_name: str,
+def run(store, settings, *, project: str, xlsx: str, sheet: str | None, column_name: str,
         confirm: bool, by: str | None, aliases: dict[str, str] | None = None,
-        merge_rounds: bool = False, bulk: bool = True) -> int:
+        merge_rounds: bool = False, bulk: bool = True, kind: str = "rfi",
+        create_column: bool = False) -> int:
+    from backend.item_kinds import enabled_kinds
+
+    sheet = sheet or DEFAULT_SHEETS[kind]
     path = Path(xlsx)
     if not path.is_file():
         raise Refused(f"no file {xlsx!r}")
+    no_number = 0
     try:
-        rows = read_log(path, sheet)
+        if kind == "rfi":
+            rows = read_log(path, sheet)
+        else:
+            rows, no_number = read_submittal_log(path, sheet)
     except ValueError as e:
         raise Refused(str(e)) from None
-    if store.get_project(project) is None:
+    proj = store.get_project(project)
+    if proj is None:
         raise Refused(f"project {project!r} not found")
-    column = find_column(store, project, column_name)
+    if kind != "rfi" and kind not in enabled_kinds(proj):
+        raise Refused(f"{kind}s are turned off for project {project!r}")
+    db_line = f"database: {getattr(settings, 'pg_host', '?')} / {getattr(settings, 'pg_db', '?')}"
+    setup = None
+    if create_column:
+        if confirm:
+            print(db_line)  # before the first write
+        column, setup = ensure_column(store, project, column_name, kind, confirm=confirm, by=by)
+    else:
+        column = find_column(store, project, column_name, kind)
     people = store.list_directory(project)
-    stored = {c["rfiId"]: c["value"] for c in store.internal_column_values(project, column["id"])}
-    the_plan = plan(rows, store.rfi_marks(project), people, stored, aliases, merge_rounds)
-    report = {"column": column["name"], "sheet": sheet, **the_plan["report"]}
+    stored = ({} if column is None else
+              {c["rfiId"]: c["value"] for c in store.internal_column_values(project, column["id"])})
+    if kind == "rfi":
+        the_plan = plan(rows, store.rfi_marks(project), people, stored, aliases, merge_rounds)
+    else:
+        from backend.log_reconcile import classify_submittal_pairs
+
+        classified = {(fold_submittal_number(pair.number), pair.version): (cls, found)
+                      for pair, cls, found in classify_submittal_pairs(store, project,
+                                                                       log_pairs(rows))}
+        the_plan = plan_submittals(rows, classified, people, stored, aliases, merge_rounds,
+                                   no_number)
+    report = {"column": column["name"] if column is not None else column_name, "sheet": sheet}
+    if kind != "rfi":
+        report["kind"] = kind
+    if setup is not None:
+        report["createColumn"] = setup
+    report.update(the_plan["report"])
     if not confirm:
         report["dryRun"] = True
         print(json.dumps(report, indent=2, ensure_ascii=False))
         return 1 if listed(report) else 0
-    print(f"database: {getattr(settings, 'pg_host', '?')} / {getattr(settings, 'pg_db', '?')}")
+    if setup is not None and setup.get("error"):
+        # the views were not updated: no cell is written either (run it again)
+        report.update(dryRun=False, viewsError=setup["error"], written=0)
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return 1
+    if not create_column:
+        print(db_line)
     progress = lambda done, total: _err(f"written {done} / {total}")  # noqa: E731
     mode = "bulk" if bulk else "per_cell"
     result = _new_result()
@@ -554,8 +864,11 @@ def run(store, settings, *, project: str, xlsx: str, sheet: str, column_name: st
     except Exception as e:  # noqa: BLE001 - report and audit what was written, then exit 1
         stopped = _reason(e)
     # always: the run's audit row and the JSON report, also after an error
-    detail = {**audit_detail(column, the_plan["report"], result, sheet, path.name),
+    detail = {**audit_detail(column, the_plan["report"], result, sheet, path.name, kind),
               "mode": mode}
+    if setup is not None:
+        detail["columnCreated"] = setup.get("column") == "created"
+        detail["viewsUpdated"] = setup.get("viewsUpdated", 0)
     if stopped:
         detail["stopped"] = stopped[:300]
     audit_failed = None
@@ -582,10 +895,16 @@ def _parser() -> argparse.ArgumentParser:
                                 description="Fill an NYA Person column from the Excel log's "
                                             "Engr column (empty cells only).")
     p.add_argument("--project", required=True)
-    p.add_argument("--xlsx", required=True, help="NYA's Excel RFI log")
-    p.add_argument("--sheet", default="RFIs")
+    p.add_argument("--xlsx", required=True, help="NYA's Excel RFI / submittal log")
+    p.add_argument("--kind", choices=KINDS, default="rfi",
+                   help="rfi (default; sheet RFIs) or submittal (sheet Submittals, one cell"
+                        " per revision row)")
+    p.add_argument("--sheet", default=None, help="default: RFIs / Submittals by --kind")
     p.add_argument("--column", default=DEFAULT_COLUMN,
-                   help="the project Person column (name or id)")
+                   help="the project Person column of that kind (name or id)")
+    p.add_argument("--create-column", action="store_true",
+                   help="--kind submittal: create the submittal Person column when missing and"
+                        " list it in every saved submittal view")
     p.add_argument("--confirm", action="store_true", help="write (default: a dry run)")
     p.add_argument("--by", help="who acts (audit log; required with --confirm)")
     p.add_argument("--alias", action="append", default=[], metavar="FROM=TO",
@@ -608,6 +927,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.confirm and not (args.by or "").strip():
         _err("--confirm needs --by <upn>")
         return 2
+    if args.create_column and args.kind == "rfi":
+        _err("--create-column needs --kind submittal")
+        return 2
     try:
         aliases = parse_aliases(args.alias)
     except ValueError as e:
@@ -619,7 +941,8 @@ def main(argv: list[str] | None = None) -> int:
         return run(store, settings, project=args.project, xlsx=args.xlsx, sheet=args.sheet,
                    column_name=args.column, confirm=args.confirm,
                    by=(args.by or "").strip() or None, aliases=aliases,
-                   merge_rounds=args.merge_rounds, bulk=args.bulk)
+                   merge_rounds=args.merge_rounds, bulk=args.bulk, kind=args.kind,
+                   create_column=args.create_column)
     except Refused as e:
         _err(str(e))
         return 2
