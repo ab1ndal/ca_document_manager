@@ -67,6 +67,35 @@ rest (exit 1). Conflicts found at write time (`conflictsAtWrite`) also exit 1.
 
 Re-running is safe: written cells count as `alreadySame`; only cells still empty are filled.
 
+## Review rounds (RFIs, `RFI_ROUNDS` on)
+
+A reopened RFI is listed as one row per review round ("4487.1", "4487.1 (reopened)", ...; runbook
+`rfi-review-rounds.md`). For an RFI the app lists as several round rows, the backfill writes one
+cell per round row instead of one per RFI (round 1 = the bare RFI id, later rounds `<id>~<n>`,
+never printed):
+
+- The RFI's log rows are ordered by the log's "RFI Rec'd" date (header "RFI Rec'd", also with a
+  curly apostrophe, "Rec'd", "Received"; blank dates last, ties keep sheet order) and log row i
+  goes to the RFI's listed round i (rounds NYA took no part in have no row and are skipped).
+- Listed, not written (exit 1): more log rows than listed rounds (`moreLogRowsThanRounds`), and a
+  log row whose Rec'd date is more than 3 days from its round's Received by NYA (Pacific day;
+  `recdFarFromRound`; nothing of that RFI is written). A blank date on either side is not checked.
+- Fewer log rows than rounds is fine: the rounds with a row are written, the rest are reported
+  (`roundsWithoutLogRow`, not failing).
+- One log row for an RFI with several listed rounds: written to the **current** round only while
+  round 1 holds no value; otherwise reported under `singleRowMultiRound` (not failing). Earlier
+  runs put single-row teams on round 1; they stay there.
+- `--late-values`: also lists (`lateValues`, not failing) the round-1 cells whose single log row
+  was received at or after round 2's Received: probably a later round's team, for a PM to move by
+  hand. The CLI never moves a value.
+- RFIs listed as one row (never reopened) work as before: several log rows with different teams
+  are `conflictsDuplicateRows` unless `--merge-rounds`.
+- `RFI_ROUNDS=0`: exactly the old behaviour (one cell per RFI, `--merge-rounds` included).
+
+```bash
+poetry run python -m backend.engr_backfill_cli --project <id> --xlsx "<log>.xlsx" --late-values
+```
+
 ## Submittals (`--kind submittal`)
 
 The same backfill for the log's "Submittals" sheet, one cell per **submittal revision row**

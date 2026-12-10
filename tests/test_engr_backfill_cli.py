@@ -814,3 +814,189 @@ def test_submittal_unexplained_pair_fails(store, clock, tmp_path, monkeypatch, c
     assert body["counts"]["pairsUnexplained"] == 1 and body["written"] == 1
     assert "unexplained" not in body["notListed"]
     assert len(_values(store, pid, col)) == 1
+
+
+# ------------------------------------------------------------------ review rounds (RFI_ROUNDS)
+
+from datetime import UTC, date, datetime  # noqa: E402
+
+from backend import rfi_rounds as rr  # noqa: E402
+
+R2 = datetime(2026, 10, 1, 18, tzinfo=UTC)   # round 2 received (2026-10-01 PT)
+R3 = datetime(2026, 11, 1, 18, tzinfo=UTC)   # round 3 received (2026-11-01 PT)
+
+
+@pytest.fixture
+def rounds_on(monkeypatch):
+    monkeypatch.setattr(rr, "ENABLED", True)
+
+
+def write_recd_log(path, rows, sheet="RFIs"):
+    """rows = [(number, engr, Rec'd date or None)]; a curly apostrophe in the header."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = sheet
+    ws.append(["Synthetic log title"])
+    ws.append(["Hot", "RFI Number", "RFI Rec’d", "Description", "Engr"])
+    for number, engr, recd in rows:
+        ws.append([None, number, recd, "x", engr])
+    wb.save(path)
+    return str(path)
+
+
+def add_rounds(store, rid, n=3):
+    """Stored rounds 1..n, every one with an NYA mark (all listed)."""
+    first = datetime(2026, 9, 1, 18, tzinfo=UTC)
+    rounds = [rr.RfiRound(1, None, "first", None, first)]
+    for i, at in enumerate((R2, R3)[:n - 1], start=2):
+        rounds.append(rr.RfiRound(i, at, "log", at, at))
+    store.upsert_rfi_rounds(P, {rid: rounds})
+
+
+def _set(store, col, key, team):
+    store.set_internal_value(P, column_id=col["id"], rfi_id=key, value=team,
+                             expected_version=None, by=BY, by_name=None,
+                             audit={"column": col["id"], "rfi": key})
+
+
+def test_read_log_reads_recd_dates(tmp_path):
+    path = write_recd_log(tmp_path / "l.xlsx", [("01001", "AM", datetime(2026, 9, 3)),
+                                               ("01002", "AG", "10/02/2026"),
+                                               ("01003", "AZ", None)])
+    rows = eb.read_log(path)
+    assert [r.recd for r in rows] == [date(2026, 9, 3), date(2026, 10, 2), None]
+    # a log without the column reads blank dates (today's logs keep working)
+    rows = eb.read_log(write_log(tmp_path / "m.xlsx", [("01001", "AM")]))
+    assert rows[0].recd is None
+
+
+def test_rounds_map_rows_by_recd_and_write_row_keys(store, rounds_on, tmp_path, monkeypatch,
+                                                    capsys):
+    rfis, people, col = setup(store)
+    rid = rfis["01010"]["id"]
+    add_rounds(store, rid, 3)
+    path = write_recd_log(tmp_path / "l.xlsx", [
+        ("01010", "AZ", None),                     # blank date: last -> round 3
+        ("01010", "AG", datetime(2026, 10, 2)),    # round 2
+        ("01010", "AM", datetime(2026, 9, 1)),     # earliest -> round 1
+        ("01001", "JP", datetime(2026, 9, 1)),     # no rounds: as today
+    ])
+    code, body, text, _ = _run(monkeypatch, store, ["--project", P, "--xlsx", path], capsys)
+    assert code == 0 and body["reviewRounds"] is True
+    assert body["counts"]["cellsToWrite"] == 4
+    assert body["counts"]["moreLogRowsThanRounds"] == 0
+    assert body["roundsWithoutLogRow"] == [] and "lateValues" not in body
+    code, body, text, _ = _run(monkeypatch, store, ["--project", P, "--xlsx", path,
+                                                    "--confirm", "--by", BY], capsys)
+    assert code == 0 and body["written"] == 4
+    got = _ids(rfis, people, store, col)
+    assert got[rid] == [people["AM"]]
+    assert got[rr.row_key(rid, 2)] == [people["AG"]]
+    assert got[rr.row_key(rid, 3)] == [people["AZ"]]
+    assert got[rfis["01001"]["id"]] == [people["JP"]]
+    assert rid not in text
+    code, body, _t, _ = _run(monkeypatch, store, ["--project", P, "--xlsx", path], capsys)
+    assert code == 0 and body["counts"]["cellsToWrite"] == 0
+    assert body["counts"]["alreadySame"] == 4
+
+
+def test_rounds_more_rows_or_far_dates_listed(store, rounds_on, tmp_path, monkeypatch, capsys):
+    rfis, people, col = setup(store)
+    a, b = rfis["01009"]["id"], rfis["01010"]["id"]
+    add_rounds(store, a, 2)
+    add_rounds(store, b, 2)
+    path = write_recd_log(tmp_path / "l.xlsx", [
+        ("01009", "AM", datetime(2026, 9, 1)), ("01009", "AG", datetime(2026, 10, 1)),
+        ("01009", "AZ", datetime(2026, 10, 5)),            # 3 rows, 2 rounds
+        ("01010", "AM", datetime(2026, 9, 1)),
+        ("01010", "AG", datetime(2026, 10, 5)),            # 4 days after round 2 received
+    ])
+    code, body, text, _ = _run(monkeypatch, store, ["--project", P, "--xlsx", path,
+                                                    "--confirm", "--by", BY], capsys)
+    assert code == 1 and body["written"] == 0
+    assert body["moreLogRowsThanRounds"] == [{
+        "rfi": "01009", "rows": [3, 4, 5], "engr": ["AM", "AG", "AZ"],
+        "rounds": ["01009", "01009 (reopened)"]}]
+    assert body["recdFarFromRound"] == [{"rfi": "01010 (reopened)", "row": 7, "engr": "AG",
+                                         "logRecd": "2026-10-05",
+                                         "roundReceived": "2026-10-01"}]
+    assert _ids(rfis, people, store, col) == {}
+    assert a not in text and b not in text
+
+
+def test_rounds_fewer_rows_written_and_reported(store, rounds_on, tmp_path, monkeypatch,
+                                                capsys):
+    rfis, people, col = setup(store)
+    rid = rfis["01010"]["id"]
+    add_rounds(store, rid, 3)
+    path = write_recd_log(tmp_path / "l.xlsx", [
+        ("01010", "AG", datetime(2026, 10, 3)), ("01010", "AM", datetime(2026, 9, 2))])
+    code, body, _t, _ = _run(monkeypatch, store, ["--project", P, "--xlsx", path,
+                                                  "--confirm", "--by", BY], capsys)
+    assert code == 0 and body["written"] == 2
+    assert body["roundsWithoutLogRow"] == ["01010 (reopened 2)"]
+    got = _ids(rfis, people, store, col)
+    assert got == {rid: [people["AM"]], rr.row_key(rid, 2): [people["AG"]]}
+
+
+def test_rounds_single_row(store, rounds_on, tmp_path, monkeypatch, capsys):
+    rfis, people, col = setup(store)
+    a, b, c = rfis["01007"]["id"], rfis["01009"]["id"], rfis["01010"]["id"]
+    for rid in (a, b, c):
+        add_rounds(store, rid, 2)
+    _set(store, col, b, [people["CB"]])   # an earlier backfill put b's one row on round 1
+    _set(store, col, c, [people["CB"]])
+    path = write_recd_log(tmp_path / "l.xlsx", [
+        ("01007", "AM", datetime(2026, 10, 2)),   # round 1 empty: the current round
+        ("01009", "AG", datetime(2026, 10, 1)),   # round 1 filled, log row at round 2
+        ("01010", "AZ", datetime(2026, 9, 1)),    # round 1 filled, log row before round 2
+    ])
+    code, body, text, _ = _run(monkeypatch, store, ["--project", P, "--xlsx", path,
+                                                    "--late-values", "--confirm", "--by", BY],
+                               capsys)
+    assert code == 0 and body["written"] == 1
+    assert body["roundsWithoutLogRow"] == ["01007"]
+    assert [e["rfi"] for e in body["singleRowMultiRound"]] == ["01009", "01010"]
+    assert body["singleRowMultiRound"][0]["reason"] == "round 1 holds a value"
+    assert body["lateValues"] == [{"rfi": "01009", "row": 4, "engr": "AG",
+                                   "logRecd": "2026-10-01", "laterRound": "01009 (reopened)",
+                                   "laterRoundReceived": "2026-10-01"}]
+    got = _ids(rfis, people, store, col)
+    assert got == {rr.row_key(a, 2): [people["AM"]], b: [people["CB"]], c: [people["CB"]]}
+    for rid in (a, b, c):
+        assert rid not in text
+    _code, body, _t, _ = _run(monkeypatch, store, ["--project", P, "--xlsx", path], capsys)
+    assert "lateValues" not in body and body["counts"]["singleRowMultiRound"] == 2
+
+
+@pytest.mark.parametrize("merge", [False, True])
+def test_rounds_off_keeps_todays_behaviour(store, tmp_path, monkeypatch, capsys, merge):
+    monkeypatch.setattr(rr, "ENABLED", False)
+    rfis, people, col = setup(store)
+    rid = rfis["01010"]["id"]
+    add_rounds(store, rid, 2)
+    path = write_recd_log(tmp_path / "l.xlsx", [
+        ("01010", "AM", datetime(2026, 9, 1)), ("01010", "AG", datetime(2026, 10, 1))])
+    argv = ["--project", P, "--xlsx", path, "--confirm", "--by", BY]
+    code, body, _t, _ = _run(monkeypatch, store, argv + (["--merge-rounds"] if merge else []),
+                             capsys)
+    assert "reviewRounds" not in body and "moreLogRowsThanRounds" not in body["counts"]
+    if merge:
+        assert code == 0 and body["counts"]["roundsMerged"] == 1
+        assert _ids(rfis, people, store, col) == {rid: [people["AM"], people["AG"]]}
+    else:
+        assert code == 1 and body["counts"]["conflictsDuplicateRows"] == 1
+        assert _ids(rfis, people, store, col) == {}
+
+
+def test_rounds_on_unreopened_rfi_keeps_merge(store, rounds_on, tmp_path, monkeypatch,
+                                              capsys):
+    """An RFI listed as one row (no stored rounds): several log rows as before."""
+    rfis, people, col = setup(store)
+    path = write_recd_log(tmp_path / "l.xlsx", [
+        ("01010", "AM", datetime(2026, 9, 1)), ("01010", "AG", datetime(2026, 10, 1))])
+    code, body, _t, _ = _run(monkeypatch, store, ["--project", P, "--xlsx", path], capsys)
+    assert code == 1 and body["counts"]["conflictsDuplicateRows"] == 1
+    code, body, _t, _ = _run(monkeypatch, store, ["--project", P, "--xlsx", path,
+                                                  "--merge-rounds"], capsys)
+    assert code == 0 and body["counts"]["roundsMerged"] == 1

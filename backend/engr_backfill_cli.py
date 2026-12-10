@@ -20,6 +20,19 @@ lead), listed under `roundsMerged`. `--alias FROM=TO` (repeatable) rewrites a wh
 before matching: a misspelling ("AMa=AM"), a second name of one company ("SIDEPLATE=SP"), or a
 joined pair ("HBW-CDC=HBW, CDC"); case folded.
 
+Review rounds (`rfi_rounds.enabled()`, `RFI_ROUNDS` on): an RFI the app lists as several round
+rows (`rfi_rounds.listed_rounds`, read in bulk) gets one cell per round row instead. Its log
+rows, ordered by the log's "RFI Rec'd" date (blank last, ties in sheet order), map row i to
+listed round i (round 1 = the bare id, later rounds `<id>~<n>`). Listed, never written (exit
+1): more log rows than listed rounds (`moreLogRowsThanRounds`), a Rec'd date more than
+RECD_TOLERANCE_DAYS from its round's Received (`recdFarFromRound`, the whole RFI). Fewer rows
+than rounds: the rounds with a row are written, the rest reported (`roundsWithoutLogRow`). One
+log row: written to the current listed round only while round 1 holds no value, else reported
+(`singleRowMultiRound`; earlier backfills put single rows on round 1, left alone);
+`--late-values` also lists the round-1 cells whose log row was received at/after round 2's
+Received (`lateValues`, for a PM; never moved). Labels "4487.1 (reopened)". RFIs listed as one
+row keep the rules above (`--merge-rounds` too). `RFI_ROUNDS=0`: exactly as before.
+
 Without `--confirm` nothing is written (dry run). With it (and `--by`) the planned cells are
 written `--bulk` (the default): BULK_BATCH cells per `Store.set_internal_values_bulk` call (one
 transaction, empty cells only, one `internal_values_bulk_set` audit and one live `columns`
@@ -54,7 +67,9 @@ import re
 import sys
 from collections import Counter
 from dataclasses import dataclass
+from datetime import date, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from backend import people_directory as pd
 from backend.log_reconcile import (NUMBER_HEADERS, SUB_NUMBER_HEADERS, SUB_VERSION_HEADERS,
@@ -64,6 +79,12 @@ from backend.store import fold_name, number_key
 
 HEADER_SCAN_ROWS = 15
 ENGR_HEADERS = ("engr", "engineer", "engr assigned", "engineer assigned")
+# the log's "RFI Rec'd" date column (review rounds: orders an RFI's log rows)
+RECD_HEADERS = ("rfi rec'd", "rfi recd", "rfi received", "rec'd", "recd", "received",
+                "date received")
+RECD_TOLERANCE_DAYS = 3  # a log row's Rec'd date this far from its round's Received is listed
+_PT = ZoneInfo("America/Los_Angeles")
+_DATE_FORMATS = ("%m/%d/%Y", "%m/%d/%y", "%Y-%m-%d", "%m-%d-%Y", "%d-%b-%Y", "%d-%b-%y")
 DEFAULT_COLUMN = "Engineer assigned"
 BATCH = 200       # --per-cell: progress every BATCH cells
 BULK_BATCH = 500  # --bulk: cells per `set_internal_values_bulk` call
@@ -71,6 +92,9 @@ EXAMPLES = 5  # example RFI numbers per unmatched token
 AUDIT_LIST_MAX = 200
 AUDIT_ACTION = "engr_backfill"
 FAILED = ("unmatched", "ambiguous", "too_many")
+# review rounds (`plan` with `rounds`): the lists; the first two fail the run (exit 1)
+ROUND_LISTS = ("moreLogRowsThanRounds", "recdFarFromRound", "roundsWithoutLogRow",
+               "singleRowMultiRound", "lateValues")
 KINDS = ("rfi", "submittal")
 DEFAULT_SHEETS = {"rfi": "RFIs", "submittal": "Submittals"}
 _SPACES = re.compile(r"\s+")
@@ -87,6 +111,26 @@ class LogRow:
     number: str    # the log's number text ("05323.2")
     key: str       # `number_key` of it
     engr: str      # the Engr cell as text ("" when blank)
+    recd: date | None = None  # the "RFI Rec'd" date (None: blank, unreadable or no column)
+
+
+def _date(value) -> date | None:
+    """A log cell as a calendar date: a date / datetime, or text in a common date format."""
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = _text(value)
+    for fmt in _DATE_FORMATS:
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _fold_header(value) -> str:
+    return _fold(str(value or "").replace("\u2019", "'").replace("\u2018", "'"))
 
 
 # ------------------------------------------------------------------ the workbook
@@ -113,16 +157,18 @@ def read_log(path: Path, sheet: str = "RFIs") -> list[LogRow]:
             raise ValueError(f"no sheet {sheet!r} (sheets: {', '.join(wb.sheetnames)})")
         rows = wb[sheet].iter_rows(values_only=True)
         seen: list[str] = []
-        num_col = engr_col = None
+        num_col = engr_col = recd_col = None
         at = 0
         for i, row in enumerate(rows):
             if i >= HEADER_SCAN_ROWS:
                 break
-            folded = [_fold(c) for c in row]
+            folded = [_fold_header(c) for c in row]
             n = next((j for j, f in enumerate(folded) if f in NUMBER_HEADERS), None)
             e = next((j for j, f in enumerate(folded) if f in ENGR_HEADERS), None)
             if n is not None and e is not None:
                 num_col, engr_col, at = n, e, i + 1
+                recd_col = next((j for h in RECD_HEADERS for j, f in enumerate(folded)
+                                 if f == h), None)
                 break
             seen.extend(str(c).strip() for c in row if c is not None and str(c).strip())
         if num_col is None:
@@ -140,7 +186,9 @@ def read_log(path: Path, sheet: str = "RFIs") -> list[LogRow]:
             if not key:
                 continue
             engr = _text(row[engr_col]) if engr_col < len(row) else ""
-            out.append(LogRow(i, number, key, engr))
+            recd = (_date(row[recd_col]) if recd_col is not None and recd_col < len(row)
+                    else None)
+            out.append(LogRow(i, number, key, engr, recd))
         return out
     finally:
         wb.close()
@@ -383,14 +431,113 @@ def _plan_cells(entries, people: list[dict], stored: dict[str, object],
             "counts": counts, "lists": lists}
 
 
+def _pt_day(at) -> date | None:
+    if at is None:
+        return None
+    if isinstance(at, datetime):
+        return (at.astimezone(_PT) if at.tzinfo else at).date()
+    return at
+
+
+def _far(recd: date | None, received) -> bool:
+    """A log row's Rec'd date more than RECD_TOLERANCE_DAYS from a round's Received (Pacific
+    day); a blank on either side is never far."""
+    day = _pt_day(received)
+    return recd is not None and day is not None \
+        and abs((recd - day).days) > RECD_TOLERANCE_DAYS
+
+
+def _round_received(info: dict, view):
+    """A listed round's Received by NYA: round 1's is the RFI's own."""
+    return info.get("received") if view.round_no == 1 else view.received
+
+
+def _iso_day(d: date | None) -> str | None:
+    return d.isoformat() if d else None
+
+
+def _plan_round_rows(rfi_id: str, number: str, group: list[LogRow], info: dict,
+                     stored: dict[str, object], late_values: bool,
+                     out: dict) -> list[tuple[str, str, list[LogRow]]]:
+    """Review rounds: an RFI with several listed rounds (`info["listed"]`, `RoundView`s in
+    round order; `info["received"]` = round 1's Received). Its log rows ordered by Rec'd
+    (blank last, ties in sheet order) map row i to listed round i. -> the cell entries
+    [(row key, round label, [log row])]; what is listed instead goes into `out`'s lists
+    (ROUND_LISTS)."""
+    from backend.rfi_rounds import round_label
+
+    listed = info["listed"]
+    ordered = sorted(group, key=lambda r: (r.recd is None, r.recd or date.min, r.row))
+    if len(ordered) > len(listed):
+        out["moreLogRowsThanRounds"].append({
+            "rfi": number, "rows": [r.row for r in ordered], "engr": [r.engr for r in ordered],
+            "rounds": [round_label(number, v.round_no) for v in listed]})
+        return []
+    if len(ordered) == 1:
+        row = ordered[0]
+        current = next((v for v in listed if v.is_current), None)
+        has_first = stored.get(rfi_id) is not None
+        if has_first or current is None:
+            out["singleRowMultiRound"].append({
+                "rfi": number, "row": row.row, "engr": row.engr,
+                "reason": ("round 1 holds a value" if has_first
+                           else "the current round is not listed")})
+            later = next((v for v in listed if v.round_no > 1), None)
+            if late_values and has_first and later is not None:
+                day = _pt_day(later.received)
+                if row.recd is not None and day is not None and row.recd >= day:
+                    out["lateValues"].append({
+                        "rfi": round_label(number, 1), "row": row.row, "engr": row.engr,
+                        "logRecd": _iso_day(row.recd),
+                        "laterRound": round_label(number, later.round_no),
+                        "laterRoundReceived": _iso_day(day)})
+            return []
+        pairs = [(row, current)]
+    else:
+        pairs = list(zip(ordered, listed))
+    far = [{"rfi": round_label(number, v.round_no), "row": r.row, "engr": r.engr,
+            "logRecd": _iso_day(r.recd),
+            "roundReceived": _iso_day(_pt_day(_round_received(info, v)))}
+           for r, v in pairs if _far(r.recd, _round_received(info, v))]
+    if far:
+        out["recdFarFromRound"].extend(far)
+        return []
+    used = {v.round_no for _r, v in pairs}
+    out["roundsWithoutLogRow"].extend(round_label(number, v.round_no) for v in listed
+                                      if v.round_no not in used)
+    return [(v.key, round_label(number, v.round_no), [r]) for r, v in pairs]
+
+
+def round_infos(store, project_id: str, rfi_ids) -> dict[str, dict]:
+    """{rfi id: {"listed": [RoundView], "received": round 1's Received}} of the RFIs among
+    `rfi_ids` with stored rounds (`store.rfi_round_ids`), from one bulk
+    `store.rfi_round_inputs` read; RFIs with fewer than two listed rounds are left out (their
+    one row is the bare id, as today)."""
+    from backend.rfi_rounds import listed_rounds
+
+    wanted = set(rfi_ids)
+    ids = [i for i in store.rfi_round_ids(project_id) if i in wanted]
+    out: dict[str, dict] = {}
+    for rid, inputs in store.rfi_round_inputs(project_id, ids).items():
+        listed = listed_rounds(rid, inputs.get("rounds") or ())
+        if len(listed) >= 2:
+            out[rid] = {"listed": listed, "received": inputs.get("receivedAt")}
+    return out
+
+
 def plan(rows: list[LogRow], marks: list[dict], people: list[dict],
          stored: dict[str, object], aliases: dict[str, str] | None = None,
-         merge_rounds: bool = False) -> dict:
+         merge_rounds: bool = False, rounds: dict[str, dict] | None = None,
+         late_values: bool = False) -> dict:
     """The backfill plan. `marks` = `store.rfi_marks` (id, number, deleted, ignored);
-    `people` = `store.list_directory`; `stored` = {rfi id: stored non-null value} of the
-    target column. -> {"writes": {rfi id: [person ids]}, "numbers": {rfi id: number},
-    "inactive": {person id}, "kind": "rfi", "report": JSON-able counts + lists (labels
-    only)}."""
+    `people` = `store.list_directory`; `stored` = {item id: stored non-null value} of the
+    target column (round rows by row key). `rounds` (review rounds on, `rfi_rounds.enabled`;
+    `round_infos`): the RFIs with two or more listed rounds; their log rows map to the rounds
+    (`_plan_round_rows`), every other RFI is planned as before (one row in the app: several
+    log rows = one cell, different teams listed unless `merge_rounds`). None = rounds off:
+    today's plan exactly. -> {"writes": {item id: [person ids]}, "numbers": {item id:
+    label}, "inactive": {person id}, "kind": "rfi", "report": JSON-able counts + lists
+    (labels only)}."""
     by_key: dict[str, list[dict]] = {}
     for m in marks:
         by_key.setdefault(number_key(m["number"]), []).append(m)
@@ -403,6 +550,7 @@ def plan(rows: list[LogRow], marks: list[dict], people: list[dict],
     not_listed: list[str] = []  # only void / draft / private / deleted RFIs
     several: list[str] = []
     entries: list[tuple[str, str, list[LogRow]]] = []
+    round_lists: dict[str, list] = {k: [] for k in ROUND_LISTS}
     for key, group in grouped.items():
         shown = group[0].number
         live = [m for m in by_key.get(key, []) if not m["deleted"] and not m.get("ignored")]
@@ -413,6 +561,11 @@ def plan(rows: list[LogRow], marks: list[dict], people: list[dict],
             several.append(shown)
             continue
         rfi = live[0]
+        info = (rounds or {}).get(rfi["id"])
+        if info is not None and len(info["listed"]) >= 2:
+            entries.extend(_plan_round_rows(rfi["id"], rfi["number"] or shown, group, info,
+                                            stored, late_values, round_lists))
+            continue
         entries.append((rfi["id"], rfi["number"] or shown, group))
     cells = _plan_cells(entries, people, stored, aliases, merge_rounds, "rfi")
 
@@ -431,6 +584,12 @@ def plan(rows: list[LogRow], marks: list[dict], people: list[dict],
         "numberMatchesSeveralRfis": several,
         **cells["lists"],
     }
+    if rounds is not None:
+        report["reviewRounds"] = True
+        for k in ROUND_LISTS:
+            if k != "lateValues" or late_values:
+                report["counts"][k] = len(round_lists[k])
+                report[k] = round_lists[k]
     return {"writes": cells["writes"], "numbers": cells["numbers"],
             "inactive": cells["inactive"], "kind": "rfi", "report": report}
 
@@ -505,7 +664,8 @@ def listed(report: dict) -> bool:
     return any(c.get(k) for k in ("conflictsStored", "conflictsDuplicateRows", "unmatched",
                                   "ambiguous", "tooMany", "numberMatchesSeveralRfis",
                                   "pairMatchesSeveralRows", "pairsUnexplained",
-                                  "versionUnreadable")) \
+                                  "versionUnreadable", "moreLogRowsThanRounds",
+                                  "recdFarFromRound")) \
         or bool(report.get("locked")) or bool(report.get("failed")) \
         or bool(report.get("viewsError")) \
         or bool(report.get("conflictsAtWrite")) or bool(report.get("stopped")) \
@@ -813,7 +973,7 @@ def _err(text: str) -> None:
 def run(store, settings, *, project: str, xlsx: str, sheet: str | None, column_name: str,
         confirm: bool, by: str | None, aliases: dict[str, str] | None = None,
         merge_rounds: bool = False, bulk: bool = True, kind: str = "rfi",
-        create_column: bool = False) -> int:
+        create_column: bool = False, late_values: bool = False) -> int:
     from backend.item_kinds import enabled_kinds
 
     sheet = sheet or DEFAULT_SHEETS[kind]
@@ -845,7 +1005,17 @@ def run(store, settings, *, project: str, xlsx: str, sheet: str | None, column_n
     stored = ({} if column is None else
               {c["rfiId"]: c["value"] for c in store.internal_column_values(project, column["id"])})
     if kind == "rfi":
-        the_plan = plan(rows, store.rfi_marks(project), people, stored, aliases, merge_rounds)
+        from backend import rfi_rounds
+
+        marks = store.rfi_marks(project)
+        rounds = None
+        if rfi_rounds.enabled():
+            keys = {r.key for r in rows}
+            rounds = round_infos(store, project, (
+                m["id"] for m in marks if not m["deleted"] and not m.get("ignored")
+                and number_key(m["number"]) in keys))
+        the_plan = plan(rows, marks, people, stored, aliases, merge_rounds, rounds,
+                        late_values)
     else:
         from backend.log_reconcile import classify_submittal_pairs
 
@@ -932,8 +1102,13 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--alias", action="append", default=[], metavar="FROM=TO",
                    help="rewrite a whole Engr token before matching (repeatable), e.g. AMa=AM")
     p.add_argument("--merge-rounds", action="store_true",
-                   help="merge the teams of an RFI's review rounds into one cell (default: list"
-                        " them, unwritten)")
+                   help="merge the teams of several log rows into one cell (default: list"
+                        " them, unwritten); with review rounds on only for RFIs listed as one"
+                        " row (never reopened)")
+    p.add_argument("--late-values", action="store_true",
+                   help="--kind rfi, review rounds on: also list round-1 cells that look like"
+                        " a later round's (the log's one row received at/after round 2;"
+                        " never moved)")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--bulk", dest="bulk", action="store_true", default=True,
                       help="write in batches of %d cells, one transaction each (default)"
@@ -964,7 +1139,7 @@ def main(argv: list[str] | None = None) -> int:
                    column_name=args.column, confirm=args.confirm,
                    by=(args.by or "").strip() or None, aliases=aliases,
                    merge_rounds=args.merge_rounds, bulk=args.bulk, kind=args.kind,
-                   create_column=args.create_column)
+                   create_column=args.create_column, late_values=args.late_values)
     except Refused as e:
         _err(str(e))
         return 2

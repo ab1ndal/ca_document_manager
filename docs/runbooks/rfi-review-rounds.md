@@ -66,7 +66,8 @@ as nobody typed NYA values into the new round's row meanwhile).
 4. `python -m backend.snapshot_cli reconcile-log --project <id> --xlsx <log>`: the RFI pass is unchanged
    (exit codes too); a "review rounds" section pairs a number's repeated log rows with its rounds (round
    listed / not split yet / NYA not a party in that round / no reopen in ACC / round not in the log).
-5. Engr backfill for the round conflicts (see "Engr backfill" below) once that CLI supports rounds.
+5. Engr backfill for the round conflicts (see "Engr backfill" below): re-run it; RFIs listed before as
+   `conflictsDuplicateRows` now write one team per round row.
 
 `snapshot_cli moves` notes a reopened RFI's new round row (`note: ... new review round row`) instead of
 failing; round 1 keeps the bare id, so before/after snapshots across the switch compare. `gate` counts a
@@ -80,10 +81,9 @@ reopened RFI's current round row as the RFI.
 - Code rollback: migration 30 is expand-only; an older build ignores `rfi_rounds`; round-2+ NYA values are
   orphaned until rolled forward.
 
-## Engr backfill (follow-up for `backend/engr_backfill_cli.py`)
+## Engr backfill
 
-Group a number's log rows, order them by "RFI Rec'd" (blank last, ties in sheet order) and map row i to
-round i of the RFI's **listed** rounds: `views.expand_rounds(store.get_rfi(pid, rfi_id))` (each row's
-`round_view.key`) or `rfi_rounds.listed_rounds(rfi_id, stored.rounds)`; write each team with
-`Store.set_internal_value(rfi_id=<row key>)` (round 1 = the bare id). List, never guess: more log rows than
-listed rounds, fewer, or a Rec'd date far from the round's Received (`RoundView.received`).
+`backend/engr_backfill_cli.py` is round-aware (2.11.0; `engr-backfill.md` "Review rounds"): a number's log
+rows, ordered by "RFI Rec'd", map to the RFI's listed rounds and each team is written to its round's row
+key; more log rows than rounds or a Rec'd date more than 3 days off are listed, never guessed;
+`--late-values` lists round-1 cells that look like a later round's.
