@@ -8,7 +8,31 @@ Deploy branch: `main` (PR -> merge = deploy).
 
 Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs the user
 
-## RESUME HERE (2026-12-09 afternoon) - 2.5.0 live
+## RESUME HERE (2026-12-10 evening) - 2.13.0 merged; moving to another machine
+
+**Live:** 2.13.0 once PR "rounds safety + answers switch" is merged (check `/api/health`, tag `v2.13.0`). 2.13.0 = reopened RFIs whose current round only the sync saw stay "With NYA now" until the activity log confirms the round (count for everyone), earlier-round panel blanks current people, setup switch "Count answers by any NYA person as NYA's answer". Plan `docs/superpowers/plans/2026-12-10-rounds-safety-nya-answers.md`. After deploy: spot-check UCSF's "N reopened RFIs are kept in With NYA now" notice falls to ~0 after the next syncs.
+
+**Done today (live DB, user OK):**
+- "What counts as NYA" applied on UCSF (CLI): company NYA + its 15 people, NYA Team login (= the connected shared account), answers by any NYA person ON. 3 RFIs newly listed (00767, 02368, 05412), 32 received dates, 2 submittals. Backups + snapshots on the first machine only: `backups/nya-parties-ucsf-*-20261210.json`, `backups/ucsf-nya-{before,after}-20261210.json`. Check `nya_member_found` audit rows ~2026-12-17.
+- Submittal Engr: 00782 rev 0 = "RO, JB" ("IB" was a one-off typo, not a rule).
+- Foundry (RG projectfinder, `cadoc-manager-resource`, eastus2, project `cadoc-manager`): deployments `gpt-6-luna`, `gpt-6.1-sol`, `Decision-1.1`, `text-embedding-3-small` (all GlobalStandard, smoke-tested). Key Vault `nya-cadocmgr-kv`: `foundry-api-key`, `foundry-endpoint`. API managed identity has **Cognitive Services OpenAI User** on the resource (keyless; no key read). Decision-1.1 will need a custom role with only `Microsoft.CognitiveServices/accounts/MaaS/*` when used (not "Cognitive Services User": it can list keys). Prices (eastus2 retail): Luna $0.10/$0.50 per 1M (Flex half, no Batch), Sol $2/$10, Decision $0.042, embeddings $0.02; a full UCSF pass with Luna ~ $1-2.
+
+**Waiting on you:**
+- [ ] **(you)** Submittal Engr, 5 revisions with two log rows of different teams (left empty; confirm each): 00473 rev 4 "MP, AC, JB" / "MP"; 00536 rev 1 "NR, YH" / "AZ"; 00680 rev 3, 00800 rev 0, 00801 rev 0 "AM, CT" / "AM". `engr_backfill_cli --kind submittal --merge-rounds` would combine.
+- [ ] **(you)** UCSF review times: Project setup -> Document types: RFIs 5, Submittals 10 business days.
+- [ ] **(you)** For a PM: round-aware RFI Engr run lists (13 RFIs Rec'd far from the round, 2 with more log rows than rounds, 297 single-row multi-round, 23 possible late values) - the report `.claude/worktrees/engr-rounds-write.json` is on the first machine only.
+
+**Next (user-picked order):**
+1. Excel log import (Goal 1): review plan PR #46 (`docs/superpowers/plans/2026-12-08-excel-log-mapping-import.md`); Engr is already filled by `engr_backfill_cli` (RFIs, rounds, submittals) - the import covers the other log columns.
+2. Add / remove an RFI or submittal in a view by typing its number (new request; design talk first: vs shared Reject, adding items NYA never took part in).
+3. Phase 2 of shared NYA rules: INC 1-6 as **one view per increment holding both kinds** (user answer).
+4. AI-filled columns: update plan PR #54 with the deployments above, managed-identity auth, one gpt-6-luna call per item for every AI field on the item (ask only for fields whose inputs changed), embeddings for similar items, Sol only for per-report summaries, Decision-1.1 optional for yes/no / Choice after measuring Luna's "Check" rate. Future goals from leadership (not to build now; they size the AI work): searchable CA history, overload help (firm workload view), out-of-scope hours for fee recovery (hours today sit in internal comments / timesheets), effort by project type for estimating, one-click OAC status reports. Design screens for Principals too.
+
+**Done since the older sections below (not ticked there):** one row per review round (2.10), Submittals on + per revision, Edit views, "Only new" toggle, shared NYA parties (2.12), rounds safety (2.13).
+
+**Machine move:** on the new machine follow the checklist under "2026-12-09 morning" (git, poetry, npm ci, local DB setup + refresh). Not in git, stay on this machine: `backups/`, `.env.local`, `.env.production`, `.claude/worktrees/*.json` reports, and Claude's memory folder (`~/.claude/projects/<repo path>/memory/`; copy it over to keep the assistant's notes; everything needed to continue is also on this board).
+
+## 2026-12-09 afternoon - 2.5.0 live
 
 **Live:** 2.5.0 (PR #47, tag `v2.5.0`): "Only new and updated (N)" toggle above the table (per user + view, follows the highlight chips; Find / `?rfi=` unaffected) + Edit views follow-ups (out-of-range stored label shows "INC 8 (not in the label set)", "Advanced: groups" resets per view, Table columns pinned to the shown view, leave prompt before Edit views closes). Codex: no findings; Claude: minor only (below). PR #46: Excel import plan with the 2026-12-09 answers (migration 29), awaits the user's review. Local branches / worktrees pruned (only `main`).
 

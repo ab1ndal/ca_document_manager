@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from backend import rfi_rounds, rounds_pass
+from backend import views as views_mod
 from backend.conditions import project as cp
 from tests import fixtures as fx
 from tests.test_app import AUTH, BASE, PM_AUTH, P, make
@@ -326,3 +327,209 @@ def test_dashboard_counts_round_rows(clock):
     two = next(x for x in mine if x["number"] == "04487.1 (reopened)")
     assert one["answered"] < two["received"] <= two["answered"]
     assert not one["awaitingNya"]
+
+
+# ---------------------------------------------------------------- unconfirmed rounds (B4 / B6)
+
+def _build_unconfirmed(clock):
+    """Round 1 answered; ACC reopened it (seen by the sync only, no activity log yet) and NYA
+    wrote a response after the sync's early round start: the round is not confirmed, so the
+    answer does not count yet."""
+    env = conditions(make(clock, views=False,
+                          rfis=[*fx.real_rfis(), _rfi("open", [])]))
+    v = env.store.get_settings_doc(P, "scope")["version"]
+    env.store.put_settings_doc(P, "scope", {"rfi": {"v": 1, "kind": "rfi", "root": {
+        "field": "assignedTo", "op": "in", "values": [{"ref": "connection"}]}}}, v,
+        "admin@nya.com")
+    cp.apply_rules(env.store, P, rederive_limit=None)
+    received = clock()
+    first = _response(1, answered := clock.advance(days=2), "NMA required")
+    env.store.upsert_detail_rows(P, [_rfi("answered", [first])], scope=_ALL)
+    reopened = clock.advance(days=13)
+    env.store.upsert_detail_rows(P, [_rfi("open", [first])], scope=_ALL)  # reopen (sync)
+    second = _response(2, clock.advance(hours=3), "No NMA required")
+    env.store.upsert_detail_rows(P, [_rfi("open", [first, second])], scope=_ALL)
+    cp.apply_rules(env.store, P, rederive_limit=None)
+    rounds_pass.plan_rfis(env.store, P, [RID], received_rule=None, involved=None,
+                          user_id=NYA, now=clock())
+    rounds = env.store.get_rfi(P, RID).rounds
+    assert [r.start_source for r in rounds] == ["first", "sync"]
+    log = [_status(received, "submitted", "open"), _status(answered, "open", "answered"),
+           _status(reopened, "answered", "open")]
+    return env, log
+
+
+def _row(body: dict, key: str) -> dict | None:
+    return next((x for b in ("items", "review", "rejected") for x in body.get(b) or []
+                 if x["id"] == key), None)
+
+
+def test_unconfirmed_round_is_not_answered_and_counted_for_everyone(clock):
+    env, log = _build_unconfirmed(clock)
+    r2 = rfi_rounds.row_key(RID, 2)
+    for auth in (AUTH, PM_AUTH):  # Staff and managers alike
+        body = env.http.get(f"{BASE}/views/inc-3/rows?group=with_nya&fields={FIELDS}",
+                            headers=auth).json()
+        assert body["roundsUnconfirmed"] == 1
+        assert "roundsUnsplit" not in (body.get("notices") or {})
+        row = _row(body, r2)
+        assert row is not None and row["respondedByNyaAt"] is None
+    detail = env.http.get(f"{BASE}/rfis/{r2}", headers=AUTH).json()
+    assert detail["respondedByNyaAt"] is None
+    assert detail["rounds"][-1]["isCurrent"] and detail["rounds"][-1]["respondedByNyaAt"] is None
+    # the log confirms the reopen: the round counts its answer, the count is gone
+    env.store.set_activity_log(P, {RID: ("sig2", None, log)})
+    got = rounds_pass.plan_rfis(env.store, P, [RID], received_rule=None, involved=None,
+                                user_id=NYA, now=clock())
+    assert got.moved == 1 and got.regrouped == 1  # open_round_at moved to the log's reopen
+    assert [r.start_source for r in env.store.get_rfi(P, RID).rounds] == ["first", "log"]
+    views_mod.forget_generation(P)  # a store write outside the app: the next read sees it
+    body = env.http.get(f"{BASE}/views/inc-3/rows?group=all&fields={FIELDS}",
+                        headers=AUTH).json()
+    assert "roundsUnconfirmed" not in body
+    assert _row(body, r2)["respondedByNyaAt"] is not None
+    detail = env.http.get(f"{BASE}/rfis/{r2}", headers=AUTH).json()
+    assert detail["respondedByNyaAt"] is not None
+
+
+def test_unconfirmed_count_follows_the_kill_switch(clock):
+    env, _ = _build_unconfirmed(clock)
+    env.http.get(f"{BASE}/views", headers=PM_AUTH)  # the app is up (it sets the switch)
+    rfi_rounds.ENABLED = False
+    body = env.http.get(f"{BASE}/views/inc-3/rows?group=with_nya&fields={FIELDS}",
+                        headers=PM_AUTH).json()
+    assert "roundsUnconfirmed" not in body
+
+
+# ------------------------------------------- unconfirmed round: awaiting everywhere (follow-up 1)
+
+OTHER_ID = "OTHERUSER0001"
+
+
+def _co(data) -> bool:  # the received rule of this test: NYA a co-reviewer
+    return any(isinstance(x, dict) and x.get("id") == NYA for x in data.get("coReviewers") or [])
+
+
+def _co_rfi(status: str, responses: list) -> dict:
+    return _rfi(status, responses, assignedTo=[{"id": OTHER_ID, "type": "user"}],
+                coReviewers=[{"id": NYA, "type": "user"}])
+
+
+def _build_coreviewer(clock):
+    """A co-reviewer RFI NYA answered; the sync saw ACC reopen it, and NYA's response written
+    between the row's previous write and the reopen (the sync's early round window) is on it.
+    The round is only the sync's (no activity log)."""
+    env = conditions(make(clock, views=False, rfis=[*fx.real_rfis()]))
+    cp.apply_rules(env.store, P, rederive_limit=None)
+    env.store.upsert_detail_rows(P, [_co_rfi("open", [])], scope=_ALL, involved=_co)
+    first = _response(1, clock.advance(days=2), "NMA required")
+    env.store.upsert_detail_rows(P, [_co_rfi("answered", [first])], scope=_ALL, involved=_co)
+    early = _response(2, clock.advance(days=5), "Still no NMA")  # inside the sync window
+    clock.advance(days=8)
+    env.store.upsert_detail_rows(P, [_co_rfi("open", [first, early])], scope=_ALL,
+                                 involved=_co)  # the sync sees the reopen
+    rounds_pass.plan_rfis(env.store, P, [RID], received_rule=None, involved=_co, user_id=NYA,
+                          now=clock())
+    assert [r.start_source for r in env.store.get_rfi(P, RID).rounds] == ["first", "sync"]
+    return env
+
+
+def _awaiting_everywhere(env) -> dict:
+    from backend import people_tally
+    from backend.views import ViewService
+    from tests.test_snapshot_cli import USER
+
+    views_mod.forget_generation(P)
+    r2 = rfi_rounds.row_key(RID, 2)
+    svc = ViewService(env.store, P)
+    got = svc.group_items(env.store.get_view_def(P, "inc-3"), USER, "with_nya")
+    item = next(i for i in got.items if people_tally.row_id(i) == r2)
+    ctx = {"user_id": NYA, "conditions_since": env.store.conditions_since(P)}
+    from backend.conditions.engine import NYA_AWAITING_KEY
+    dash = env.http.get(f"{BASE}/dashboard?view=inc-3&weeks=13&detail=1", headers=PM_AUTH)
+    assert dash.status_code == 200, dash.text
+    return {
+        "group": env.store.get_rfi_derived(P, [RID])[RID]["viewGroup"],
+        "tally": people_tally.item_state(item, got.ball),
+        "highlight": svc.highlight_data(item.rfi, item.received_at, None,
+                                        ctx)[NYA_AWAITING_KEY],
+        "detail": env.http.get(f"{BASE}/rfis/{r2}", headers=AUTH).json()["nyaAwaiting"],
+        "dashboard": next(x["awaitingNya"] for x in dash.json()["rfis"]
+                          if x["number"] == "04487.1 (reopened)"),
+    }
+
+
+AWAITING = {"group": 1, "tally": "awaiting", "highlight": True, "detail": True,
+            "dashboard": True}
+
+
+def test_unconfirmed_coreviewer_round_is_awaiting_after_a_fresh_upsert(clock):
+    env = _build_coreviewer(clock)
+    assert _awaiting_everywhere(env) == AWAITING
+
+
+def test_unconfirmed_coreviewer_round_healed_by_regroup_is_awaiting(clock):
+    """A row grouped by the old rule (answered as co-reviewer in the sync's window: group 2,
+    its round-1 entry stamp kept) is moved back into "With NYA now" by the rounds pass with a
+    fresh entry stamp, so it reads awaiting, never "answered, waiting"."""
+    from tests.fakes import InMemoryStore
+    env = _build_coreviewer(clock)
+    store = env.store
+    while not isinstance(store, InMemoryStore):
+        store = store._store
+    with store._lock:  # what the old rule stored
+        store._derived[P][RID]["view_group"] = 2
+        row = store._rfis[(P, RID)]
+        row.became_candidate_at = row.first_seen_at
+        store._moved(rows=True)
+    now = clock.advance(minutes=5)
+    assert env.store.regroup_after_rounds(P, [RID], involved=_co) == 1
+    assert env.store.get_rfi(P, RID).became_candidate_at == now
+    assert _awaiting_everywhere(env) == AWAITING
+
+
+def test_inc3_log_blanks_the_answer_of_an_unconfirmed_round(clock):
+    env, log = _build_unconfirmed(clock)
+    r2 = rfi_rounds.row_key(RID, 2)
+
+    def logged() -> dict:
+        views_mod.forget_generation(P)
+        body = env.http.get(f"{BASE}/views/inc-3/rows?group=all&fields=inc3Log",
+                            headers=PM_AUTH).json()
+        return _row(body, r2)["inc3Log"]
+
+    got = logged()
+    assert (got["Returned"], got["Response"], got["Engr"], got["Days Held"]) == (
+        None, "", "", None)
+    env.store.set_activity_log(P, {RID: ("sig2", None, log)})
+    rounds_pass.plan_rfis(env.store, P, [RID], received_rule=None, involved=None,
+                          user_id=NYA, now=clock())
+    got = logged()
+    assert got["Returned"] is not None and "No NMA required" in got["Response"]
+
+
+def test_plain_row_of_an_unconfirmed_round_before_the_rounds_pass(clock):
+    """Right after the reopening upsert (no round marked yet: the RFI's plain row, no
+    RoundView) the previous round's answer never shows: Responded blank, awaiting, no NYA
+    response in the dashboard or the INC 3 log."""
+    env = conditions(make(clock, views=False, rfis=[*fx.real_rfis(), _rfi("open", [])]))
+    cp.apply_rules(env.store, P, rederive_limit=None)
+    first = _response(1, clock.advance(days=2), "NMA required")
+    env.store.upsert_detail_rows(P, [_rfi("answered", [first])], scope=_ALL)
+    clock.advance(days=13)
+    env.store.upsert_detail_rows(P, [_rfi("open", [first])], scope=_ALL)  # reopen (sync)
+    rounds = env.store.get_rfi(P, RID).rounds
+    assert len(rounds) == 2 and all(r.nya_first_seen_at is None for r in rounds)
+    views_mod.forget_generation(P)
+    body = env.http.get(f"{BASE}/views/inc-3/rows?group=with_nya&fields={FIELDS},inc3Log",
+                        headers=AUTH).json()
+    row = _row(body, RID)
+    assert row is not None and "round" not in row  # the plain row
+    assert body["roundsUnconfirmed"] == 1
+    assert row["respondedByNyaAt"] is None
+    assert (row["inc3Log"]["Returned"], row["inc3Log"]["Response"]) == (None, "")
+    detail = env.http.get(f"{BASE}/rfis/{RID}", headers=AUTH).json()
+    assert detail["respondedByNyaAt"] is None and detail["nyaAwaiting"] is True
+    dash = env.http.get(f"{BASE}/dashboard?view=inc-3&weeks=13&detail=1", headers=PM_AUTH)
+    mine = next(x for x in dash.json()["rfis"] if x["number"] == "04487.1")
+    assert mine["awaitingNya"] is True

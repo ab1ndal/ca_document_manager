@@ -5023,7 +5023,12 @@ def test_reopen_starts_a_new_round(store, clock, rfi_factory):
     again = _resp(ME, clock.advance(hours=1))
     store.upsert_detail_rows(P, [{**r, "status": "openRev1", "title": "edited",
                                   "responses": [first, again]}], involved=_widened, scope=_all)
-    assert (_d(store, r["id"])["viewGroup"], _d(store, r["id"])["openRoundAt"]) == (2, t1)
+    # the round only the sync saw counts as not answered until the log confirms it
+    assert (_d(store, r["id"])["viewGroup"], _d(store, r["id"])["openRoundAt"]) == (1, t1)
+    from backend.rfi_rounds import RfiRound
+    store.upsert_rfi_rounds(P, {r["id"]: [RfiRound(2, t2, "log", t2, t2)]})
+    assert store.regroup_after_rounds(P, [r["id"]], involved=_widened) == 1
+    assert (_d(store, r["id"])["viewGroup"], _d(store, r["id"])["openRoundAt"]) == (2, t2)
 
 
 def test_refresh_involvement_regroups_answered_coreviewer_and_fills_round(store, clock,
@@ -12376,6 +12381,150 @@ def test_upsert_rfi_rounds_moves_keeps_first_seen_and_is_quiet(store, clock, rfi
     assert store.rfi_round_ids(P, pending=True) == []  # settled: no longer re-planned
     with pytest.raises(ValueError):
         store.upsert_rfi_rounds(P, {r["id"]: [RfiRound(2, None, "log")]})
+
+
+def test_unconfirmed_rounds_count_only_the_current_round(store, clock, rfi_factory):
+    from backend.rfi_rounds import RfiRound
+    r, answered = _round_rfi(store, rfi_factory, clock)
+    assert store.unconfirmed_round_ids(P) == [r["id"]]
+    assert store.rfi_rounds_health(P) == {"unsplit": 1}
+    # a later round the log confirmed: the earlier sync round no longer counts
+    later = answered + timedelta(hours=20)
+    store.upsert_rfi_rounds(P, {r["id"]: [RfiRound(3, later, "log", later, later)]})
+    assert store.unconfirmed_round_ids(P) == []
+    assert store.rfi_rounds_health(P) == {"unsplit": 0}
+    # a newer round only the sync saw counts again
+    newest = later + timedelta(hours=5)
+    store.upsert_rfi_rounds(P, {r["id"]: [RfiRound(4, newest, "sync", newest, newest)]})
+    assert store.unconfirmed_round_ids(P) == [r["id"]]
+    assert store.rfi_rounds_health(P) == {"unsplit": 1}
+    store.mark_deleted(P, [r["id"]])
+    assert store.unconfirmed_round_ids(P) == [] and store.rfi_rounds_health(P) == {"unsplit": 0}
+
+
+def test_unconfirmed_round_stays_with_nya_until_the_log_confirms_it(store, clock, rfi_factory):
+    """A co-reviewer answer created after the sync's early round start (the row's previous
+    write) but before ACC's real reopen never drops the RFI out of "With NYA now" while only
+    the sync saw the round; once the log confirms it the round starts at the log's time."""
+    from backend.rfi_rounds import RfiRound
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    r = rfi_factory(status="open", assignedTo=[{"id": OTHER}], coReviewers=[{"id": ME}])
+    store.upsert_detail_rows(P, [r], involved=_widened, scope=_all)
+    store.set_received_v2(P, {r["id"]: (clock(), "h1")})
+    t1 = clock.advance(hours=1)
+    store.upsert_detail_rows(P, [{**r, "status": "answered"}], involved=_widened, scope=_all)
+    early = _resp(ME, clock.advance(minutes=30))  # before ACC's real reopen
+    reopen_at = clock.advance(minutes=30)
+    clock.advance(hours=1)
+    r = {**r, "status": "open", "responses": [early]}
+    store.upsert_detail_rows(P, [r], involved=_widened, scope=_all)  # the sync sees the reopen
+    assert [x.start_source for x in store.get_rfi(P, r["id"]).rounds] == ["first", "sync"]
+    assert (_d(store, r["id"])["viewGroup"], _d(store, r["id"])["openRoundAt"]) == (1, t1)
+    store.upsert_detail_rows(P, [{**r, "title": "edited"}], involved=_widened, scope=_all)
+    assert _d(store, r["id"])["viewGroup"] == 1  # a stored sync round: still not answered
+    store.refresh_involvement(P, _widened, "h-new")
+    assert _d(store, r["id"])["viewGroup"] == 1
+    # the log confirms the reopen after the early answer: still with NYA, start moved
+    store.upsert_rfi_rounds(P, {r["id"]: [RfiRound(2, reopen_at, "log", reopen_at,
+                                                   reopen_at)]})
+    gen = store.view_generation(P)
+    entered = store.get_rfi(P, r["id"]).became_candidate_at
+    assert store.regroup_after_rounds(P, [r["id"], "missing", r["id"] + "~2"],
+                                      involved=_widened) == 1
+    assert store.get_rfi(P, r["id"]).became_candidate_at == entered  # 1 -> 1: no new entry
+    assert store.view_generation(P) != gen
+    assert (_d(store, r["id"])["viewGroup"], _d(store, r["id"])["openRoundAt"]) == (
+        1, reopen_at)
+    gen = store.view_generation(P)
+    assert store.regroup_after_rounds(P, [r["id"]], involved=_widened) == 0  # quiet
+    assert store.view_generation(P) == gen
+    # NYA answers in the confirmed round: answered as co-reviewer (group 2)
+    again = _resp(ME, clock.advance(hours=1))
+    store.upsert_detail_rows(P, [{**r, "title": "edited", "responses": [early, again]}],
+                             involved=_widened, scope=_all)
+    assert (_d(store, r["id"])["viewGroup"], _d(store, r["id"])["openRoundAt"]) == (
+        2, reopen_at)
+
+
+def test_regroup_after_rounds_heals_a_stored_group(store, clock, rfi_factory):
+    """A row grouped by the old rule (answered in a sync-only round) is regrouped by the
+    pass; single-round RFIs are left alone."""
+    from backend.rfi_rounds import RfiRound
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    store.replace_connection(P, "at", "rt", 3600, ME, "NYA")
+    r = rfi_factory(status="open", assignedTo=[{"id": OTHER}], coReviewers=[{"id": ME}],
+                    responses=[_resp(ME, clock())])
+    single = rfi_factory(status="open", assignedTo=[{"id": OTHER}], coReviewers=[{"id": ME}],
+                         responses=[_resp(ME, clock())])
+    store.set_received_v2(P, {})
+    store.upsert_detail_rows(P, [r, single], involved=_widened, scope=_all)
+    store.set_received_v2(P, {r["id"]: (clock() - timedelta(hours=1), "h1"),
+                              single["id"]: (clock() - timedelta(hours=1), "h1")})
+    store.refresh_involvement(P, _widened, "h1")
+    assert _d(store, r["id"])["viewGroup"] == 2 and _d(store, single["id"])["viewGroup"] == 2
+    start = clock() - timedelta(minutes=30)
+    store.upsert_rfi_rounds(P, {r["id"]: [RfiRound(1, None, "first", None, start),
+                                          RfiRound(2, start, "sync", start, start)]})
+    before = store.get_rfi(P, single["id"]).became_candidate_at
+    now = clock.advance(minutes=5)
+    assert store.regroup_after_rounds(P, [r["id"], single["id"]], involved=_widened) == 1
+    assert _d(store, r["id"])["viewGroup"] == 1 and _d(store, single["id"])["viewGroup"] == 2
+    # an entry into "With NYA now" is stamped, as the upsert does (`enters_with_nya`)
+    assert store.get_rfi(P, r["id"]).became_candidate_at == now
+    assert store.get_rfi(P, single["id"]).became_candidate_at == before
+    clock.advance(minutes=5)
+    assert store.regroup_after_rounds(P, [r["id"]], involved=_widened) == 0
+    assert store.get_rfi(P, r["id"]).became_candidate_at == now  # quiet: kept
+    assert store.regroup_after_rounds(P, [], involved=_widened) == 0
+
+
+def test_unconfirmed_ends_when_the_log_is_read_after_the_round(store, clock, rfi_factory):
+    """Once the RFI's activity log is stored after the sync saw the reopen, the round is never
+    unconfirmed (the sync's start is the best known): counts, ids and the upsert's group."""
+    r, _ = _round_rfi(store, rfi_factory, clock)
+    assert store.unconfirmed_round_ids(P) == [r["id"]]
+    store.set_activity_log(P, {r["id"]: ("sig-old", None, [])})  # read in the same instant
+    clock.advance(minutes=1)
+    store.set_activity_log(P, {r["id"]: ("sig-new", None, [
+        {"id": "a1", "model": "rfi", "published": "2026-11-01T12:00:00Z",
+         "differences": []}])})
+    assert store.unconfirmed_round_ids(P) == []
+    assert store.rfi_rounds_health(P) == {"unsplit": 0}
+    assert store.get_rfi(P, r["id"]).rounds[-1].log_read
+    assert store.rfi_round_inputs(P, [r["id"]])[r["id"]]["rounds"][-1].log_read
+
+
+def test_unconfirmed_count_is_only_with_nya_now(store, clock, rfi_factory):
+    r, _ = _round_rfi(store, rfi_factory, clock)
+    assert _d(store, r["id"])["viewGroup"] == 1
+    assert store.rfi_rounds_health(P) == {"unsplit": 1}
+    store.upsert_detail_rows(P, [{**r, "status": "answered"}], scope=_all)  # group 2
+    assert store.rfi_rounds_health(P) == {"unsplit": 0}
+    assert store.unconfirmed_round_ids(P) == [r["id"]]  # the crawl order still reads it
+
+
+def test_write_rounds_and_regroup_is_one_transaction(store, clock, rfi_factory, monkeypatch):
+    from backend import rfi_rounds as rr
+    from backend.rfi_rounds import RfiRound
+    r, answered = _round_rfi(store, rfi_factory, clock)
+    at = answered + timedelta(hours=4)
+    plan = {r["id"]: [RfiRound(2, at, "log", at, at)]}
+    real = rr.regroup_plan
+
+    def boom(*a, **k):
+        raise RuntimeError("regroup failed")
+    monkeypatch.setattr(rr, "regroup_plan", boom)
+    before = (store.get_rfi(P, r["id"]).rounds, _d(store, r["id"]))
+    with pytest.raises(RuntimeError):
+        store.write_rounds_and_regroup(P, plan, [r["id"]])
+    assert (store.get_rfi(P, r["id"]).rounds, _d(store, r["id"])) == before  # nothing
+    assert store.rfi_round_ids(P, pending=True) == [r["id"]]  # retried by the next pass
+    monkeypatch.setattr(rr, "regroup_plan", real)
+    assert store.write_rounds_and_regroup(P, plan, [r["id"]]) == (1, 1)
+    assert store.get_rfi(P, r["id"]).rounds[1].start_source == "log"
+    assert _d(store, r["id"])["openRoundAt"] == at
+    assert store.write_rounds_and_regroup(P, plan, [r["id"]]) == (0, 0)  # quiet
 
 
 def test_rfi_round_inputs(store, clock, rfi_factory):

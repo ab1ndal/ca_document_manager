@@ -1712,8 +1712,15 @@ class _Run:
         # order above among equal attempts: an RFI that keeps failing moves behind every RFI
         # not tried since, so neither the cap / budget nor a failure stop (`stop`) keeps
         # retrying the same few
+        # incremental: reopened RFIs whose current round only the sync saw lead the reserved
+        # slots (until their log confirms the round they are kept with NYA, not answered);
+        # never in full crawls / backfills (a failing one would trip `stop` every run)
+        unconfirmed = set() if full else set(self.store.unconfirmed_round_ids(self.pid))
+        if unconfirmed:
+            due.sort(key=lambda j: 0 if j[0]["id"] in unconfirmed else 1)
         lead = [] if full else [
-            j for j in due if j[0]["id"] in first or j[0]["id"] in nya][:cap // 2]
+            j for j in due if j[0]["id"] in first or j[0]["id"] in nya
+            or j[0]["id"] in unconfirmed][:cap // 2]
         lead_ids = {j[0]["id"] for j in lead}
         rest = [j for j in due if j[0]["id"] not in lead_ids]
         tried_at = self.store.history_attempted(self.pid, [j[0]["id"] for j in rest])

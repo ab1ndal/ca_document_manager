@@ -126,6 +126,7 @@ def backfill(store, pid: str, *, confirm: bool = False, by: str = BY, batch: int
               "roundsMoved": total.moved,
               ("roundsWritten" if confirm else "roundsToWrite"): total.written,
               "pending": total.unsplit,
+              **({"regrouped": total.regrouped} if confirm else {}),
               "warnings": {k: sorted(set(v)) for k, v in sorted(total.warnings.items())}}
     if code:
         report["error"] = "sync_running"
@@ -140,7 +141,7 @@ def backfill(store, pid: str, *, confirm: bool = False, by: str = BY, batch: int
                         {"rfis": total.read, "withRounds": total.multi,
                          "added": total.added, "moved": total.moved,
                          "written": total.written, "pending": total.unsplit,
-                         "complete": code == 0})
+                         "regrouped": total.regrouped, "complete": code == 0})
     return code, report
 
 

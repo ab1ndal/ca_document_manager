@@ -43,18 +43,22 @@ def _round_inputs(rfi, received: dict, spec) -> tuple[dict, Any, Any]:
     """(data, received at, reason) one fact is built from. A review-round row (`rfi_rounds`):
     its own Received (round 2 on: the round's; round 1: the RFI's), the row's data with only
     the responses created in the round's window (so Responded / response time are the
-    round's), `id` = the row key (facts and side-sheet links name the row). Any other RFI:
-    unchanged."""
+    round's; none in a current round the log has not confirmed, `RoundView.answer_unknown`),
+    `id` = the row key (facts and side-sheet links name the row). Any other RFI: unchanged."""
     rv = getattr(rfi, "round_view", None)
     if rv is None:
         at, why = ViewService.received_source(rfi.data, received, spec)
+        if rfi_rounds.row_answer_unknown(rfi):  # an unconfirmed current round's plain row
+            return {**rfi.data, "responses": []}, at, why
         return rfi.data, at, why
     if rv.round_no > 1:
         at, why = rv.received, None
     else:
         at, why = ViewService.received_source(rv.rfi_data, received, spec)
-    resp = [r for r in rv.rfi_data.get("responses") or [] if isinstance(r, dict)
-            and rfi_rounds.in_window(r.get("createdAt"), rv.start, rv.end)]
+    # a current round only the sync saw (not confirmed by the log): no NYA answer counts yet
+    resp = [] if rv.answer_unknown else [
+        r for r in rv.rfi_data.get("responses") or [] if isinstance(r, dict)
+        and rfi_rounds.in_window(r.get("createdAt"), rv.start, rv.end)]
     number = rfi.data.get("customIdentifier")
     if rv.round_no > 1 and number:  # the row's name in the side sheets: "4487.1 (reopened)"
         number = rfi_rounds.round_label(number, rv.round_no)

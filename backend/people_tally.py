@@ -15,7 +15,7 @@ import logging
 from dataclasses import dataclass, field
 from datetime import date, datetime
 
-from backend import nya_ball
+from backend import nya_ball, rfi_rounds
 from backend.internal_columns import PERSON_ID_RE, UNKNOWN_PERSON
 from backend.store import StoredRfi
 
@@ -51,8 +51,11 @@ class Ball:
 
 
 def item_state(item: TallyItem, ball: Ball) -> str:
-    """`nya_ball.ball_state` of one group-1 RFI."""
+    """`nya_ball.ball_state` of one group-1 RFI; a current review round the activity log has
+    not confirmed yet (`RoundView.answer_unknown`) is always awaiting."""
     rfi = item.rfi
+    if rfi_rounds.row_answer_unknown(rfi):  # a round row or the plain row alike
+        return "awaiting"
     return nya_ball.ball_state(
         rfi.data, received_at=item.received_at, became_candidate_at=rfi.became_candidate_at,
         first_seen_at=rfi.first_seen_at, conditions_since=ball.conditions_since,

@@ -733,3 +733,28 @@ def test_backfill_surfaces_page_cap_cuts_and_unreadable_entries(clock, monkeypat
     assert ("some ACC lists were cut at the page limit (the rest was not read): "
             "activity logs 2") in out["warnings"]
     assert any("1 entry could not be read" in w for w in out["warnings"])
+
+
+def test_unconfirmed_round_logs_lead_incremental_crawls_only(clock, monkeypatch):
+    """A reopened RFI whose current round only the sync saw leads the incremental crawl's
+    reserved slots (its log confirms the round); full crawls / backfills keep their order."""
+    from backend.rfi_rounds import RfiRound
+    target = fx.make_rfi(status="closed")
+    store, acc = make_env(clock, [target])
+    run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
+    start = clock()
+    clock.advance(minutes=5)  # the reopen is seen after the log was read
+    store.upsert_rfi_rounds(PID, {target["id"]: [RfiRound(1, None, "first"),
+                                                 RfiRound(2, start, "sync")]})
+    clock.advance(hours=1)
+    assert store.unconfirmed_round_ids(PID) == [target["id"]]
+    for _ in range(sync.INCREMENTAL_ACTIVITY_MAX_RFIS + 6):
+        r = acc.add(fx.make_rfi(status="closed"))
+        acc.edit(r["id"], title="new")
+    acc.edit(target["id"], title="changed")
+    acc.calls.clear()
+    res = run_sync(acc, store, PID, "incremental", now=clock, expect_platform=NO_PICK_CHECK)
+    assert res["status"] in ("ok", "warning"), res
+    assert calls(acc, "rfi_activities")[0] == target["id"]
+    # the log was read after the round was first seen: no longer unconfirmed
+    assert store.unconfirmed_round_ids(PID) == []

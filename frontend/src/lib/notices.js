@@ -25,13 +25,14 @@ export const isDisconnectedWarning = (w) => /disconnected/i.test(String(w || "")
 const num = (v) => Number(v ?? 0) || 0;
 
 /**
- * Managers' notice `roundsUnsplit`: reopened RFIs whose review rounds come from the sync only
- * (their ACC history is not read yet), so the round rows' dates are approximate.
+ * Everyone's notice `roundsUnconfirmed` (top level of the group payload): reopened RFIs whose new
+ * review round only the sync saw; they stay in "With NYA now" (not answered) until the ACC
+ * activity log confirms the round.
  */
-export function roundsUnsplitText(n) {
+export function roundsUnconfirmedText(n) {
   const k = num(n);
-  const which = k === 1 ? "1 reopened RFI has" : `${k.toLocaleString("en-US")} reopened RFIs have`;
-  return `${which} approximate review-round dates until ${k === 1 ? "its" : "their"} ACC history is read.`;
+  const which = k === 1 ? "1 reopened RFI is" : `${k.toLocaleString("en-US")} reopened RFIs are`;
+  return `${which} kept in With NYA now until ${k === 1 ? "its" : "their"} new round is confirmed from the ACC activity log.`;
 }
 
 /**
@@ -59,7 +60,7 @@ export function buildNotices({
   detailFailing = 0,
   filesFailing = 0,
   companyUnknown = false,
-  roundsUnsplit = 0,
+  roundsUnconfirmed = 0,
 } = {}) {
   const seen = new Set();
   const out = [];
@@ -91,7 +92,7 @@ export function buildNotices({
   if (num(goneFromAcc) > 0) add("gone", goneText(goneFromAcc));
   if (num(ungrouped) > 0) add("ungrouped", ungroupedText(ungrouped));
   if (num(detailWaiting) > 0) add("detailWaiting", detailWaitingText(detailWaiting));
-  if (num(roundsUnsplit) > 0) add("roundsUnsplit", roundsUnsplitText(roundsUnsplit));
+  if (num(roundsUnconfirmed) > 0) add("roundsUnconfirmed", roundsUnconfirmedText(roundsUnconfirmed));
   const missing = Array.isArray(unlisted?.rfis) ? unlisted.rfis.filter((r) => r && r.id) : [];
   const total = num(unlisted?.count);
   if (total > 0) add("unlisted", unlistedText(total), false, { rfis: missing, more: Math.max(0, total - missing.length) });

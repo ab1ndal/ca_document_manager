@@ -18,7 +18,7 @@ import { statusLabel } from "../labels.js";
 import { findQuery, readItemParam, searchWithItem } from "../findItem.js";
 import { CURRENT_ROUND, latestNyaRound, previousNyaRound, responsesByRound, roundOfDetail, roundStartText, roundsNewestFirst } from "../rfiDetail.js";
 import { viewReducer, initialViewState } from "../viewState.js";
-import { buildNotices, roundsUnsplitText } from "../notices.js";
+import { buildNotices, roundsUnconfirmedText } from "../notices.js";
 import { rfiLink } from "../dashboard.js";
 import { carriedText, carryButtonText, carryErrorText } from "../internalColumnsPanel.js";
 import { buildInc3LogRows } from "../inc3LogExport.js";
@@ -191,12 +191,17 @@ describe("decisions move every round row of the RFI", () => {
 });
 
 describe("notices, exports", () => {
-  it("roundsUnsplit is a quiet notice in words (RFIs only)", () => {
-    expect(roundsUnsplitText(1)).toBe("1 reopened RFI has approximate review-round dates until its ACC history is read.");
-    expect(roundsUnsplitText(3)).toMatch(/^3 reopened RFIs have/);
-    const out = buildNotices({ roundsUnsplit: 2 });
-    expect(out).toEqual([{ key: "roundsUnsplit", text: roundsUnsplitText(2), attention: false }]);
-    expect(buildNotices({ roundsUnsplit: 0 })).toEqual([]);
+  it("roundsUnconfirmed is a quiet notice in words (RFIs only)", () => {
+    expect(roundsUnconfirmedText(1)).toBe(
+      "1 reopened RFI is kept in With NYA now until its new round is confirmed from the ACC activity log."
+    );
+    expect(roundsUnconfirmedText(1200)).toBe(
+      "1,200 reopened RFIs are kept in With NYA now until their new round is confirmed from the ACC activity log."
+    );
+    const out = buildNotices({ roundsUnconfirmed: 2 });
+    expect(out).toEqual([{ key: "roundsUnconfirmed", text: roundsUnconfirmedText(2), attention: false }]);
+    expect(buildNotices({ roundsUnconfirmed: 0 })).toEqual([]);
+    expect(buildNotices({ roundsUnconfirmed: 2, kind: "submittal" })).toEqual([]);
   });
 
   it("view export names a later round row; plain rows unchanged", () => {
