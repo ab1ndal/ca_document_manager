@@ -3,8 +3,11 @@
 import React from "react";
 import { describe, it, expect } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
-import { UnnamedHeader } from "../RFITable.jsx";
-import { DEFAULT_COL_DEF } from "@/lib/gridDefaults";
+import fs from "node:fs";
+import { fileURLToPath } from "node:url";
+import { UnnamedHeader, fieldColumn } from "../RFITable.jsx";
+import { NyaHeader, NyaEditableHeader } from "../internal/InternalCell.jsx";
+import { DEFAULT_COL_DEF, MIN_COL_WIDTH } from "@/lib/gridDefaults";
 import ErrorBoundary from "../ErrorBoundary.jsx";
 import { NAME_MISSING } from "@/lib/fieldCatalog";
 
@@ -21,6 +24,70 @@ describe("table headers", () => {
     expect(DEFAULT_COL_DEF.wrapHeaderText).toBe(true);
     expect(DEFAULT_COL_DEF.autoHeaderHeight).toBe(true);
     expect(DEFAULT_COL_DEF.resizable).toBe(true);
+  });
+});
+
+// Every header wraps (custom header components too: no `truncate`), and the stretching columns
+// keep a readable minimum so a wide view scrolls sideways instead of squeezing them.
+describe("header wrap and horizontal scroll", () => {
+  it("custom headers (NYA, unnamed) wrap their text instead of truncating it", () => {
+    for (const html of [
+      renderToStaticMarkup(<UnnamedHeader displayName="Unnamed field 2" />),
+      renderToStaticMarkup(<NyaHeader displayName="Engineer assigned to the RFI" />),
+      renderToStaticMarkup(<NyaEditableHeader displayName="Engineer assigned to the RFI" />),
+    ]) {
+      // the name wraps (the small badge beside it may stay on one line)
+      expect(html).toMatch(/<span class="grid-header-text min-w-0">/);
+      expect(html).not.toMatch(/\btruncate\b/);
+    }
+  });
+
+  it("every column has a readable minimum width; the number column stays pinned", () => {
+    expect(DEFAULT_COL_DEF.minWidth).toBeGreaterThanOrEqual(100);
+    const fields = [
+      { key: "title", type: "string", label: "Title" },
+      { key: "question", type: "string", label: "Question" },
+      { key: "location", type: "string", label: "Location details" },
+      { key: "assignedTo", type: "userId", label: "Assigned to" },
+      { key: "customIdentifier", type: "string", label: "RFI #" },
+      { key: "nya:1", label: "Engr", internal: { id: 1, type: "text", name: "Engr" } },
+      { key: "nya:2", label: "Notes", internal: { id: 2, type: "notes", name: "Notes" } },
+      { key: "nya:3", label: "Team", internal: { id: 3, type: "person", name: "Team" } },
+    ];
+    for (const f of fields) {
+      const col = fieldColumn(f, {}, true);
+      if (col.flex) expect(col.minWidth, f.key).toBeGreaterThanOrEqual(MIN_COL_WIDTH.text);
+      else expect(col.width ?? col.minWidth, f.key).toBeGreaterThanOrEqual(100);
+      // nothing per column turns header wrapping off
+      expect(col.wrapHeaderText, f.key).not.toBe(false);
+      expect(col.autoHeaderHeight, f.key).not.toBe(false);
+    }
+    expect(fieldColumn(fields[4], {}, true).pinned).toBe("left");
+  });
+
+  it("fixed-width columns keep their width: their minimum never exceeds it", () => {
+    const fixed = [
+      { key: "customIdentifier", type: "string", label: "RFI #" },
+      { key: "dueDate", type: "date", label: "Due (ACC)" },
+      { key: "createdAt", type: "datetime", label: "Created" },
+      { key: "status", type: "string", label: "Status" },
+      { key: "count", type: "int", label: "Count" },
+      { key: "flag", type: "boolean", label: "Flag" },
+      { key: "nya:4", label: "Date", internal: { id: 4, type: "date", name: "Date" } },
+      { key: "nya:5", label: "Hours", internal: { id: 5, type: "number", name: "Hours" } },
+      { key: "nya:6", label: "Done", internal: { id: 6, type: "yesno", name: "Done" } },
+    ];
+    for (const f of fixed) {
+      const col = fieldColumn(f, {}, true);
+      expect(col.flex, f.key).toBe(0);
+      expect(col.width, f.key).toBeGreaterThan(0);
+      expect(col.minWidth ?? DEFAULT_COL_DEF.minWidth, f.key).toBeLessThanOrEqual(col.width);
+    }
+  });
+
+  it("the grid never fits columns into the viewport (that hides the horizontal scrollbar)", () => {
+    const src = fs.readFileSync(fileURLToPath(new URL("../RFITable.jsx", import.meta.url)), "utf8");
+    expect(src).not.toMatch(/sizeColumnsToFit|suppressHorizontalScroll|autoSizeStrategy|fitGridWidth/);
   });
 });
 

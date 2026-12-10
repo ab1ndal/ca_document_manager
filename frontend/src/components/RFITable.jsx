@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AllCommunityModule, ModuleRegistry, themeQuartz } from 'ag-grid-community';
 import { AgGridReact } from 'ag-grid-react';
-import { DEFAULT_COL_DEF } from '@/lib/gridDefaults';
+import { DEFAULT_COL_DEF, MIN_COL_WIDTH } from '@/lib/gridDefaults';
 import { Button } from "@/components/ui/button";
 import { Badge, NewStateBadge, NyaBadge } from "@/components/Badges";
 import { formatDate, formatDateTime } from "@/lib/dates";
@@ -363,15 +363,17 @@ const ROW_SELECTION = { mode: 'singleRow', checkboxes: false, enableClickSelecti
 /** Header text of an unnamed field's column, with its "Name missing" mark (sort/filter stay AG Grid's). */
 export function UnnamedHeader({ displayName }) {
   return (
-    <span className="inline-flex min-w-0 items-center gap-1.5">
-      <span className="truncate">{displayName}</span>
-      <Badge className="border-amber-200 bg-amber-50 text-amber-800">{NAME_MISSING}</Badge>
+    <span className="flex min-w-0 max-w-full items-center gap-1.5">
+      <span className="grid-header-text min-w-0">{displayName}</span>
+      <Badge className="shrink-0 border-amber-200 bg-amber-50 text-amber-800">{NAME_MISSING}</Badge>
     </span>
   );
 }
 
 /** Column sizing and rendering by field key/type: narrow fixed columns for short values. */
-function fieldColumn(field, lookups, canEditInternal, kind = DEFAULT_KIND, getPeople = undefined) {
+// exported for its tests (column sizes, header wrapping)
+// eslint-disable-next-line react-refresh/only-export-components
+export function fieldColumn(field, lookups, canEditInternal, kind = DEFAULT_KIND, getPeople = undefined) {
   const ui = kindUi(kind);
   if (field.internal && !field.notLoaded) return internalColumn(field, canEditInternal, getPeople);
   const key = field.key;
@@ -382,7 +384,7 @@ function fieldColumn(field, lookups, canEditInternal, kind = DEFAULT_KIND, getPe
     field: key,
     headerName: columnHeader(field),
     flex: 1,
-    minWidth: 140,
+    minWidth: MIN_COL_WIDTH.text,
     valueFormatter: (p) => display(p.value),
     filterValueGetter: (p) => display(p.data?.[key]),
     // Sort by what the cell shows (names, not ids; dates by time; responses by latest time).
@@ -396,26 +398,26 @@ function fieldColumn(field, lookups, canEditInternal, kind = DEFAULT_KIND, getPe
   }
 
   if (t === "array[object]") {
-    return { ...col, valueFormatter: undefined, filterValueGetter: undefined, cellRenderer: ResponsesCell, flex: 3, minWidth: 380 };
+    return { ...col, valueFormatter: undefined, filterValueGetter: undefined, cellRenderer: ResponsesCell, flex: 3, minWidth: MIN_COL_WIDTH.widest };
   }
   if (t === "partylist") {
     // the filter and sort read the shown names (formatCell / sortKey), never ids
-    return { ...col, valueFormatter: undefined, cellRenderer: PartyListCell, minWidth: 200 };
+    return { ...col, valueFormatter: undefined, cellRenderer: PartyListCell, minWidth: MIN_COL_WIDTH.person };
   }
   if (key === ui.downloadKey) {
-    return { ...col, valueFormatter: undefined, filterValueGetter: undefined, cellRenderer: DownloadCell, filter: false, flex: 0, width: 150 };
+    return { ...col, valueFormatter: undefined, filterValueGetter: undefined, cellRenderer: DownloadCell, filter: false, flex: 0, width: 150, minWidth: DEFAULT_COL_DEF.minWidth };
   }
-  if (key === ui.numberKey) return { ...col, flex: 0, width: 130, pinned: "left", cellRenderer: RfiNumberCell };
-  if (key === "title") return { ...col, flex: 2, minWidth: 260, cellRendererParams: { clamp: 2 } };
-  if (key === "question") return { ...col, flex: 3, minWidth: 380, cellRendererParams: { clamp: 4 } };
+  if (key === ui.numberKey) return { ...col, flex: 0, width: 130, minWidth: DEFAULT_COL_DEF.minWidth, pinned: "left", cellRenderer: RfiNumberCell };
+  if (key === "title") return { ...col, flex: 2, minWidth: MIN_COL_WIDTH.wide, cellRendererParams: { clamp: 2 } };
+  if (key === "question") return { ...col, flex: 3, minWidth: MIN_COL_WIDTH.widest, cellRendererParams: { clamp: 4 } };
   if (isDateType(t)) {
     // Dates show MM/DD/YYYY (PT); hover gives the full PT date-time for timestamps.
-    return { ...col, flex: 0, width: 140, cellRendererParams: { tooltip: (v) => (isEmpty(v) || t === "date" ? "" : formatDateTime(v)) } };
+    return { ...col, flex: 0, width: 140, minWidth: DEFAULT_COL_DEF.minWidth, cellRendererParams: { tooltip: (v) => (isEmpty(v) || t === "date" ? "" : formatDateTime(v)) } };
   }
-  if (STATUS_KEYS.has(key)) return { ...col, flex: 0, width: 150 };
-  if (t === "number" || t === "int" || t === "boolean") return { ...col, flex: 0, width: 130 };
-  if (t === "userid") return { ...col, minWidth: 170 };
-  if (t === "userlist" || t === "locationlist") return { ...col, minWidth: 200 };
+  if (STATUS_KEYS.has(key)) return { ...col, flex: 0, width: 150, minWidth: DEFAULT_COL_DEF.minWidth };
+  if (t === "number" || t === "int" || t === "boolean") return { ...col, flex: 0, width: 130, minWidth: DEFAULT_COL_DEF.minWidth };
+  if (t === "userid") return { ...col, minWidth: MIN_COL_WIDTH.person };
+  if (t === "userlist" || t === "locationlist") return { ...col, minWidth: MIN_COL_WIDTH.person };
   return col;
 }
 
