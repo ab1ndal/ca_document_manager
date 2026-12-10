@@ -235,6 +235,12 @@ describe("DocumentTypesSection: NYA's company or role", () => {
     expect(await screen.findByText("Unnamed company 1")).toBeTruthy();
     expect(screen.queryByText(/Only submittals assigned to the connected person/)).toBeNull();
     unmount();
+    // no sync stored an answer yet (null): the enable answer stands
+    const first = render(
+      <NyaPartiesPicker api={apiWith({ get: () => Promise.resolve({ ...PARTIES, companyKnown: null }) })} companyKnown={false} onToast={vi.fn()} />
+    );
+    expect(await screen.findByText(/Only submittals assigned to the connected person/)).toBeTruthy();
+    first.unmount();
     const options = OPTIONS.map((o) => ({ ...o, kind: "company" }));
     const company = options[0];
     show(ON, apiWith({ get: () => Promise.resolve({ ...PARTIES, options, companyKnown: false, parties: [{ name: company.name, ref: company.ref }] }) }));

@@ -164,7 +164,9 @@ export function NyaPartiesPicker({ api, companyKnown: knownFromEnable = null, on
   // over the one from turning submittals on (older); a saved company or role answers it too.
   const kindOfRef = new Map((doc?.options || []).map((o) => [o.ref, o.kind]));
   const savedCompanyOrRole = [...saved].some((r) => kindOfRef.has(r) && kindOfRef.get(r) !== "user");
-  const companyKnown = savedCompanyOrRole || (doc ? doc.companyKnown !== false : knownFromEnable !== false);
+  // `doc.companyKnown` null / absent = no sync stored an answer yet: the enable answer stands
+  const stored = typeof doc?.companyKnown === "boolean" ? doc.companyKnown : null;
+  const companyKnown = savedCompanyOrRole || (stored !== null ? stored : knownFromEnable !== false);
 
   const toggle = (ref) =>
     setChosen((cur) => {

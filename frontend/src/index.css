@@ -40,7 +40,8 @@ button {
 
 /* Wrapped table headers (wrapHeaderText): at most 3 lines, then an ellipsis, so a long name
    never makes the header row taller than that. Words break only when one alone is too long. */
-.ag-header-cell-wrap-text .ag-header-cell-text {
+.ag-header-cell-wrap-text .ag-header-cell-text,
+.ag-header-cell-wrap-text .grid-header-text {
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 3;

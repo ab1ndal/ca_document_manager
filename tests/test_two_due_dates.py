@@ -214,6 +214,52 @@ def test_detail_route_carries_both_dates(clock):
     assert "dueDate" in body["rfi"] or body["rfi"].get("dueDate") is None
 
 
+def test_detail_route_flags_awaiting_nya(clock):
+    """The detail panel's due chips show only while the RFI is awaiting NYA: the route's
+    `nyaAwaiting` is the highlight / dashboard gate ("With NYA now" and not answered by NYA
+    this round), never just "the RFI is open"; `respondedByNyaAt` feeds "Answered <date>"."""
+    from backend.conditions.engine import NYA_AWAITING_KEY
+    env = make(clock)
+    svc = ViewService(env.store, P)
+    seen = set()
+    for r in fx.real_rfis():
+        body = env.http.get(f"{BASE}/rfis/{r['id']}", headers=AUTH).json()
+        stored = env.store.get_rfi(P, r["id"])
+        assert isinstance(body["nyaAwaiting"], bool)
+        assert "respondedByNyaAt" in body
+        received = (datetime.fromisoformat(body["receivedByNyaAt"])
+                    if body["receivedByNyaAt"] else None)
+        req = {"user_id": NYA_USER_ID, "conditions_since": env.store.conditions_since(P)}
+        want = svc.highlight_data(stored, received, None, req)[NYA_AWAITING_KEY]
+        assert body["nyaAwaiting"] is want
+        if stored.view_group != 1:
+            assert body["nyaAwaiting"] is False
+        seen.add((stored.view_group == 1, body["nyaAwaiting"]))
+    assert (True, True) in seen  # some fixture RFI is awaiting NYA
+
+
+def test_detail_route_answered_open_rfi_is_not_awaiting(clock):
+    """An open, "With NYA now" RFI NYA (co-reviewer) answered this round: not awaiting,
+    with its Responded by NYA date (the panel shows "Answered", not "Overdue by")."""
+    env = make(clock)
+    rid = None
+    for r in fx.real_rfis():
+        body = env.http.get(f"{BASE}/rfis/{r['id']}", headers=AUTH).json()
+        if body["nyaAwaiting"]:
+            rid, received = r["id"], body["receivedByNyaAt"]
+            break
+    assert rid and received
+    stored = env.store.get_rfi(P, rid)
+    answer = {"id": "ans-1", "createdBy": NYA_USER_ID, "status": "answered",
+              "text": "answer", "createdAt": "2099-01-01T17:00:00Z"}
+    data = {**stored.data, "responses": [*(stored.data.get("responses") or []), answer]}
+    env.store.upsert_detail_rows(P, [data])
+    body = env.http.get(f"{BASE}/rfis/{rid}", headers=AUTH).json()
+    assert body["rfi"]["status"] == stored.data["status"]  # still open in ACC
+    assert body["nyaAwaiting"] is False
+    assert body["respondedByNyaAt"] is not None
+
+
 def test_new_project_counts_overdue_against_ours(clock):
     env = make(clock)
     r = env.http.post("/api/projects", headers=ADMIN_AUTH,

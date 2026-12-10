@@ -18,10 +18,10 @@ const LINK =
  */
 export function NyaHeader({ displayName, editable = false }) {
   return (
-    <span className="inline-flex min-w-0 items-center gap-1.5">
+    <span className="flex min-w-0 max-w-full items-center gap-1.5">
       {editable ? <Pencil className="h-3 w-3 shrink-0 text-sky-700" aria-hidden="true" /> : null}
-      <span className="truncate">{displayName}</span>
-      <Badge className="border-sky-200 bg-sky-50 text-sky-800">NYA</Badge>
+      <span className="grid-header-text min-w-0">{displayName}</span>
+      <Badge className="shrink-0 border-sky-200 bg-sky-50 text-sky-800">NYA</Badge>
       {editable ? <span className="sr-only">editable</span> : null}
     </span>
   );
