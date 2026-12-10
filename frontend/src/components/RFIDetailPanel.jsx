@@ -39,6 +39,7 @@ import {
   detailRows,
   dueState,
   historyRows,
+  nyaDueChip,
   involvementText,
   peopleRows,
   rfiDetailPath,
@@ -52,6 +53,7 @@ const DUE_TONE = {
   overdue: "border-rose-200 bg-rose-50 text-rose-800",
   today: "border-amber-200 bg-amber-50 text-amber-900",
   upcoming: "border-slate-200 bg-slate-50 text-slate-700",
+  answered: "border-slate-200 bg-white text-slate-600",
 };
 
 function loadErrorText(e) {
@@ -285,7 +287,10 @@ function Attachments({ rfi, detail, canDownload, api }) {
  */
 function RfiBody({ item: rfi, detail, row, error, itemId: rfiId, api, lookups, canDownload, nyaFields }) {
   const people = lookups?.people;
-  const due = dueState(rfi);
+  // Due chips only while the RFI is awaiting NYA (the server's `nyaAwaiting`: "With NYA now"
+  // and not answered this round); unknown until the stored RFI arrives -> no chip
+  const awaiting = typeof detail?.nyaAwaiting === "boolean" ? detail.nyaAwaiting : null;
+  const due = awaiting === true ? dueState(rfi) : null;
   const openDays = daysOpen(rfi);
   // Until the stored RFI arrives, the table row only has the configured columns: a field it
   // lacks is "loading" (or "unavailable" after an error), never "none".
@@ -294,7 +299,10 @@ function RfiBody({ item: rfi, detail, row, error, itemId: rfiId, api, lookups, c
   const received = detail?.receivedByNyaAt ?? row?.receivedByNyaAt ?? null;
   // the two due dates: ours (Received by NYA + the review time, from the server) and ACC's
   const ourDue = detail?.nyaReviewDue ?? row?.nyaReviewDue ?? null;
-  const ourState = ourDue ? dueState({ status: rfi.status, dueDate: ourDue }) : null;
+  const responded = detail?.respondedByNyaAt ?? row?.respondedByNyaAt ?? null;
+  const ourState = ourDue
+    ? nyaDueChip({ status: rfi.status, dueDate: ourDue, awaiting, respondedAt: responded })
+    : null;
   const peopleList = peopleRows(rfi, people);
   const details = detail ? detailRows(detail) : [];
   const keyDates = historyRows(rfi, received);

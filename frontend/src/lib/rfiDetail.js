@@ -63,6 +63,22 @@ export function dueState(rfi, now = new Date()) {
   return { kind: "upcoming", days: diff, text: `Due in ${plural(diff, "day")}` };
 }
 
+/**
+ * The detail panel's chip under a due date: a due state (`dueState`) only while the RFI is
+ * awaiting NYA (`awaiting` = the server's `nyaAwaiting`: "With NYA now" and NYA has not
+ * answered this round, the dashboard's and the "is overdue" rule's gate); once NYA answered,
+ * a neutral "Answered <date>" when `respondedAt` (Responded by NYA) is known, else none.
+ * `awaiting` unknown (detail not loaded yet) -> no chip, never a guess.
+ * -> {kind: "overdue"|"today"|"upcoming"|"answered", text} or null.
+ */
+export function nyaDueChip({ status, dueDate, awaiting, respondedAt }, now = new Date()) {
+  if (awaiting === true) return dueState({ status, dueDate }, now);
+  if (awaiting === false && respondedAt) {
+    return { kind: "answered", text: `Answered ${formatDate(respondedAt)}` };
+  }
+  return null;
+}
+
 const PEOPLE_FIELDS = [
   ["assignedTo", "Assigned to", "userList"],
   ["managerId", "Manager", "userId"],
