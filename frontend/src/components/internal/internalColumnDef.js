@@ -7,7 +7,7 @@ import { columnHeader } from "@/lib/fieldCatalog";
 import InternalCell, { NyaEditableHeader, NyaHeader } from "@/components/internal/InternalCell.jsx";
 import { PersonCellEditor } from "@/components/internal/PersonPicker.jsx";
 import { PERSON_KEYS } from "@/lib/personPicker";
-import { MIN_COL_WIDTH } from "@/lib/gridDefaults";
+import { DEFAULT_COL_DEF, MIN_COL_WIDTH } from "@/lib/gridDefaults";
 
 const isCut = (params) => {
   const key = params.colDef?.field;
@@ -116,7 +116,7 @@ export function internalColumn(field, canEditInternal, getPeople = undefined) {
       minWidth: MIN_COL_WIDTH.wide,
     };
   }
-  if (t === "date") return { ...col, cellEditor: "agDateStringCellEditor", flex: 0, width: 150 };
+  if (t === "date") return { ...col, cellEditor: "agDateStringCellEditor", flex: 0, width: 150, minWidth: DEFAULT_COL_DEF.minWidth };
   // a team is edited with the person picker (a popup in the grid's own popup layer, no portal);
   // while it is open the grid leaves its keys to it (Enter toggles, Tab moves inside the picker, Escape cancels)
   if (t === "person") {
@@ -129,7 +129,7 @@ export function internalColumn(field, canEditInternal, getPeople = undefined) {
       minWidth: MIN_COL_WIDTH.person,
     };
   }
-  if (t === "number") return { ...col, cellEditor: "agNumberCellEditor", flex: 0, width: 140 };
+  if (t === "number") return { ...col, cellEditor: "agNumberCellEditor", flex: 0, width: 140, minWidth: DEFAULT_COL_DEF.minWidth };
   if (t === "yesno") {
     return {
       ...col,
@@ -137,6 +137,7 @@ export function internalColumn(field, canEditInternal, getPeople = undefined) {
       cellEditorParams: { values: ["", true, false], formatValue: (v) => (v === "" || v == null ? "—" : v ? "Yes" : "No") },
       flex: 0,
       width: 130,
+      minWidth: DEFAULT_COL_DEF.minWidth,
     };
   }
   if (t === "choice") {

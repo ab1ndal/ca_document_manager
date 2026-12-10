@@ -405,17 +405,17 @@ export function fieldColumn(field, lookups, canEditInternal, kind = DEFAULT_KIND
     return { ...col, valueFormatter: undefined, cellRenderer: PartyListCell, minWidth: MIN_COL_WIDTH.person };
   }
   if (key === ui.downloadKey) {
-    return { ...col, valueFormatter: undefined, filterValueGetter: undefined, cellRenderer: DownloadCell, filter: false, flex: 0, width: 150 };
+    return { ...col, valueFormatter: undefined, filterValueGetter: undefined, cellRenderer: DownloadCell, filter: false, flex: 0, width: 150, minWidth: DEFAULT_COL_DEF.minWidth };
   }
-  if (key === ui.numberKey) return { ...col, flex: 0, width: 130, pinned: "left", cellRenderer: RfiNumberCell };
+  if (key === ui.numberKey) return { ...col, flex: 0, width: 130, minWidth: DEFAULT_COL_DEF.minWidth, pinned: "left", cellRenderer: RfiNumberCell };
   if (key === "title") return { ...col, flex: 2, minWidth: MIN_COL_WIDTH.wide, cellRendererParams: { clamp: 2 } };
   if (key === "question") return { ...col, flex: 3, minWidth: MIN_COL_WIDTH.widest, cellRendererParams: { clamp: 4 } };
   if (isDateType(t)) {
     // Dates show MM/DD/YYYY (PT); hover gives the full PT date-time for timestamps.
-    return { ...col, flex: 0, width: 140, cellRendererParams: { tooltip: (v) => (isEmpty(v) || t === "date" ? "" : formatDateTime(v)) } };
+    return { ...col, flex: 0, width: 140, minWidth: DEFAULT_COL_DEF.minWidth, cellRendererParams: { tooltip: (v) => (isEmpty(v) || t === "date" ? "" : formatDateTime(v)) } };
   }
-  if (STATUS_KEYS.has(key)) return { ...col, flex: 0, width: 150 };
-  if (t === "number" || t === "int" || t === "boolean") return { ...col, flex: 0, width: 130 };
+  if (STATUS_KEYS.has(key)) return { ...col, flex: 0, width: 150, minWidth: DEFAULT_COL_DEF.minWidth };
+  if (t === "number" || t === "int" || t === "boolean") return { ...col, flex: 0, width: 130, minWidth: DEFAULT_COL_DEF.minWidth };
   if (t === "userid") return { ...col, minWidth: MIN_COL_WIDTH.person };
   if (t === "userlist" || t === "locationlist") return { ...col, minWidth: MIN_COL_WIDTH.person };
   return col;

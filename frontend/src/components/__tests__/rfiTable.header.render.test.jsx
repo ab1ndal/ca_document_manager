@@ -65,6 +65,26 @@ describe("header wrap and horizontal scroll", () => {
     expect(fieldColumn(fields[4], {}, true).pinned).toBe("left");
   });
 
+  it("fixed-width columns keep their width: their minimum never exceeds it", () => {
+    const fixed = [
+      { key: "customIdentifier", type: "string", label: "RFI #" },
+      { key: "dueDate", type: "date", label: "Due (ACC)" },
+      { key: "createdAt", type: "datetime", label: "Created" },
+      { key: "status", type: "string", label: "Status" },
+      { key: "count", type: "int", label: "Count" },
+      { key: "flag", type: "boolean", label: "Flag" },
+      { key: "nya:4", label: "Date", internal: { id: 4, type: "date", name: "Date" } },
+      { key: "nya:5", label: "Hours", internal: { id: 5, type: "number", name: "Hours" } },
+      { key: "nya:6", label: "Done", internal: { id: 6, type: "yesno", name: "Done" } },
+    ];
+    for (const f of fixed) {
+      const col = fieldColumn(f, {}, true);
+      expect(col.flex, f.key).toBe(0);
+      expect(col.width, f.key).toBeGreaterThan(0);
+      expect(col.minWidth ?? DEFAULT_COL_DEF.minWidth, f.key).toBeLessThanOrEqual(col.width);
+    }
+  });
+
   it("the grid never fits columns into the viewport (that hides the horizontal scrollbar)", () => {
     const src = fs.readFileSync(fileURLToPath(new URL("../RFITable.jsx", import.meta.url)), "utf8");
     expect(src).not.toMatch(/sizeColumnsToFit|suppressHorizontalScroll|autoSizeStrategy|fitGridWidth/);
