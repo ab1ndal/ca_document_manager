@@ -7,6 +7,7 @@ import { columnHeader } from "@/lib/fieldCatalog";
 import InternalCell, { NyaEditableHeader, NyaHeader } from "@/components/internal/InternalCell.jsx";
 import { PersonCellEditor } from "@/components/internal/PersonPicker.jsx";
 import { PERSON_KEYS } from "@/lib/personPicker";
+import { MIN_COL_WIDTH } from "@/lib/gridDefaults";
 
 const isCut = (params) => {
   const key = params.colDef?.field;
@@ -94,7 +95,7 @@ export function internalColumn(field, canEditInternal, getPeople = undefined) {
     // the NYA zone: a tinted column (header and cells); a click selects, it never opens the RFI
     headerClass: "nya-header",
     flex: 1,
-    minWidth: 140,
+    minWidth: MIN_COL_WIDTH.text,
     editable: internalEditable,
     valueFormatter: (p) => displayInternal(column, p.value, p.context?.internalPeople) ?? "—",
     filterValueGetter: (p) => internalFilterText(column, p.data?.[key], p.context?.internalPeople),
@@ -112,7 +113,7 @@ export function internalColumn(field, canEditInternal, getPeople = undefined) {
       cellEditorParams: { maxLength: 10000, rows: 10, cols: 60 },
       cellRendererParams: { clamp: 3 },
       flex: 2,
-      minWidth: 260,
+      minWidth: MIN_COL_WIDTH.wide,
     };
   }
   if (t === "date") return { ...col, cellEditor: "agDateStringCellEditor", flex: 0, width: 150 };
@@ -125,7 +126,7 @@ export function internalColumn(field, canEditInternal, getPeople = undefined) {
       cellEditorPopup: true,
       cellEditorPopupPosition: "under",
       suppressKeyboardEvent: (p) => retryKey(p) || lockKey(p) || (!!p.editing && PERSON_KEYS.has(p.event?.key)),
-      minWidth: 160,
+      minWidth: MIN_COL_WIDTH.person,
     };
   }
   if (t === "number") return { ...col, cellEditor: "agNumberCellEditor", flex: 0, width: 140 };
