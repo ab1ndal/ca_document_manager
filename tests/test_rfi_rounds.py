@@ -241,6 +241,48 @@ def test_listed_rounds_and_overlay():
     assert rr.listed_rounds("abc", rounds[:1]) == []
 
 
+def test_renumber_from_the_log_while_later_rounds_are_only_the_syncs():
+    # the sync saw the 2nd reopen (day 40) before the log was read: rounds 1 + 2 (sync)
+    stored = rr.observe_reopen([], at(39))
+    log = [at(15), at(40)]
+    folded = rr.plan_rounds(stored, log)
+    assert folded.warnings == [rr.ROUND_INSERTED_LATE]  # without renumber: folded
+    plan = rr.plan_rounds(stored, log, renumber=True)
+    assert [(r.round_no, r.started_at, r.start_source) for r in plan.rounds] == [
+        (1, None, "first"), (2, at(15), "log"), (3, at(40), "log")]
+    assert not plan.warnings and plan.added == 1
+    # a later round already from the log: never renumbered
+    settled = [RfiRound(1, None, "first"), RfiRound(2, at(40), "log")]
+    assert [r.round_no for r in rr.plan_rounds(settled, log, renumber=True).rounds] == [1, 2]
+
+
+def test_keep_first_lists_round_one_when_nya_joined_after_the_reopen():
+    log = [status_entry(2, "open", "answered"), status_entry(15, "answered", "open"),
+           assign_entry(15)]
+    plan = rr.plan_rounds([], rr.reopen_starts(log))
+    kw = dict(data={"responses": [response(16)]}, log=log, received_rule=_rule,
+              involved_now=True, accounts={NYA}, rfi_received=at(15), rfi_mark=at(15),
+              now=at(30))
+    got = rr.derive_values(plan.rounds, **kw)
+    assert got[0].nya_first_seen_at is None  # no part in round 1: no row
+    got = rr.derive_values(plan.rounds, **kw, keep_first=True)
+    assert got[0].nya_first_seen_at is not None
+    assert [v.round_no for v in rr.listed_rounds("x", got)] == [1, 2]
+
+
+def test_kill_switch_read_from_the_environment_outside_the_app(monkeypatch):
+    monkeypatch.setattr(rr, "ENABLED", None)  # a CLI: no create_app
+    monkeypatch.setenv("RFI_ROUNDS", "0")
+    assert rr.enabled() is False
+    monkeypatch.setenv("RFI_ROUNDS", "1")
+    assert rr.enabled() is True
+    monkeypatch.delenv("RFI_ROUNDS")
+    assert rr.enabled() is True
+    monkeypatch.setattr(rr, "ENABLED", False)  # the app's Settings win
+    monkeypatch.setenv("RFI_ROUNDS", "1")
+    assert rr.enabled() is False
+
+
 def test_check_plans():
     rr.check_plans({"a": [RfiRound(2, at(1), "log")]})
     for bad in ({"a~b": [RfiRound(1, None, "first")]}, {"a": [RfiRound(2, None, "log")]},

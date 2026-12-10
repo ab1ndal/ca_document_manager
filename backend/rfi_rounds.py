@@ -29,6 +29,7 @@
 """
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -39,7 +40,9 @@ from backend.rfi_rules import OPEN_STATUSES
 
 SEP = "~"
 # the `RFI_ROUNDS` kill switch (backend.settings: default on); the app sets it at startup
-ENABLED = True
+# The kill switch (`RFI_ROUNDS`): set by `create_app` from Settings; None (a CLI, a script) =
+# read from the environment each time (the CLIs load the env file when they open the store)
+ENABLED: bool | None = None
 # statuses a move into OPEN_STATUSES from which is a reopen (a new round)
 REOPEN_FROM = ("answered", "answeredManager", "answeredRev1", "answeredRev2", "closed",
                "rejected")
@@ -59,7 +62,11 @@ _CANONICAL = re.compile(r"[1-9][0-9]*")
 
 
 def enabled() -> bool:
-    return bool(ENABLED)
+    """Whether reopened RFIs list one row per review round (`RFI_ROUNDS`, default on)."""
+    if ENABLED is not None:
+        return bool(ENABLED)
+    return (os.environ.get("RFI_ROUNDS") or "1").strip().lower() not in (
+        "0", "false", "off", "no")
 
 
 # ---------------------------------------------------------------- row keys and labels
@@ -201,7 +208,7 @@ class RoundPlan:
 
 
 def plan_rounds(stored: Iterable[RfiRound], log_starts: list[datetime] | None, *,
-                first_seen: datetime | None = None) -> RoundPlan:
+                first_seen: datetime | None = None, renumber: bool = False) -> RoundPlan:
     """Stored rounds + the log's reopen starts (None = the log is not read / not current:
     the stored rounds stay as they are). Never renumbers or drops a stored round:
     - no stored rounds: round 1 + one round per reopen (none when the log has no reopen);
@@ -209,12 +216,29 @@ def plan_rounds(stored: Iterable[RfiRound], log_starts: list[datetime] | None, *
       next stored round's), source `log` (moved);
     - a `log` round keeps its start when the log still has it, else `round_vanished:<n>`;
     - a log start after every stored start is the next round; one between stored rounds that
-      no round took is folded into the round it falls in (`round_inserted_late`)."""
+      no round took is folded into the round it falls in (`round_inserted_late`).
+    `renumber` (the caller checked no later round holds NYA values): while every later stored
+    round is still only the sync's (`sync`), the rounds are numbered from the log instead, so a
+    reopen the sync saw before the log was read never folds an earlier reopen for good; a sync
+    round after the log's last reopen is kept as the next round."""
     rounds = sorted(stored, key=lambda r: r.round_no)
     warnings: list[str] = []
     if log_starts is None:
         return RoundPlan(rounds, 0, 0, warnings)
     starts = sorted(set(log_starts))
+    later = [r for r in rounds if r.round_no > 1]
+    if (renumber and starts and later and all(r.start_source == "sync" for r in later)
+            and any(s < later[0].started_at for s in starts if later[0].started_at)):
+        fresh = plan_rounds([], starts, first_seen=first_seen).rounds
+        first = rounds[0] if rounds[0].round_no == 1 else fresh[0]
+        out = [first, *fresh[1:]]
+        for r in later:  # a sync reopen after the log's last one: the next round
+            if r.started_at is not None and r.started_at > out[-1].started_at:
+                out.append(replace(r, round_no=out[-1].round_no + 1))
+        old = {r.round_no: r for r in rounds}
+        added = sum(1 for r in out if r.round_no not in old)
+        moved = sum(1 for r in out if r.round_no in old and r != old[r.round_no])
+        return RoundPlan(out, added, moved, warnings)
     if not rounds:
         if not starts:
             return RoundPlan([], 0, 0, warnings)
@@ -306,11 +330,14 @@ def responses_in(data: dict, accounts, start: datetime | None, end: datetime | N
 def derive_values(rounds: list[RfiRound], *, data: dict, log: list | None,
                   received_rule: Callable[[list], datetime | None] | None,
                   involved_now: bool, accounts, rfi_received: datetime | None,
-                  rfi_mark: datetime | None, now: datetime) -> list[RfiRound]:
+                  rfi_mark: datetime | None, now: datetime,
+                  keep_first: bool = False) -> list[RfiRound]:
     """Received by NYA and the sticky NYA mark of every round (`rounds` in order):
     - round 1: Received = the RFI's own (`rfi_received`, today's value); marked when NYA took
       part before round 2: the received rule on the window's log entries, a NYA response in it,
-      or the RFI's received date / mark before round 2's start;
+      or the RFI's received date / mark before round 2's start; also whenever `keep_first`
+      (the bare-id row already holds NYA values or a decision: it stays listed so they are
+      never hidden, even when NYA joined only after the reopen);
     - round n >= 2: Received = the earliest entry of its window where the received rule holds
       (`received_rule` over the window's entries; the reopen entry's own snapshot counts), else
       the round start when NYA is involved now (current round only) or wrote a response in it;
@@ -337,6 +364,8 @@ def derive_values(rounds: list[RfiRound], *, data: dict, log: list | None,
             mark = min(seen) if seen else None
             if mark is None and i == last and involved_now:
                 mark = rfi_mark or now
+            if mark is None and keep_first:
+                mark = rfi_mark or rfi_received or now
         else:
             received = found
             if received is None and ((i == last and involved_now) or replied):

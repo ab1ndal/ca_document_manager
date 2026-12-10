@@ -5310,7 +5310,7 @@ class PostgresStore:
                        "receivedAt": r[3], "nyaFirstSeenAt": r[4], "firstSeenAt": r[5],
                        "rounds": tuple(stored.get(r[0]) or ())} for r in rows}
 
-    def rfi_round_ids(self, project_id, since=None) -> list[str]:
+    def rfi_round_ids(self, project_id, since=None, *, pending=False) -> list[str]:
         sql = ("SELECT DISTINCT x.rfi_id COLLATE \"C\" AS rid FROM rfi_rounds x JOIN rfis r"
                " ON r.project_id = x.project_id AND r.id = x.rfi_id"
                " WHERE x.project_id = %s")
@@ -5318,6 +5318,11 @@ class PostgresStore:
         if since is not None:
             sql += " AND r.row_updated_at >= %s"
             params = (project_id, since)
+        if pending:
+            # a round only the sync saw, or no round marked yet (never planned)
+            sql += (" AND (x.start_source = 'sync' OR NOT EXISTS (SELECT 1 FROM rfi_rounds y"
+                    " WHERE y.project_id = x.project_id AND y.rfi_id = x.rfi_id"
+                    " AND y.nya_first_seen_at IS NOT NULL))")
         with self._tx() as conn:
             rows = conn.execute(sql + " ORDER BY rid", params).fetchall()
         return [r[0] for r in rows]

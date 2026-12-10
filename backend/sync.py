@@ -512,7 +512,10 @@ class _Run:
         self.guard()
         t = time.monotonic()
         try:
-            want = set(ids) | set(self.logs_saved)
+            # RFIs whose rounds are still unsettled (a round only the sync saw, or one without
+            # its NYA mark) are re-planned every run, so a failed pass is retried
+            want = set(ids) | set(self.logs_saved) | set(
+                self.store.rfi_round_ids(self.pid, pending=True))
             if since is not None:
                 want |= set(self.store.rfi_round_ids(self.pid, since))
             if any(self.counts.get(k) for k in ("received_rederived", "marked", "regrouped")):

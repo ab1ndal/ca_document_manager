@@ -36,10 +36,14 @@ class PassResult:
     written: int = 0
     unsplit: int = 0  # stored sync rounds whose log is not read / not current yet
     warnings: dict[str, list[str]] = field(default_factory=dict)
+    # RFI id -> round 2's planned start, of every RFI with two or more rounds (written or not:
+    # the backfill's dry run lists late values from it)
+    round2: dict[str, datetime] = field(default_factory=dict)
 
     def merge(self, other: "PassResult") -> None:
         for k in ("read", "multi", "added", "moved", "written", "unsplit"):
             setattr(self, k, getattr(self, k) + getattr(other, k))
+        self.round2.update(other.round2)
         for code, labels in other.warnings.items():
             self.warnings.setdefault(code, []).extend(labels)
 
@@ -60,6 +64,37 @@ class PassResult:
             out.append(f"review rounds: {len(set(vanished))} RFI(s) have a round their activity "
                        f"log no longer shows; kept ({rfi_rounds.ROUND_VANISHED})")
         return out
+
+
+def first_round_state(store, project_id: str, ids: list[str]) -> set[str]:
+    """The RFIs of `ids` whose round-1 row (the bare id, today's single row) holds a stored NYA
+    value or an Accept / Reject decision: their round 1 stays listed (`derive_values`
+    `keep_first`), so nothing typed or decided before the split is ever hidden."""
+    if not ids:
+        return set()
+    out: set[str] = set()
+    cols = [c["id"] for c in store.list_internal_columns(project_id, kind="rfi")]
+    if cols:
+        out |= {rid for (_c, rid) in store.get_internal_value_times(project_id, cols, ids)}
+    want = set(ids)
+    for v in store.list_all_views(project_id, "rfi"):
+        out |= want & set(store.get_view_decisions(project_id, v["id"]))
+    return out
+
+
+def _renumberable(store, project_id: str, rid: str, stored) -> bool:
+    """Whether `rid`'s later rounds may still be renumbered from its log: every one only the
+    sync's (`sync`) and none holding a stored NYA value (decisions are per RFI, so never in
+    the way). Read only for such RFIs (rare: a reopen seen before the log was read)."""
+    later = [r for r in stored if r.round_no > 1]
+    if not later or any(r.start_source != "sync" for r in later):
+        return False
+    cols = [c["id"] for c in store.list_internal_columns(project_id, include_archived=True,
+                                                          kind="rfi")]
+    if not cols:
+        return True
+    keys = [rfi_rounds.row_key(rid, r.round_no) for r in later]
+    return not store.get_internal_value_times(project_id, cols, keys)
 
 
 def _label(data: dict) -> str:
@@ -84,6 +119,7 @@ def plan_rfis(store, project_id: str, ids: Iterable[str], *,
     for i in range(0, len(ids), max(1, batch)):
         inputs = store.rfi_round_inputs(project_id, ids[i:i + batch])
         plans: dict[str, list[rfi_rounds.RfiRound]] = {}
+        kept: set[str] | None = None  # read once per batch, only when an RFI splits
         for rid, inp in inputs.items():
             if rfi_rounds.SEP in rid:
                 continue  # never an ACC id; a row key never names a stored RFI
@@ -92,7 +128,8 @@ def plan_rfis(store, project_id: str, ids: Iterable[str], *,
             log_entries = inp.get("log") if inp.get("logCurrent") else None
             starts = rfi_rounds.reopen_starts(log_entries) if log_entries is not None else None
             stored = list(inp.get("rounds") or ())
-            plan = rfi_rounds.plan_rounds(stored, starts, first_seen=now)
+            plan = rfi_rounds.plan_rounds(stored, starts, first_seen=now,
+                                          renumber=_renumberable(store, project_id, rid, stored))
             for code in plan.warnings or ():
                 out.warnings.setdefault(code, []).append(_label(data))
             if len(plan.rounds) < 2:
@@ -105,10 +142,15 @@ def plan_rfis(store, project_id: str, ids: Iterable[str], *,
                            else fallback_involved(data, user_id))
             except Exception:  # noqa: BLE001 - a rule that raises counts as not involved
                 now_inv = False
+            if kept is None:
+                kept = first_round_state(store, project_id, list(inputs))
             values = rfi_rounds.derive_values(
                 plan.rounds, data=data, log=log_entries, received_rule=received_rule,
                 involved_now=now_inv, accounts=accounts, rfi_received=inp.get("receivedAt"),
-                rfi_mark=inp.get("nyaFirstSeenAt"), now=now)
+                rfi_mark=inp.get("nyaFirstSeenAt"), now=now, keep_first=rid in kept)
+            two = next((r.started_at for r in values if r.round_no == 2), None)
+            if two is not None:
+                out.round2[rid] = two
             have = {r.round_no: r for r in stored}
             changed = [r for r in values
                        if r.round_no not in have or not have[r.round_no].same_values(r)]

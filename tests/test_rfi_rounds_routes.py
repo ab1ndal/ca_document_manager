@@ -285,6 +285,37 @@ def test_snapshot_moves_note_new_round_rows():
     assert any("new review round row" in x for x in lines)
 
 
+def test_inc3_log_round_response_has_mentions_resolved(clock):
+    env = build(clock)
+    rfi = env.store.get_rfi(P, RID).data
+    second = {**rfi["responses"][1], "text": 'No NMA @{"type": "user", "id": "SECRETUSER01", '
+                                             '"name": "Ann Lee"} please'}
+    env.store.upsert_detail_rows(P, [{**rfi, "responses": [rfi["responses"][0], second]}],
+                                 scope=_ALL)
+    body, rows = _rows(env, fields="inc3Log")
+    log = {x["id"]: x["inc3Log"] for x in rows}[rfi_rounds.row_key(RID, 2)]
+    assert "SECRETUSER01" not in str(log) and "@{" not in str(log)
+    assert "Ann Lee" in log["Response"]
+
+
+def test_tally_reads_each_round_rows_values(clock):
+    from backend import people_tally
+    from backend.views import ViewService
+    from tests.test_snapshot_cli import USER
+
+    env = build(clock)
+    got = ViewService(env.store, P).group_items(env.store.get_view_def(P, "inc-3"), USER,
+                                               "all")
+    ids = [people_tally.row_id(i) for i in got.items]
+    assert rfi_rounds.row_key(RID, 2) in ids and RID in ids  # each round row its own id
+
+
+def test_attachment_routes_accept_a_round_key(clock):
+    from backend.app import _attachment_rfi
+    assert _attachment_rfi(rfi_rounds.row_key(RID, 2)) == RID
+    assert _attachment_rfi(RID) == RID and _attachment_rfi("a~b~c") == "a~b~c"
+
+
 def test_dashboard_counts_round_rows(clock):
     env = build(clock)
     r = env.http.get(f"{BASE}/dashboard?view=inc-3&weeks=13&detail=1", headers=PM_AUTH)

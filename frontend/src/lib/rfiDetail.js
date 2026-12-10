@@ -290,6 +290,17 @@ export function roundsNewestFirst(rounds) {
 }
 
 /** The round with number `n` of the detail's rounds, else null. */
+/** `wantRound` of an RFI opened by number without a round (Find, a `?rfi=` link): the
+ *  newest round NYA took part in, not round 1. */
+export const CURRENT_ROUND = "current";
+
+/** The newest round of the detail's `rounds` NYA took part in (its row is listed), or null. */
+export function latestNyaRound(rounds) {
+  if (!Array.isArray(rounds)) return null;
+  return [...rounds].filter((r) => r?.nyaPart && Number.isInteger(r.round))
+    .sort((a, b) => b.round - a.round)[0] ?? null;
+}
+
 export function roundOfDetail(rounds, n) {
   if (!Array.isArray(rounds) || !Number.isInteger(n)) return null;
   return rounds.find((r) => r?.round === n) ?? null;

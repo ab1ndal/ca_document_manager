@@ -48,6 +48,8 @@ import {
   previousNyaRound,
   responsesByRound,
   roundOfDetail,
+  CURRENT_ROUND,
+  latestNyaRound,
   roundStartText,
   roundsNewestFirst,
   sortResponses,
@@ -428,11 +430,13 @@ function RfiBody({
   // names the rounds (once per opened item; a round NYA took no part in has no row: stays here)
   const asked = useRef(null);
   useEffect(() => {
-    if (!Number.isInteger(wantRound) || !rounds || !onOpenRound) return;
+    const current = wantRound === CURRENT_ROUND;
+    if ((!current && !Number.isInteger(wantRound)) || !rounds || !onOpenRound) return;
     const key = `${rfiId}|${wantRound}`;
     if (asked.current === key) return;
     asked.current = key;
-    const target = roundOfDetail(rounds, wantRound);
+    // "current" (Find or a link without a round): the newest round NYA took part in
+    const target = current ? latestNyaRound(rounds) : roundOfDetail(rounds, wantRound);
     if (target?.nyaPart && target.round !== focusRound) openRound(target);
   }, [wantRound, rounds, focusRound, rfiId, onOpenRound, openRound]);
   // Due chips only while the RFI is awaiting NYA (the server's `nyaAwaiting`: "With NYA now"

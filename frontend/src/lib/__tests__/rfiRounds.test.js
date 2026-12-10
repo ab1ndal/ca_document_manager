@@ -16,7 +16,7 @@ import {
 } from "../itemKinds.js";
 import { statusLabel } from "../labels.js";
 import { findQuery, readItemParam, searchWithItem } from "../findItem.js";
-import { previousNyaRound, responsesByRound, roundOfDetail, roundStartText, roundsNewestFirst } from "../rfiDetail.js";
+import { CURRENT_ROUND, latestNyaRound, previousNyaRound, responsesByRound, roundOfDetail, roundStartText, roundsNewestFirst } from "../rfiDetail.js";
 import { viewReducer, initialViewState } from "../viewState.js";
 import { buildNotices, roundsUnsplitText } from "../notices.js";
 import { rfiLink } from "../dashboard.js";
@@ -215,5 +215,19 @@ describe("notices, exports", () => {
       { id: "abc", round: 1, inc3Log: log("4487.1") },
     ]);
     expect(rows.map((r) => r.number)).toEqual(["100", "4487.1", "4487.1 (reopened)", "4487.1 (reopened 2)", "4487.2"]);
+  });
+});
+
+describe("opening a reopened RFI by number without a round", () => {
+  it("targets the newest round NYA took part in, not round 1", () => {
+    const rounds = [
+      { round: 1, nyaPart: true },
+      { round: 2, nyaPart: true },
+      { round: 3, nyaPart: false },
+    ];
+    expect(CURRENT_ROUND).toBe("current");
+    expect(latestNyaRound(rounds).round).toBe(2);
+    expect(latestNyaRound([])).toBeNull();
+    expect(latestNyaRound(null)).toBeNull();
   });
 });

@@ -12339,6 +12339,7 @@ def test_reopen_observed_writes_rounds_at_the_previous_write(store, clock, rfi_f
     assert store.rfi_round_ids(P) == [r["id"]]
     assert store.rfi_round_ids(P, since=clock.advance(hours=1)) == []
     assert store.rfi_rounds_health(P) == {"unsplit": 1}
+    assert store.rfi_round_ids(P, pending=True) == [r["id"]]  # a sync round: re-planned
     # the same reopen again (an edit while open) adds nothing
     store.upsert_detail_rows(P, [{**r, "status": "open", "title": "edited"}], scope=_all)
     assert len(store.get_rfi(P, r["id"]).rounds) == 2
@@ -12372,6 +12373,7 @@ def test_upsert_rfi_rounds_moves_keeps_first_seen_and_is_quiet(store, clock, rfi
     assert store.upsert_rfi_rounds(P, {r["id"]: plan}) == 0  # unchanged: nothing written
     assert store.view_generation(P) == gen
     assert store.rfi_rounds_health(P) == {"unsplit": 0}
+    assert store.rfi_round_ids(P, pending=True) == []  # settled: no longer re-planned
     with pytest.raises(ValueError):
         store.upsert_rfi_rounds(P, {r["id"]: [RfiRound(2, None, "log")]})
 

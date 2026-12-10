@@ -46,7 +46,7 @@ import { can, isProjectGoneError } from "@/lib/projects";
 import { useView } from "@/hooks/useView";
 import { usePeople } from "@/hooks/usePeople";
 import { peopleMap } from "@/lib/people";
-import { findPlacement } from "@/lib/rfiDetail";
+import { CURRENT_ROUND, findPlacement } from "@/lib/rfiDetail";
 import { readItemParam, writeItemParam } from "@/lib/findItem";
 import { REVIEW_HEADING_ID } from "@/lib/focus";
 import { clientErrors, emptyCondition } from "@/lib/conditions";
@@ -368,10 +368,12 @@ export default function MainPage({
     const wantRevision = Number.isInteger(found.wantRevision) ? found.wantRevision : null;
     // an RFI's "round N" typed or in the link: that review round's row, once the detail names
     // the rounds (the RFI opens on its own row first)
-    const wantRound = Number.isInteger(found.wantRound) ? found.wantRound : null;
+    // without one, a reopened RFI opens on its newest round NYA took part in ("current")
+    const askedRound = Number.isInteger(found.wantRound) ? found.wantRound : null;
+    const wantRound = askedRound ?? (ui.kind === DEFAULT_KIND ? CURRENT_ROUND : null);
     setOpenRfi({ id: found.id, row, list: [row], seq: openSeqRef.current, byNumber: true, wantRevision, wantRound });
     // a link only for a numbered item (an unnumbered submittal has nothing to link by)
-    writeItemParam(found.number || "", ui.kind, wantRevision ?? row.revision ?? null, wantRound);
+    writeItemParam(found.number || "", ui.kind, wantRevision ?? row.revision ?? null, askedRound);
   }, [ui.numberKey, ui.kind]);
   const closeDetail = useCallback(() => {
     setOpenRfi(null);

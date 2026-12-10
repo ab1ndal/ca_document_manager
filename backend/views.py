@@ -2187,8 +2187,7 @@ class ViewService:
                     fields=self._log_fields(ctx), review_time=rt,
                     round_no=rv.round_no if rv is not None else None,
                     round_start=rv.start if rv is not None else None,
-                    round_end=rv.end if rv is not None else None,
-                    responses=rv.rfi_data.get("responses") if rv is not None else None)
+                    round_end=rv.end if rv is not None else None)
         if hl_due:  # a rule reads "NYA due (calculated)": the value the column shows
             row["flags"] = ctx["highlights"].row(self.highlight_data(
                 rfi, received if derived is not None else None, due_iso, ctx))
@@ -3273,7 +3272,7 @@ class ViewService:
         spec = built.ctx.get("received")
         items = [people_tally.TallyItem(
             by_id[i], self._round_received(
-                by_id[i], derived.get(by_id[i].data.get("id")) or {}, spec))
+                by_id[i], derived.get(by_id[i].data.get("id")) or {}, spec), row_id=i)
             for i in listed]
         user_id = built.ctx.get("user_id")
         ball = people_tally.Ball(

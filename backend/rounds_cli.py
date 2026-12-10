@@ -67,27 +67,28 @@ def _ids(store, pid: str) -> list[str]:
     return sorted(ids, key=lambda x: x.encode("utf-8"))
 
 
-def late_values(store, pid: str, ids: list[str]) -> list[dict]:
-    """[{rfi, column, writtenAt, round2From}]: NYA cells on the round-1 row of an RFI split
-    into rounds written after its round 2 began (labels only)."""
+def late_values(store, pid: str, round2: dict) -> list[dict]:
+    """[{rfi, column, writtenAt, round2From}]: NYA cells on the round-1 row (the bare id) of
+    an RFI split into rounds written after its round 2 began (`round2`: RFI id -> round 2's
+    start, as planned, so a dry run lists them too; labels only)."""
     cols = [c for c in store.list_internal_columns(pid, kind="rfi") if not c.get("archived")]
-    if not cols:
+    if not cols or not round2:
         return []
     names = {c["id"]: c["name"] for c in cols}
+    ids = sorted(round2, key=lambda x: x.encode("utf-8"))
     out = []
     rows = store.get_rfis(pid, ids)
     for i in range(0, len(ids), 500):
-        chunk = [r for r in ids[i:i + 500] if r in rows and len(rows[r].rounds) >= 2]
-        if not chunk:
-            continue
-        times = store.get_internal_value_times(pid, list(names), chunk)
+        times = store.get_internal_value_times(pid, list(names), ids[i:i + 500])
         for (col, rid), at in sorted(times.items(), key=lambda kv: (kv[0][1], kv[0][0])):
-            two = next((r for r in rows[rid].rounds if r.round_no == 2), None)
-            if two is None or two.started_at is None or at <= two.started_at:
+            two = round2.get(rid)
+            if two is None or at <= two:
                 continue
-            out.append({"rfi": str(rows[rid].data.get("customIdentifier") or "(no number)"),
+            row = rows.get(rid)
+            number = (row.data.get("customIdentifier") if row is not None else None)
+            out.append({"rfi": str(number or "(no number)"),
                         "column": names.get(col, "(column)"),
-                        "writtenAt": at.isoformat(), "round2From": two.started_at.isoformat()})
+                        "writtenAt": at.isoformat(), "round2From": two.isoformat()})
     return out
 
 
@@ -133,7 +134,7 @@ def backfill(store, pid: str, *, confirm: bool = False, by: str = BY, batch: int
         code = 1
         report["note"] = ("RFIs reopened by the sync whose activity log is not read yet: run "
                           "`python -m backend.sync --backfill-history`, then this again")
-    report["lateValues"] = late_values(store, pid, ids)
+    report["lateValues"] = late_values(store, pid, total.round2)
     if confirm and total.read:
         store.add_audit(pid, by, "rfi_rounds_backfilled",
                         {"rfis": total.read, "withRounds": total.multi,

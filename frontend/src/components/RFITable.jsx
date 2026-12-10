@@ -174,7 +174,8 @@ export const RfiNumberCell = (props) => {
 export const DownloadCell = (props) => {
   const ui = useItemKind();
   const hasFiles = ui.kind === DEFAULT_KIND ? !!props.value : Number(props.value) > 0;
-  const itemId = props.data?.id;
+  // files are per RFI: a review round's row downloads its RFI's files
+  const itemId = props.data?.rfiId || props.data?.id;
   const number = numberLabel(props.data, ui);
   const shownNumber = number || ui.noun;
   const { api, onToast, canDownload } = props.context || {};

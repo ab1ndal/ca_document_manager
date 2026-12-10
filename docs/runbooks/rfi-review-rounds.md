@@ -41,7 +41,18 @@ Plan: `docs/superpowers/plans/2026-12-09-rfi-review-rounds.md`. Migration 30 (`r
 - Coverage notice (managers): `roundsUnsplit` = reopened RFIs whose rounds came from the sync only (log not
   read yet): their round dates are approximate until the history backfill reads the log.
 
-## Rollout (same day as the merge)
+- Round 1 stays listed whenever its row (the bare id, today's single row) holds an NYA value or a
+  decision, even when NYA joined only after the reopen: nothing typed before the split is hidden.
+- While every later round of an RFI is still only the sync's (`sync`) and holds no NYA value, the
+  rounds are renumbered from the log when it is read, so a reopen the sync saw before the backfill
+  never folds an earlier one. RFIs with a round still from the sync or without its NYA mark are
+  re-planned by every sync run until their log settles them.
+
+## Rollout (right after the deploy)
+
+Run the backfill **right after the deploy**, before scheduled syncs pile up: until it runs, a
+reopen the sync sees creates rounds from today's row only (renumbered from the log later, as long
+as nobody typed NYA values into the new round's row meanwhile).
 
 1. Merge the PR (deploys; `RFI_ROUNDS` on by default). Sync runs as usual.
 2. Per project, number existing RFIs' rounds from their stored logs (DB only):

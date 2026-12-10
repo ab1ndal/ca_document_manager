@@ -3267,11 +3267,14 @@ class InMemoryStore:
                             "rounds": tuple(e.get("rounds") or ())}
             return out
 
-    def rfi_round_ids(self, project_id, since=None) -> list[str]:
+    def rfi_round_ids(self, project_id, since=None, *, pending=False) -> list[str]:
         with self._lock:
             d = self._derived.get(project_id, {})
             out = [rid for rid, e in d.items() if e.get("rounds")
                    and (project_id, rid) in self._rfis
+                   and (not pending
+                        or any(x.start_source == "sync" for x in e["rounds"])
+                        or all(x.nya_first_seen_at is None for x in e["rounds"]))
                    and (since is None or (self._rfis[(project_id, rid)].row_updated_at
                                           or datetime.min.replace(tzinfo=UTC)) >= since)]
             return sorted(out, key=lambda x: x.encode("utf-8"))

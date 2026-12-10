@@ -892,7 +892,7 @@ def add_internal_routes(app: FastAPI) -> None:
         got = ctx.runtime.views.group_items(saved, ctx.user)
         if got is None:
             return json_response({"preparing": True}, 202)
-        ids = [i.rfi.data["id"] for i in got.items]
+        ids = [people_tally.row_id(i) for i in got.items]  # review rounds: row keys
         cols = [c["id"] for c in (pcol, scol) if c is not None]
         read = (store.get_internal_values(ctx.pid, cols, saved["id"], saved.get("created_at"),
                                           ids if len(ids) <= RFI_IDS_MAX else None)

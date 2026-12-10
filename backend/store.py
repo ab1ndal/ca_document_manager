@@ -2928,9 +2928,12 @@ class Store(Protocol):
         "firstSeenAt", "rounds": tuple[RfiRound]}`."""
         ...
 
-    def rfi_round_ids(self, project_id: str, since: datetime | None = None) -> list[str]:
+    def rfi_round_ids(self, project_id: str, since: datetime | None = None, *,
+                      pending: bool = False) -> list[str]:
         """Ids (byte order) of RFIs with stored rounds; `since`: only those whose RFI row was
-        written at/after it (the sync's end-of-run pass)."""
+        written at/after it (the sync's end-of-run pass); `pending`: only those with a round
+        still from the sync (source 'sync') or no round marked yet (never planned): the pass
+        retries them every run until their log settles them."""
         ...
 
     def rfi_rounds_health(self, project_id: str) -> dict:
