@@ -6,7 +6,7 @@
 import React from "react";
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import DocumentTypesSection from "../DocumentTypesSection.jsx";
+import DocumentTypesSection, { NyaPartiesPicker } from "../DocumentTypesSection.jsx";
 import { ConflictError, TimeoutError } from "@/lib/api";
 
 afterEach(cleanup);
@@ -227,6 +227,19 @@ describe("DocumentTypesSection: NYA's company or role", () => {
         "Only submittals assigned to the connected person are matched; add NYA's company or role in setup."
       )
     ).toBeTruthy();
+  });
+
+  it("drops that note once the last sync knows NYA's company, or a company is saved", async () => {
+    // turning submittals on said unknown; the last sync since knows it
+    const { unmount } = render(<NyaPartiesPicker api={apiWith()} companyKnown={false} onToast={vi.fn()} />);
+    expect(await screen.findByText("Unnamed company 1")).toBeTruthy();
+    expect(screen.queryByText(/Only submittals assigned to the connected person/)).toBeNull();
+    unmount();
+    const options = OPTIONS.map((o) => ({ ...o, kind: "company" }));
+    const company = options[0];
+    show(ON, apiWith({ get: () => Promise.resolve({ ...PARTIES, options, companyKnown: false, parties: [{ name: company.name, ref: company.ref }] }) }));
+    expect(await screen.findByText("Unnamed company 1")).toBeTruthy();
+    expect(screen.queryByText(/Only submittals assigned to the connected person/)).toBeNull();
   });
 
   it("shows the preview counts before saving, then the saved counts", async () => {

@@ -57,26 +57,30 @@ function renderRail(props = {}) {
   return { api, onActivated, onToast, rail };
 }
 
-let observers;
+// Where each element is on screen (viewport px, by id); an element not listed is not laid
+// out (jsdom's zero box), as in jsdom.
+let boxes;
+const realRect = Element.prototype.getBoundingClientRect;
+/** Puts the sections at these tops (each 400 px tall) and scrolls, as the browser would. */
+function place(tops) {
+  boxes = Object.fromEntries(Object.entries(tops).map(([id, top]) => [id, { top, bottom: top + 400 }]));
+  act(() => {
+    window.dispatchEvent(new Event("scroll"));
+  });
+}
 beforeEach(() => {
   Element.prototype.scrollIntoView = function scrollIntoView() {};
-  observers = [];
-  window.IntersectionObserver = class {
-    constructor(cb, opts) {
-      this.cb = cb;
-      this.opts = opts;
-      this.els = [];
-      observers.push(this);
-    }
-    observe(el) {
-      this.els.push(el);
-    }
-    disconnect() {}
+  boxes = {};
+  window.innerHeight = 1000;
+  Element.prototype.getBoundingClientRect = function getBoundingClientRect() {
+    const b = this.id && boxes[this.id];
+    if (!b) return realRect.call(this);
+    return { top: b.top, bottom: b.bottom, left: 0, right: 600, width: 600, height: b.bottom - b.top, x: 0, y: b.top };
   };
 });
 afterEach(() => {
   cleanup();
-  delete window.IntersectionObserver;
+  Element.prototype.getBoundingClientRect = realRect;
 });
 
 describe("SetupRail", () => {
@@ -130,18 +134,16 @@ describe("SetupRail", () => {
     expect(await within(rail).findByRole("alert")).toBeTruthy();
   });
 
-  it("lists the page's sections and marks the one in view", () => {
+  it("lists the page's sections and marks the one in view", async () => {
     const { rail } = renderRail();
     const nav = within(rail).getByText("On this page").parentElement;
     const labels = (el) => within(el).getAllByRole("link").map((a) => a.querySelector("span:not(.sr-only)").textContent);
     expect(labels(nav)).toEqual(["Details", "ACC", "People", "Views"]);
     // under short headings, in page order
     expect(within(nav).getAllByRole("heading", { level: 3 }).map((h) => h.textContent)).toEqual(["Connect", "Team", "Views and rules"]);
-    const spy = observers.at(-1);
-    expect(spy.opts.rootMargin).toBe("0px 0px -60% 0px");
-    const people = document.getElementById("people");
-    act(() => spy.cb([{ target: people, isIntersecting: true }]));
-    expect(within(nav).getByRole("link", { name: /^People/ }).getAttribute("aria-current")).toBe("location");
+    // line at 300 px: People's top has passed it, Views' has not
+    place({ details: -1200, acc: -800, people: 200, views: 700 });
+    await waitFor(() => expect(within(nav).getByRole("link", { name: /^People/ }).getAttribute("aria-current")).toBe("location"));
     expect(within(nav).getByRole("link", { name: /^Details/ }).getAttribute("aria-current")).toBeNull();
   });
 
@@ -233,22 +235,56 @@ describe("SetupRail on narrow screens", () => {
 });
 
 describe("SetupRail scroll-spy", () => {
-  it("observes again when the list of sections changes", () => {
+  it("follows the scroll, also for sections added later, and marks the steps in that section", async () => {
     const api = { patch: vi.fn() };
+    // ACC holds the "Connect ACC" and "Choose the ACC project" steps' targets
+    const Nested = ({ children }) => (
+      <>
+        {children}
+        <section id="details" />
+        <section id="acc">
+          <div id="connection" />
+          <div id="acc-project" />
+        </section>
+        <section id="fields" />
+      </>
+    );
     const { rerender } = render(
-      <Page>
-        <SetupRail api={api} steps={null} sections={pageSections(["details", "acc"])} />
-      </Page>
+      <Nested>
+        <SetupRail api={api} steps={stepsFor()} sections={pageSections(["details", "acc"])} />
+      </Nested>
     );
-    const first = observers.at(-1);
-    expect(first.els.map((e) => e.id)).toEqual(["details", "acc"]);
+    const rail = screen.getByRole("navigation", { name: "Project setup" });
+    const marked = () =>
+      within(rail).getAllByRole("link").filter((a) => a.getAttribute("aria-current") === "location").map((a) => a.getAttribute("href")).sort();
+    place({ details: 100, acc: 600 });
+    await waitFor(() => expect(marked()).toEqual(["#details"]));
+    place({ details: -500, acc: 0 });
+    // Connect ACC, Choose the ACC project, First sync done (also on "connection") and the ACC row
+    await waitFor(() => expect(marked()).toEqual(["#acc", "#acc-project", "#connection", "#connection"]));
     rerender(
+      <Nested>
+        <SetupRail api={api} steps={stepsFor()} sections={pageSections(["details", "acc", "fields"])} />
+      </Nested>
+    );
+    place({ details: -1500, acc: -1000, fields: 100 });
+    // the "Name the fields" step and the Fields row
+    await waitFor(() => expect(marked()).toEqual(["#fields", "#fields"]));
+  });
+
+  it("at the bottom of the page marks the last section on screen", async () => {
+    const { container } = render(
       <Page>
-        <SetupRail api={api} steps={null} sections={pageSections(["details", "acc", "fields"])} />
+        <SetupRail api={{}} steps={null} sections={pageSections(["details", "people", "views"])} />
       </Page>
     );
-    expect(observers.at(-1)).not.toBe(first);
-    expect(observers.at(-1).els.map((e) => e.id)).toEqual(["details", "acc", "fields"]);
+    Object.defineProperty(document.documentElement, "scrollHeight", { configurable: true, value: 2000 });
+    window.scrollY = 1000;
+    place({ details: -1000, people: 100, views: 700 });
+    const nav = container.querySelector("aside nav");
+    await waitFor(() => expect(nav.querySelector('[aria-current="location"]').getAttribute("href")).toBe("#views"));
+    delete document.documentElement.scrollHeight;
+    window.scrollY = 0;
   });
 
   it("marks each section's setup status in words, and sets Delete project apart", () => {

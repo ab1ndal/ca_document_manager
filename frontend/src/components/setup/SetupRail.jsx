@@ -32,7 +32,7 @@ import {
   readyHint,
   readyToActivate,
 } from "@/lib/setupChecklist";
-import { ON_THIS_PAGE, SECTION_STATUS_WORDS, activeSection, groupSections, sectionStatuses } from "@/lib/setupRail";
+import { ON_THIS_PAGE, SECTION_STATUS_WORDS, groupSections, sectionAt, sectionOf, sectionStatuses } from "@/lib/setupRail";
 import { UNKNOWN_SOURCE_TEXT } from "@/lib/sources";
 import { cn } from "@/lib/utils";
 
@@ -65,9 +65,6 @@ function useWide() {
 }
 
 const STATE_WORDS = { done: "done", todo: "to do", checking: "checking", unknown: "couldn't check" };
-// The spy's band: the top 40% of the viewport (a section counts as "in view" once its top
-// part is there).
-const SPY_MARGIN = "0px 0px -60% 0px";
 
 /** The step's marker: its number while open, a tick when done, a warning when it couldn't be checked. */
 export function Marker({ n, state }) {
@@ -86,20 +83,25 @@ export function Marker({ n, state }) {
   );
 }
 
-/** One compact step row: marker, title, one short status line; the whole row links to its section. */
-export function Step({ n, step, current, onGo }) {
+/**
+ * One compact step row: marker, title, one short status line; the whole row links to its
+ * section. `current`: the next step to do (bold, `aria-current="step"`); `here`: its section is
+ * the one in view (sky tint and bar, as in "On this page").
+ */
+export function Step({ n, step, current, here = false, onGo }) {
   return (
     <li>
       <a
         href={`#${step.target}`}
-        aria-current={current ? "step" : undefined}
+        aria-current={current ? "step" : here ? "location" : undefined}
+        data-here={here || undefined}
         onClick={(e) => {
           e.preventDefault();
           onGo(step.target);
         }}
         className={cn(
           "flex items-start gap-2.5 py-2 pl-3 pr-2 transition-colors hover:bg-slate-50 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-sky-600 motion-reduce:transition-none",
-          current && "bg-sky-50/70 shadow-[inset_2px_0_0_var(--color-sky-600)] hover:bg-sky-50"
+          here ? "bg-sky-50/70 shadow-[inset_2px_0_0_var(--color-sky-600)] hover:bg-sky-50" : current && "bg-slate-50/80"
         )}
       >
         <Marker n={n} state={step.state} />
@@ -146,67 +148,67 @@ function ProgressBar({ done, total, className }) {
 }
 
 /**
- * The section in view (`aria-current="location"` in "On this page"): an IntersectionObserver
- * over the listed sections. `settled` changes when sections mount late (lazy parts, loads), so
- * they are observed too. Without IntersectionObserver (old browser, tests): no mark.
+ * The section in view (`aria-current="location"` in "On this page" and on the steps it
+ * holds): measured from the sections' screen positions (`sectionAt`) on every scroll (any
+ * scroller, captured; one measure per frame), resize and DOM change (sections mount late or
+ * remount: per-kind tabs, loading -> ready). `settled` re-measures once the page settles.
  */
 function useScrollSpy(ids, settled) {
   const [active, setActive] = useState(null);
   const key = ids.join("|");
   useEffect(() => {
-    if (typeof IntersectionObserver === "undefined" || !key) return undefined;
+    if (!key) return undefined;
     const order = key.split("|");
-    const visible = new Set();
-    const observer = new IntersectionObserver(
-      (entries) => {
-        for (const e of entries) {
-          if (e.isIntersecting) visible.add(e.target.id);
-          else visible.delete(e.target.id);
-        }
-        setActive((prev) => activeSection(order, visible, prev));
-      },
-      { rootMargin: SPY_MARGIN }
-    );
-    // Sections remount (per-kind tabs, loading -> ready): re-observe the element now holding
-    // each id, so the mark never follows a detached node.
-    const watched = new Map();
-    const sync = () => {
-      for (const id of order) {
-        const el = document.getElementById(id);
-        const was = watched.get(id);
-        if (el === was) continue;
-        if (was) {
-          observer.unobserve(was);
-          visible.delete(id);
-        }
-        if (el) {
-          observer.observe(el);
-          watched.set(id, el);
-        } else {
-          watched.delete(id);
-        }
-      }
-    };
-    sync();
     let frame = 0;
-    const mutations =
-      typeof MutationObserver === "undefined"
-        ? null
-        : new MutationObserver(() => {
-            if (frame) return;
-            frame = requestAnimationFrame(() => {
-              frame = 0;
-              sync();
-            });
-          });
+    const measure = () => {
+      frame = 0;
+      const boxes = order.map((id) => {
+        const el = document.getElementById(id);
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        if (!r.width && !r.height) return null; // not laid out (hidden)
+        return { id, top: r.top, bottom: r.bottom };
+      });
+      const root = document.documentElement;
+      const atBottom = root.scrollHeight > window.innerHeight && window.innerHeight + window.scrollY >= root.scrollHeight - 2;
+      const hit = sectionAt(boxes, window.innerHeight, atBottom);
+      setActive((prev) => hit ?? prev);
+    };
+    const schedule = () => {
+      if (!frame) frame = requestAnimationFrame(measure);
+    };
+    measure();
+    window.addEventListener("scroll", schedule, { capture: true, passive: true });
+    window.addEventListener("resize", schedule);
+    const mutations = typeof MutationObserver === "undefined" ? null : new MutationObserver(schedule);
     mutations?.observe(document.body, { childList: true, subtree: true });
     return () => {
+      window.removeEventListener("scroll", schedule, { capture: true });
+      window.removeEventListener("resize", schedule);
       mutations?.disconnect();
       if (frame) cancelAnimationFrame(frame);
-      observer.disconnect();
     };
   }, [key, settled]);
   return active;
+}
+
+/**
+ * Keeps the rail's marked entry on screen inside the rail (its own scroller, sticky beside
+ * the page): scrolls the rail only, never the page, and only when the entry is cut off.
+ */
+function useKeepInView(ref, active) {
+  useEffect(() => {
+    const nav = ref.current;
+    if (!nav || !active) return;
+    // the first marked entry: a step in that section, else its "On this page" row
+    const entry = nav.querySelector('[aria-current="location"], [aria-current="step"][data-here]');
+    if (!entry) return;
+    const pad = 12;
+    const n = nav.getBoundingClientRect();
+    const e = entry.getBoundingClientRect();
+    if (e.top < n.top + pad) nav.scrollTop -= n.top + pad - e.top;
+    else if (e.bottom > n.bottom - pad) nav.scrollTop += e.bottom - (n.bottom - pad);
+  }, [ref, active]);
 }
 
 const SECTION_ICONS = {
@@ -291,6 +293,7 @@ function SectionList({ sections, active, statuses, onGo }) {
 function RailBody({ steps, activation, sections, active, warning, unknownSource, onGo, headingProps }) {
   const hintId = useId();
   const current = steps ? currentStep(steps) : null;
+  const sectionIds = sections.map((s) => s.id);
   const { done, total } = steps ? progress(steps) : { done: 0, total: 0 };
   return (
     <div className="flex flex-col gap-5">
@@ -325,7 +328,7 @@ function RailBody({ steps, activation, sections, active, warning, unknownSource,
           ) : null}
           <ol className="-mx-1 overflow-hidden rounded-xl border border-slate-200 bg-white" aria-label="Setup steps">
             {steps.map((s, i) => (
-              <Step key={s.key} n={i + 1} step={s} current={current?.key === s.key} onGo={onGo} />
+              <Step key={s.key} n={i + 1} step={s} current={current?.key === s.key} here={!!active && sectionOf(s.target, sectionIds) === active} onGo={onGo} />
             ))}
           </ol>
           {activation.error ? (
@@ -382,6 +385,8 @@ export default function SetupRail({ api, steps, sections = [], warning = null, u
   const pending = useRef(null);
   const returnFocus = useReturnFocus();
   const active = useScrollSpy(sections.map((s) => s.id), settled);
+  const navRef = useRef(null);
+  useKeepInView(navRef, active);
   const ready = !!steps && readyToActivate(steps);
   const wide = useWide();
 
@@ -475,6 +480,7 @@ export default function SetupRail({ api, steps, sections = [], warning = null, u
 
       <aside className="hidden w-64 shrink-0 self-stretch lg:block">
         <nav
+          ref={navRef}
           aria-label="Project setup"
           className="sticky top-4 max-h-[calc(100vh-2rem)] overflow-y-auto rounded-2xl border border-slate-200 bg-white/80 p-4 shadow-sm"
         >

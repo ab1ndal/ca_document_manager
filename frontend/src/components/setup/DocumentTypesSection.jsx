@@ -160,7 +160,11 @@ export function NyaPartiesPicker({ api, companyKnown: knownFromEnable = null, on
   const saved = new Set((doc?.parties || []).map((p) => p?.ref).filter(Boolean));
   const dirty = !!doc && (saved.size !== chosen.size || [...chosen].some((r) => !saved.has(r)));
   const refs = [...chosen].sort();
-  const companyKnown = doc ? doc.companyKnown !== false && knownFromEnable !== false : knownFromEnable !== false;
+  // The note "only the connected person is matched": the stored answer of the last sync wins
+  // over the one from turning submittals on (older); a saved company or role answers it too.
+  const kindOfRef = new Map((doc?.options || []).map((o) => [o.ref, o.kind]));
+  const savedCompanyOrRole = [...saved].some((r) => kindOfRef.has(r) && kindOfRef.get(r) !== "user");
+  const companyKnown = savedCompanyOrRole || (doc ? doc.companyKnown !== false : knownFromEnable !== false);
 
   const toggle = (ref) =>
     setChosen((cur) => {
