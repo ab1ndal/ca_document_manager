@@ -1,0 +1,187 @@
+""""What counts as NYA" with a store (plan 2026-12-09-shared-nya-parties, Tasks 1-3): the
+received rule, involvement hash, dry run, members and the submittal parties. Memory and
+Postgres (`-m db`, local test database only)."""
+from __future__ import annotations
+
+import copy
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from backend import nya_parties as npm
+from backend import submittal_parties as sp
+from backend.conditions import project as cp
+from backend.conditions.history import DEFAULT_RECEIVED, NYA_RECEIVED, nya_ref_rule
+from tests import fixtures as fx
+
+P = fx.PROJECT_ID
+ME = fx.NYA_USER_ID
+OTHER = fx.OTHER_USER_ID
+MEMBER = "MEMBERUSER1"
+CO = "273700666"
+BY = "a@nyase.com"
+UTC = ZoneInfo("UTC")
+
+
+@pytest.fixture(params=["memory_store", pytest.param("pg_store", marks=pytest.mark.db)])
+def store(request):
+    return request.getfixturevalue(request.param)
+
+
+def seed(store, user=ME):
+    store.create_project(P, "Proj", "acc", BY)
+    if user is not None:
+        store.replace_connection(P, "at", "rt", 3600, user, "NYA")
+    return store
+
+
+def nya_doc(members=True):
+    return {"v": 1, "picks": [{"kind": "company", "id": CO, "members": members}],
+            "people": {"added": [], "removed": []}, "names": {f"company:{CO}": "NYA"}}
+
+
+def _entry(published, co=None, assigned=None):
+    diffs = []
+    if co is not None:
+        diffs.append({"propertyName": "coReviewers", "newValue": co})
+    if assigned is not None:
+        diffs.append({"propertyName": "assignedTo", "newValue": assigned})
+    return {"published": published, "rfi": {"status": "closed"}, "differences": diffs}
+
+
+def _legacy_involvement(store):
+    ctx = cp.context(store, P)
+    return cp.received_hash(cp.received_definition(store, P), ctx.tag_sets,
+                            ctx.catalog.version, ctx.connection_user_id) + cp.GROUP_RULE_TAG
+
+
+def test_no_document_keeps_todays_hashes(store):
+    seed(store)
+    ctx = cp.context(store, P)
+    assert ctx.nya is None and npm.load(store, P) is None
+    got = cp.involvement_predicate(store, P, ctx)
+    assert got[1] == _legacy_involvement(store)
+    # `{"ref": "nya"}` without a document: the connection alone, like `{"ref": "connection"}`
+    rfi = fx.make_rfi(status="closed", coReviewers=[{"id": ME, "type": "user"}])
+    assert got[0](rfi)
+    store.put_settings_doc(P, "received:rfi", copy.deepcopy(NYA_RECEIVED), 0, BY)
+    assert cp.involvement_predicate(store, P)[0](rfi)
+
+
+def test_document_marks_company_and_members_from_history(store):
+    seed(store)
+    store.merge_people(P, {MEMBER: "Mia Member"}, "activity", companies={MEMBER: "NYA"})
+    by_co, by_member, other, none = (fx.make_rfi(status="closed", assignedTo=[{"id": OTHER, "type": "user"}]) for _ in range(4))
+    store.upsert_search_rows(P, [by_co, by_member, other, none])
+    store.set_activity_log(P, {
+        by_co["id"]: ("s", None, [_entry("2026-03-02T10:00:00Z",
+                                         co=[{"id": CO, "type": "company", "name": "NYA"}])]),
+        by_member["id"]: ("s", None, [_entry("2026-03-03T10:00:00Z",
+                                             assigned=[{"id": MEMBER, "type": "user"}])]),
+        # the company id inside text or as another type never counts
+        other["id"]: ("s", None, [_entry("2026-03-04T10:00:00Z",
+                                         co=[{"id": CO, "type": "role"}], assigned=f"x{CO}")]),
+    })
+    cp.apply_rules(store, P, rederive_limit=None)
+    before = store.get_project(P)["involvement_hash"]
+    assert before == _legacy_involvement(store)
+    ids = [r["id"] for r in (by_co, by_member, other, none)]
+    assert all(d["nyaFirstSeenAt"] is None for d in store.get_rfi_derived(P, ids).values())
+    # the confirm: the doc, then the received rule's connection values -> {"ref": "nya"}
+    store.put_settings_doc(P, "nya_parties", nya_doc(), 0, BY)
+    rule, changed = nya_ref_rule(cp.received_definition(store, P))
+    assert changed and rule == NYA_RECEIVED
+    # dry run: what would change, nothing written
+    dry = cp.rederive_received(store, P, dry_run=True, defn=rule)
+    assert set(dry) == {by_co["id"], by_member["id"]}
+    assert dry[by_co["id"]] == (None, datetime(2026, 3, 2, 10, tzinfo=UTC))
+    assert all(d["nyaFirstSeenAt"] is None for d in store.get_rfi_derived(P, ids).values())
+    store.put_settings_doc(P, "received:rfi", rule, 0, BY)
+    out = cp.apply_rules(store, P, rederive_limit=10)
+    assert out["received_rederived"] >= 2
+    derived = store.get_rfi_derived(P, ids)
+    assert derived[by_co["id"]]["nyaFirstSeenAt"] is not None
+    assert derived[by_member["id"]]["nyaFirstSeenAt"] is not None
+    assert derived[other["id"]]["nyaFirstSeenAt"] is None
+    after = store.get_project(P)["involvement_hash"]
+    assert after != before and ":n" in after
+    assert cp.involvement_current(store, P)
+    # the first pass seeds the members silently
+    assert set(npm.known_members(store, P)["members"]) == {MEMBER}
+    assert not [a for a in store.list_audit(P) if a["action"] == "nya_member_found"]
+
+
+def test_new_member_found_later_is_audited_and_regroups(store):
+    seed(store)
+    store.put_settings_doc(P, "nya_parties", nya_doc(), 0, BY)
+    store.put_settings_doc(P, "received:rfi", copy.deepcopy(NYA_RECEIVED), 0, BY)
+    cp.apply_rules(store, P, rederive_limit=None)
+    first = store.get_project(P)["involvement_hash"]
+    rfi = fx.make_rfi(status="closed", assignedTo=[{"id": OTHER, "type": "user"}])
+    store.upsert_search_rows(P, [rfi])
+    store.set_activity_log(P, {rfi["id"]: ("s", None, [
+        _entry("2026-04-01T10:00:00Z", assigned=[{"id": MEMBER, "type": "user"}])])})
+    store.merge_people(P, {MEMBER: "Mia Member"}, "activity", companies={MEMBER: "NYA"})
+    assert not cp.involvement_current(store, P)  # the set moved: the next pass regroups
+    cp.apply_rules(store, P, rederive_limit=10)
+    assert store.get_project(P)["involvement_hash"] != first
+    found = [a for a in store.list_audit(P) if a["action"] == "nya_member_found"]
+    assert [a["detail"]["personId"] for a in found] == [MEMBER]
+    assert store.get_rfi_derived(P, [rfi["id"]])[rfi["id"]]["nyaFirstSeenAt"] is not None
+    # the member's company moves away: a `left` day, the mark stays
+    store.merge_people(P, {MEMBER: "Mia Member"}, "export", companies={MEMBER: "HDR"})
+    cp.apply_rules(store, P, rederive_limit=None)
+    assert npm.known_members(store, P)["members"][MEMBER].get("left")
+    assert store.get_rfi_derived(P, [rfi["id"]])[rfi["id"]]["nyaFirstSeenAt"] is not None
+    assert cp.context(store, P).nya.users[MEMBER] is not None  # history before still counts
+
+
+def test_submittal_parties_old_key_then_shared_doc(store):
+    seed(store)
+    store.put_settings_doc(P, "nya_parties:submittal", [["role", "R1"]], 0, BY)
+    assert sp.setup_parties(store, P) == {("role", "R1")}
+    store.merge_people(P, {MEMBER: "Mia"}, "activity", companies={MEMBER: "NYA"})
+    store.put_settings_doc(P, "nya_parties", nya_doc(), 0, BY)
+    assert sp.setup_parties(store, P) == {("company", CO), ("user", MEMBER)}  # the doc wins
+    assert sp.setup_from_doc(store, P, nya_doc(members=False)) == {("company", CO)}
+    out = cp.preview_submittal_parties(store, P, nya_doc())
+    assert set(out) >= {"marked", "unmarked"}
+
+
+def test_party_names_rank_and_history_kept(store):
+    seed(store)
+    now = datetime(2026, 12, 9, tzinfo=timezone.utc)
+    store.set_submittal_lookups(P, {"company_names": {
+        "C1": {"name": "Exported", "source": "export"},
+        "C2": {"name": "Guess", "source": "learned"}}}, now=now)
+    n = store.set_party_names(P, "company", {"C1": "Hist 1", "C2": "Hist 2", "C3": "Hist 3",
+                                             "": "x", "C4": " "}, "history")
+    assert n == 2
+    names = store.get_submittal_lookups(P)["company_names"]
+    assert names["C1"] == {"name": "Exported", "source": "export"}
+    assert names["C2"] == {"name": "Hist 2", "source": "history"}
+    assert store.set_party_names(P, "company", {"C3": "Hist 3"}, "history") == 0
+    # the submittal sync rebuilds the list: history names it leaves out or only guesses stay
+    store.set_submittal_lookups(P, {"company_names": {
+        "C1": {"name": "Exported", "source": "export"},
+        "C2": {"name": "Guess", "source": "learned"},
+        "C3": {"name": "Payload", "source": "payload"}}}, now=now)
+    names = store.get_submittal_lookups(P)["company_names"]
+    assert names["C2"]["source"] == "history" and names["C3"]["source"] == "payload"
+    with pytest.raises(ValueError):
+        store.set_party_names(P, "user", {"U": "x"}, "history")
+    with pytest.raises(ValueError):
+        store.set_party_names(P, "company", {"C": "x"}, "guess")
+
+
+def test_received_hash_unchanged_without_nya_ref(store):
+    seed(store)
+    store.put_settings_doc(P, "nya_parties", nya_doc(), 0, BY)
+    ctx = cp.context(store, P)
+    assert ctx.nya is not None
+    defn = copy.deepcopy(DEFAULT_RECEIVED)  # connection only: the set does not move it
+    assert cp.received_hash_for(defn, ctx) == cp.received_hash(
+        defn, ctx.tag_sets, ctx.catalog.version, ctx.connection_user_id)
+    assert cp.received_hash_for(NYA_RECEIVED, ctx) != cp.received_hash(
+        NYA_RECEIVED, ctx.tag_sets, ctx.catalog.version, ctx.connection_user_id)

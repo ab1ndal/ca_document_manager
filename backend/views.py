@@ -2475,8 +2475,7 @@ class ViewService:
     def _received_spec(self, cctx: ConditionContext) -> tuple[dict, str]:
         """The received-by definition and its current hash (`rfi_derived.received_def_hash`)."""
         defn = cproject.received_definition(self.store, self.project_id)
-        return defn, cproject.received_hash(defn, cctx.tag_sets, cctx.catalog.version,
-                                            cctx.connection_user_id)
+        return defn, cproject.received_hash_for(defn, cctx)
 
     def _conditions_ctx(self, *, project: dict | None = None, gen: str | None = None
                         ) -> tuple[dict, ConditionContext]:

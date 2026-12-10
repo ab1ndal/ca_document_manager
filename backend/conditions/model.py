@@ -30,6 +30,9 @@ MAX_TAG_SETS = 20
 MAX_JSON_DEPTH = 64
 
 CONNECTION_PERSON = "The connected ACC account"
+NYA_PERSON = "NYA (company, roles and people)"
+CONNECTION_REF = {"ref": "connection"}
+NYA_REF = {"ref": "nya"}  # the project's "What counts as NYA" set (`backend.nya_parties`)
 ALL_IN_SCOPE = "All RFIs in scope"
 
 # Engine pseudo-fields (not catalog fields; the keys are reserved by the catalog):
@@ -95,6 +98,9 @@ class ConditionContext:
     now_pt: datetime
     kind: str = "rfi"  # the document kind the condition reads (`item_kinds.ALL_KINDS`)
     highlight: bool = False  # a highlight rule's: may read `HIGHLIGHT_KEYS` too
+    # "What counts as NYA" (`nya_parties.NyaSet`); None = no document saved: `{"ref": "nya"}`
+    # is the connected account alone, exactly as `{"ref": "connection"}`
+    nya: object | None = None
 
 
 @dataclass(frozen=True)
@@ -316,7 +322,7 @@ def _valid_value(kind: str, op: str, v) -> bool:
     if op == "has_tag":
         return isinstance(v, int) and not isinstance(v, bool)
     if kind == "people":
-        return v == {"ref": "connection"} or (
+        return v == CONNECTION_REF or v == NYA_REF or (
             isinstance(v, dict) and set(v) == {"person"} and isinstance(v["person"], str)
             and bool(v["person"]))
     return isinstance(v, str) and bool(v.strip())
@@ -391,8 +397,10 @@ def _value_texts(leaf: Leaf, kind: str | None, ctx: ConditionContext) -> list[st
     unknown = 0
     if kind == "people":
         for v in leaf.values:
-            if v == {"ref": "connection"}:
+            if v == CONNECTION_REF:
                 texts.append(CONNECTION_PERSON)
+            elif v == NYA_REF:
+                texts.append(NYA_PERSON)
             elif isinstance(v, dict) and v.get("person") in ctx.people_names:
                 texts.append(ctx.people_names[v["person"]])
             else:

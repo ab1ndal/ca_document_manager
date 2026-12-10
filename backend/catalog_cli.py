@@ -3,6 +3,7 @@
 CLI (run from the repo root):
   python -m backend.catalog_cli discover --project <id>
   python -m backend.catalog_cli names-from-history --project <id> [--dry-run] [--per 6]
+  python -m backend.catalog_cli party-names --project <id> [--dry-run]
 
 `discover` rescans the stored RFIs into the catalog (`discovery.rescan`; DB only, no ACC).
 Exit codes: 0 ok, 2 unknown project / refused.
@@ -14,6 +15,11 @@ project's ACC client (read-only; `--no-live` skips this). It runs under the proj
 (a running sync -> exit 1, nothing done) and writes `name_sync` only if the ACC connection is
 unchanged (else exit 2; `--dry-run` writes nothing); prints counts and what stays unnamed
 (labels, never ids). Exit 1 also when every live read failed and no stored log was read.
+
+`party-names` names companies and roles (the "What counts as NYA" picker, submittal parties)
+from every stored RFI activity log (`history_names.party_names`; DB only, no ACC): written to
+`submittal_lookups` as source "history", never over a payload / admin / export name. Prints
+counts (no names, no ids). `--dry-run` writes nothing. Exit 0 ok, 2 unknown project.
 """
 from __future__ import annotations
 
@@ -180,6 +186,32 @@ def names_from_history(store, project_id: str, client=None, dry_run: bool = Fals
             "stillUnnamed": _still_unnamed(catalog, left_f, left_o), "dryRun": dry_run}
 
 
+def party_names(store, project_id: str, dry_run: bool = False) -> dict:
+    """Company / role names from every stored RFI activity log (DB only). Unknown project ->
+    KeyError. Returns counts: logs read, names found and (would be) written per kind."""
+    from backend.store import plan_party_names
+
+    _need_project(store, project_id)
+    logs = store.received_backlog(project_id, "", 2 ** 31 - 1)  # "" matches no stored hash
+    found: history_names.PartyNames = {k: {} for k in history_names.PARTY_KINDS}
+    for rid in sorted(logs):
+        found = history_names.merge_party_names(found, history_names.party_names(logs[rid]))
+    lookups = store.get_submittal_lookups(project_id)
+    written = {}
+    for kind in history_names.PARTY_KINDS:
+        if dry_run:
+            _, written[kind] = plan_party_names(lookups.get(f"{kind}_names") or {},
+                                                found[kind], history_names.PARTY_SOURCE)
+        else:
+            written[kind] = (store.set_party_names(project_id, kind, found[kind],
+                                                   history_names.PARTY_SOURCE)
+                             if found[kind] else 0)
+    return {"projectId": project_id, "logsRead": len(logs),
+            "companiesFound": len(found["company"]), "rolesFound": len(found["role"]),
+            "companiesWritten": written["company"], "rolesWritten": written["role"],
+            "dryRun": dry_run}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m backend.catalog_cli",
@@ -196,6 +228,10 @@ def main(argv: list[str] | None = None) -> int:
                       help="example RFIs read per unnamed field or option (default 6)")
     hist.add_argument("--no-live", action="store_true",
                       help="stored activity logs only; no ACC calls")
+    party = sub.add_parser("party-names",
+                           help="name companies and roles from stored RFI activity logs")
+    party.add_argument("--project", required=True, help="the project id")
+    party.add_argument("--dry-run", action="store_true", help="report only; change nothing")
     args = parser.parse_args(argv)
 
     pool = None
@@ -203,6 +239,8 @@ def main(argv: list[str] | None = None) -> int:
         store, pool = _store_from_env()
         if args.cmd == "discover":
             out = discover(store, args.project)
+        elif args.cmd == "party-names":
+            out = party_names(store, args.project, dry_run=args.dry_run)
         else:
             out = names_from_history(store, args.project, dry_run=args.dry_run,
                                      per=args.per, live=not args.no_live)

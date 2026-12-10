@@ -387,6 +387,8 @@ class _Run:
         # custom field/option names read from activity logs (recorded once, after the fields)
         self.history_fields: history_names.FieldNames = {}
         self.history_options: history_names.OptionNames = {}
+        # company / role names seen in the activity logs read (`history_names.party_names`)
+        self.history_parties: history_names.PartyNames = {}
         self._comments_strikes = 0  # consecutive refused comment reads (breaker)
         self._comments_off = False
         self.inaccessible: set[str] = set()  # RFIs ACC refused as not visible (this run)
@@ -454,8 +456,7 @@ class _Run:
             defn = cproject.received_definition(self.store, self.pid)
             compiled = chistory.compile_received(defn, ctx)
             if not isinstance(compiled, CompileError):
-                self.received = (compiled, cproject.received_hash(
-                    defn, ctx.tag_sets, ctx.catalog.version, ctx.connection_user_id))
+                self.received = (compiled, cproject.received_hash_for(defn, ctx))
         except Exception:  # noqa: BLE001 - the sync-end re-derivation retries
             logger.exception("sync %s %s: received definition not loaded", self.pid, self.kind)
 
@@ -1302,11 +1303,16 @@ class _Run:
         """Name custom fields/options from the activity logs this run read (`history_names`;
         also when the field list changed: a name remembered earlier may now have its row).
         Fenced first. Never fails the run: any error is one warning."""
-        if not (self.history_fields or self.history_options
+        if not (self.history_fields or self.history_options or self.history_parties
                 or self.counts.get("fields_changed")):
             return
         t = time.monotonic()
         self.guard()
+        self.record_party_names()
+        if not (self.history_fields or self.history_options
+                or self.counts.get("fields_changed")):
+            self.timed("history_names", t)
+            return
         try:
             out = history_names.apply(self.store, self.pid, self.history_fields,
                                       self.history_options)
@@ -1322,6 +1328,24 @@ class _Run:
                            self.pid, self.kind, error_text(e, limit=200))
             self.warn("field names from activity history not updated")
         self.timed("history_names", t)
+
+    def record_party_names(self) -> None:
+        """Company / role names from the activity logs this run read, into
+        `submittal_lookups` as source "history" (`store.set_party_names`: an unchanged name
+        writes nothing). Never fails the run: any error is one warning."""
+        if not self.history_parties:
+            return
+        try:
+            n = history_names.store_party_names(self.store, self.pid, self.history_parties)
+            if n:
+                self.add("party_names_from_history", n)
+            self.history_parties = {}
+        except Fenced:
+            raise
+        except Exception as e:  # noqa: BLE001 - names are best-effort
+            logger.warning("sync %s %s: company / role names not recorded: %s", self.pid,
+                           self.kind, error_text(e, limit=200))
+            self.warn("company and role names from activity history not updated")
 
     # ------------------------------------------------------------ lookups
 
@@ -1620,6 +1644,15 @@ class _Run:
             return
         self.history_fields = history_names.merge_latest(self.history_fields, fields)
         self.history_options = history_names.merge_latest(self.history_options, options)
+        try:
+            parties = history_names.party_names(entries)
+        except Exception:  # noqa: BLE001 - names are best-effort
+            logger.exception("sync %s: company / role names in the activity log of %s skipped",
+                             self.pid, rid)
+            return
+        if any(parties.values()):
+            self.history_parties = history_names.merge_party_names(self.history_parties,
+                                                                   parties)
 
     def _with_nya_now(self, row: dict, user_id: str | None) -> bool:
         """Group 1 on current data: open and NYA involved now (`involved_fn`, else the fallback

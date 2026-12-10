@@ -19,8 +19,10 @@ from typing import Literal
 
 from backend.activity import _mentions
 from backend.conditions import fields as F
-from backend.conditions.model import (_UNREADABLE, CompileError, ConditionContext, Leaf, Node,
-                                      _describe_leaf, _field_name, kind_of, parse, validate)
+from backend.conditions.model import (_UNREADABLE, CONNECTION_REF, NYA_REF, CompileError,
+                                      ConditionContext, Leaf, Node, _describe_leaf, _field_name,
+                                      kind_of, parse, validate)
+from backend.nya_parties import ENTRY_DAY
 from backend.conditions.tags import Finding, find, find_labels, findings_key, normalize
 from backend.rfi_rules import is_terminal
 
@@ -150,18 +152,33 @@ def _leaf_test(leaf: Leaf, kind: str | None, ctx: ConditionContext,
         if op != "in":
             raise AssertionError(op)  # validate rejects it
         ids = set()
+        nya = None  # the typed "What counts as NYA" part (`{"ref": "nya"}` with a document)
         for v in leaf.values:
-            if v == {"ref": "connection"}:
+            if v == CONNECTION_REF or v == NYA_REF:
+                # the connection keeps its untyped matching (today's rule, byte for byte)
                 if ctx.connection_user_id:
                     ids.add(ctx.connection_user_id)
+                if v == NYA_REF and ctx.nya is not None:
+                    nya = ctx.nya
             else:
                 ids.add(v["person"])
-        if not ids:
-            return _false
-        if people_match == "mentions":  # activity-history semantics (`activity._mentions`)
-            return lambda d: any(_mentions(v, i) for v in F.raw_values(d, key, kind=ik)
-                                 for i in ids)
-        return lambda d: not ids.isdisjoint(F.person_ids(F.raw_values(d, key, kind=ik)))
+        nested = people_match == "mentions"
+        if nested:  # activity-history semantics (`activity._mentions`)
+            def legacy(d):
+                return any(_mentions(v, i) for v in F.raw_values(d, key, kind=ik) for i in ids)
+        else:
+            def legacy(d):
+                return not ids.isdisjoint(F.person_ids(F.raw_values(d, key, kind=ik)))
+        if nya is None:
+            return legacy if ids else _false
+        today = ctx.now_pt.date()
+
+        def typed(d):
+            if ids and legacy(d):
+                return True
+            day = ENTRY_DAY.get() or today
+            return nya.matches(F.raw_values(d, key, kind=ik), day, nested=nested)
+        return typed
 
     if kind == "date":
         return _date_test(leaf, ctx)
@@ -600,9 +617,12 @@ def search_hint(cond: dict, ctx: ConditionContext) -> dict:
         if lf.field == "status":
             values = list(dict.fromkeys(lf.values))
         elif lf.field == "assignedTo":
+            if NYA_REF in lf.values and ctx.nya is not None:
+                continue  # companies, roles and members: ACC's filter can't say that
+            refs = (CONNECTION_REF, NYA_REF)
             values = list(dict.fromkeys(
-                ctx.connection_user_id if v == {"ref": "connection"} else v["person"]
-                for v in lf.values if v != {"ref": "connection"} or ctx.connection_user_id))
+                ctx.connection_user_id if v in refs else v["person"]
+                for v in lf.values if v not in refs or ctx.connection_user_id))
             if not values:
                 continue
         else:

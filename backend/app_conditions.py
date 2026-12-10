@@ -702,8 +702,7 @@ def try_received(t: TryRequest) -> dict:
     if not rows:
         return {"count": 0, "pending": 0, "examples": [], "errors": []}
     pid, cctx = t.ctx.pid, t.cctx
-    new_hash = cproject.received_hash(defn, cctx.tag_sets, cctx.catalog.version,
-                                      cctx.connection_user_id)
+    new_hash = cproject.received_hash_for(defn, cctx)
     current = t.views.received_spec(cctx)
     # the backlog lists materialised in-scope rows first; a scope being updated may differ
     limit = len(t.views.live_rfis()) if stale else len(rows)

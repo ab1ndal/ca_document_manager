@@ -143,6 +143,9 @@ from backend.store import (
     StoredSubmittal,
     check_kind_state_fields,
     check_lookup_lists,
+    check_party_names,
+    keep_history_names,
+    plan_party_names,
     check_state_kind,
     check_sync_item_kind,
     KindsChanged,
@@ -242,7 +245,7 @@ class InMemoryLock:
 SYNC_LOCK_KINDS = ("rfi", "submittal")
 # app_config keys of a kind that name platform ids: cleared on a platform project change (as
 # PostgresStore._PLATFORM_KIND_CONFIG_KEYS)
-PLATFORM_KIND_CONFIG_KEYS = ("nya_parties:submittal",)
+PLATFORM_KIND_CONFIG_KEYS = ("nya_parties:submittal", "nya_parties", "nya_parties_known")
 
 class InMemoryStore:
     """Full Store protocol in memory. One `threading.Lock` stands in for DB transactions."""
@@ -4408,12 +4411,24 @@ class InMemoryStore:
             return {name: copy.deepcopy(v[0]) for (p, name), v in sorted(self._sub_lookups.items())
                     if p == project_id}
 
+    def set_party_names(self, project_id, kind, names, source) -> int:
+        check_party_names(kind, source)
+        name = f"{kind}_names"
+        with self._lock:
+            old = self._sub_lookups.get((project_id, name))
+            data, n = plan_party_names(old[0] if old else {}, names, source)
+            if n:
+                self._sub_lookups[(project_id, name)] = (data, old[1] if old else self.now())
+        return n
+
     def set_submittal_lookups(self, project_id, lists, *, now) -> bool:
         check_lookup_lists(lists)
         changed = False
         with self._lock:
             for name, data in lists.items():
                 old = self._sub_lookups.get((project_id, name))
+                if name in ("company_names", "role_names"):
+                    data = keep_history_names(old[0] if old else None, data)
                 if old is None or old[0] != (data or {}):
                     self._sub_lookups[(project_id, name)] = (copy.deepcopy(data or {}), now)
                     changed = True
@@ -5034,7 +5049,7 @@ _GENERATION_NEUTRAL = frozenset({
     "submittal_detail_due", "submittal_current_sigs", "set_submittal_files",
     "submittal_files_due", "submittal_live_ids", "mark_submittals_deleted",
     "find_submittals_by_number", "submittal_numbers", "set_submittal_scope",
-    "set_submittal_lookups", "set_kind_state", "set_submittal_detail_state",
+    "set_submittal_lookups", "set_party_names", "set_kind_state", "set_submittal_detail_state",
     # kind-addressed reads (Task 3)
     "item_versions", "item_rows_versioned", "item_view_rows", "item_group_counts",
     "item_scope_ids", "item_health", "item_rows_live",

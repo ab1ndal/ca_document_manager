@@ -139,6 +139,9 @@ from backend.store import (
     SubmittalUpsert,
     check_kind_state_fields,
     check_lookup_lists,
+    check_party_names,
+    keep_history_names,
+    plan_party_names,
     check_state_kind,
     check_sync_item_kind,
     KindsChanged,
@@ -165,7 +168,7 @@ CELL_LOCK_HOLDER_CLASS = 5  # per-holder xact lock serialising cell lock acquire
 _SYNC_LOCK_CLASSES = {"rfi": SYNC_LOCK_CLASS, "submittal": SUBMITTAL_SYNC_LOCK_CLASS}
 # app_config keys of a kind that name platform ids (ACC company / role ids): cleared with the
 # platform lookups when the platform project changes
-_PLATFORM_KIND_CONFIG_KEYS = ("nya_parties:submittal",)
+_PLATFORM_KIND_CONFIG_KEYS = ("nya_parties:submittal", "nya_parties", "nya_parties_known")
 _OPEN = list(OPEN_STATUSES)
 # A StoredRfi read: `rfis r` with its derived row's involvement columns (migration 12), so
 # every query reading `_RFI_COLS` selects `FROM {_RFI_FROM}` and qualifies its rfis columns
@@ -6252,11 +6255,33 @@ class PostgresStore:
                                 " WHERE project_id = %s ORDER BY list", (project_id,)).fetchall()
         return dict(rows)
 
+    def set_party_names(self, project_id, kind, names, source) -> int:
+        check_party_names(kind, source)
+        name = f"{kind}_names"
+        with self._tx() as conn:
+            row = conn.execute("SELECT data FROM submittal_lookups"
+                               " WHERE project_id = %s AND list = %s FOR UPDATE",
+                               (project_id, name)).fetchone()
+            data, n = plan_party_names(row[0] if row else {}, names, source)
+            if not n:
+                return 0
+            conn.execute(
+                "INSERT INTO submittal_lookups AS l (project_id, list, data, read_at)"
+                " VALUES (%s, %s, %s, %s) ON CONFLICT (project_id, list) DO UPDATE SET"
+                " data = excluded.data", (project_id, name, Jsonb(data), self.now()))
+        return n
+
     def set_submittal_lookups(self, project_id, lists, *, now) -> bool:
         check_lookup_lists(lists)
         changed = False
         with self._tx() as conn:
             for name in sorted(lists):
+                if name in ("company_names", "role_names"):
+                    row = conn.execute("SELECT data FROM submittal_lookups"
+                                       " WHERE project_id = %s AND list = %s FOR UPDATE",
+                                       (project_id, name)).fetchone()
+                    lists = {**lists, name: keep_history_names(row[0] if row else None,
+                                                               lists[name])}
                 changed |= conn.execute(
                     "INSERT INTO submittal_lookups AS l (project_id, list, data, read_at)"
                     " VALUES (%s, %s, %s, %s) ON CONFLICT (project_id, list) DO UPDATE SET"

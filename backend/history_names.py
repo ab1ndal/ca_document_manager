@@ -259,3 +259,58 @@ def unnamed(catalog: dict) -> tuple[set[str], set[tuple[str, str]]]:
     options = {(r["field_key"], r["option_id"]) for r in catalog["options"]
                if not catalog_display_name(r)}
     return fields, options
+
+
+# ---------------------------------------------------------------- company / role names
+
+PARTY_KINDS = ("company", "role")
+PARTY_SOURCE = "history"  # `store.PARTY_NAME_SOURCES`: below export, above learned
+_PARTY_DEPTH = 8
+
+PartyNames = dict[str, dict[str, str]]  # kind -> {id: name}
+
+
+def party_names(entries: Iterable) -> PartyNames:
+    """`{"company": {id: name}, "role": {id: name}}` from every `{id, name, type: company|role}`
+    object anywhere in the activity entries (snapshots, differences); the entry with the
+    latest `published` wins per id (entries without a readable time count as oldest). Pure."""
+    stamped: dict[tuple[str, str], tuple[str, str]] = {}
+
+    def walk(value, published: str, depth: int) -> None:
+        if depth > _PARTY_DEPTH:
+            return
+        if isinstance(value, dict):
+            kind = str(value.get("type") or "").strip().lower()
+            pid, name = value.get("id"), value.get("name")
+            if kind in PARTY_KINDS and isinstance(pid, (str, int)) and isinstance(name, str):
+                pid, name = str(pid).strip(), " ".join(name.split())
+                if pid and name and name != pid:
+                    have = stamped.get((kind, pid))
+                    if have is None or published >= have[0]:
+                        stamped[(kind, pid)] = (published, name)
+            for v in value.values():
+                if isinstance(v, (dict, list)):
+                    walk(v, published, depth + 1)
+        elif isinstance(value, list):
+            for v in value:
+                walk(v, published, depth + 1)
+
+    for entry in entries or []:
+        if isinstance(entry, dict):
+            walk(entry, norm_ts(entry.get("published")) or "", 0)
+    out: PartyNames = {k: {} for k in PARTY_KINDS}
+    for (kind, pid), (_, name) in sorted(stamped.items()):
+        out[kind][pid] = name
+    return out
+
+
+def merge_party_names(a: PartyNames, b: PartyNames) -> PartyNames:
+    """`b` over `a` (b = entries read later)."""
+    return {k: {**(a or {}).get(k, {}), **(b or {}).get(k, {})} for k in PARTY_KINDS}
+
+
+def store_party_names(store, project_id: str, names: PartyNames) -> int:
+    """Write harvested names as source "history" (`store.set_party_names`: never over a
+    payload / admin / export name). Returns the names added or changed."""
+    return sum(store.set_party_names(project_id, kind, names.get(kind) or {}, PARTY_SOURCE)
+               for kind in PARTY_KINDS if names.get(kind))
