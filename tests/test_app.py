@@ -2759,7 +2759,7 @@ def test_rfi_detail_route(env):
     assert r.status_code == 200
     body = r.json()
     assert set(body) == {"rfi", "typeName", "customFields", "receivedByNyaAt", "nyaReviewDue",
-                         "attachmentNames", "attachments", "hasDetail", "activity",
+                         "respondedByNyaAt", "nyaAwaiting", "attachmentNames", "attachments", "hasDetail", "activity",
                          "comments", "involvement"}
     assert body["activity"] is None and body["comments"] is None  # not read by a sync yet
     assert body["rfi"]["question"] == rfi["question"]

@@ -26,6 +26,7 @@ const RFI = {
 const DETAIL = {
   rfi: RFI,
   receivedByNyaAt: "2026-11-02T17:00:00Z",
+  nyaAwaiting: true,
   attachments: [{ name: "SK-1.pdf", ref: "a1", kind: "response", responseId: "x1" }, { name: "plan.pdf", ref: "a2" }],
   comments: [{ at: "2026-11-04T17:00:00Z", who: "Ann Lee", text: "Thanks" }],
   activity: [{ at: "2026-11-03T17:00:00Z", who: "Ann Lee", action: "answered", changes: [] }],
