@@ -1000,3 +1000,20 @@ def test_rounds_on_unreopened_rfi_keeps_merge(store, rounds_on, tmp_path, monkey
     code, body, _t, _ = _run(monkeypatch, store, ["--project", P, "--xlsx", path,
                                                   "--merge-rounds"], capsys)
     assert code == 0 and body["counts"]["roundsMerged"] == 1
+
+
+def test_rounds_later_round_listed_alone_keeps_its_row_key(store, rounds_on, tmp_path,
+                                                           monkeypatch, capsys):
+    """NYA took part in round 2 only: the one listed row is `<id>~2`, never the bare id."""
+    rfis, people, col = setup(store)
+    a = rfis["01007"]["id"]
+    store.upsert_rfi_rounds(P, {a: [rr.RfiRound(1, None, "first", None, None),
+                                    rr.RfiRound(2, R2, "log", R2, R2)]})
+    listed = rr.listed_rounds(a, store.rfi_round_inputs(P, [a])[a].get("rounds") or ())
+    assert [v.round_no for v in listed] == [2]
+    path = write_recd_log(tmp_path / "l.xlsx", [("01007", "AM", datetime(2026, 10, 2))])
+    code, body, text, _ = _run(monkeypatch, store, ["--project", P, "--xlsx", path,
+                                                    "--confirm", "--by", BY], capsys)
+    assert code == 0 and body["written"] == 1
+    assert _ids(rfis, people, store, col) == {rr.row_key(a, 2): [people["AM"]]}
+    assert a not in text

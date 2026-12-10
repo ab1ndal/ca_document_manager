@@ -511,8 +511,8 @@ def _plan_round_rows(rfi_id: str, number: str, group: list[LogRow], info: dict,
 def round_infos(store, project_id: str, rfi_ids) -> dict[str, dict]:
     """{rfi id: {"listed": [RoundView], "received": round 1's Received}} of the RFIs among
     `rfi_ids` with stored rounds (`store.rfi_round_ids`), from one bulk
-    `store.rfi_round_inputs` read; RFIs with fewer than two listed rounds are left out (their
-    one row is the bare id, as today)."""
+    `store.rfi_round_inputs` read; RFIs listing round 1 alone are left out (their one row is
+    the bare id, as today); a later round listed alone keeps its row key."""
     from backend.rfi_rounds import listed_rounds
 
     wanted = set(rfi_ids)
@@ -520,7 +520,9 @@ def round_infos(store, project_id: str, rfi_ids) -> dict[str, dict]:
     out: dict[str, dict] = {}
     for rid, inputs in store.rfi_round_inputs(project_id, ids).items():
         listed = listed_rounds(rid, inputs.get("rounds") or ())
-        if len(listed) >= 2:
+        # only round 1 listed: its row is the bare id, as today; anything else (two or
+        # more rounds, a later round alone, none listed) maps through the round keys
+        if [v.round_no for v in listed] != [1]:
             out[rid] = {"listed": listed, "received": inputs.get("receivedAt")}
     return out
 
@@ -562,7 +564,7 @@ def plan(rows: list[LogRow], marks: list[dict], people: list[dict],
             continue
         rfi = live[0]
         info = (rounds or {}).get(rfi["id"])
-        if info is not None and len(info["listed"]) >= 2:
+        if info is not None:
             entries.extend(_plan_round_rows(rfi["id"], rfi["number"] or shown, group, info,
                                             stored, late_values, round_lists))
             continue
