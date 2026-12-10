@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+// (the NYA picker moved to "What counts as NYA"; its own tests render it directly)
 // Setup "Document types": RFIs and Submittals as equal rows (switches, the last one on stays on),
 // the ACC read check (never run / refused in words with "Turn off ..."), the NYA company / role
 // picker (names only, preview before saving, a timeout that may have saved) and each type's NYA
@@ -35,6 +36,13 @@ function apiWith({ get, put, post } = {}) {
     put: vi.fn(put ?? (() => Promise.resolve({}))),
     post: vi.fn(post ?? (() => Promise.resolve({}))),
   };
+}
+
+function showPicker(api) {
+  const onChanged = vi.fn().mockResolvedValue(null);
+  const onToast = vi.fn();
+  const out = render(<NyaPartiesPicker api={api} companyKnown={null} onToast={onToast} />);
+  return { ...out, onChanged, onToast };
 }
 
 function show(project, api, props = {}) {
@@ -207,7 +215,7 @@ describe("DocumentTypesSection: the ACC read check", () => {
 describe("DocumentTypesSection: NYA's company or role", () => {
   it("lists names with their context only, never an id", async () => {
     const api = apiWith();
-    const { container } = show(ON, api);
+    const { container } = render(<NyaPartiesPicker api={api} companyKnown={null} onToast={vi.fn()} />);
     expect(await screen.findByText("Unnamed company 1")).toBeTruthy();
     expect(api.get).toHaveBeenCalledWith("/settings/nya-parties?kind=submittal", expect.anything());
     expect(screen.getByText("Seen with Jane Doe, Raj Patel · e.g. 00280, 00311")).toBeTruthy();
@@ -221,7 +229,7 @@ describe("DocumentTypesSection: NYA's company or role", () => {
   });
 
   it("says only the connected person is matched when NYA's company is unknown", async () => {
-    show(ON, apiWith({ get: () => Promise.resolve({ ...PARTIES, companyKnown: false }) }));
+    render(<NyaPartiesPicker api={apiWith({ get: () => Promise.resolve({ ...PARTIES, companyKnown: false }) })} companyKnown={null} onToast={vi.fn()} />);
     expect(
       await screen.findByText(
         "Only submittals assigned to the connected person are matched; add NYA's company or role in setup."
@@ -243,7 +251,7 @@ describe("DocumentTypesSection: NYA's company or role", () => {
     first.unmount();
     const options = OPTIONS.map((o) => ({ ...o, kind: "company" }));
     const company = options[0];
-    show(ON, apiWith({ get: () => Promise.resolve({ ...PARTIES, options, companyKnown: false, parties: [{ name: company.name, ref: company.ref }] }) }));
+    showPicker(apiWith({ get: () => Promise.resolve({ ...PARTIES, options, companyKnown: false, parties: [{ name: company.name, ref: company.ref }] }) }));
     expect(await screen.findByText("Unnamed company 1")).toBeTruthy();
     expect(screen.queryByText(/Only submittals assigned to the connected person/)).toBeNull();
   });
@@ -256,7 +264,7 @@ describe("DocumentTypesSection: NYA's company or role", () => {
           : Promise.resolve(PARTIES),
       put: () => Promise.resolve({ version: 5, parties: [], marked: 12, unmarked: 0, regrouped: 3, rescoped: 0 }),
     });
-    show(ON, api);
+    showPicker(api);
     fireEvent.click(await screen.findByRole("checkbox", { name: /Unnamed company 2/ }));
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     const dialog = await screen.findByRole("dialog");
@@ -279,7 +287,7 @@ describe("DocumentTypesSection: NYA's company or role", () => {
       get: (path) => (path.includes("/preview") ? Promise.resolve({ marked: 1, unmarked: 0 }) : Promise.resolve(PARTIES)),
       put: () => Promise.reject(err),
     });
-    const out = show(ON, api);
+    const out = showPicker(api);
     fireEvent.click(await screen.findByRole("checkbox", { name: /Unnamed company 1/ }));
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     const dialog = await screen.findByRole("dialog");
@@ -436,7 +444,7 @@ describe("NyaPartiesPicker: the filter", () => {
 
   it("searches, counts, pins a chosen option the filter hides, Esc and Clear reset", async () => {
     const api = apiWith({ get: () => Promise.resolve({ ...PARTIES, options: MANY, parties: [{ name: "Unnamed company 1", ref: "0.v" }] }) });
-    const { container } = show(ON, api);
+    const { container } = showPicker(api);
     const box = await screen.findByRole("searchbox", { name: "Filter the companies, roles and people" });
     expect(screen.getByText(/^8 · 1 selected$/)).toBeTruthy();
     // every kind is known here (all unnamed): the kind chips with counts
@@ -459,7 +467,7 @@ describe("NyaPartiesPicker: the filter", () => {
   it("kind chips and Selected narrow the list; named options come first, kinds unknown = no kind chips", async () => {
     const options = [...MANY.slice(0, 7), { ref: "7.v", name: "Ann Lee", seenWith: [], examples: [] }];
     const api = apiWith({ get: () => Promise.resolve({ ...PARTIES, options }) });
-    const { container } = show(ON, api);
+    const { container } = showPicker(api);
     await screen.findByRole("searchbox");
     expect(listed(container)[0]).toBe("Ann Lee");
     expect(screen.queryByRole("button", { name: /^Roles/ })).toBeNull();

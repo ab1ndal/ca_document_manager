@@ -80,16 +80,27 @@ def round_start(received_at: datetime | None, open_round_at: datetime | None) ->
     return max(known) if known else None
 
 
-def answered_as_reviewer(data: dict, user_id: str | None, since: datetime | None) -> bool:
+def answer_ids(user_id) -> frozenset:
+    """The answerers as a set: `user_id` is one id (today: the connected account), None, or a
+    collection of ids (`nya_parties.answerers` with D5 on)."""
+    if not user_id:
+        return frozenset()
+    if isinstance(user_id, str):
+        return frozenset((user_id,))
+    return frozenset(u for u in user_id if u)
+
+
+def answered_as_reviewer(data: dict, user_id, since: datetime | None) -> bool:
     """#53: NYA's account (`user_id`) is not an assignee and wrote a response created at/after
     `since`. Always False without a `user_id` or a `since`: an unknown round start (history not
     read yet) keeps the RFI with NYA rather than counting an answer of an earlier round (an RFI
     reopened before it was first stored)."""
-    if (not user_id or since is None
-            or user_id in (extract_columns(data).get("assigned_ids") or [])):
+    ids = answer_ids(user_id)
+    if (not ids or since is None
+            or ids & set(extract_columns(data).get("assigned_ids") or [])):
         return False
     for r in data.get("responses") or []:
-        if not isinstance(r, dict) or r.get("createdBy") != user_id:
+        if not isinstance(r, dict) or r.get("createdBy") not in ids:
             continue
         try:
             at = parse_ts(r.get("createdAt"))

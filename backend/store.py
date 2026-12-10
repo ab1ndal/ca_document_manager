@@ -165,12 +165,15 @@ CONDITIONS_MODES = ("legacy", "shadow", "conditions")
 # `item_kind_state` (its own version), the other two in app_config like the RFI documents.
 SUBMITTAL_SCOPE_KEY = "scope:submittal"
 SETTINGS_KEYS = ("scope", "received:rfi", "tag_sets:rfi", SUBMITTAL_SCOPE_KEY,
-                 "tag_sets:submittal", "nya_parties:submittal")
+                 "tag_sets:submittal", "nya_parties:submittal", "nya_parties")
 SETTINGS_AUDIT_ACTIONS = {"scope": "scope_updated", "received:rfi": "received_updated",
                           "tag_sets:rfi": "tag_sets_updated",
                           SUBMITTAL_SCOPE_KEY: "submittal_scope_updated",
                           "tag_sets:submittal": "tag_sets_updated",
-                          "nya_parties:submittal": "nya_parties_updated"}
+                          "nya_parties:submittal": "nya_parties_updated",
+                          "nya_parties": "nya_parties_updated"}
+# `put_settings_docs(audit=...)` default: one row per document (SETTINGS_AUDIT_ACTIONS)
+AUDIT_PER_KEY = object()
 # settings documents that cannot be emptied (a scope always has a condition)
 SETTINGS_REQUIRED = ("scope", SUBMITTAL_SCOPE_KEY)
 ScopeFn = Callable[[dict], bool]
@@ -629,6 +632,61 @@ def check_lookup_lists(lists: dict) -> None:
         raise ValueError(f"unknown submittal lookup lists {bad}")
 
 
+# Company / role names in `submittal_lookups` (`company_names` / `role_names`, entries
+# `{"name", "source"}`): a name is written by `set_party_names` only over one of the same or a
+# lower rank. "history" = the RFI activity log (`history_names.party_names`).
+PARTY_NAME_SOURCES = {"learned": 0, "history": 1, "export": 2, "admin": 3, "payload": 4}
+PARTY_NAME_KINDS = ("company", "role")
+
+
+def party_name_rank(source) -> int:
+    return PARTY_NAME_SOURCES.get(source, -1) if isinstance(source, str) else -1
+
+
+def check_party_names(kind, source) -> None:
+    if kind not in PARTY_NAME_KINDS:
+        raise ValueError(f"unknown party kind {kind!r}")
+    if source not in PARTY_NAME_SOURCES:
+        raise ValueError(f"unknown party name source {source!r}")
+
+
+def plan_party_names(stored: dict, names: dict, source: str) -> tuple[dict, int]:
+    """(the new name list, names added or changed): `stored` + `names` from `source`, each
+    written over the same or a lower rank; blank ids / names ignored."""
+    rank = PARTY_NAME_SOURCES[source]
+    out = dict(stored or {})
+    changed = 0
+    for pid, name in (names or {}).items():
+        pid = str(pid or "").strip()
+        name = " ".join(str(name or "").split())
+        if not pid or not name:
+            continue
+        have = out.get(pid)
+        have_src = have.get("source") if isinstance(have, dict) else None
+        if isinstance(have, dict) and party_name_rank(have_src) > rank:
+            continue
+        new = {"name": name, "source": source}
+        if have != new:
+            out[pid] = new
+            changed += 1
+    return out, changed
+
+
+def keep_history_names(stored: dict | None, new: dict | None) -> dict:
+    """A replaced `company_names` / `role_names` list (the submittal sync rebuilds it from
+    payload > admin > export > learned) keeping the stored "history" names it would drop: an id
+    the new list leaves out or names only as "learned" keeps its history name."""
+    out = dict(new or {})
+    for pid, v in (stored or {}).items():
+        if not (isinstance(v, dict) and v.get("source") == "history"):
+            continue
+        have = out.get(pid)
+        if have is None or (isinstance(have, dict) and party_name_rank(have.get("source"))
+                            < PARTY_NAME_SOURCES["history"]):
+            out[pid] = dict(v)
+    return out
+
+
 def submittal_stored_data(data: dict) -> dict:
     """The record JSON as stored: the raw payload's per-user keys removed (Task 5 strips them
     too; the store never keeps them whoever wrote the row)."""
@@ -721,8 +779,8 @@ def submittal_file_names(files) -> tuple[int, tuple[str, ...]]:
 SUBMITTAL_HEALTH_KEYS = ("detail_unread", "detail_failing", "files_failing", "gone",
                          "inaccessible", "revision_rows_missing")
 # app_config keys without a `:submittal` suffix that are submittal view inputs too (moved
-# into the submittal context part of `view_generation`; none in this release)
-SUBMITTAL_SHARED_CONFIG_KEYS: tuple[str, ...] = ()
+# into the submittal context part of `view_generation`): "What counts as NYA" and its members
+SUBMITTAL_SHARED_CONFIG_KEYS: tuple[str, ...] = ("nya_parties", "nya_parties_known")
 
 
 def check_view_kind(kind) -> None:
@@ -2358,6 +2416,17 @@ class Store(Protocol):
         SETTINGS_REQUIRED document (`scope`, `scope:submittal`) of None -> ValueError. Unknown project -> KeyError. Returns the new version."""
         ...
 
+    def put_settings_docs(self, project_id: str, writes: list[tuple[str, Any, int]], by: str,
+                          *, audit: Any = AUDIT_PER_KEY) -> list[int]:
+        """`put_settings_doc` for several documents `(key, value, expected_version)` in ONE
+        transaction: any stale version -> StaleSettings, nothing written. `audit`: the default
+        writes each key's own row; `(action, detail)` writes that one row instead; None writes
+        none (bookkeeping on a document already audited). A value of None (not for
+        SETTINGS_REQUIRED keys) clears the document: read back as "never saved" (value None)
+        with its version still moving on, so a stale writer stays stale (the NYA-parties
+        rollback to no setting). Returns the new versions."""
+        ...
+
     # received-by v2 (beside the legacy `receivedAt`, which it never touches)
     def set_received_v2(self, project_id: str,
                         values: dict[str, tuple[datetime | None, str]]) -> None:
@@ -2646,7 +2715,17 @@ class Store(Protocol):
     def set_submittal_lookups(self, project_id: str, lists: dict[str, dict], *,
                               now: datetime) -> bool:
         """Replace the given SUBMITTAL_LOOKUP_LISTS (others ValueError); True when one
-        changed (an unchanged list writes nothing)."""
+        changed (an unchanged list writes nothing). `company_names` / `role_names` keep the
+        stored "history" names the new list leaves out or names only as "learned"
+        (`keep_history_names`, read under the row lock)."""
+        ...
+
+    def set_party_names(self, project_id: str, kind: str, names: dict[str, str],
+                        source: str) -> int:
+        """Company / role names (`kind` in PARTY_NAME_KINDS, `source` in PARTY_NAME_SOURCES,
+        else ValueError) into `submittal_lookups` `<kind>_names`, each written only over a
+        name of the same or a lower rank (`plan_party_names`), under the row lock. Returns
+        how many names were added or changed (0: nothing written)."""
         ...
 
     def get_kind_state(self, project_id: str, kind: str) -> dict:
@@ -2946,7 +3025,10 @@ class Store(Protocol):
     def try_sync_lock(self, project_id: str, *, timeout: float | None = None
                       ) -> ContextManager[SyncLock | None]:
         """The project's sync lock, or None when another session holds it. `timeout` bounds
-        the wait for the lock's own connection (None: the pool default); giving up -> None."""
+        the wait for the lock's own connection (None: the pool default); giving up -> None.
+        Stores taking `kind=` also take `share=<a held SyncLock>`: the lock is taken on that
+        lock's own session (no second connection; the holder of both locks still has a
+        working connection on a CLI's two-connection pool)."""
         ...
 
     # projects, members, audit (`by` = the acting user's upn; unknown project -> KeyError)

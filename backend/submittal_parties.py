@@ -15,9 +15,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import date, datetime
 from typing import Callable, Iterable
+from zoneinfo import ZoneInfo
 
+from backend import nya_parties
 from backend.submittal_rules import NyaParties
+
+PT = ZoneInfo("America/Los_Angeles")
 
 KIND = "submittal"
 CONFIG_KEY = "nya_parties:submittal"
@@ -48,9 +53,26 @@ def normalize_setup(value) -> NyaParties:
     return frozenset(_pairs(value))
 
 
-def setup_parties(store, project_id: str) -> NyaParties:
-    """The parties a PM added in setup (config `nya_parties:submittal`)."""
-    return frozenset(_pairs(store.get_settings_doc(project_id, CONFIG_KEY).get("value")))
+def setup_parties(store, project_id: str, *, today: date | None = None) -> NyaParties:
+    """The parties a PM added in setup: the shared "What counts as NYA" document
+    (`nya_parties.DOC_KEY`, resolved: picks, people added and the picked companies' members
+    counting `today`, the connection left to the account parties) when it is saved, else the
+    old config `nya_parties:submittal` (expand only: it stays readable until the first save of
+    the shared document)."""
+    nya = nya_parties.load(store, project_id)
+    if nya is None:
+        return frozenset(_pairs(store.get_settings_doc(project_id, CONFIG_KEY).get("value")))
+    day = today if today is not None else datetime.now(PT).date()
+    return frozenset(p for p in nya.parties(day) if p != ("user", nya.connection))
+
+
+def setup_from_doc(store, project_id: str, doc, *, today: date | None = None) -> NyaParties:
+    """`setup_parties` for a proposed "What counts as NYA" document (a preview / confirm):
+    its resolved parties counting `today`, without the connection (nya_parties.BadDoc when it
+    can't be used)."""
+    nya = nya_parties.load(store, project_id, doc=nya_parties.check_doc(doc))
+    day = today if today is not None else datetime.now(PT).date()
+    return frozenset(p for p in nya.parties(day) if p != ("user", nya.connection))
 
 
 def account_parties(store, project_id: str) -> NyaParties:

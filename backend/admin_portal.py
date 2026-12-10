@@ -219,6 +219,7 @@ AUDIT_LABELS: dict[str, str] = {
     "tag_set_moves_confirmed": "Tag change confirmed (RFIs moved)",
     "submittal_scope_updated": "Submittal scope changed",
     "nya_parties_updated": "NYA submittal parties changed",
+    "nya_member_found": "NYA person found",
     "increment_rules_rebuilt": "Increment rules rebuilt",
     "view_rules_to_presets": "View rules stored as presets",
     "view_rules_expanded": "View presets written as conditions",
@@ -354,7 +355,8 @@ AUDIT_GROUPS: dict[str, tuple[str, ...]] = {
         "highlight_rule_updated", "highlight_rule_enabled", "highlight_rule_disabled",
         "highlight_rule_deleted", "highlight_rule_reordered", "highlight_rules_migrated",
         "highlight_source_set", "log_layouts_set", "submittal_scope_updated",
-        "nya_parties_updated", "log_review_days_set", "review_business_days_set", "review_time_set",
+        "nya_parties_updated", "nya_member_found", "log_review_days_set",
+        "review_business_days_set", "review_time_set",
         "overdue_by_set"),
     "Fields": (
         "field_updated", "option_updated", "fields_imported", "internal_column_created",

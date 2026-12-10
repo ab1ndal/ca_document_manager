@@ -61,7 +61,7 @@ from typing import Any, Callable
 from fastapi import Body, Depends, FastAPI, Query, Request
 from fastapi.responses import JSONResponse, Response
 
-from backend import item_kinds, submittal_parties, sync_core
+from backend import item_kinds, nya_parties, submittal_parties, sync_core
 from backend.access import allowed
 from backend.acc.fields import STATUS_OPTIONS, VIEW_ONLY_KEYS
 from backend.api_deps import (KindOff, ProjectCtx, iso, json_response, project_access,
@@ -702,8 +702,7 @@ def try_received(t: TryRequest) -> dict:
     if not rows:
         return {"count": 0, "pending": 0, "examples": [], "errors": []}
     pid, cctx = t.ctx.pid, t.cctx
-    new_hash = cproject.received_hash(defn, cctx.tag_sets, cctx.catalog.version,
-                                      cctx.connection_user_id)
+    new_hash = cproject.received_hash_for(defn, cctx)
     current = t.views.received_spec(cctx)
     # the backlog lists materialised in-scope rows first; a scope being updated may differ
     limit = len(t.views.live_rfis()) if stale else len(rows)
@@ -1489,13 +1488,15 @@ def _rederive_counts(out: dict | None) -> dict:
 
 
 def _save_kind_settings(store, ctx: ProjectCtx, kind: str, key: str, value,
-                        expected_version: int, *, rederive: dict | None = None
+                        expected_version: int, *, rederive: dict | None = None,
+                        audit: tuple[str, dict] | None = None
                         ) -> tuple[int, dict, str | None] | JSONResponse:
     """Write a non-RFI kind's settings document and re-derive its stored items, under the
     KIND's sync lock (class 4 for submittals; never the RFI lock, so a running RFI sync never
     blocks it, and a running submittal sync never interleaves with it), waiting up to
     `SUBMITTAL_SETTINGS_LOCK_WAIT` (busy -> 409 `sync_running`, nothing written). The
-    re-derive is store only (`apply_rules(kind=...)`, NYA's parties from the store). Returns
+    re-derive is store only (`apply_rules(kind=...)`, NYA's parties from the store). `audit`:
+    `(action, detail)` written instead of the key's own row (one row per save). Returns
     (version, counts, warning) or the error response."""
     warning = None
     with sync_core.waiting_sync_lock(store, ctx.pid, lambda sec: _settings_sleep(sec),
@@ -1505,8 +1506,12 @@ def _save_kind_settings(store, ctx: ProjectCtx, kind: str, key: str, value,
         if held is None:
             return _err("sync_running", 409)
         try:
-            version = store.put_settings_doc(ctx.pid, key, value, expected_version,
-                                             ctx.user.upn)
+            if audit is None:
+                version = store.put_settings_doc(ctx.pid, key, value, expected_version,
+                                                 ctx.user.upn)
+            else:
+                version = store.put_settings_docs(ctx.pid, [(key, value, expected_version)],
+                                                  ctx.user.upn, audit=audit)[0]
         except StaleSettings as e:
             return _stale_kind_settings(store, ctx.pid, key, kind, e)
         except KeyError:
@@ -1858,6 +1863,10 @@ def _parties_doc(store, pid: str, *, fresh: bool = False) -> dict:
     from stored parties (names, seen-with users, example numbers; never a raw id) and whether
     the last sync could tell NYA's own company / role."""
     doc = store.get_settings_doc(pid, NYA_PARTIES_KEY)
+    shared = _shared_nya_doc(store, pid)
+    if shared is not None:  # moved: the shared "What counts as NYA" picks, read only
+        doc = {"version": shared["version"],
+               "value": [{"kind": p["kind"], "id": p["id"]} for p in shared["value"]["picks"]]}
     options, version, shown = _party_names(store, pid, fresh=fresh)
     refs = {o["key"]: f"{i}.{version}" for i, o in enumerate(options)}
     current = sorted(submittal_parties.normalize_setup(doc.get("value")),
@@ -1870,7 +1879,22 @@ def _parties_doc(store, pid: str, *, fresh: bool = False) -> dict:
         "options": [{"ref": refs[o["key"]], "kind": o["key"][0], "name": o["name"],
                      "seenWith": o["seenWith"], "examples": o["examples"]} for o in options],
         "companyKnown": submittal_parties.stored_company_role_known(store, pid),
+        "movedToShared": shared is not None,
     }
+
+
+def _shared_nya_doc(store, pid: str) -> dict | None:
+    """The saved shared "What counts as NYA" document (`{version, value}`), or None while it
+    was never saved (the old submittal routes still work then). An unusable one counts as
+    saved (the old routes stay closed) with no picks."""
+    stored = nya_parties.stored_doc(store, pid)
+    if stored.get("value") is None:
+        return None
+    try:
+        value = nya_parties.check_doc(stored["value"])
+    except nya_parties.BadDoc:
+        value = {"picks": []}
+    return {"version": stored["version"], "value": value}
 
 
 def _resolve_refs(store, pid: str, refs, *, fresh: bool = False):
@@ -1970,6 +1994,7 @@ def _add_review_days_routes(app: FastAPI) -> None:
 
 
 def _add_nya_parties_routes(app: FastAPI) -> None:
+    _add_shared_nya_routes(app)
     path = "/api/projects/{pid}/settings/nya-parties"
 
     @app.get(path)
@@ -1987,6 +2012,8 @@ def _add_nya_parties_routes(app: FastAPI) -> None:
         if isinstance(kind, JSONResponse):
             return kind
         store = request.app.state.store
+        if _shared_nya_doc(store, ctx.pid) is not None:
+            return _err("moved_to_shared", 409)
         got = _resolve_refs(store, ctx.pid, [r for r in refs.split(",") if r])
         if isinstance(got, JSONResponse):
             return got
@@ -2007,6 +2034,8 @@ def _add_nya_parties_routes(app: FastAPI) -> None:
         if not isinstance(body, dict) or not _is_int(body.get("version")):
             return _bad("version and refs are required")
         store = request.app.state.store
+        if _shared_nya_doc(store, ctx.pid) is not None:
+            return _err("moved_to_shared", 409)
         got = _resolve_refs(store, ctx.pid, body.get("refs"), fresh=True)
         if isinstance(got, JSONResponse):
             return got
@@ -2014,26 +2043,69 @@ def _add_nya_parties_routes(app: FastAPI) -> None:
         before = submittal_parties.setup_parties(store, ctx.pid)
         after = frozenset(keys)
         value = [{"kind": k, "id": i} for k, i in sorted(after)]
-        saved = _save_kind_settings(store, ctx, kind, NYA_PARTIES_KEY, value, body["version"],
-                                    rederive={"removed_setup": before - after})
-        if isinstance(saved, JSONResponse):
-            return saved
-        version, counts, warning = saved
-        forget_generation(ctx.pid)  # the read-back below sees the new value (fresh)
 
         def named(ks) -> list[str]:
             return sorted((_party_name(k, shown) for k in ks), key=str.casefold)
 
-        try:
-            store.add_audit(ctx.pid, ctx.user.upn, "nya_parties_updated", {
-                "before": [{"kind": k, "id": i} for k, i in sorted(before)], "after": value,
-                "addedNames": named(after - before), "removedNames": named(before - after),
-                **counts})
-        except Exception:  # noqa: BLE001 - the save stands (the settings write is audited)
-            logger.warning("project %s: nya_parties audit not written", ctx.pid,
-                           exc_info=True)
+        # one audit row per save (the settings write's own, with the names)
+        saved = _save_kind_settings(store, ctx, kind, NYA_PARTIES_KEY, value, body["version"],
+                                    rederive={"removed_setup": before - after},
+                                    audit=("nya_parties_updated", {
+                                        "before": [{"kind": k, "id": i}
+                                                   for k, i in sorted(before)],
+                                        "after": value, "addedNames": named(after - before),
+                                        "removedNames": named(before - after)}))
+        if isinstance(saved, JSONResponse):
+            return saved
+        version, counts, warning = saved
+        forget_generation(ctx.pid)  # the read-back below sees the new value (fresh)
         out = {"version": version, "parties": _parties_doc(store, ctx.pid, fresh=True)["parties"],
                **counts}
         if warning is not None:
             out["warning"] = warning
         return _json(out)
+
+
+def _add_shared_nya_routes(app: FastAPI) -> None:
+    """"What counts as NYA" (`backend/nya_settings.py`), shared by RFIs and submittals:
+    GET the setting, POST `/preview` with a proposed `{doc}` (nothing written), PUT
+    `{version, doc, previewHash}` (409 `preview_stale` / `stale_settings` / `sync_running`,
+    422 `bad_settings`). PM / Admin (`edit_settings`)."""
+    from backend import nya_settings
+
+    path = "/api/projects/{pid}/settings/nya"
+
+    def refused(e: "nya_settings.Refused") -> JSONResponse:
+        return _err(e.code, e.status, **({"detail": e.message} if e.message != e.code else {}))
+
+    @app.get(path)
+    def get_shared_nya(request: Request,
+                       ctx: ProjectCtx = Depends(project_access("edit_settings"))):
+        return _json(nya_settings.current(request.app.state.store, ctx.pid))
+
+    @app.post(path + "/preview")
+    def preview_shared_nya(request: Request, body: Any = Body(None),
+                           ctx: ProjectCtx = Depends(project_access("edit_settings"))):
+        if not isinstance(body, dict) or not isinstance(body.get("doc"), dict):
+            return _bad("doc is required")
+        try:
+            return _json(nya_settings.preview(request.app.state.store, ctx.pid, body["doc"]))
+        except nya_settings.Refused as e:
+            return refused(e)
+
+    @app.put(path)
+    def put_shared_nya(request: Request, body: Any = Body(None),
+                       ctx: ProjectCtx = Depends(project_access("edit_settings"))):
+        if (not isinstance(body, dict) or not isinstance(body.get("doc"), dict)
+                or not _is_int(body.get("version"))
+                or not isinstance(body.get("previewHash"), str)):
+            return _bad("version, doc and previewHash are required")
+        store = request.app.state.store
+        try:
+            out = nya_settings.apply(store, ctx.pid, body["doc"], version=body["version"],
+                                     preview_hash=body["previewHash"], by=ctx.user.upn,
+                                     sleep=lambda sec: _settings_sleep(sec))
+        except nya_settings.Refused as e:
+            return refused(e)
+        forget_generation(ctx.pid)
+        return _json({**out, "setting": nya_settings.current(store, ctx.pid)})

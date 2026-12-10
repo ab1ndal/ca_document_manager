@@ -17,6 +17,7 @@ scope changes (`apply_rules(kind="submittal")`, store only, never a source).
 from __future__ import annotations
 
 import copy
+import dataclasses
 import hashlib
 import json
 import logging
@@ -24,6 +25,7 @@ import threading
 from collections.abc import Callable
 from datetime import datetime
 
+from backend import item_kinds, nya_parties
 from backend.acc.fields import VALUE_LIST_KEYS
 from backend.catalog import load_catalog
 from backend.conditions.engine import compile
@@ -155,13 +157,17 @@ def needs_value_lists(conds) -> bool:
     return False
 
 
+_STORED = object()  # `context(nya=...)` default: the stored document
+
+
 def context(store, project_id: str, *, catalog=None, now: datetime | None = None,
-            only_for=None, kind: str = KIND) -> ConditionContext:
+            only_for=None, kind: str = KIND, nya=_STORED) -> ConditionContext:
     """The project's condition context; one store read for each part. `catalog` defaults to the
     project catalog with Discipline/Category as option lists of the stored values (a read of
     every stored RFI). `only_for`: the conditions the context will compile; when none of them
     uses a value-list field the bare catalog is used (same `version`, so hashes are equal).
-    Another kind: that kind's catalog (no value lists) and tag sets."""
+    Another kind: that kind's catalog (no value lists) and tag sets. `nya`: "What counts as
+    NYA" (`nya_parties.NyaSet`; default the stored document, None while absent)."""
     if kind != KIND:
         identity = store.get_acc_identity(project_id)
         return ConditionContext(
@@ -169,7 +175,8 @@ def context(store, project_id: str, *, catalog=None, now: datetime | None = None
             tag_sets=load_tag_sets(store, project_id, kind=kind),
             connection_user_id=(identity or {}).get("user_id") or None,
             people_names=store.get_people(project_id),
-            now_pt=now if now is not None else datetime.now(PT), kind=kind)
+            now_pt=now if now is not None else datetime.now(PT), kind=kind,
+            nya=_load_nya(store, project_id, identity, nya))
     if catalog is None:
         catalog = load_catalog(store, project_id)
         if only_for is None or needs_value_lists(only_for):
@@ -180,7 +187,18 @@ def context(store, project_id: str, *, catalog=None, now: datetime | None = None
         tag_sets=load_tag_sets(store, project_id),
         connection_user_id=(identity or {}).get("user_id") or None,
         people_names=store.get_people(project_id),
-        now_pt=now if now is not None else datetime.now(PT))
+        now_pt=now if now is not None else datetime.now(PT),
+        nya=_load_nya(store, project_id, identity, nya))
+
+
+def _load_nya(store, project_id: str, identity, nya):
+    """The context's `NyaSet`: the stored "What counts as NYA" (None while it is absent),
+    `nya` when the caller passes a resolved set (a preview), None when it passes None."""
+    if nya is not _STORED:
+        return nya
+    return nya_parties.load(store, project_id,
+                            connection_id=(identity or {}).get("user_id") or None,
+                            identity_read=False)
 
 
 # ---------------------------------------------------------------- hashes
@@ -194,21 +212,46 @@ def _hash(what: str, payload, cond: dict | None, tag_sets, catalog_version,
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
 
-def scope_hash(cond: dict, tag_sets, catalog_version, user_id) -> str:
+def scope_hash(cond: dict, tag_sets, catalog_version, user_id, *, nya=None,
+               today=None) -> str:
     """Changes with the scope, a tag set it uses, the catalog version or the connected user;
-    the rows' `in_scope` is current while `projects.scope_hash` equals it."""
-    return _hash("scope", cond, cond, tag_sets, catalog_version, user_id)
+    the rows' `in_scope` is current while `projects.scope_hash` equals it. `nya`: the
+    context's `NyaSet`; its hash (as of `today`) joins only when the scope uses
+    `{"ref": "nya"}` and the set is saved (otherwise today's hash, byte for byte)."""
+    h = _hash("scope", cond, cond, tag_sets, catalog_version, user_id)
+    if nya is not None and nya_parties.uses_nya_ref(cond):
+        h = hashlib.sha1(f"{h}:nya:{nya.hash(today)}".encode()).hexdigest()
+    return h
 
 
-def received_hash(defn: dict, tag_sets, catalog_version, user_id) -> str:
+def received_hash(defn: dict, tag_sets, catalog_version, user_id, *,
+                  nya=None, today=None) -> str:
     """As `scope_hash`, for a "Received by NYA" definition (`rfi_derived.received_def_hash`).
     The condition is hashed in its full `{v, kind, root}` form, so a bare root and the same
     condition written in full give one hash (saving an unchanged definition re-derives
-    nothing)."""
+    nothing). `nya`: the context's `NyaSet`; its hash joins only when the definition uses
+    `{"ref": "nya"}` and the set is saved (otherwise the hash is today's, byte for byte); it
+    is taken as of `today` (Pacific), so a removal day passing re-derives."""
     cond = _received_condition(defn)
     if isinstance(defn, dict) and cond is not None:
         defn = {**defn, "condition": cond}
-    return _hash("received", defn, cond, tag_sets, catalog_version, user_id)
+    h = _hash("received", defn, cond, tag_sets, catalog_version, user_id)
+    if nya is not None and nya_parties.uses_nya_ref(cond):
+        h = hashlib.sha1(f"{h}:nya:{nya.hash(today)}".encode()).hexdigest()
+    return h
+
+
+def received_hash_for(defn: dict, ctx: ConditionContext) -> str:
+    """`received_hash` of `defn` in `ctx` (tag sets, catalog, connection, NYA set)."""
+    return received_hash(defn, ctx.tag_sets, ctx.catalog.version, ctx.connection_user_id,
+                         nya=ctx.nya, today=_ctx_day(ctx))
+
+
+def _ctx_day(ctx: ConditionContext):
+    """The Pacific day a context judges removal days by (its `now_pt`)."""
+    now = getattr(ctx, "now_pt", None)
+    return now.astimezone(PT).date() if isinstance(now, datetime) and now.tzinfo else (
+        now.date() if isinstance(now, datetime) else None)
 
 
 # ---------------------------------------------------------------- scope
@@ -235,7 +278,8 @@ def _kind_scope_predicate(store, project_id: str, ctx, kind: str
     if compiled.time_dependent:
         return CompileError((SCOPE_NOT_TIMED,))
     return compiled.matches, scope_hash(cond, ctx.tag_sets, ctx.catalog.version,
-                                        ctx.connection_user_id)
+                                        ctx.connection_user_id, nya=ctx.nya,
+                                        today=_ctx_day(ctx))
 
 
 def scope_predicate(store, project_id: str, ctx: ConditionContext | None = None, *,
@@ -258,7 +302,8 @@ def scope_predicate(store, project_id: str, ctx: ConditionContext | None = None,
     if compiled.time_dependent:
         return CompileError((SCOPE_NOT_TIMED,))
     return compiled.matches, scope_hash(cond, ctx.tag_sets, ctx.catalog.version,
-                                        ctx.connection_user_id)
+                                        ctx.connection_user_id, nya=ctx.nya,
+                                        today=_ctx_day(ctx))
 
 
 def ensure_scope(store, project_id: str, ctx: ConditionContext | None = None, *,
@@ -348,25 +393,84 @@ def _scope_rows(store, project_id: str, ctx: ConditionContext, got
 
 # ---------------------------------------------------------------- received re-derivation
 
-def _received_rule(store, project_id: str, ctx: ConditionContext):
-    """The compiled received definition and its hash, or a `CompileError` (returned)."""
-    defn = received_definition(store, project_id)
+def _received_rule(store, project_id: str, ctx: ConditionContext, defn: dict | None = None):
+    """The compiled received definition (`defn`, else the stored one) and its hash, or a
+    `CompileError` (returned)."""
+    if defn is None:
+        defn = received_definition(store, project_id)
     compiled = compile_received(defn, ctx)
     if isinstance(compiled, CompileError):
         return compiled
-    return compiled, received_hash(defn, ctx.tag_sets, ctx.catalog.version,
-                                   ctx.connection_user_id)
+    return compiled, received_hash_for(defn, ctx)
+
+
+def rederive_received_dry_run(store, project_id: str, ctx: ConditionContext | None = None, *,
+                              defn: dict | None = None
+                              ) -> dict[str, tuple[datetime | None, datetime | None]] | CompileError:
+    """What re-deriving "Received by NYA" would change, writing nothing (the NYA-parties
+    preview): every RFI with stored activity entries evaluated with `defn` (else the stored
+    definition) in `ctx` (pass `context(..., nya=<proposed set>)`), compared with its stored
+    `received_at_v2`. Returns `rfi_id -> (stored, new)` for the RFIs whose history time
+    differs (a None -> time: newly found in history), or the `CompileError` (returned)."""
+    if ctx is None:
+        ctx = context(store, project_id)
+    rule = _received_rule(store, project_id, ctx, defn)
+    if isinstance(rule, CompileError):
+        return rule
+    compiled = rule[0]
+    entries = store.received_backlog(project_id, "", 2 ** 31 - 1)  # "" matches no stored hash
+    stored = store.rfi_received(project_id, list(entries))
+    out: dict[str, tuple[datetime | None, datetime | None]] = {}
+    for rid, log in entries.items():
+        before = (stored.get(rid) or {}).get("receivedAtV2")
+        after = received_at(log, compiled)
+        if before != after:
+            out[rid] = (before, after)
+    return out
+
+
+def preview_marks(store, project_id: str, ctx: ConditionContext, *, defn: dict
+                  ) -> tuple[list[str], list[str]] | CompileError:
+    """What applying `defn` in `ctx` would mark, writing nothing (the NYA-parties preview):
+    `(newly, moved)`. `newly`: the unmarked live RFIs the apply's two passes would mark: a
+    received date found in history (re-derived, else the stored one: `set_received_v2`
+    marks every date it writes) or the rule on current data (`refresh_involvement`).
+    `moved`: RFIs whose stored received date would change. Sorted ids."""
+    rule = _received_rule(store, project_id, ctx, defn)
+    if isinstance(rule, CompileError):
+        return rule
+    diff = rederive_received_dry_run(store, project_id, ctx, defn=defn)
+    if isinstance(diff, CompileError):
+        return diff
+    rows = store.list_rfis(project_id)
+    derived = store.get_rfi_derived(project_id, [d["id"] for d in rows]) if rows else {}
+    newly = []
+    for data in rows:
+        rid = data["id"]
+        e = derived.get(rid) or {}
+        if e.get("nyaFirstSeenAt") is not None:
+            continue
+        received = diff[rid][1] if rid in diff else e.get("receivedAtV2")
+        if received is not None or rule[0].matches(copy.deepcopy(data)):
+            newly.append(rid)
+    moved = sorted(r for r, (b, _a) in diff.items() if b is not None)
+    return sorted(newly), moved
 
 
 def rederive_received(store, project_id: str, limit: int | None = REDERIVE_BATCH,
-                      ctx: ConditionContext | None = None) -> int:
+                      ctx: ConditionContext | None = None, *, dry_run: bool = False,
+                      defn: dict | None = None):
     """Re-derive "Received by NYA" (v2) from stored activity entries (DB only, never ACC) for
     at most `limit` RFIs (None: every one, in batches of REDERIVE_BATCH until none is left)
     whose `received_def_hash` differs from the current definition's, in scope first. Stores
     the history time (None when no entry matches; the definition's fallback applies when
     read, `history.received_value`) with the hash. Returns the RFIs written; an unusable
     definition writes nothing (0, warning). The legacy `receivedAt` is never touched. `ctx`:
-    a context the caller already built (else one is built)."""
+    a context the caller already built (else one is built). `dry_run`: nothing written,
+    returns `rederive_received_dry_run(..., defn=defn)` (changed ids -> (stored, new); `limit`
+    ignored)."""
+    if dry_run:
+        return rederive_received_dry_run(store, project_id, ctx, defn=defn)
     if ctx is None:
         ctx = context(store, project_id)
     rule = _received_rule(store, project_id, ctx)
@@ -417,7 +521,15 @@ def involvement_predicate(store, project_id: str, ctx: ConditionContext | None =
     rule = _received_rule(store, project_id, ctx)
     if isinstance(rule, CompileError):
         return rule
-    return rule[0].matches, f"{rule[1]}{GROUP_RULE_TAG}"
+    return rule[0].matches, involvement_hash(rule[1], ctx)
+
+
+def involvement_hash(received: str, ctx: ConditionContext) -> str:
+    """`projects.involvement_hash`: the received hash + `GROUP_RULE_TAG`, + the NYA set's
+    hash only while "What counts as NYA" is saved (`ctx.nya`; absent: today's value, so no
+    project regroups for this release)."""
+    h = f"{received}{GROUP_RULE_TAG}"
+    return h if ctx.nya is None else f"{h}:n{ctx.nya.hash(_ctx_day(ctx))[:16]}"
 
 
 def involvement_current(store, project_id: str, ctx: ConditionContext | None = None, *,
@@ -469,9 +581,16 @@ def apply_rules(store, project_id: str, ctx: ConditionContext | None = None, *,
     Returns `{"received_rederived", "marked", "regrouped", "rescoped"}`. Submittals: see
     `apply_submittal_rules` (`kw` goes there; the caller holds the SUBMITTAL sync lock)."""
     if kind != KIND:
+        if not kw.get("dry_run") and item_kinds.RFI not in item_kinds.enabled_kinds(
+                _project(store, project_id)):
+            note_members(store, project_id)  # RFIs off: the submittal pass notes members
         return apply_submittal_rules(store, project_id, ctx, **kw)
     if ctx is None:
         ctx = context(store, project_id)
+    if ctx.nya is not None and note_members(store, project_id):
+        # members found / left join the set used below (the catalog is kept)
+        ctx = dataclasses.replace(ctx, nya=nya_parties.load(
+            store, project_id, connection_id=ctx.connection_user_id, identity_read=False))
     got = involvement_predicate(store, project_id, ctx)
     stale = (isinstance(got, CompileError)
              or got[1] != _project(store, project_id).get("involvement_hash"))
@@ -482,6 +601,19 @@ def apply_rules(store, project_id: str, ctx: ConditionContext | None = None, *,
             "regrouped": int(inv.get("regrouped", 0)), "rescoped": int(rescoped or 0)}
 
 
+def note_members(store, project_id: str) -> bool:
+    """`nya_parties.note_members` (members found / left, audited `nya_member_found`) under the
+    caller's sync lock; True when the remembered members changed. Never fails the pass."""
+    try:
+        before = nya_parties.known_members(store, project_id)
+        found = nya_parties.note_members(store, project_id,
+                                         today=datetime.now(PT).date())
+        return bool(found) or nya_parties.known_members(store, project_id) != before
+    except Exception:  # noqa: BLE001 - bookkeeping only: the rules still apply
+        logger.warning("project %s: NYA members not noted", project_id, exc_info=True)
+        return False
+
+
 # ---------------------------------------------------------------- submittal rules
 
 def _stored_scope_fn(store, project_id: str) -> ScopeFn:
@@ -489,6 +621,18 @@ def _stored_scope_fn(store, project_id: str) -> ScopeFn:
     that can't be used keeps them (new items count in)."""
     out = {item.id for item, _ in store.submittal_rederive_rows(project_id) if not item.in_scope}
     return lambda data: (data or {}).get("id") not in out
+
+
+def preview_submittal_parties(store, project_id: str, doc, *,
+                              removed_picks=frozenset(), now=None) -> dict:
+    """The submittal half of the NYA-parties preview: `apply_submittal_rules(dry_run=True)`
+    with NYA's parties from the proposed document `doc` (`removed_picks`: picks the proposal
+    drops, whose marks the confirm would undo; never members who left). Nothing written."""
+    from backend import submittal_parties
+
+    setup = submittal_parties.setup_from_doc(store, project_id, doc)
+    return apply_submittal_rules(store, project_id, setup=sorted(setup),
+                                 removed_setup=frozenset(removed_picks), dry_run=True, now=now)
 
 
 def submittal_scope_fn(store, project_id: str, ctx: ConditionContext | None = None
@@ -510,7 +654,8 @@ def apply_submittal_rules(store, project_id: str, ctx: ConditionContext | None =
     responded dates and scope flag from its stored parties and revisions, with NYA's parties
     = the stored account parties ∪ the setup parties (`setup`: a new setup value, else the
     stored config). `removed_setup`: setup parties just removed (their marks are undone where
-    nothing else holds them). Then stores the party-set and scope hashes. `dry_run`: counts
+    nothing else holds them); a real pass on the stored setup adds the stored
+    `pendingRemovals` and clears them once done. Then stores the party-set and scope hashes. `dry_run`: counts
     only, nothing written. **The caller holds the submittal sync lock** (class 4) unless
     `dry_run`. Returns `{"marked", "unmarked", "regrouped", "rescoped", "revisionRows"}`
     (`revisionRows`: the revision rows planned, migration 26)."""
@@ -518,6 +663,12 @@ def apply_submittal_rules(store, project_id: str, ctx: ConditionContext | None =
     from backend.sync_submittals import rederive_submittals
 
     _project(store, project_id)
+    pending = frozenset()
+    if not dry_run and setup is None:
+        # removed picks a confirm stored (`pendingRemovals`): undone here, then cleared
+        pending = nya_parties.pending_removals(nya_parties.stored_doc(store, project_id)
+                                               .get("value"))
+        removed_setup = frozenset(removed_setup) | pending
     if setup is None:
         setup_set = submittal_parties.setup_parties(store, project_id)
         nya = submittal_parties.stored_nya_parties(store, project_id)
@@ -533,6 +684,8 @@ def apply_submittal_rules(store, project_id: str, ctx: ConditionContext | None =
         if h is not None:
             fields["scope_hash"] = h
         store.set_kind_state(project_id, SUBMITTAL, **fields)
+        if pending:
+            nya_parties.clear_pending(store, project_id, pending)
     return {k: int(out.get(k, 0))
             for k in ("marked", "unmarked", "regrouped", "rescoped", "revisionRows")}
 

@@ -14,9 +14,11 @@ from backend.conditions import engine
 from backend.conditions.engine import Compiled
 from backend.conditions.model import (CONDITION_VERSION, CompileError, ConditionContext, Group,
                                       kind_of, leaves, parse)
+from backend.conditions.fields import PT
+from backend.nya_parties import ENTRY_DAY
 from backend.rfi_columns import parse_ts
 
-__all__ = ["DEFAULT_RECEIVED", "LEGACY_RECEIVED", "RECEIVED_LEAF_KINDS",
+__all__ = ["DEFAULT_RECEIVED", "LEGACY_RECEIVED", "NYA_RECEIVED", "RECEIVED_LEAF_KINDS",
            "check_received_definition", "compile_received", "received_at", "received_value"]
 
 RECEIVED_LEAF_KINDS = ("status", "options", "people")
@@ -30,6 +32,52 @@ DEFAULT_RECEIVED: dict = {
                           {"field": "coReviewers", "op": "in",
                            "values": [{"ref": "connection"}]}]},
     "fallback": ["openedAt", "createdAt"]}
+# The default rule over "What counts as NYA" (`{"ref": "nya"}`): the confirm of the shared
+# NYA-parties setting switches a stored rule to it (`nya_ref_rule`). Not the default for
+# projects without a stored rule: `DEFAULT_RECEIVED` is hashed into their stored received /
+# involvement hashes, so changing it would re-derive and regroup every such project.
+NYA_RECEIVED: dict = {
+    "v": 1, "kind": "rfi", "when": WHEN,
+    "condition": {"any": [{"field": "assignedTo", "op": "in", "values": [{"ref": "nya"}]},
+                          {"field": "coReviewers", "op": "in", "values": [{"ref": "nya"}]}]},
+    "fallback": ["openedAt", "createdAt"]}
+
+
+def nya_ref_rule(defn: dict) -> tuple[dict, bool]:
+    """`defn` with every `{"ref": "connection"}` people value replaced by `{"ref": "nya"}`
+    (other values kept), and whether anything changed (a rule without such a value: False,
+    the RFIs won't change)."""
+    import copy
+
+    out = copy.deepcopy(defn)
+    changed = False
+    stack = [out]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            if isinstance(item.get("values"), list):
+                new = [{"ref": "nya"} if v == {"ref": "connection"} else v for v in item["values"]]
+                if new != item["values"]:
+                    changed = True
+                    item["values"] = _dedupe(new)  # one nya ref, order kept
+            stack.extend(v for v in item.values() if isinstance(v, (dict, list)))
+        elif isinstance(item, list):
+            stack.extend(item)
+    return out, changed
+
+
+def _dedupe(values: list) -> list:
+    import json
+
+    seen, out = set(), []
+    for v in values:
+        k = json.dumps(v, sort_keys=True)
+        if k not in seen:
+            seen.add(k)
+            out.append(v)
+    return out
+
+
 # The assignee-only rule every project had before closed RFIs in the views; migration 12 pins
 # it (as a literal, `db._LEGACY_RECEIVED_JSON`) for existing projects without a stored rule.
 LEGACY_RECEIVED: dict = {
@@ -142,9 +190,16 @@ def received_at(activities, compiled: Compiled) -> datetime | None:
             at = parse_ts(entry.get("published"))
         except (TypeError, ValueError):
             continue
-        if at is None or (best is not None and at >= best) or not _holds(entry, compiled):
+        if at is None or (best is not None and at >= best):
             continue
-        best = at
+        # people taken out of "What counts as NYA" count only for entries up to their day
+        token = ENTRY_DAY.set(at.astimezone(PT).date() if at.tzinfo else at.date())
+        try:
+            held = _holds(entry, compiled)
+        finally:
+            ENTRY_DAY.reset(token)
+        if held:
+            best = at
     return best
 
 

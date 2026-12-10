@@ -139,10 +139,14 @@ from backend.store import (
     SUBMITTAL_DERIVED_COLS,
     SUBMITTAL_SCOPE_KEY,
     SUBMITTAL_SYNC_EXTRA_COLS,
+    AUDIT_PER_KEY,
     SETTINGS_REQUIRED,
     StoredSubmittal,
     check_kind_state_fields,
     check_lookup_lists,
+    check_party_names,
+    keep_history_names,
+    plan_party_names,
     check_state_kind,
     check_sync_item_kind,
     KindsChanged,
@@ -242,7 +246,7 @@ class InMemoryLock:
 SYNC_LOCK_KINDS = ("rfi", "submittal")
 # app_config keys of a kind that name platform ids: cleared on a platform project change (as
 # PostgresStore._PLATFORM_KIND_CONFIG_KEYS)
-PLATFORM_KIND_CONFIG_KEYS = ("nya_parties:submittal",)
+PLATFORM_KIND_CONFIG_KEYS = ("nya_parties:submittal", "nya_parties", "nya_parties_known")
 
 class InMemoryStore:
     """Full Store protocol in memory. One `threading.Lock` stands in for DB transactions."""
@@ -501,6 +505,13 @@ class InMemoryStore:
         c = self._conns.get(connection_id)
         ident = c["identity"] if c else None
         return ident["user_id"] if ident else None
+
+    def _answer_set(self, project_id):
+        """D5: as Postgres, read once before the batch (`nya_parties.answers_set`; None unless
+        `answersByPeople` is on; errors propagate)."""
+        from backend import nya_parties
+
+        return nya_parties.answers_set(self, project_id)
 
     def _candidate_user(self, project_id) -> str | None:
         """The connected user of the row's own project."""
@@ -3152,6 +3163,10 @@ class InMemoryStore:
     # ------------------------------------------------------------ rfis
 
     def _upsert(self, project_id, rows: Iterable[dict], detail: bool, scope, involved) -> int:
+        from backend import nya_parties
+
+        rows = list(rows)
+        answer_set = self._answer_set(project_id) if rows else None
         user = self._candidate_user(project_id)
         now = self.now()
         derived = self._derived.setdefault(project_id, {})
@@ -3172,7 +3187,7 @@ class InMemoryStore:
                 old.columns["status"], cols["status"], old.row_updated_at,
                 stored.get("open_round_at"))
             grp = view_group(cols["status"], inv, inv and answered_as_reviewer(
-                data, user, round_start(None if old is None else stored.get("received_v2"), orr)))
+                data, nya_parties.answerers(answer_set, user), round_start(None if old is None else stored.get("received_v2"), orr)))
             if old is None:
                 became = now if (sc if scope is None else enters_with_nya(
                     grp, is_new=True, prev_group=None, prev_deleted=False)) else None
@@ -3518,6 +3533,9 @@ class InMemoryStore:
             return changed
 
     def refresh_involvement(self, project_id, involved, involvement_hash) -> dict:
+        from backend import nya_parties
+
+        answer_set = self._answer_set(project_id)  # as Postgres: before the transaction
         with self._lock:
             self._need_project(project_id)
             user = self._identity_user(project_id)
@@ -3533,7 +3551,8 @@ class InMemoryStore:
                 if orr is None and r.columns["status"] in OPEN_STATUSES:
                     orr = last_open_round_at(e.get("acts"))  # #53: as Postgres
                 grp = view_group(r.columns["status"], inv, inv and answered_as_reviewer(
-                    r.data, user, round_start(e.get("received_v2"), orr)))
+                    r.data, nya_parties.answerers(answer_set, user),
+                    round_start(e.get("received_v2"), orr)))
                 if inv and e.get("nya_first_seen_at") is None:
                     marked += 1
                 if e.get("view_group") != grp:
@@ -3573,27 +3592,42 @@ class InMemoryStore:
             return self._settings_doc(project_id, key)
 
     def put_settings_doc(self, project_id, key, value, expected_version, by) -> int:
-        check_settings_key(key)
-        if key in SETTINGS_REQUIRED and value is None:
-            raise ValueError("scope cannot be empty")
+        return self._put_settings_docs(project_id, [(key, value, expected_version)], by)[0]
+
+    def put_settings_docs(self, project_id, writes, by, *, audit=AUDIT_PER_KEY) -> list[int]:
+        return self._put_settings_docs(project_id, writes, by, audit=audit)
+
+    def _put_settings_docs(self, project_id, writes, by, *, audit=AUDIT_PER_KEY) -> list[int]:
+        for key, value, _ in writes:
+            check_settings_key(key)
+            if key in SETTINGS_REQUIRED and value is None:
+                raise ValueError("scope cannot be empty")
         with self._lock:
             self._need_project(project_id)
-            cur = self._settings_doc(project_id, key)
-            if cur["version"] != expected_version:
-                raise StaleSettings(cur["version"], cur["value"])
-            version = cur["version"] + 1
-            if key == "scope":
-                p = self._projects[project_id]
-                p["scope"], p["scope_version"] = copy.deepcopy(value), version
-            elif key == SUBMITTAL_SCOPE_KEY:
-                self._put_kind_state(project_id, "submittal",
-                                     {"scope": value, "scope_version": version}, by)
-            else:
-                self._config[(project_id, key)] = {"version": version,
-                                                   "value": copy.deepcopy(value)}
-            self._audit_add(project_id, by, SETTINGS_AUDIT_ACTIONS[key],
-                            {"before": cur["value"], "after": value})
-            return version
+            for key, _, expected_version in writes:  # all checked before any write
+                cur = self._settings_doc(project_id, key)
+                if cur["version"] != expected_version:
+                    raise StaleSettings(cur["version"], cur["value"])
+            out = []
+            for key, value, _ in writes:
+                cur = self._settings_doc(project_id, key)
+                version = cur["version"] + 1
+                if key == "scope":
+                    p = self._projects[project_id]
+                    p["scope"], p["scope_version"] = copy.deepcopy(value), version
+                elif key == SUBMITTAL_SCOPE_KEY:
+                    self._put_kind_state(project_id, "submittal",
+                                         {"scope": value, "scope_version": version}, by)
+                else:
+                    self._config[(project_id, key)] = {"version": version,
+                                                       "value": copy.deepcopy(value)}
+                if audit is AUDIT_PER_KEY:
+                    self._audit_add(project_id, by, SETTINGS_AUDIT_ACTIONS[key],
+                                    {"before": cur["value"], "after": value})
+                out.append(version)
+            if audit is not AUDIT_PER_KEY and audit is not None:
+                self._audit_add(project_id, by, audit[0], copy.deepcopy(audit[1]))
+            return out
 
     def open_without_detail(self, project_id) -> list[str]:
         with self._lock:
@@ -4408,12 +4442,24 @@ class InMemoryStore:
             return {name: copy.deepcopy(v[0]) for (p, name), v in sorted(self._sub_lookups.items())
                     if p == project_id}
 
+    def set_party_names(self, project_id, kind, names, source) -> int:
+        check_party_names(kind, source)
+        name = f"{kind}_names"
+        with self._lock:
+            old = self._sub_lookups.get((project_id, name))
+            data, n = plan_party_names(old[0] if old else {}, names, source)
+            if n:
+                self._sub_lookups[(project_id, name)] = (data, old[1] if old else self.now())
+        return n
+
     def set_submittal_lookups(self, project_id, lists, *, now) -> bool:
         check_lookup_lists(lists)
         changed = False
         with self._lock:
             for name, data in lists.items():
                 old = self._sub_lookups.get((project_id, name))
+                if name in ("company_names", "role_names"):
+                    data = keep_history_names(old[0] if old else None, data)
                 if old is None or old[0] != (data or {}):
                     self._sub_lookups[(project_id, name)] = (copy.deepcopy(data or {}), now)
                     changed = True
@@ -4886,7 +4932,7 @@ class InMemoryStore:
     # ------------------------------------------------------------ locks
 
     @contextmanager
-    def try_sync_lock(self, project_id, *, timeout=None, kind="rfi"):
+    def try_sync_lock(self, project_id, *, timeout=None, kind="rfi", share=None):
         if kind not in SYNC_LOCK_KINDS:
             raise ValueError(f"unknown item kind: {kind!r}")
         with self._lock:
@@ -5034,7 +5080,7 @@ _GENERATION_NEUTRAL = frozenset({
     "submittal_detail_due", "submittal_current_sigs", "set_submittal_files",
     "submittal_files_due", "submittal_live_ids", "mark_submittals_deleted",
     "find_submittals_by_number", "submittal_numbers", "set_submittal_scope",
-    "set_submittal_lookups", "set_kind_state", "set_submittal_detail_state",
+    "set_submittal_lookups", "set_party_names", "set_kind_state", "set_submittal_detail_state",
     # kind-addressed reads (Task 3)
     "item_versions", "item_rows_versioned", "item_view_rows", "item_group_counts",
     "item_scope_ids", "item_health", "item_rows_live",
@@ -5118,6 +5164,11 @@ def _settings_kind(store, args, kwargs) -> str:
     return kind_config_key(str(_arg(args, kwargs, 1, "key"))) or "rfi"
 
 
+def _settings_docs_kind(store, args, kwargs) -> str:
+    kinds = {kind_config_key(str(w[0])) or "rfi" for w in (_arg(args, kwargs, 1, "writes") or ())}
+    return kinds.pop() if len(kinds) == 1 else "rfi"
+
+
 # The item kind a write belongs to (read before it runs): a non-RFI kind's write never moves
 # the RFI counters (Task 3; its own generation is a content digest). Other writes are RFI.
 _WRITE_KIND = {
@@ -5129,6 +5180,7 @@ _WRITE_KIND = {
                      "replace_view_decisions"), _view_kind),
     "update_views": _views_kind,
     "put_settings_doc": _settings_kind,
+    "put_settings_docs": _settings_docs_kind,
 }
 
 

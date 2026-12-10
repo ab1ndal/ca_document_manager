@@ -36,17 +36,19 @@ def _check_kind(kind: str) -> str:
     return kind
 
 
-def _try_lock(store: Store, project_id: str, kind: str, timeout: float | None):
+def _try_lock(store: Store, project_id: str, kind: str, timeout: float | None, share=None):
     """The kind's sync lock context manager. RFIs call `try_sync_lock` exactly as today
     (no `kind=`), so stores and doubles with today's signature keep working."""
     if kind == item_kinds.RFI:
         return store.try_sync_lock(project_id, timeout=timeout)
+    if share is not None:  # on the held lock's session (see `Store.try_sync_lock`)
+        return store.try_sync_lock(project_id, timeout=timeout, kind=kind, share=share)
     return store.try_sync_lock(project_id, timeout=timeout, kind=kind)
 
 
 def acquire_sync_lock(store: Store, project_id: str, sleep: Callable[[float], None],
                       wait: float, retry: float, *, kind: str = "rfi",
-                      checkout_timeout: float | None = None):
+                      checkout_timeout: float | None = None, share=None):
     """(context manager, held lock) of the project's sync lock of `kind`, polling every
     `retry` seconds for up to `wait` seconds while another session holds it; (None, None) if
     it never came free. Another kind's lock never blocks it. The caller exits the context
@@ -54,7 +56,7 @@ def acquire_sync_lock(store: Store, project_id: str, sleep: Callable[[float], No
     _check_kind(kind)
     waited = 0.0
     while True:
-        cm = _try_lock(store, project_id, kind, checkout_timeout)
+        cm = _try_lock(store, project_id, kind, checkout_timeout, share)
         held = cm.__enter__()
         if held is not None:
             return cm, held
@@ -70,11 +72,12 @@ def acquire_sync_lock(store: Store, project_id: str, sleep: Callable[[float], No
 @contextmanager
 def waiting_sync_lock(store: Store, project_id: str, sleep: Callable[[float], None],
                       wait: float, retry: float, *, kind: str = "rfi",
-                      checkout_timeout: float | None = None):
+                      checkout_timeout: float | None = None, share=None):
     """`acquire_sync_lock` as a `with` block: yields the held lock, or None if it never came
-    free; released on exit."""
+    free; released on exit. `share`: a held lock whose session takes this one too (a non-RFI
+    kind; no second connection)."""
     cm, held = acquire_sync_lock(store, project_id, sleep, wait, retry, kind=kind,
-                                 checkout_timeout=checkout_timeout)
+                                 checkout_timeout=checkout_timeout, share=share)
     if held is None:
         yield None
         return

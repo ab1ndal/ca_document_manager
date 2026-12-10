@@ -116,6 +116,10 @@ const RFI_WORDS_OK = new Set([
   "components/filters/FiltersSheet.jsx",
   "components/conditions/ConditionEditor.jsx",
   "components/internal/InternalFields.jsx",
+  // "What counts as NYA" is one setting for both kinds and names them both
+  "lib/nyaParties.js",
+  "components/setup/NyaPartiesSection.jsx",
+  "components/setup/NyaPartiesPreviewSheet.jsx",
 ]);
 
 describe("no hard-coded document kind", () => {

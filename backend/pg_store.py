@@ -18,7 +18,7 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool, PoolTimeout
 
 from backend import cell_locks as cl
-from backend import db, item_kinds, rfi_rounds, submittal_revisions
+from backend import db, item_kinds, nya_parties, rfi_rounds, submittal_revisions
 from backend.history import last_open_round_at, log_is_current
 from backend import firm_rules as fr
 from backend import internal_columns as ic
@@ -134,11 +134,15 @@ from backend.store import (
     SUBMITTAL_DERIVED_COLS,
     SUBMITTAL_SCOPE_KEY,
     SUBMITTAL_SYNC_EXTRA_COLS,
+    AUDIT_PER_KEY,
     SETTINGS_REQUIRED,
     StoredSubmittal,
     SubmittalUpsert,
     check_kind_state_fields,
     check_lookup_lists,
+    check_party_names,
+    keep_history_names,
+    plan_party_names,
     check_state_kind,
     check_sync_item_kind,
     KindsChanged,
@@ -165,7 +169,7 @@ CELL_LOCK_HOLDER_CLASS = 5  # per-holder xact lock serialising cell lock acquire
 _SYNC_LOCK_CLASSES = {"rfi": SYNC_LOCK_CLASS, "submittal": SUBMITTAL_SYNC_LOCK_CLASS}
 # app_config keys of a kind that name platform ids (ACC company / role ids): cleared with the
 # platform lookups when the platform project changes
-_PLATFORM_KIND_CONFIG_KEYS = ("nya_parties:submittal",)
+_PLATFORM_KIND_CONFIG_KEYS = ("nya_parties:submittal", "nya_parties", "nya_parties_known")
 _OPEN = list(OPEN_STATUSES)
 # A StoredRfi read: `rfis r` with its derived row's involvement columns (migration 12), so
 # every query reading `_RFI_COLS` selects `FROM {_RFI_FROM}` and qualifies its rfis columns
@@ -3210,26 +3214,38 @@ class PostgresStore:
             return self._settings_doc(conn, project_id, key, lock=False)
 
     def put_settings_doc(self, project_id, key, value, expected_version, by) -> int:
-        check_settings_key(key)
-        if key in SETTINGS_REQUIRED and value is None:
-            raise ValueError("scope cannot be empty")
+        return self.put_settings_docs(project_id, [(key, value, expected_version)], by)[0]
+
+    def put_settings_docs(self, project_id, writes, by, *, audit=AUDIT_PER_KEY) -> list[int]:
+        for key, value, _ in writes:
+            check_settings_key(key)
+            if key in SETTINGS_REQUIRED and value is None:
+                raise ValueError("scope cannot be empty")
+        out = []
         with self._tx() as conn:
             self._lock_project(conn, project_id)
-            cur = self._settings_doc(conn, project_id, key, lock=True)
-            if cur["version"] != expected_version:
-                raise StaleSettings(cur["version"], cur["value"])
-            version = cur["version"] + 1
-            if key == "scope":
-                conn.execute("UPDATE projects SET scope = %s, scope_version = %s WHERE id = %s",
-                             (Jsonb(value), version, project_id))
-            elif key == SUBMITTAL_SCOPE_KEY:
-                self._set_kind_state(conn, project_id, "submittal",
-                                     {"scope": value, "scope_version": version}, by)
-            else:
-                self._put_config(conn, project_id, key, {"version": version, "value": value})
-            self._audit(conn, project_id, by, SETTINGS_AUDIT_ACTIONS[key],
-                        {"before": cur["value"], "after": value})
-        return version
+            for key, value, expected_version in writes:
+                cur = self._settings_doc(conn, project_id, key, lock=True)
+                if cur["version"] != expected_version:
+                    raise StaleSettings(cur["version"], cur["value"])
+                version = cur["version"] + 1
+                if key == "scope":
+                    conn.execute("UPDATE projects SET scope = %s, scope_version = %s"
+                                 " WHERE id = %s", (Jsonb(value), version, project_id))
+                elif key == SUBMITTAL_SCOPE_KEY:
+                    self._set_kind_state(conn, project_id, "submittal",
+                                         {"scope": value, "scope_version": version}, by)
+                else:
+                    self._put_config(conn, project_id, key,
+                                     {"version": version, "value": value})
+                if audit is AUDIT_PER_KEY:
+                    self._audit(conn, project_id, by, SETTINGS_AUDIT_ACTIONS[key],
+                                {"before": cur["value"], "after": value})
+                out.append(version)
+            if audit is not AUDIT_PER_KEY and audit is not None:
+                action, detail = audit  # a SETTINGS_AUDIT_ACTIONS value (callers)
+                self._audit(conn, project_id, by, action, detail)
+        return out
 
     # ------------------------------------------------------------ saved views
 
@@ -5159,6 +5175,9 @@ class PostgresStore:
             RETURNING id
         """
         written = 0
+        # D5's set, read once before any transaction (a third connection inside one would
+        # exhaust a CLI's two-connection pool); errors propagate
+        answer_set = nya_parties.answers_set(self, project_id) if ids else None
         for start in range(0, len(ids), BATCH_SIZE):
             batch = ids[start:start + BATCH_SIZE]
             with self._tx() as conn:
@@ -5184,8 +5203,9 @@ class PostgresStore:
                 orr = [None if rid not in old else reopen_stamp(
                     old[rid].status, c["status"], old[rid].written_at, old[rid].open_round_at)
                     for rid, c in zip(batch, cols)]
+                answerers = nya_parties.answerers(answer_set, user_id)
                 grp = [view_group(c["status"], i, i and answered_as_reviewer(
-                    merged[rid], user_id,
+                    merged[rid], answerers,
                     round_start(old[rid].received_at if rid in old else None, o)))
                     for rid, c, i, o in zip(batch, cols, inv, orr)]
                 bn, ds = [], []
@@ -5509,11 +5529,13 @@ class PostgresStore:
 
     def refresh_involvement(self, project_id, involved, involvement_hash) -> dict:
         now = self.now()
+        answer_set = nya_parties.answers_set(self, project_id)  # before the transaction
         with self._tx() as conn:
             if conn.execute("SELECT 1 FROM projects WHERE id = %s FOR UPDATE",
                             (project_id,)).fetchone() is None:
                 raise KeyError(project_id)
             user_id = self._identity_user(conn, project_id)
+            answerers = nya_parties.answerers(answer_set, user_id)
             # the activity log only where it may fill a missing round start (#53): open rows
             rows = conn.execute(
                 "SELECT r.id, r.data, r.status, d.view_group, d.nya_first_seen_at IS NOT NULL,"
@@ -5529,7 +5551,7 @@ class PostgresStore:
                 filled = orr is None and log is not None and (
                     orr := last_open_round_at(log)) is not None
                 grp = view_group(status, inv, inv and answered_as_reviewer(
-                    data, user_id, round_start(received, orr)))
+                    data, answerers, round_start(received, orr)))
                 marked += inv and not was_marked
                 regrouped += grp != old_group
                 if inv or grp != old_group or filled:
@@ -6252,11 +6274,33 @@ class PostgresStore:
                                 " WHERE project_id = %s ORDER BY list", (project_id,)).fetchall()
         return dict(rows)
 
+    def set_party_names(self, project_id, kind, names, source) -> int:
+        check_party_names(kind, source)
+        name = f"{kind}_names"
+        with self._tx() as conn:
+            row = conn.execute("SELECT data FROM submittal_lookups"
+                               " WHERE project_id = %s AND list = %s FOR UPDATE",
+                               (project_id, name)).fetchone()
+            data, n = plan_party_names(row[0] if row else {}, names, source)
+            if not n:
+                return 0
+            conn.execute(
+                "INSERT INTO submittal_lookups AS l (project_id, list, data, read_at)"
+                " VALUES (%s, %s, %s, %s) ON CONFLICT (project_id, list) DO UPDATE SET"
+                " data = excluded.data", (project_id, name, Jsonb(data), self.now()))
+        return n
+
     def set_submittal_lookups(self, project_id, lists, *, now) -> bool:
         check_lookup_lists(lists)
         changed = False
         with self._tx() as conn:
             for name in sorted(lists):
+                if name in ("company_names", "role_names"):
+                    row = conn.execute("SELECT data FROM submittal_lookups"
+                                       " WHERE project_id = %s AND list = %s FOR UPDATE",
+                                       (project_id, name)).fetchone()
+                    lists = {**lists, name: keep_history_names(row[0] if row else None,
+                                                               lists[name])}
                 changed |= conn.execute(
                     "INSERT INTO submittal_lookups AS l (project_id, list, data, read_at)"
                     " VALUES (%s, %s, %s, %s) ON CONFLICT (project_id, list) DO UPDATE SET"
@@ -6397,12 +6441,28 @@ class PostgresStore:
     # ------------------------------------------------------------ locks
 
     @contextmanager
-    def try_sync_lock(self, project_id, *, timeout: float | None = None, kind: str = "rfi"):
+    def try_sync_lock(self, project_id, *, timeout: float | None = None, kind: str = "rfi",
+                      share=None):
         try:
             lock_class = _SYNC_LOCK_CLASSES[kind]
         except (KeyError, TypeError):
             raise ValueError(f"unknown item kind: {kind!r}") from None
         key = _lock_key(project_id)
+        if share is not None:  # another kind's lock on the held lock's own connection
+            conn = share._conn
+            (got,) = conn.execute("SELECT pg_try_advisory_lock(%s, %s)",
+                                  (lock_class, key)).fetchone()
+            if not got:
+                yield None
+                return
+            try:
+                yield PgSyncLock(conn)
+            finally:
+                try:
+                    conn.execute("SELECT pg_advisory_unlock(%s, %s)", (lock_class, key))
+                except Exception:
+                    conn.close()  # the outer lock's release returns it to the pool
+            return
         if timeout is None:
             conn = self._pool.getconn()  # dedicated to this lock until released
         else:

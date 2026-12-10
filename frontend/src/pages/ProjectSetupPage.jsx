@@ -18,6 +18,7 @@ import ProjectStatusSection from "@/components/setup/ProjectStatusSection";
 import DeleteProjectSection from "@/components/setup/DeleteProjectSection";
 import SetupRail from "@/components/setup/SetupRail";
 import DocumentTypesSection from "@/components/setup/DocumentTypesSection";
+import NyaPartiesSection from "@/components/setup/NyaPartiesSection";
 import { BACK_TO_LOG, DEFAULT_KIND, kindParam, kindUi } from "@/lib/itemKinds";
 import { enabledKinds } from "@/lib/kindLocation";
 import SectionKindTabs from "@/components/setup/SectionKindTabs";
@@ -492,6 +493,9 @@ export default function ProjectSetupPage({
               onToast={toast}
               onReviewTime={reportReviewTime}
             />
+          ) : null}
+          {can(project, "edit_settings") && detailState === "ready" ? (
+            <NyaPartiesSection key={`nya-${project.id}`} api={api} onToast={toast} />
           ) : null}
           <PeopleSection
             key={`people-${project.id}`}

@@ -785,7 +785,10 @@ export default function DocumentTypesSection({ api, project, canManage, canEditS
               {on && canEditSettings ? (
                 <>
                   {kind === SUBMITTAL ? (
-                    <NyaPartiesPicker api={api} companyKnown={result ? result.companyKnown !== false : null} onToast={onToast} />
+                    <p className="text-sm text-slate-600">
+                      NYA&apos;s company, roles and people are set under{" "}
+                      <a className="underline underline-offset-2" href="#nya">What counts as NYA</a>.
+                    </p>
                   ) : null}
                   <NyaReviewTime api={api} kind={kind} onToast={onToast} onReport={onReviewTime} />
                 </>
