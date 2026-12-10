@@ -364,10 +364,13 @@ export function useView(api, { projectId, onToast, kind = DEFAULT_KIND } = {}) {
           toast(`This ${ui.countOne} no longer belongs in this view — removed from the list.`, "info");
           return;
         }
-        const number = numberLabel(row, ui);
+        // a review round row decides its whole RFI: named by its number, with every round
+        const rounds = Number.isInteger(row.roundCount) && row.roundCount > 1 && row.rfiId != null ? row.roundCount : 0;
+        const number = rounds ? row[ui.numberKey] || ui.noNumber : numberLabel(row, ui);
         const ident = number ? `${ui.noun} ${number}` : `The ${ui.countOne}`;
+        const all = rounds ? ` (all ${rounds} review rounds)` : "";
         if (decision) {
-          const said = decision === "accepted" ? `${ident} accepted.` : `${ident} rejected for everyone.`;
+          const said = decision === "accepted" ? `${ident} accepted${all}.` : `${ident} rejected for everyone${all}.`;
           toast(said, "success", {
             action: {
               label: "Undo",
@@ -376,7 +379,7 @@ export function useView(api, { projectId, onToast, kind = DEFAULT_KIND } = {}) {
             },
           });
         } else {
-          toast(`Decision undone for ${ident}.`, "info");
+          toast(`Decision undone for ${ident}${all}.`, "info");
         }
       } catch (e) {
         if (e instanceof ConflictError) {

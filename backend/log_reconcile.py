@@ -45,6 +45,19 @@ def read_log_numbers(path: Path, sheet: str = "RFIs") -> list[str]:
     whose header folds to "rfi #" / "rfi no" / "rfi number" (first match within the first
     HEADER_SCAN_ROWS rows); blank cells skipped. No such sheet or header -> ValueError (the
     header case names the headers seen)."""
+    out: list[str] = []
+    known: set[str] = set()
+    for key in read_log_rows(path, sheet):
+        if key not in known:
+            known.add(key)
+            out.append(key)
+    return out
+
+
+def read_log_rows(path: Path, sheet: str = "RFIs") -> list[str]:
+    """Every log row's RFI number (`store.number_key`) in sheet order, repeats kept: several
+    rows of one number are its review rounds (NYA's log adds a row when an RFI comes back),
+    oldest first. Same header rules and errors as `read_log_numbers`."""
     import openpyxl
 
     wb = openpyxl.load_workbook(Path(path), read_only=True, data_only=True)
@@ -70,17 +83,71 @@ def read_log_numbers(path: Path, sheet: str = "RFIs") -> list[str]:
             shown = ", ".join(repr(s) for s in seen[:40])
             raise ValueError(f"no RFI number column in sheet {sheet!r} (headers seen: {shown})")
         out: list[str] = []
-        known: set[str] = set()
         for row in rows:  # continues after the header row
             if col >= len(row) or row[col] is None:
                 continue
             key = number_key(_number_text(row[col]))
-            if key and key not in known:
-                known.add(key)
+            if key:
                 out.append(key)
         return out
     finally:
         wb.close()
+
+
+# review rounds (`rfi_rounds`): (number, round) pairs of numbers the log lists more than once
+ROUND_CLASSES = ("round_listed", "round_not_split", "nya_not_party_in_round",
+                 "no_reopen_in_acc", "round_not_in_log")
+ROUND_WORDS = {"round_listed": "round listed",
+               "round_not_split": "round not split yet (history not read)",
+               "nya_not_party_in_round": "NYA not a party in that round",
+               "no_reopen_in_acc": "no reopen in ACC (an extra log row in one round)",
+               "round_not_in_log": "round in the app, not in the log"}
+
+
+def reconcile_rounds(store, project_id: str, rows: list[str]) -> dict[str, list[str]]:
+    """The (number, round) pairs: a number's log rows (sheet order = oldest first) are its
+    rounds 1, 2, ...; each pair from round 2 on is a listed round row of that RFI
+    (`round_listed`), or explained: the RFI's activity log is not read / old format so the
+    reopen is not split yet (`round_not_split`), the round is stored without NYA's mark
+    (`nya_not_party_in_round`), or its log shows no such reopen (`no_reopen_in_acc`). A
+    listed round the log has no row for is `round_not_in_log`. Labels ("4487.1 (reopened)"),
+    never ids; numbers whose stored RFI is not in the All group are the RFI pass's business
+    (`reconcile`), left out here. Informational: never an exit code."""
+    from backend import rfi_rounds
+
+    count: dict[str, int] = {}
+    for n in rows:
+        count[n] = count.get(n, 0) + 1
+    by_number: dict[str, list[dict]] = {}
+    for m in store.rfi_marks(project_id):
+        if m.get("marked") and not m.get("deleted") and not m.get("ignored"):
+            by_number.setdefault(number_key(m["number"]), []).append(m)
+    want = {m["id"]: n for n, ms in by_number.items() if n in count for m in ms
+            if len(ms) == 1}  # a number on several RFIs: no pairing, the RFI pass lists it
+    ids = sorted(want)
+    inputs: dict = {}
+    for i in range(0, len(ids), 500):  # data + log per RFI: bounded reads
+        inputs.update(store.rfi_round_inputs(project_id, ids[i:i + 500]))
+    out: dict[str, list[str]] = {c: [] for c in ROUND_CLASSES}
+    for rid, key in sorted(want.items(), key=lambda kv: kv[1]):
+        inp = inputs.get(rid) or {}
+        number = str((inp.get("data") or {}).get("customIdentifier") or key)
+        stored = {r.round_no: r for r in inp.get("rounds") or ()}
+        listed = {v.round_no for v in rfi_rounds.listed_rounds(rid, list(stored.values()))}
+        logged = count.get(key, 0)
+        for n in range(2, max(logged, max(listed, default=1)) + 1):
+            label = rfi_rounds.round_label(number, n)
+            if n > logged:
+                out["round_not_in_log"].append(label)
+            elif n in listed:
+                out["round_listed"].append(label)
+            elif n in stored:
+                out["nya_not_party_in_round"].append(label)
+            elif not inp.get("logCurrent"):
+                out["round_not_split"].append(label)
+            else:
+                out["no_reopen_in_acc"].append(label)
+    return out
 
 
 def _never_with_nya(store, project_id: str, ids: set[str]) -> set[str]:

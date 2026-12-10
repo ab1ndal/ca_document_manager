@@ -33,6 +33,8 @@ class TallyItem:
     column shows."""
     rfi: StoredRfi
     received_at: datetime | None
+    # the table row id (a review round's row key, `rfi_rounds.row_key`); None = the RFI id
+    row_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,8 +59,13 @@ def item_state(item: TallyItem, ball: Ball) -> str:
         user_id=ball.user_id, earlier_accounts=ball.earlier_accounts)
 
 
-def _rid(item: TallyItem) -> str:
-    return str(item.rfi.data.get("id") or "")
+def row_id(item: TallyItem) -> str:
+    """The id the item's NYA values and the table row use: a review round's row key, else
+    the RFI id."""
+    return str(item.row_id or item.rfi.data.get("id") or "")
+
+
+_rid = row_id
 
 
 def _team(value) -> tuple[list[str], bool]:

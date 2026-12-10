@@ -1251,6 +1251,30 @@ _MIGRATION_PROJECT_DELETED = """SET LOCAL lock_timeout = '5s';
 ALTER TABLE projects ADD COLUMN deleted_at timestamptz, ADD COLUMN deleted_by text;
 """
 
+# Migration 30 (docs/superpowers/plans/2026-12-09-rfi-review-rounds.md): one row per review round of
+# an RFI ACC reopened after NYA answered it (`backend/rfi_rounds.py`). Rows exist only for RFIs with
+# two or more rounds (round 1 = the bare RFI id as the table row's key, later rounds `<id>~<n>`);
+# never deleted, never renumbered. The per-round view inputs: start (and where it came from: 'first'
+# = round 1, 'log' = a reopen entry of the stored activity log, 'sync' = the sync saw the reopen),
+# Received by NYA and the sticky NYA mark. A view input (`view_generation` rows part). New table +
+# index only (expand); 29 and 31 are reserved by other plans. lock_timeout as migration 26.
+_MIGRATION_RFI_ROUNDS = """SET LOCAL lock_timeout = '5s';
+CREATE TABLE rfi_rounds (
+    project_id        text NOT NULL,
+    rfi_id            text NOT NULL,
+    round_no          int  NOT NULL CHECK (round_no >= 1),
+    started_at        timestamptz,
+    start_source      text NOT NULL CHECK (start_source IN ('first', 'log', 'sync')),
+    received_at       timestamptz,
+    nya_first_seen_at timestamptz,
+    first_seen_at     timestamptz NOT NULL,
+    updated_at        timestamptz NOT NULL,
+    PRIMARY KEY (project_id, rfi_id, round_no)
+);
+CREATE INDEX rfi_rounds_marked ON rfi_rounds (project_id, nya_first_seen_at)
+    WHERE nya_first_seen_at IS NOT NULL;
+"""
+
 
 # (version, sql). Append only; never edit an applied migration.
 MIGRATIONS: list[tuple[int, str]] = [
@@ -1282,6 +1306,8 @@ MIGRATIONS: list[tuple[int, str]] = [
     (26, _MIGRATION_SUBMITTAL_REVISIONS),
     (27, _MIGRATION_OPEN_ROUND),
     (28, _MIGRATION_PROJECT_DELETED),
+    # 29: reserved (Excel log import plan)
+    (30, _MIGRATION_RFI_ROUNDS),
 ]
 
 DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",
@@ -1293,7 +1319,7 @@ DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",
                "submittal_derived", "submittal_crawl", "submittal_lookups",
                "submittal_sync_state", "item_kind_state", "cell_locks", "firm_people",
                "firm_initials", "firm_directory_sync", "directory_people", "directory_initials",
-               "submittal_revisions")
+               "submittal_revisions", "rfi_rounds")
 
 
 def migrate(pool: ConnectionPool) -> list[int]:

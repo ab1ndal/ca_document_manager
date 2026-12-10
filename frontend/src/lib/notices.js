@@ -25,6 +25,16 @@ export const isDisconnectedWarning = (w) => /disconnected/i.test(String(w || "")
 const num = (v) => Number(v ?? 0) || 0;
 
 /**
+ * Managers' notice `roundsUnsplit`: reopened RFIs whose review rounds come from the sync only
+ * (their ACC history is not read yet), so the round rows' dates are approximate.
+ */
+export function roundsUnsplitText(n) {
+  const k = num(n);
+  const which = k === 1 ? "1 reopened RFI has" : `${k.toLocaleString("en-US")} reopened RFIs have`;
+  return `${which} approximate review-round dates until ${k === 1 ? "its" : "their"} ACC history is read.`;
+}
+
+/**
  * @returns {{key: string, text: string, attention: boolean, rfis?: {id, number, title}[]}[]} —
  * `attention` marks a sync warning (data may be out of date, a filter could not apply); the rest
  * is informational. Attention first. `unlisted` (GET /coverage/unlisted, managers only): RFIs NYA
@@ -49,6 +59,7 @@ export function buildNotices({
   detailFailing = 0,
   filesFailing = 0,
   companyUnknown = false,
+  roundsUnsplit = 0,
 } = {}) {
   const seen = new Set();
   const out = [];
@@ -80,6 +91,7 @@ export function buildNotices({
   if (num(goneFromAcc) > 0) add("gone", goneText(goneFromAcc));
   if (num(ungrouped) > 0) add("ungrouped", ungroupedText(ungrouped));
   if (num(detailWaiting) > 0) add("detailWaiting", detailWaitingText(detailWaiting));
+  if (num(roundsUnsplit) > 0) add("roundsUnsplit", roundsUnsplitText(roundsUnsplit));
   const missing = Array.isArray(unlisted?.rfis) ? unlisted.rfis.filter((r) => r && r.id) : [];
   const total = num(unlisted?.count);
   if (total > 0) add("unlisted", unlistedText(total), false, { rfis: missing, more: Math.max(0, total - missing.length) });

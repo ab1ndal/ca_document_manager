@@ -3,6 +3,7 @@
 // that can't be computed arrives as null and is shown as "—", never 0 or 0%.
 import { formatCalendarDate, formatDateTime } from "./dates.js";
 import { exportFileName } from "./exportSheets.js";
+import { splitRound } from "./itemKinds.js";
 export { dashboardUrl } from "./api.js";
 
 export const WEEK_CHOICES = [13, 26, 52, 104];
@@ -119,8 +120,16 @@ export function pointLongLabel(start, unit) {
   return unit === "month" ? `${LONG_MONTHS[m - 1]} ${y}` : `Week of ${formatCalendarDate(start)}`;
 }
 
+/**
+ * The RFI page link of a detail row's number. A later review round's row is named by the server
+ * ("04487.1 (reopened)", "(reopened 2)"): the link names the RFI and its round
+ * (`?rfi=04487.1&round=2`), which opens that round's row.
+ */
 export function rfiLink(projectId, number) {
-  const p = new URLSearchParams({ project: projectId, rfi: number, show: "all" });
+  const { number: rfi, round } = splitRound(number);
+  const p = new URLSearchParams({ project: projectId, rfi: round !== null ? rfi : number });
+  if (round !== null && round > 1) p.set("round", String(round));
+  p.set("show", "all");
   return `?${p.toString()}`;
 }
 

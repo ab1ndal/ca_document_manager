@@ -212,13 +212,16 @@ export function savedAsToast(created, sourceName) {
   return out;
 }
 
-// ---------------------------------------------------------------- carry-forward (submittals)
-// "Copy empty NYA fields from rev N": a submittal revision row takes the previous listed
-// revision's NYA values into its empty cells (never over a value, never into a cell someone is
+// ---------------------------------------------------------------- carry-forward (submittals, RFI rounds)
+// "Copy empty NYA fields from rev N" / "... from round N": a submittal revision row (or a later
+// review round row of a reopened RFI) takes the previous listed revision's (round's) NYA values into its empty cells (never over a value, never into a cell someone is
 // editing). The server answers numbers; the words are here, zero clauses dropped.
 
-/** The panel button: names its source revision. */
-export const carryButtonText = (fromRevision) => `Copy empty NYA fields from rev ${fromRevision}`;
+/** The panel button: names its source revision (or, for an RFI round row, `{round}`). */
+export const carryButtonText = (from) =>
+  from && typeof from === "object" && Number.isInteger(from.round)
+    ? `Copy empty NYA fields from round ${from.round}`
+    : `Copy empty NYA fields from rev ${from}`;
 export const CARRY_HELP = "Fills only the empty NYA fields of this row; values already set are kept.";
 
 const values = (n) => `${n} NYA ${n === 1 ? "value" : "values"}`;
@@ -228,14 +231,15 @@ const clauses = (parts) => parts.filter(([n]) => Number(n) > 0).map(([n, word]) 
  * The toast after a copy: "Copied 2 NYA values from rev 1 (1 already filled)"; nothing copied:
  * "Nothing copied from rev 1 (3 already filled)"; nothing to copy: "rev 1 has no NYA values to copy".
  */
-export function carriedText({ copied = [], skippedFilled = 0, skippedLocked = 0, skippedInvalid = 0, fromRevision } = {}) {
+export function carriedText({ copied = [], skippedFilled = 0, skippedLocked = 0, skippedInvalid = 0, fromRevision, fromRound } = {}) {
   const n = Array.isArray(copied) ? copied.length : 0;
   const why = clauses([
     [skippedFilled, "already filled"],
     [skippedLocked, "being edited by someone"],
     [skippedInvalid, "no longer fit the column"],
   ]);
-  const from = `rev ${fromRevision}`;
+  // an RFI review round row copies from an earlier round ("round 1"), a submittal from a rev
+  const from = Number.isInteger(fromRound) ? `round ${fromRound}` : `rev ${fromRevision}`;
   if (n > 0) return `Copied ${values(n)} from ${from}${why ? ` (${why})` : ""}.`;
   if (why) return `Nothing copied from ${from} (${why}).`;
   return `${from[0].toUpperCase()}${from.slice(1)} has no NYA values to copy.`;
@@ -253,10 +257,11 @@ export function carryUndoneText({ cleared = [], skippedChanged = 0, skippedLocke
 }
 
 /** A failed copy or undo in words, by the server's code (never shown). */
-export function carryErrorText(err, { undo = false } = {}) {
+export function carryErrorText(err, { undo = false, round = false } = {}) {
   const code = err?.body?.error;
   if (code === "no_previous_revision") return "No earlier revision of this submittal is listed in this view, so there is nothing to copy.";
-  if (code === "not_in_view") return "This submittal revision is no longer in this view.";
+  if (code === "no_previous_round") return "No earlier review round of this RFI is listed in this view, so there is nothing to copy.";
+  if (code === "not_in_view") return round ? "This review round of the RFI is no longer in this view." : "This submittal revision is no longer in this view.";
   if (err?.status === 403) return "You can't change NYA fields on this project.";
   return undo ? "Couldn't undo the copy. Try again." : "Couldn't copy the NYA fields. Try again.";
 }

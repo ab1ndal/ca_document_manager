@@ -5,7 +5,7 @@ import { paletteEntry } from "./highlightPalette.js";
 import { reasonLabel, statusLabel } from "./labels.js";
 import { describeSyncError } from "./setup.js";
 import { exportGroupLabel, exportGroupSlug } from "./viewGroups.js";
-import { DEFAULT_KIND, kindUi, numberLabel } from "./itemKinds.js";
+import { DEFAULT_KIND, kindUi, numberLabel, roundSuffix } from "./itemKinds.js";
 
 /** The header note of a column some row leaves blank on purpose (row `_blank`). */
 export const EARLIER_BLANK_NOTE = "Blank on earlier revisions: ACC keeps this only for the current review round.";
@@ -93,7 +93,9 @@ export function buildSheets(data, fields, meta = {}) {
   const flagCols = flagDefs.length ? [{ key: "__flags", header: "Highlights", type: "string", fillKey: "__flagFill" }] : [];
   const stateLabel = (r) => (r.newState === "new" ? "New" : r.newState === "updated" ? "Updated" : "");
   const ui = kindUi(meta.kind);
-  const named = ui.kind !== DEFAULT_KIND ? (r) => ({ [ui.numberKey]: numberLabel(r, ui) || r[ui.numberKey] }) : () => ({});
+  // a submittal revision row, or a later review round of a reopened RFI ("4487.1 (reopened)")
+  const named = (r) =>
+    ui.kind !== DEFAULT_KIND || roundSuffix(r) ? { [ui.numberKey]: numberLabel(r, ui) || r[ui.numberKey] } : {};
   // Raw enums become the same readable labels the table shows.
   const toRow = (r) => ({
     ...r,

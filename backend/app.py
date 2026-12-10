@@ -58,7 +58,7 @@ from pydantic import BaseModel, Field
 
 from backend import attachments, db, item_kinds, live
 from backend.access import allowed, permissions, resolve_access
-from backend import firm_refresh, obs, review_time
+from backend import firm_refresh, obs, review_time, rfi_rounds
 from backend.entra_directory import GraphDirectory
 from backend.acc.client import authorize_url, safe_filename
 from backend.app_conditions import VIEW_DECISION_ERRORS, add_condition_routes, stored_view
@@ -412,6 +412,8 @@ def create_app(settings: Settings | None = None, store=None, client_factory=None
     (default `AccClient`). `sync_every` / `full_sync_every` default to env `SYNC_EVERY_SECONDS`
     (600; 0 disables the scheduler) / `FULL_SYNC_EVERY_SECONDS` (86400)."""
     settings = settings or Settings.from_env()
+    # the review-rounds kill switch (RFI_ROUNDS): process-wide, read by the view paths
+    rfi_rounds.ENABLED = bool(getattr(settings, "rfi_rounds", True))
     # ACC tokens are sealed at rest; built up front so a missing key fails startup, not a
     # later connect or refresh (only needed when the lifespan builds the Postgres stores)
     box = SecretBox.from_settings(settings) if store is None else None
@@ -647,10 +649,21 @@ def _add_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(AuthUnavailable, auth_down)
 
 
+def _attachment_rfi(rfi_id: str) -> str:
+    """The RFI id of an attachment request: a review round's row key (`rfi_rounds.row_key`)
+    names its RFI (files are per RFI); anything unparsable is left as it is (-> 404)."""
+    try:
+        return rfi_rounds.parse_row_key(rfi_id)[0] if rfi_id else rfi_id
+    except ValueError:
+        return rfi_id
+
+
 def _rfi_folder(store, pid: str, rfi_id: str) -> tuple[dict, str]:
     """(RFI data, attachment folder urn) of a stored, non-deleted RFI of `pid` (the store reads
     by project, so the folder is that RFI's own); anything else -> NotFound (no cross-project
-    reach, and no folder id ever comes from the client)."""
+    reach, and no folder id ever comes from the client). A review round's row key reads its
+    RFI's folder."""
+    rfi_id = _attachment_rfi(rfi_id)
     rfi = store.get_rfi(pid, rfi_id) if rfi_id else None
     if rfi is None or rfi.deleted_at is not None:
         raise NotFound()
@@ -663,6 +676,7 @@ def _rfi_folder(store, pid: str, rfi_id: str) -> tuple[dict, str]:
 def _known_files(store, pid: str, rfi_id: str) -> list[dict] | None:
     """The stored attachment records of an RFI (real names), or None; a DB error -> None
     (the folder names are shown instead, never an id-only one)."""
+    rfi_id = _attachment_rfi(rfi_id)
     try:
         return (store.get_rfi_derived(pid, [rfi_id]).get(rfi_id) or {}).get("attachmentFiles")
     except _DB_ERRORS as e:
@@ -1707,6 +1721,7 @@ def _add_routes(app: FastAPI) -> None:
         "synced" yet hide the files ACC counts)."""
         ctx.require_rfis()
         store = request.app.state.store
+        rfi_id = _attachment_rfi(rfi_id)  # a review round row: its RFI's files
         _, urn = _rfi_folder(store, ctx.pid, rfi_id)
         client = ctx.runtime.client
         files = client.folder_files(urn)
@@ -1735,6 +1750,7 @@ def _add_routes(app: FastAPI) -> None:
         """Every file of the RFI's attachment folder as `<RFI number>/<file name>` (see
         backend.attachments for limits, de-duplication, deadline and partial failure)."""
         ctx.require_rfis()
+        rfi_id = _attachment_rfi(rfi_id)
         data, urn = _rfi_folder(request.app.state.store, ctx.pid, rfi_id)
         ident = str(data.get("customIdentifier") or "").strip()
         folder = safe_filename(ident) if ident else "rfi"
@@ -1764,6 +1780,7 @@ def _add_routes(app: FastAPI) -> None:
         folder; a ref that matches nothing there -> 404."""
         ctx.require_rfis()
         store = request.app.state.store
+        rfi_id = _attachment_rfi(rfi_id)
         _, urn = _rfi_folder(store, ctx.pid, rfi_id)
         client = ctx.runtime.client
         # full, or ACC paused: 503 busy at once; held until the body is sent

@@ -110,14 +110,18 @@ export default function FindItem({ api, onOpen, initialNumber = "", onInitialDon
       if (!q) return Promise.resolve(false);
       // a submittal typed with its revision ("03 30 00-12 rev 2"): search the number, then open
       // that revision's row (the page switches to it once the detail names its rows)
-      const { number, revision } = findQuery(q, kind);
+      // (an RFI's "4487.1 round 2" / "4487.1 (reopened)": its review round, opened the same way)
+      const { number, revision, round = null } = findQuery(q, kind);
       const req = ++reqRef.current;
       setLoading(true);
       return api.get(findPath(number || q, kind), { timeoutMs: FIND_TIMEOUT_MS }).then(
         (res) => {
           if (req !== reqRef.current) return null;
           setLoading(false);
-          const found = foundItems(res).map((r) => (revision === null ? r : { ...r, wantRevision: revision }));
+          const found = foundItems(res).map((r) => {
+            if (revision !== null) return { ...r, wantRevision: revision };
+            return round !== null ? { ...r, wantRound: round } : r;
+          });
           const one = directPick(found);
           setQuery(q);
           if (one) {

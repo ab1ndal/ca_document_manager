@@ -1,0 +1,1628 @@
+{
+ "coverage unlisted": {
+  "body": {
+   "count": 0,
+   "rfis": []
+  },
+  "status": 200
+ },
+ "decide round 2 (per RFI)": {
+  "body": {
+   "bucket": "rejected",
+   "internalPeople": {},
+   "row": {
+    "_internal": {
+     "nya:engr": 1
+    },
+    "assignedTo": [
+     {
+      "id": "NYAUSER00001",
+      "type": "user"
+     }
+    ],
+    "ba7a05f1-6973-45f6-afbd-62d30cf79979": "Unnamed option",
+    "backWithNyaSince": null,
+    "createdAt": "2026-11-01T12:01:00.000Z",
+    "customIdentifier": "04487.1",
+    "decision": "rejected",
+    "decisionStale": false,
+    "decisionVersion": 1,
+    "draftResponses": [],
+    "dueDate": "2026-12-20",
+    "flags": [],
+    "id": "00000000-0000-0000-0000-000000004487~2",
+    "isCurrentRound": true,
+    "matchedBy": "RFI Type, Title",
+    "newState": "new",
+    "nya:engr": "AG, VK",
+    "question": null,
+    "reason": "Unnamed field has no INC tag; Type names INC 3; Title tag INC 3",
+    "receivedByNyaAt": "2026-12-10T12:00:00+00:00",
+    "respondedByNyaAt": "2026-12-10T15:00:00+00:00",
+    "responses": [
+     {
+      "createdAt": "2026-11-27T12:00:00Z",
+      "createdBy": "NYAUSER00001",
+      "id": "resp-1",
+      "text": "NMA required",
+      "updatedAt": "2026-11-27T12:00:00Z"
+     },
+     {
+      "createdAt": "2026-12-10T15:00:00Z",
+      "createdBy": "NYAUSER00001",
+      "id": "resp-2",
+      "text": "No NMA required",
+      "updatedAt": "2026-12-10T15:00:00Z"
+     }
+    ],
+    "rfiId": "00000000-0000-0000-0000-000000004487",
+    "rfiTypeId": "<id1>",
+    "round": 2,
+    "roundCount": 2,
+    "signature": "99c01c3934da4587",
+    "status": "answered",
+    "title": "INC 3 - Slab edge NMA question",
+    "updatedAt": "2026-11-01T12:01:00.000Z"
+   }
+  },
+  "status": 200
+ },
+ "detail round 1": {
+  "body": {
+   "activity": [
+    {
+     "action": "Updated",
+     "at": "2026-12-10T15:00:00Z",
+     "changes": [
+      {
+       "field": "Status",
+       "from": "Open",
+       "kind": "text",
+       "to": "Answered"
+      }
+     ],
+     "who": null
+    },
+    {
+     "action": "Updated",
+     "at": "2026-12-10T12:00:00Z",
+     "changes": [
+      {
+       "field": "Status",
+       "from": "Answered",
+       "kind": "text",
+       "to": "Open"
+      }
+     ],
+     "who": null
+    },
+    {
+     "action": "Updated",
+     "at": "2026-11-27T12:00:00Z",
+     "changes": [
+      {
+       "field": "Status",
+       "from": "Open",
+       "kind": "text",
+       "to": "Answered"
+      }
+     ],
+     "who": null
+    },
+    {
+     "action": "Updated",
+     "at": "2026-11-25T12:00:00Z",
+     "changes": [
+      {
+       "field": "Status",
+       "from": "Submitted",
+       "kind": "text",
+       "to": "Open"
+      }
+     ],
+     "who": null
+    }
+   ],
+   "attachmentNames": null,
+   "attachments": null,
+   "comments": null,
+   "customFields": [],
+   "focusRound": 1,
+   "hasDetail": true,
+   "involvement": {
+    "since": "2026-11-25T12:00:00+00:00",
+    "source": "current"
+   },
+   "nyaAwaiting": false,
+   "nyaReviewDue": "2026-11-08",
+   "receivedByNyaAt": "2026-11-01T12:01:00+00:00",
+   "respondedByNyaAt": "2026-11-27T12:00:00+00:00",
+   "rfi": {
+    "assignedTo": [
+     {
+      "id": "NYAUSER00001",
+      "type": "user"
+     }
+    ],
+    "createdAt": "2026-11-01T12:01:00.000Z",
+    "customIdentifier": "04487.1",
+    "draftResponses": [],
+    "dueDate": "2026-12-20",
+    "id": "00000000-0000-0000-0000-000000004487",
+    "question": null,
+    "responses": [
+     {
+      "createdAt": "2026-11-27T12:00:00Z",
+      "createdBy": "NYAUSER00001",
+      "id": "resp-1",
+      "text": "NMA required",
+      "updatedAt": "2026-11-27T12:00:00Z"
+     },
+     {
+      "createdAt": "2026-12-10T15:00:00Z",
+      "createdBy": "NYAUSER00001",
+      "id": "resp-2",
+      "text": "No NMA required",
+      "updatedAt": "2026-12-10T15:00:00Z"
+     }
+    ],
+    "rfiTypeId": "<id1>",
+    "status": "answered",
+    "title": "INC 3 - Slab edge NMA question",
+    "updatedAt": "2026-11-01T12:01:00.000Z"
+   },
+   "rounds": [
+    {
+     "endsAt": "2026-12-10T12:00:00+00:00",
+     "isCurrent": false,
+     "label": "04487.1",
+     "nyaPart": true,
+     "receivedByNyaAt": "2026-11-01T12:01:00+00:00",
+     "respondedByNyaAt": "2026-11-27T12:00:00+00:00",
+     "round": 1,
+     "startedAt": null
+    },
+    {
+     "endsAt": null,
+     "isCurrent": true,
+     "label": "04487.1 (reopened)",
+     "nyaPart": true,
+     "receivedByNyaAt": "2026-12-10T12:00:00+00:00",
+     "respondedByNyaAt": "2026-12-10T15:00:00+00:00",
+     "round": 2,
+     "startedAt": "2026-12-10T12:00:00+00:00"
+    }
+   ],
+   "typeName": "INC 3 - Structural RFI"
+  },
+  "status": 200
+ },
+ "detail round 2": {
+  "body": {
+   "activity": [
+    {
+     "action": "Updated",
+     "at": "2026-12-10T15:00:00Z",
+     "changes": [
+      {
+       "field": "Status",
+       "from": "Open",
+       "kind": "text",
+       "to": "Answered"
+      }
+     ],
+     "who": null
+    },
+    {
+     "action": "Updated",
+     "at": "2026-12-10T12:00:00Z",
+     "changes": [
+      {
+       "field": "Status",
+       "from": "Answered",
+       "kind": "text",
+       "to": "Open"
+      }
+     ],
+     "who": null
+    },
+    {
+     "action": "Updated",
+     "at": "2026-11-27T12:00:00Z",
+     "changes": [
+      {
+       "field": "Status",
+       "from": "Open",
+       "kind": "text",
+       "to": "Answered"
+      }
+     ],
+     "who": null
+    },
+    {
+     "action": "Updated",
+     "at": "2026-11-25T12:00:00Z",
+     "changes": [
+      {
+       "field": "Status",
+       "from": "Submitted",
+       "kind": "text",
+       "to": "Open"
+      }
+     ],
+     "who": null
+    }
+   ],
+   "attachmentNames": null,
+   "attachments": null,
+   "comments": null,
+   "customFields": [],
+   "focusRound": 2,
+   "hasDetail": true,
+   "involvement": {
+    "since": "2026-11-25T12:00:00+00:00",
+    "source": "current"
+   },
+   "nyaAwaiting": false,
+   "nyaReviewDue": "2026-12-17",
+   "receivedByNyaAt": "2026-12-10T12:00:00+00:00",
+   "respondedByNyaAt": "2026-12-10T15:00:00+00:00",
+   "rfi": {
+    "assignedTo": [
+     {
+      "id": "NYAUSER00001",
+      "type": "user"
+     }
+    ],
+    "createdAt": "2026-11-01T12:01:00.000Z",
+    "customIdentifier": "04487.1",
+    "draftResponses": [],
+    "dueDate": "2026-12-20",
+    "id": "00000000-0000-0000-0000-000000004487",
+    "question": null,
+    "responses": [
+     {
+      "createdAt": "2026-11-27T12:00:00Z",
+      "createdBy": "NYAUSER00001",
+      "id": "resp-1",
+      "text": "NMA required",
+      "updatedAt": "2026-11-27T12:00:00Z"
+     },
+     {
+      "createdAt": "2026-12-10T15:00:00Z",
+      "createdBy": "NYAUSER00001",
+      "id": "resp-2",
+      "text": "No NMA required",
+      "updatedAt": "2026-12-10T15:00:00Z"
+     }
+    ],
+    "rfiTypeId": "<id1>",
+    "status": "answered",
+    "title": "INC 3 - Slab edge NMA question",
+    "updatedAt": "2026-11-01T12:01:00.000Z"
+   },
+   "rounds": [
+    {
+     "endsAt": "2026-12-10T12:00:00+00:00",
+     "isCurrent": false,
+     "label": "04487.1",
+     "nyaPart": true,
+     "receivedByNyaAt": "2026-11-01T12:01:00+00:00",
+     "respondedByNyaAt": "2026-11-27T12:00:00+00:00",
+     "round": 1,
+     "startedAt": null
+    },
+    {
+     "endsAt": null,
+     "isCurrent": true,
+     "label": "04487.1 (reopened)",
+     "nyaPart": true,
+     "receivedByNyaAt": "2026-12-10T12:00:00+00:00",
+     "respondedByNyaAt": "2026-12-10T15:00:00+00:00",
+     "round": 2,
+     "startedAt": "2026-12-10T12:00:00+00:00"
+    }
+   ],
+   "typeName": "INC 3 - Structural RFI"
+  },
+  "status": 200
+ },
+ "detail round 9": {
+  "body": {
+   "error": "not_found"
+  },
+  "status": 404
+ },
+ "find 4487": {
+  "body": {
+   "rfis": [
+    {
+     "id": "00000000-0000-0000-0000-000000004487",
+     "match": "suffix",
+     "number": "04487.1",
+     "status": "Answered",
+     "title": "INC 3 - Slab edge NMA question"
+    }
+   ]
+  },
+  "status": 200
+ },
+ "inc3 log rows": {
+  "body": {
+   "counts": {
+    "items": 4,
+    "new": 1,
+    "rejected": 0,
+    "review": 2,
+    "updated": 0
+   },
+   "coverage": {
+    "historyUnread": 4
+   },
+   "flagDefs": [],
+   "generatedAt": "<volatile>",
+   "group": "all",
+   "groupCounts": {
+    "all": 6,
+    "closed": 1,
+    "open_other": 1,
+    "with_nya": 4
+   },
+   "hasReview": true,
+   "increment": 3,
+   "items": [
+    {
+     "customIdentifier": "05891",
+     "decision": null,
+     "decisionStale": false,
+     "decisionVersion": null,
+     "flags": [],
+     "id": "00000000-0000-0000-0000-00005eed0002",
+     "inc3Log": {
+      "Addl Notes": "",
+      "CCD #": "",
+      "Critical enough to merit R&R request or Review in Schuff Record shops? (Y/N)": "",
+      "Days Held": null,
+      "Description": "INC 3 - Seq 34 - North Penthouse EOS dimensions",
+      "Detail Ref": "",
+      "Drawing / Spec Impact": "",
+      "Due (+7 days)": "2026-11-08",
+      "Due (ACC)": null,
+      "Engr": "",
+      "Hot RFIs": "",
+      "INFO/NMA/ACD/RFI": "",
+      "NMA/ACD #": "",
+      "RFI Number": "5891",
+      "RFI Rec'd": "2026-11-01",
+      "Response": "",
+      "Returned": null,
+      "SEQ": "34",
+      "SSK#": "",
+      "Trade Partner": "",
+      "_blank": {
+       "CCD #": "no field named \"CCD #, NMA/ACD #\" in this project",
+       "NMA/ACD #": "no field named \"CCD #, NMA/ACD #\" in this project",
+       "Trade Partner": "no field named \"Trade Partner\" in this project"
+      },
+      "_rounds": 0,
+      "_suggested": [],
+      "version": ""
+     },
+     "matchedBy": "RFI Type, Title",
+     "newState": null,
+     "reason": "Unnamed field has no INC tag; Type names INC 3; Title tag INC 3",
+     "signature": "99c01c3934da4587",
+     "status": "open",
+     "title": "INC 3 - Seq 34 - North Penthouse EOS dimensions"
+    },
+    {
+     "customIdentifier": "05887",
+     "decision": null,
+     "decisionStale": false,
+     "decisionVersion": null,
+     "flags": [],
+     "id": "00000000-0000-0000-0000-00005eed0001",
+     "inc3Log": {
+      "Addl Notes": "",
+      "CCD #": "",
+      "Critical enough to merit R&R request or Review in Schuff Record shops? (Y/N)": "",
+      "Days Held": null,
+      "Description": "NC3 - ALL - MC13x31.8 Increase Due To Lack Of Availability",
+      "Detail Ref": "",
+      "Drawing / Spec Impact": "",
+      "Due (+7 days)": "2026-11-08",
+      "Due (ACC)": null,
+      "Engr": "",
+      "Hot RFIs": "",
+      "INFO/NMA/ACD/RFI": "",
+      "NMA/ACD #": "",
+      "RFI Number": "5887",
+      "RFI Rec'd": "2026-11-01",
+      "Response": "",
+      "Returned": null,
+      "SEQ": "",
+      "SSK#": "",
+      "Trade Partner": "",
+      "_blank": {
+       "CCD #": "no field named \"CCD #, NMA/ACD #\" in this project",
+       "NMA/ACD #": "no field named \"CCD #, NMA/ACD #\" in this project",
+       "Trade Partner": "no field named \"Trade Partner\" in this project"
+      },
+      "_rounds": 0,
+      "_suggested": [],
+      "version": ""
+     },
+     "matchedBy": "RFI Type, Title~NC3",
+     "newState": null,
+     "reason": "Unnamed field has no INC tag; Type names INC 3; Title tag INC 3",
+     "signature": "8ea09e23dfedeb72",
+     "status": "open",
+     "title": "NC3 - ALL - MC13x31.8 Increase Due To Lack Of Availability"
+    },
+    {
+     "customIdentifier": "04487.1",
+     "decision": null,
+     "decisionStale": false,
+     "decisionVersion": null,
+     "flags": [],
+     "id": "00000000-0000-0000-0000-000000004487~2",
+     "inc3Log": {
+      "Addl Notes": "",
+      "CCD #": "",
+      "Critical enough to merit R&R request or Review in Schuff Record shops? (Y/N)": "",
+      "Days Held": 0,
+      "Description": "INC 3 - Slab edge NMA question",
+      "Detail Ref": "",
+      "Drawing / Spec Impact": "",
+      "Due (+7 days)": "2026-12-17",
+      "Due (ACC)": "2026-12-20",
+      "Engr": "",
+      "Hot RFIs": "",
+      "INFO/NMA/ACD/RFI": "NMA",
+      "NMA/ACD #": "",
+      "RFI Number": "4487.1 (reopened)",
+      "RFI Rec'd": "2026-12-10",
+      "Response": "No NMA required",
+      "Returned": "2026-12-10",
+      "SEQ": "",
+      "SSK#": "",
+      "Trade Partner": "",
+      "_blank": {
+       "CCD #": "no field named \"CCD #, NMA/ACD #\" in this project",
+       "NMA/ACD #": "no field named \"CCD #, NMA/ACD #\" in this project",
+       "Trade Partner": "no field named \"Trade Partner\" in this project"
+      },
+      "_rounds": 1,
+      "_suggested": [
+       "INFO/NMA/ACD/RFI"
+      ],
+      "version": ""
+     },
+     "isCurrentRound": true,
+     "matchedBy": "RFI Type, Title",
+     "newState": "new",
+     "reason": "Unnamed field has no INC tag; Type names INC 3; Title tag INC 3",
+     "rfiId": "00000000-0000-0000-0000-000000004487",
+     "round": 2,
+     "roundCount": 2,
+     "signature": "99c01c3934da4587",
+     "status": "answered",
+     "title": "INC 3 - Slab edge NMA question"
+    },
+    {
+     "_blank": {
+      "assignedTo": "Earlier round: ACC keeps this only for the current round",
+      "dueDate": "Earlier round: ACC keeps this only for the current round"
+     },
+     "customIdentifier": "04487.1",
+     "decision": null,
+     "decisionStale": false,
+     "decisionVersion": null,
+     "flags": [],
+     "id": "00000000-0000-0000-0000-000000004487",
+     "inc3Log": {
+      "Addl Notes": "",
+      "CCD #": "",
+      "Critical enough to merit R&R request or Review in Schuff Record shops? (Y/N)": "",
+      "Days Held": 26,
+      "Description": "INC 3 - Slab edge NMA question",
+      "Detail Ref": "",
+      "Drawing / Spec Impact": "",
+      "Due (+7 days)": "2026-11-08",
+      "Due (ACC)": null,
+      "Engr": "",
+      "Hot RFIs": "",
+      "INFO/NMA/ACD/RFI": "NMA",
+      "NMA/ACD #": "",
+      "RFI Number": "4487.1",
+      "RFI Rec'd": "2026-11-01",
+      "Response": "NMA required",
+      "Returned": "2026-11-27",
+      "SEQ": "",
+      "SSK#": "",
+      "Trade Partner": "",
+      "_blank": {
+       "CCD #": "no field named \"CCD #, NMA/ACD #\" in this project",
+       "NMA/ACD #": "no field named \"CCD #, NMA/ACD #\" in this project",
+       "Trade Partner": "no field named \"Trade Partner\" in this project"
+      },
+      "_rounds": 1,
+      "_suggested": [
+       "INFO/NMA/ACD/RFI"
+      ],
+      "version": ""
+     },
+     "isCurrentRound": false,
+     "matchedBy": "RFI Type, Title",
+     "newState": null,
+     "reason": "Unnamed field has no INC tag; Type names INC 3; Title tag INC 3",
+     "rfiId": "00000000-0000-0000-0000-000000004487",
+     "round": 1,
+     "roundCount": 2,
+     "signature": "99c01c3934da4587",
+     "status": "earlierRound",
+     "title": "INC 3 - Slab edge NMA question"
+    }
+   ],
+   "meta": {
+    "reviewTime": {
+     "days": 7,
+     "header": "Due (+7 days)",
+     "saved": false,
+     "unit": "calendar"
+    }
+   },
+   "notices": {
+    "detailWaiting": 0,
+    "goneFromAcc": 0,
+    "ungrouped": 0
+   },
+   "rejected": [],
+   "review": [
+    {
+     "customIdentifier": "05819",
+     "decision": null,
+     "decisionStale": false,
+     "decisionVersion": null,
+     "flags": [],
+     "id": "00000000-0000-0000-0000-00005eed0003",
+     "inc3Log": {
+      "Addl Notes": "",
+      "CCD #": "",
+      "Critical enough to merit R&R request or Review in Schuff Record shops? (Y/N)": "",
+      "Days Held": null,
+      "Description": "WP 17-20 - Boundary Vertical Bars and #7 TOW Dowels Clarification",
+      "Detail Ref": "",
+      "Drawing / Spec Impact": "",
+      "Due (+7 days)": "2026-11-08",
+      "Due (ACC)": null,
+      "Engr": "",
+      "Hot RFIs": "",
+      "INFO/NMA/ACD/RFI": "",
+      "NMA/ACD #": "",
+      "RFI Number": "5819",
+      "RFI Rec'd": "2026-11-01",
+      "Response": "",
+      "Returned": null,
+      "SEQ": "",
+      "SSK#": "",
+      "Trade Partner": "",
+      "_blank": {
+       "CCD #": "no field named \"CCD #, NMA/ACD #\" in this project",
+       "NMA/ACD #": "no field named \"CCD #, NMA/ACD #\" in this project",
+       "Trade Partner": "no field named \"Trade Partner\" in this project"
+      },
+      "_rounds": 0,
+      "_suggested": [],
+      "version": ""
+     },
+     "matchedBy": "Question",
+     "newState": null,
+     "reason": "Question mentions INC 3",
+     "signature": "ac6f1a0e96ebcca0",
+     "status": "open",
+     "title": "WP 17-20 - Boundary Vertical Bars and #7 TOW Dowels Clarification"
+    },
+    {
+     "customIdentifier": "00928",
+     "decision": null,
+     "decisionStale": false,
+     "decisionVersion": null,
+     "flags": [],
+     "id": "00000000-0000-0000-0000-00005eed0004",
+     "inc3Log": {
+      "Addl Notes": "",
+      "CCD #": "",
+      "Critical enough to merit R&R request or Review in Schuff Record shops? (Y/N)": "",
+      "Days Held": null,
+      "Description": "INC2 - ALL - Box Column Corner Welds and Inspection Requirements",
+      "Detail Ref": "",
+      "Drawing / Spec Impact": "",
+      "Due (+7 days)": "2026-11-08",
+      "Due (ACC)": null,
+      "Engr": "",
+      "Hot RFIs": "",
+      "INFO/NMA/ACD/RFI": "",
+      "NMA/ACD #": "",
+      "RFI Number": "928",
+      "RFI Rec'd": "2026-11-01",
+      "Response": "",
+      "Returned": null,
+      "SEQ": "",
+      "SSK#": "",
+      "Trade Partner": "",
+      "_blank": {
+       "CCD #": "no field named \"CCD #, NMA/ACD #\" in this project",
+       "NMA/ACD #": "no field named \"CCD #, NMA/ACD #\" in this project",
+       "Trade Partner": "no field named \"Trade Partner\" in this project"
+      },
+      "_rounds": 0,
+      "_suggested": [],
+      "version": ""
+     },
+     "matchedBy": "RFI Type",
+     "newState": null,
+     "reason": "Type names INC 3",
+     "signature": "f06221b0e7b8d9e5",
+     "status": "open",
+     "title": "INC2 - ALL - Box Column Corner Welds and Inspection Requirements"
+    }
+   ],
+   "sync": {
+    "lastError": null,
+    "lastFullSuccessAt": null,
+    "lastIncrementalSuccessAt": null,
+    "running": false,
+    "stale": true
+   },
+   "view": "INC 3",
+   "viewId": "inc-3",
+   "viewStamp": "155580d8c4ac65ca",
+   "warnings": [
+    "Sync is stale — data may be out of date"
+   ]
+  },
+  "status": 200
+ },
+ "overlay round 2": {
+  "body": {
+   "fields": [
+    {
+     "key": "nya:engr",
+     "name": "Engr",
+     "options": [],
+     "type": "text",
+     "updatedAt": "2026-12-10T15:00:00+00:00",
+     "updatedBy": "Ursula",
+     "value": "AG, VK",
+     "version": 1
+    }
+   ],
+   "internalPeople": {}
+  },
+  "status": 200
+ },
+ "put round 1": {
+  "body": {
+   "internalPeople": {},
+   "updatedAt": "2026-12-10T15:00:00+00:00",
+   "updatedBy": "Ursula",
+   "value": "AG, AM, AZ",
+   "version": 1
+  },
+  "status": 200
+ },
+ "put round 2": {
+  "body": {
+   "internalPeople": {},
+   "updatedAt": "2026-12-10T15:00:00+00:00",
+   "updatedBy": "Ursula",
+   "value": "AG, VK",
+   "version": 1
+  },
+  "status": 200
+ },
+ "rows inc-3 all": {
+  "body": {
+   "counts": {
+    "items": 4,
+    "new": 1,
+    "rejected": 0,
+    "review": 2,
+    "updated": 0
+   },
+   "coverage": {
+    "historyUnread": 4
+   },
+   "flagDefs": [],
+   "generatedAt": "<volatile>",
+   "group": "all",
+   "groupCounts": {
+    "all": 6,
+    "closed": 1,
+    "open_other": 1,
+    "with_nya": 4
+   },
+   "hasReview": true,
+   "increment": 3,
+   "internalColumnsStamp": "1",
+   "internalPeople": {},
+   "internalReadAt": "2026-12-10T15:00:00+00:00",
+   "internalStamp": "3",
+   "items": [
+    {
+     "customIdentifier": "05891",
+     "decision": null,
+     "decisionStale": false,
+     "decisionVersion": null,
+     "dueDate": null,
+     "flags": [],
+     "id": "00000000-0000-0000-0000-00005eed0002",
+     "matchedBy": "RFI Type, Title",
+     "newState": null,
+     "nyaReviewDue": "2026-11-08",
+     "reason": "Unnamed field has no INC tag; Type names INC 3; Title tag INC 3",
+     "receivedByNyaAt": "2026-11-01T12:02:00+00:00",
+     "respondedByNyaAt": null,
+     "signature": "99c01c3934da4587",
+     "status": "open",
+     "title": "INC 3 - Seq 34 - North Penthouse EOS dimensions"
+    },
+    {
+     "customIdentifier": "05887",
+     "decision": null,
+     "decisionStale": false,
+     "decisionVersion": null,
+     "dueDate": null,
+     "flags": [],
+     "id": "00000000-0000-0000-0000-00005eed0001",
+     "matchedBy": "RFI Type, Title~NC3",
+     "newState": null,
+     "nyaReviewDue": "2026-11-08",
+     "reason": "Unnamed field has no INC tag; Type names INC 3; Title tag INC 3",
+     "receivedByNyaAt": "2026-11-01T12:01:00+00:00",
+     "respondedByNyaAt": null,
+     "signature": "8ea09e23dfedeb72",
+     "status": "open",
+     "title": "NC3 - ALL - MC13x31.8 Increase Due To Lack Of Availability"
+    },
+    {
+     "_internal": {
+      "nya:engr": 1
+     },
+     "customIdentifier": "04487.1",
+     "decision": null,
+     "decisionStale": false,
+     "decisionVersion": null,
+     "dueDate": "2026-12-20",
+     "flags": [],
+     "id": "00000000-0000-0000-0000-000000004487~2",
+     "isCurrentRound": true,
+     "matchedBy": "RFI Type, Title",
+     "newState": "new",
+     "nya:engr": "AG, VK",
+     "nyaReviewDue": "2026-12-17",
+     "reason": "Unnamed field has no INC tag; Type names INC 3; Title tag INC 3",
+     "receivedByNyaAt": "2026-12-10T12:00:00+00:00",
+     "respondedByNyaAt": "2026-12-10T15:00:00+00:00",
+     "rfiId": "00000000-0000-0000-0000-000000004487",
+     "round": 2,
+     "roundCount": 2,
+     "signature": "99c01c3934da4587",
+     "status": "answered",
+     "title": "INC 3 - Slab edge NMA question"
+    },
+    {
+     "_blank": {
+      "assignedTo": "Earlier round: ACC keeps this only for the current round",
+      "dueDate": "Earlier round: ACC keeps this only for the current round"
+     },
+     "_internal": {
+      "nya:engr": 1
+     },
+     "customIdentifier": "04487.1",
+     "decision": null,
+     "decisionStale": false,
+     "decisionVersion": null,
+     "dueDate": null,
+     "flags": [],
+     "id": "00000000-0000-0000-0000-000000004487",
+     "isCurrentRound": false,
+     "matchedBy": "RFI Type, Title",
+     "newState": null,
+     "nya:engr": "AG, AM, AZ",
+     "nyaReviewDue": "2026-11-08",
+     "reason": "Unnamed field has no INC tag; Type names INC 3; Title tag INC 3",
+     "receivedByNyaAt": "2026-11-01T12:01:00+00:00",
+     "respondedByNyaAt": "2026-11-27T12:00:00+00:00",
+     "rfiId": "00000000-0000-0000-0000-000000004487",
+     "round": 1,
+     "roundCount": 2,
+     "signature": "99c01c3934da4587",
+     "status": "earlierRound",
+     "title": "INC 3 - Slab edge NMA question"
+    }
+   ],
+   "meta": {
+    "reviewTime": {
+     "days": 7,
+     "header": "Due (+7 days)",
+     "saved": false,
+     "unit": "calendar"
+    }
+   },
+   "notices": {
+    "detailWaiting": 0,
+    "goneFromAcc": 0,
+    "ungrouped": 0
+   },
+   "rejected": [],
+   "review": [
+    {
+     "customIdentifier": "05819",
+     "decision": null,
+     "decisionStale": false,
+     "decisionVersion": null,
+     "dueDate": null,
+     "flags": [],
+     "id": "00000000-0000-0000-0000-00005eed0003",
+     "matchedBy": "Question",
+     "newState": null,
+     "nyaReviewDue": "2026-11-08",
+     "reason": "Question mentions INC 3",
+     "receivedByNyaAt": "2026-11-01T12:03:00+00:00",
+     "respondedByNyaAt": null,
+     "signature": "ac6f1a0e96ebcca0",
+     "status": "open",
+     "title": "WP 17-20 - Boundary Vertical Bars and #7 TOW Dowels Clarification"
+    },
+    {
+     "customIdentifier": "00928",
+     "decision": null,
+     "decisionStale": false,
+     "decisionVersion": null,
+     "dueDate": null,
+     "flags": [],
+     "id": "00000000-0000-0000-0000-00005eed0004",
+     "matchedBy": "RFI Type",
+     "newState": null,
+     "nyaReviewDue": "2026-11-08",
+     "reason": "Type names INC 3",
+     "receivedByNyaAt": "2026-11-01T12:04:00+00:00",
+     "respondedByNyaAt": null,
+     "signature": "f06221b0e7b8d9e5",
+     "status": "open",
+     "title": "INC2 - ALL - Box Column Corner Welds and Inspection Requirements"
+    }
+   ],
+   "sync": {
+    "lastError": null,
+    "lastFullSuccessAt": null,
+    "lastIncrementalSuccessAt": null,
+    "running": false,
+    "stale": true
+   },
+   "view": "INC 3",
+   "viewId": "inc-3",
+   "viewStamp": "155580d8c4ac65ca",
+   "warnings": [
+    "Sync is stale — data may be out of date"
+   ]
+  },
+  "status": 200
+ },
+ "rows inc-3 all after decide": {
+  "body": {
+   "counts": {
+    "items": 2,
+    "new": 1,
+    "rejected": 2,
+    "review": 2,
+    "updated": 0
+   },
+   "coverage": {
+    "historyUnread": 4
+   },
+   "flagDefs": [],
+   "generatedAt": "<volatile>",
+   "group": "all",
+   "groupCounts": {
+    "all": 6,
+    "closed": 1,
+    "open_other": 1,
+    "with_nya": 4
+   },
+   "hasReview": true,
+   "increment": 3,
+   "internalColumnsStamp": "1",
+   "internalPeople": {},
+   "internalReadAt": "2026-12-10T15:00:00+00:00",
+   "internalStamp": "3",
+   "items": [
+    {
+     "customIdentifier": "05891",
+     "decision": null,
+     "decisionStale": false,
+     "decisionVersion": null,
+     "dueDate": null,
+     "flags": [],
+     "id": "00000000-0000-0000-0000-00005eed0002",
+     "matchedBy": "RFI Type, Title",
+     "newState": null,
+     "nyaReviewDue": "2026-11-08",
+     "reason": "Unnamed field has no INC tag; Type names INC 3; Title tag INC 3",
+     "receivedByNyaAt": "2026-11-01T12:02:00+00:00",
+     "respondedByNyaAt": null,
+     "signature": "99c01c3934da4587",
+     "status": "open",
+     "title": "INC 3 - Seq 34 - North Penthouse EOS dimensions"
+    },
+    {
+     "customIdentifier": "05887",
+     "decision": null,
+     "decisionStale": false,
+     "decisionVersion": null,
+     "dueDate": null,
+     "flags": [],
+     "id": "00000000-0000-0000-0000-00005eed0001",
+     "matchedBy": "RFI Type, Title~NC3",
+     "newState": null,
+     "nyaReviewDue": "2026-11-08",
+     "reason": "Unnamed field has no INC tag; Type names INC 3; Title tag INC 3",
+     "receivedByNyaAt": "2026-11-01T12:01:00+00:00",
+     "respondedByNyaAt": null,
+     "signature": "8ea09e23dfedeb72",
+     "status": "open",
+     "title": "NC3 - ALL - MC13x31.8 Increase Due To Lack Of Availability"
+    }
+   ],
+   "meta": {
+    "reviewTime": {
+     "days": 7,
+     "header": "Due (+7 days)",
+     "saved": false,
+     "unit": "calendar"
+    }
+   },
+   "notices": {
+    "detailWaiting": 0,
+    "goneFromAcc": 0,
+    "ungrouped": 0
+   },
+   "rejected": [
+    {
+     "_internal": {
+      "nya:engr": 1
+     },
+     "customIdentifier": "04487.1",
+     "decision": "rejected",
+     "decisionStale": false,
+     "decisionVersion": 1,
+     "dueDate": "2026-12-20",
+     "flags": [],
+     "id": "00000000-0000-0000-0000-000000004487~2",
+     "isCurrentRound": true,
+     "matchedBy": "RFI Type, Title",
+     "newState": "new",
+     "nya:engr": "AG, VK",
+     "nyaReviewDue": "2026-12-17",
+     "reason": "Unnamed field has no INC tag; Type names INC 3; Title tag INC 3",
+     "receivedByNyaAt": "2026-12-10T12:00:00+00:00",
+     "respondedByNyaAt": "2026-12-10T15:00:00+00:00",
+     "rfiId": "00000000-0000-0000-0000-000000004487",
+     "round": 2,
+     "roundCount": 2,
+     "signature": "99c01c3934da4587",
+     "status": "answered",
+     "title": "INC 3 - Slab edge NMA question"
+    },
+    {
+     "_blank": {
+      "assignedTo": "Earlier round: ACC keeps this only for the current round",
+      "dueDate": "Earlier round: ACC keeps this only for the current round"
+     },
+     "_internal": {
+      "nya:engr": 1
+     },
+     "customIdentifier": "04487.1",
+     "decision": "rejected",
+     "decisionStale": false,
+     "decisionVersion": 1,
+     "dueDate": null,
+     "flags": [],
+     "id": "00000000-0000-0000-0000-000000004487",
+     "isCurrentRound": false,
+     "matchedBy": "RFI Type, Title",
+     "newState": null,
+     "nya:engr": "AG, AM, AZ",
+     "nyaReviewDue": "2026-11-08",
+     "reason": "Unnamed field has no INC tag; Type names INC 3; Title tag INC 3",
+     "receivedByNyaAt": "2026-11-01T12:01:00+00:00",
+     "respondedByNyaAt": "2026-11-27T12:00:00+00:00",
+     "rfiId": "00000000-0000-0000-0000-000000004487",
+     "round": 1,
+     "roundCount": 2,
+     "signature": "99c01c3934da4587",
+     "status": "earlierRound",
+     "title": "INC 3 - Slab edge NMA question"
+    }
+   ],
+   "review": [
+    {
+     "customIdentifier": "05819",
+     "decision": null,
+     "decisionStale": false,
+     "decisionVersion": null,
+     "dueDate": null,
+     "flags": [],
+     "id": "00000000-0000-0000-0000-00005eed0003",
+     "matchedBy": "Question",
+     "newState": null,
+     "nyaReviewDue": "2026-11-08",
+     "reason": "Question mentions INC 3",
+     "receivedByNyaAt": "2026-11-01T12:03:00+00:00",
+     "respondedByNyaAt": null,
+     "signature": "ac6f1a0e96ebcca0",
+     "status": "open",
+     "title": "WP 17-20 - Boundary Vertical Bars and #7 TOW Dowels Clarification"
+    },
+    {
+     "customIdentifier": "00928",
+     "decision": null,
+     "decisionStale": false,
+     "decisionVersion": null,
+     "dueDate": null,
+     "flags": [],
+     "id": "00000000-0000-0000-0000-00005eed0004",
+     "matchedBy": "RFI Type",
+     "newState": null,
+     "nyaReviewDue": "2026-11-08",
+     "reason": "Type names INC 3",
+     "receivedByNyaAt": "2026-11-01T12:04:00+00:00",
+     "respondedByNyaAt": null,
+     "signature": "f06221b0e7b8d9e5",
+     "status": "open",
+     "title": "INC2 - ALL - Box Column Corner Welds and Inspection Requirements"
+    }
+   ],
+   "sync": {
+    "lastError": null,
+    "lastFullSuccessAt": null,
+    "lastIncrementalSuccessAt": null,
+    "running": false,
+    "stale": true
+   },
+   "view": "INC 3",
+   "viewId": "inc-3",
+   "viewStamp": "d8870b7ea5f50115",
+   "warnings": [
+    "Sync is stale — data may be out of date"
+   ]
+  },
+  "status": 200
+ },
+ "rows inc-3 all, RFI_ROUNDS=0": {
+  "body": {
+   "counts": {
+    "items": 3,
+    "new": 1,
+    "rejected": 0,
+    "review": 2,
+    "updated": 0
+   },
+   "coverage": {
+    "historyUnread": 4
+   },
+   "flagDefs": [],
+   "generatedAt": "<volatile>",
+   "group": "all",
+   "groupCounts": {
+    "all": 5,
+    "closed": 0,
+    "open_other": 1,
+    "with_nya": 4
+   },
+   "hasReview": true,
+   "increment": 3,
+   "internalColumnsStamp": "0",
+   "internalPeople": {},
+   "internalReadAt": "2026-12-25T18:00:00+00:00",
+   "internalStamp": "0",
+   "items": [
+    {
+     "customIdentifier": "05891",
+     "decision": null,
+     "decisionStale": false,
+     "decisionVersion": null,
+     "dueDate": null,
+     "flags": [],
+     "id": "00000000-0000-0000-0000-00005eed0002",
+     "matchedBy": "RFI Type, Title",
+     "newState": null,
+     "nyaReviewDue": "2026-11-08",
+     "reason": "Unnamed field has no INC tag; Type names INC 3; Title tag INC 3",
+     "receivedByNyaAt": "2026-11-01T12:02:00+00:00",
+     "respondedByNyaAt": null,
+     "signature": "99c01c3934da4587",
+     "status": "open",
+     "title": "INC 3 - Seq 34 - North Penthouse EOS dimensions"
+    },
+    {
+     "customIdentifier": "05887",
+     "decision": null,
+     "decisionStale": false,
+     "decisionVersion": null,
+     "dueDate": null,
+     "flags": [],
+     "id": "00000000-0000-0000-0000-00005eed0001",
+     "matchedBy": "RFI Type, Title~NC3",
+     "newState": null,
+     "nyaReviewDue": "2026-11-08",
+     "reason": "Unnamed field has no INC tag; Type names INC 3; Title tag INC 3",
+     "receivedByNyaAt": "2026-11-01T12:01:00+00:00",
+     "respondedByNyaAt": null,
+     "signature": "8ea09e23dfedeb72",
+     "status": "open",
+     "title": "NC3 - ALL - MC13x31.8 Increase Due To Lack Of Availability"
+    },
+    {
+     "customIdentifier": "04487.1",
+     "decision": null,
+     "decisionStale": false,
+     "decisionVersion": null,
+     "dueDate": "2026-12-20",
+     "flags": [],
+     "id": "00000000-0000-0000-0000-000000004487",
+     "matchedBy": "RFI Type, Title",
+     "newState": "new",
+     "nyaReviewDue": "2026-11-08",
+     "reason": "Unnamed field has no INC tag; Type names INC 3; Title tag INC 3",
+     "receivedByNyaAt": "2026-11-01T12:01:00+00:00",
+     "respondedByNyaAt": "2026-12-12T15:00:00+00:00",
+     "signature": "99c01c3934da4587",
+     "status": "answered",
+     "title": "INC 3 - Slab edge NMA question"
+    }
+   ],
+   "meta": {
+    "reviewTime": {
+     "days": 7,
+     "header": "Due (+7 days)",
+     "saved": false,
+     "unit": "calendar"
+    }
+   },
+   "notices": {
+    "detailWaiting": 0,
+    "goneFromAcc": 0,
+    "ungrouped": 0
+   },
+   "rejected": [],
+   "review": [
+    {
+     "customIdentifier": "05819",
+     "decision": null,
+     "decisionStale": false,
+     "decisionVersion": null,
+     "dueDate": null,
+     "flags": [],
+     "id": "00000000-0000-0000-0000-00005eed0003",
+     "matchedBy": "Question",
+     "newState": null,
+     "nyaReviewDue": "2026-11-08",
+     "reason": "Question mentions INC 3",
+     "receivedByNyaAt": "2026-11-01T12:03:00+00:00",
+     "respondedByNyaAt": null,
+     "signature": "ac6f1a0e96ebcca0",
+     "status": "open",
+     "title": "WP 17-20 - Boundary Vertical Bars and #7 TOW Dowels Clarification"
+    },
+    {
+     "customIdentifier": "00928",
+     "decision": null,
+     "decisionStale": false,
+     "decisionVersion": null,
+     "dueDate": null,
+     "flags": [],
+     "id": "00000000-0000-0000-0000-00005eed0004",
+     "matchedBy": "RFI Type",
+     "newState": null,
+     "nyaReviewDue": "2026-11-08",
+     "reason": "Type names INC 3",
+     "receivedByNyaAt": "2026-11-01T12:04:00+00:00",
+     "respondedByNyaAt": null,
+     "signature": "f06221b0e7b8d9e5",
+     "status": "open",
+     "title": "INC2 - ALL - Box Column Corner Welds and Inspection Requirements"
+    }
+   ],
+   "sync": {
+    "lastError": null,
+    "lastFullSuccessAt": null,
+    "lastIncrementalSuccessAt": null,
+    "running": false,
+    "stale": true
+   },
+   "view": "INC 3",
+   "viewId": "inc-3",
+   "viewStamp": "b350630e76f319ae",
+   "warnings": [
+    "Sync is stale — data may be out of date"
+   ]
+  },
+  "status": 200
+ },
+ "rows inc-3 closed": {
+  "body": {
+   "counts": {
+    "items": 1,
+    "new": 0,
+    "rejected": 0,
+    "review": 0,
+    "updated": 0
+   },
+   "coverage": {
+    "historyUnread": 4
+   },
+   "flagDefs": [],
+   "generatedAt": "<volatile>",
+   "group": "closed",
+   "groupCounts": {
+    "all": 6,
+    "closed": 1,
+    "open_other": 1,
+    "with_nya": 4
+   },
+   "hasReview": true,
+   "increment": 3,
+   "internalColumnsStamp": "1",
+   "internalPeople": {},
+   "internalReadAt": "2026-12-10T15:00:00+00:00",
+   "internalStamp": "3",
+   "items": [
+    {
+     "_blank": {
+      "assignedTo": "Earlier round: ACC keeps this only for the current round",
+      "dueDate": "Earlier round: ACC keeps this only for the current round"
+     },
+     "_internal": {
+      "nya:engr": 1
+     },
+     "customIdentifier": "04487.1",
+     "decision": null,
+     "decisionStale": false,
+     "decisionVersion": null,
+     "dueDate": null,
+     "flags": [],
+     "id": "00000000-0000-0000-0000-000000004487",
+     "isCurrentRound": false,
+     "matchedBy": "RFI Type, Title",
+     "newState": null,
+     "nya:engr": "AG, AM, AZ",
+     "nyaReviewDue": "2026-11-08",
+     "reason": "Unnamed field has no INC tag; Type names INC 3; Title tag INC 3",
+     "receivedByNyaAt": "2026-11-01T12:01:00+00:00",
+     "respondedByNyaAt": "2026-11-27T12:00:00+00:00",
+     "rfiId": "00000000-0000-0000-0000-000000004487",
+     "round": 1,
+     "roundCount": 2,
+     "signature": "99c01c3934da4587",
+     "status": "earlierRound",
+     "title": "INC 3 - Slab edge NMA question"
+    }
+   ],
+   "meta": {
+    "reviewTime": {
+     "days": 7,
+     "header": "Due (+7 days)",
+     "saved": false,
+     "unit": "calendar"
+    }
+   },
+   "notices": {
+    "detailWaiting": 0,
+    "goneFromAcc": 0,
+    "ungrouped": 0
+   },
+   "rejected": [],
+   "review": [],
+   "sync": {
+    "lastError": null,
+    "lastFullSuccessAt": null,
+    "lastIncrementalSuccessAt": null,
+    "running": false,
+    "stale": true
+   },
+   "view": "INC 3",
+   "viewId": "inc-3",
+   "viewStamp": "155580d8c4ac65ca",
+   "warnings": [
+    "Sync is stale — data may be out of date"
+   ]
+  },
+  "status": 200
+ },
+ "rows inc-3 open_other": {
+  "body": {
+   "counts": {
+    "items": 1,
+    "new": 1,
+    "rejected": 0,
+    "review": 0,
+    "updated": 0
+   },
+   "coverage": {
+    "historyUnread": 4
+   },
+   "flagDefs": [],
+   "generatedAt": "<volatile>",
+   "group": "open_other",
+   "groupCounts": {
+    "all": 6,
+    "closed": 1,
+    "open_other": 1,
+    "with_nya": 4
+   },
+   "hasReview": true,
+   "increment": 3,
+   "internalColumnsStamp": "1",
+   "internalPeople": {},
+   "internalReadAt": "2026-12-10T15:00:00+00:00",
+   "internalStamp": "3",
+   "items": [
+    {
+     "_internal": {
+      "nya:engr": 1
+     },
+     "customIdentifier": "04487.1",
+     "decision": null,
+     "decisionStale": false,
+     "decisionVersion": null,
+     "dueDate": "2026-12-20",
+     "flags": [],
+     "id": "00000000-0000-0000-0000-000000004487~2",
+     "isCurrentRound": true,
+     "matchedBy": "RFI Type, Title",
+     "newState": "new",
+     "nya:engr": "AG, VK",
+     "nyaReviewDue": "2026-12-17",
+     "reason": "Unnamed field has no INC tag; Type names INC 3; Title tag INC 3",
+     "receivedByNyaAt": "2026-12-10T12:00:00+00:00",
+     "respondedByNyaAt": "2026-12-10T15:00:00+00:00",
+     "rfiId": "00000000-0000-0000-0000-000000004487",
+     "round": 2,
+     "roundCount": 2,
+     "signature": "99c01c3934da4587",
+     "status": "answered",
+     "title": "INC 3 - Slab edge NMA question"
+    }
+   ],
+   "meta": {
+    "reviewTime": {
+     "days": 7,
+     "header": "Due (+7 days)",
+     "saved": false,
+     "unit": "calendar"
+    }
+   },
+   "notices": {
+    "detailWaiting": 0,
+    "goneFromAcc": 0,
+    "ungrouped": 0
+   },
+   "rejected": [],
+   "review": [],
+   "sync": {
+    "lastError": null,
+    "lastFullSuccessAt": null,
+    "lastIncrementalSuccessAt": null,
+    "running": false,
+    "stale": true
+   },
+   "view": "INC 3",
+   "viewId": "inc-3",
+   "viewStamp": "155580d8c4ac65ca",
+   "warnings": [
+    "Sync is stale — data may be out of date"
+   ]
+  },
+  "status": 200
+ },
+ "rows inc-3 with_nya": {
+  "body": {
+   "counts": {
+    "items": 2,
+    "new": 0,
+    "rejected": 0,
+    "review": 2,
+    "updated": 0
+   },
+   "coverage": null,
+   "flagDefs": [],
+   "generatedAt": "<volatile>",
+   "group": "with_nya",
+   "groupCounts": {
+    "all": 6,
+    "closed": 1,
+    "open_other": 1,
+    "with_nya": 4
+   },
+   "hasReview": true,
+   "increment": 3,
+   "internalColumnsStamp": "1",
+   "internalPeople": {},
+   "internalReadAt": "2026-12-10T15:00:00+00:00",
+   "internalStamp": "3",
+   "items": [
+    {
+     "customIdentifier": "05891",
+     "decision": null,
+     "decisionStale": false,
+     "decisionVersion": null,
+     "dueDate": null,
+     "flags": [],
+     "id": "00000000-0000-0000-0000-00005eed0002",
+     "matchedBy": "RFI Type, Title",
+     "newState": null,
+     "nyaReviewDue": "2026-11-08",
+     "reason": "Unnamed field has no INC tag; Type names INC 3; Title tag INC 3",
+     "receivedByNyaAt": "2026-11-01T12:02:00+00:00",
+     "respondedByNyaAt": null,
+     "signature": "99c01c3934da4587",
+     "status": "open",
+     "title": "INC 3 - Seq 34 - North Penthouse EOS dimensions"
+    },
+    {
+     "customIdentifier": "05887",
+     "decision": null,
+     "decisionStale": false,
+     "decisionVersion": null,
+     "dueDate": null,
+     "flags": [],
+     "id": "00000000-0000-0000-0000-00005eed0001",
+     "matchedBy": "RFI Type, Title~NC3",
+     "newState": null,
+     "nyaReviewDue": "2026-11-08",
+     "reason": "Unnamed field has no INC tag; Type names INC 3; Title tag INC 3",
+     "receivedByNyaAt": "2026-11-01T12:01:00+00:00",
+     "respondedByNyaAt": null,
+     "signature": "8ea09e23dfedeb72",
+     "status": "open",
+     "title": "NC3 - ALL - MC13x31.8 Increase Due To Lack Of Availability"
+    }
+   ],
+   "meta": {
+    "reviewTime": {
+     "days": 7,
+     "header": "Due (+7 days)",
+     "saved": false,
+     "unit": "calendar"
+    }
+   },
+   "notices": {
+    "detailWaiting": 0,
+    "goneFromAcc": 0,
+    "ungrouped": 0
+   },
+   "rejected": [],
+   "review": [
+    {
+     "customIdentifier": "05819",
+     "decision": null,
+     "decisionStale": false,
+     "decisionVersion": null,
+     "dueDate": null,
+     "flags": [],
+     "id": "00000000-0000-0000-0000-00005eed0003",
+     "matchedBy": "Question",
+     "newState": null,
+     "nyaReviewDue": "2026-11-08",
+     "reason": "Question mentions INC 3",
+     "receivedByNyaAt": "2026-11-01T12:03:00+00:00",
+     "respondedByNyaAt": null,
+     "signature": "ac6f1a0e96ebcca0",
+     "status": "open",
+     "title": "WP 17-20 - Boundary Vertical Bars and #7 TOW Dowels Clarification"
+    },
+    {
+     "customIdentifier": "00928",
+     "decision": null,
+     "decisionStale": false,
+     "decisionVersion": null,
+     "dueDate": null,
+     "flags": [],
+     "id": "00000000-0000-0000-0000-00005eed0004",
+     "matchedBy": "RFI Type",
+     "newState": null,
+     "nyaReviewDue": "2026-11-08",
+     "reason": "Type names INC 3",
+     "receivedByNyaAt": "2026-11-01T12:04:00+00:00",
+     "respondedByNyaAt": null,
+     "signature": "f06221b0e7b8d9e5",
+     "status": "open",
+     "title": "INC2 - ALL - Box Column Corner Welds and Inspection Requirements"
+    }
+   ],
+   "sync": {
+    "lastError": null,
+    "lastFullSuccessAt": null,
+    "lastIncrementalSuccessAt": null,
+    "running": false,
+    "stale": true
+   },
+   "view": "INC 3",
+   "viewId": "inc-3",
+   "viewStamp": "155580d8c4ac65ca",
+   "warnings": [
+    "Sync is stale — data may be out of date"
+   ]
+  },
+  "status": 200
+ },
+ "search reopened": {
+  "body": {
+   "counts": {
+    "items": 1,
+    "new": 1,
+    "rejected": 0,
+    "review": 0,
+    "updated": 0
+   },
+   "coverage": {
+    "historyUnread": 4
+   },
+   "flagDefs": [],
+   "generatedAt": "<volatile>",
+   "group": "all",
+   "groupCounts": {
+    "all": 6,
+    "closed": 1,
+    "open_other": 1,
+    "with_nya": 4
+   },
+   "hasReview": true,
+   "increment": 3,
+   "items": [
+    {
+     "customIdentifier": "04487.1",
+     "decision": null,
+     "decisionStale": false,
+     "decisionVersion": null,
+     "flags": [],
+     "id": "00000000-0000-0000-0000-000000004487~2",
+     "isCurrentRound": true,
+     "matchedBy": "RFI Type, Title",
+     "newState": "new",
+     "reason": "Unnamed field has no INC tag; Type names INC 3; Title tag INC 3",
+     "rfiId": "00000000-0000-0000-0000-000000004487",
+     "round": 2,
+     "roundCount": 2,
+     "signature": "99c01c3934da4587",
+     "status": "answered",
+     "title": "INC 3 - Slab edge NMA question"
+    }
+   ],
+   "notices": {
+    "detailWaiting": 0,
+    "goneFromAcc": 0,
+    "ungrouped": 0
+   },
+   "rejected": [],
+   "review": [],
+   "sync": {
+    "lastError": null,
+    "lastFullSuccessAt": null,
+    "lastIncrementalSuccessAt": null,
+    "running": false,
+    "stale": true
+   },
+   "view": "INC 3",
+   "viewId": "inc-3",
+   "viewStamp": "155580d8c4ac65ca",
+   "warnings": [
+    "Sync is stale — data may be out of date"
+   ]
+  },
+  "status": 200
+ }
+}

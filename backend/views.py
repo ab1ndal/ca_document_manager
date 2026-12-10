@@ -34,8 +34,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from backend import (highlights, inc3_log, item_kinds, memtrim, nya_ball, obs, people_tally,
-                     review_time, submittal_parties, submittal_revisions, submittal_rows,
-                     submittal_rules)
+                     review_time, rfi_rounds, submittal_parties, submittal_revisions,
+                     submittal_rows, submittal_rules)
 from backend.internal_columns import NOTES_PREVIEW, parse_key, split_fields
 from backend.internal_overlay import overlay
 from backend.attachments import display_files
@@ -62,9 +62,9 @@ from backend.fields import (
 )
 from backend.rfi_columns import parse_ts
 from backend.acc.fields import STATUS_OPTIONS
-from backend.store import (GROUP_KEYS, PREWARM_RECENT_KEY, STALE_INCREMENTAL_SECONDS,
-                           VIEW_GROUPS, StoredRfi, SubmittalRow, ViewDecision, check_rfi_number,
-                           fold_name, split_generation)
+from backend.store import (GROUP_CLOSED, GROUP_KEYS, PREWARM_RECENT_KEY,
+                           STALE_INCREMENTAL_SECONDS, VIEW_GROUPS, StoredRfi, SubmittalRow,
+                           ViewDecision, check_rfi_number, fold_name, split_generation)
 
 log = logging.getLogger(__name__)
 
@@ -139,6 +139,64 @@ LISTED_PLANS_MAX = 16
 ITEM_NUMBER_MAX = 100  # a typed submittal number (`find_items`)
 
 
+def expand_rounds(rfi: StoredRfi) -> list[StoredRfi]:
+    """The table rows of one stored RFI (review rounds, `rfi_rounds`): the RFI itself when it
+    has no stored rounds or `RFI_ROUNDS` is off (today's row, unchanged); else one row per round
+    with its own NYA mark (`rfi_rounds.listed_rounds`), each a copy carrying its
+    `rfi_rounds.RoundView` (`round_view`). The current round keeps the RFI's data, group and
+    ACC update time; an earlier round reads `rfi_rounds.overlay_data` ("Earlier round", the open
+    round's ACC fields blank), group 3 "Closed", no ACC update time, "joined" = its own mark.
+    No round marked yet (a pass still to run): the RFI's own row, never hidden."""
+    if not rfi.rounds or not rfi_rounds.enabled():
+        return [rfi]
+    rid = rfi.data.get("id")
+    if not rid or rfi_rounds.SEP in str(rid):
+        return [rfi]
+    listed = rfi_rounds.listed_rounds(str(rid), rfi.rounds)
+    if not listed:
+        return [rfi]
+    marked = rfi.nya_first_seen_at is not None
+    out = []
+    for v in listed:
+        v = dc_replace(v, rfi_data=rfi.data)
+        mark = v.mark if marked else None
+        if v.is_current:
+            out.append(dc_replace(rfi, nya_first_seen_at=mark, round_view=v))
+        else:
+            out.append(dc_replace(
+                rfi, data=rfi_rounds.overlay_data(rfi.data),
+                view_group=GROUP_CLOSED if rfi.view_group is not None else None,
+                nya_first_seen_at=mark, became_candidate_at=v.mark, acc_updated_at=None,
+                round_view=v))
+    return out
+
+
+def _listed_round_rows(rows) -> list[StoredRfi]:
+    """`rows` (listed RFIs: marked, grouped, not ignored) as table rows (`expand_rounds`):
+    each round row with its own mark and group."""
+    out = []
+    for r in rows:
+        if not r.rounds:
+            out.append(r)
+            continue
+        out.extend(x for x in expand_rounds(r)
+                   if x.nya_first_seen_at is not None and x.view_group is not None)
+    return out
+
+
+def round_row(rfi: StoredRfi | None, key: str) -> StoredRfi | None:
+    """The table row of `key` (`rfi_rounds.row_key`) of a stored RFI (`expand_rounds`): the
+    RFI itself for its bare id when it lists one row, a round row by its key, else None (a
+    round key with `RFI_ROUNDS` off, an unknown round, or a round NYA took no part in)."""
+    if rfi is None:
+        return None
+    for x in expand_rounds(rfi):
+        got = x.round_view.key if x.round_view is not None else x.data.get("id")
+        if got == key:
+            return x
+    return None
+
+
 class LiveRowsCache:
     """Every live RFI's data per (store, project) at one data version, for the most recently
     used `max_projects` projects process-wide (LRU; the full list of a big project is large,
@@ -211,7 +269,7 @@ class _Snapshot:
     and `in_scope`, ids in byte order (as the store orders them). Never mutated once built;
     the rows (and their data) are shared with the next snapshot when unchanged."""
 
-    __slots__ = ("versions", "rows", "in_scope", "order")
+    __slots__ = ("versions", "rows", "in_scope", "order", "_rlisting")
 
     def __init__(self, got: dict[str, tuple[str, StoredRfi, bool]]):
         self.versions = {rid: v for rid, (v, _, _) in got.items()}
@@ -221,7 +279,8 @@ class _Snapshot:
         self._fresh()
 
     def _fresh(self) -> None:
-        """A subclass's per-snapshot derived state, reset on every new snapshot."""
+        """Per-snapshot derived state, reset on every new snapshot."""
+        self._rlisting = None
 
     @classmethod
     def patched(cls, old: "_Snapshot", versions: dict[str, str],
@@ -261,23 +320,46 @@ class _Snapshot:
         return (rid in self.in_scope and r.nya_first_seen_at is not None
                 and r.view_group is not None and not r.ignored)
 
+    def _round_listing(self) -> tuple:
+        """(RFI_ROUNDS on, `(row, group)` of every listed table row in order, row versions):
+        an RFI with stored rounds lists its round rows (`expand_rounds`), each under its own
+        group; the versions add each round key (its RFI's version). One pass per snapshot and
+        switch state (two threads computing it at once store equal values)."""
+        on = rfi_rounds.enabled()
+        got = self._rlisting
+        if got is None or got[0] != on:
+            rows, listed, versions = self.rows, self._listed, self.versions
+            listing: list[tuple[StoredRfi, int]] = []
+            extra: dict[str, str] = {}
+            for rid in self.order:
+                r = rows[rid]
+                if not listed(r, rid):
+                    continue
+                if not r.rounds or not on:
+                    listing.append((r, r.view_group))
+                    continue
+                for x in _listed_round_rows((r,)):
+                    listing.append((x, x.view_group))
+                    if x.round_view is not None and x.round_view.key != rid:
+                        extra[x.round_view.key] = versions[rid]
+            got = self._rlisting = (on, listing, {**versions, **extra} if extra else versions)
+        return got
+
     def view_rows(self, group: int | None) -> list[StoredRfi]:
-        """`Store.view_rows(group)` from the snapshot."""
-        out = []
-        for rid in self.order:
-            r = self.rows[rid]
-            if self._listed(r, rid) and (group is None or r.view_group == group):
-                out.append(r)
-        return out
+        """`Store.view_rows(group)` from the snapshot (round rows: `_round_listing`)."""
+        return [r for r, g in self._round_listing()[1] if group is None or g == group]
 
     def group_counts(self) -> dict[int, int]:
-        """`Store.view_group_counts` from the snapshot."""
+        """`Store.view_group_counts` from the snapshot (round rows counted)."""
         out = dict.fromkeys(VIEW_GROUPS.values(), 0)
-        for rid in self.order:
-            r = self.rows[rid]
-            if self._listed(r, rid) and r.view_group in out:
-                out[r.view_group] += 1
+        for _, g in self._round_listing()[1]:
+            if g in out:
+                out[g] += 1
         return out
+
+    def row_versions(self) -> dict[str, str]:
+        """Row key -> version: `versions` plus each round row's key (its RFI's version)."""
+        return self._round_listing()[2]
 
 
 class _ItemSnapshot(_Snapshot):
@@ -290,7 +372,11 @@ class _ItemSnapshot(_Snapshot):
     __slots__ = ("_listing",)
 
     def _fresh(self) -> None:
+        super()._fresh()
         self._listing: list[tuple[SubmittalRow, int]] | None = None
+
+    def row_versions(self) -> dict[str, str]:
+        return self.versions
 
     def live_data(self) -> list[dict]:
         return [self.rows[rid].item.data for rid in self.order]
@@ -1775,13 +1861,38 @@ def _sub_hay(s: _SubmittalItem) -> str:
     return hay.lower()
 
 
+def _rfi_row_id(r: StoredRfi):
+    """An RFI table row's key: a round row's (`rfi_rounds.row_key`), else the RFI id."""
+    v = r.round_view
+    return v.key if v is not None else r.data.get("id")
+
+
+def _rfi_hay(r: StoredRfi) -> str:
+    """The search box's text of an RFI row (`search_text`), plus a later round's label
+    ("4487.1 (reopened)") so the round row is found by its name."""
+    hay = search_text(r.data)
+    v = r.round_view
+    if v is not None and v.round_no > 1:
+        hay += " \n" + rfi_rounds.round_label(r.data.get("customIdentifier"), v.round_no)
+    return hay.lower()
+
+
+def _rfi_when(r: StoredRfi) -> tuple:
+    """`newState` inputs of an RFI row: created (a later round: its start), joined (the
+    current round: entering "With NYA now"; an earlier round: its own mark), first seen, ACC
+    updated (the current round only)."""
+    v = r.round_view
+    created = (v.start if v is not None and v.round_no > 1
+               else parse_ts(r.data.get("createdAt")))
+    return (created, r.became_candidate_at, r.first_seen_at, r.acc_updated_at)
+
+
 ITEM_ACCESS: dict[str, ItemAccess] = {
     RFI: ItemAccess(
-        id=lambda r: r.data.get("id"),
+        id=_rfi_row_id,
         number=lambda r: str(r.data.get("customIdentifier") or ""),
-        hay=lambda r: search_text(r.data).lower(),
-        when=lambda r: (parse_ts(r.data.get("createdAt")), r.became_candidate_at,
-                        r.first_seen_at, r.acc_updated_at),
+        hay=_rfi_hay,
+        when=_rfi_when,
         order=lambda r: None,
         back_with_nya_since=lambda r: None),  # RFIs: `_row` computes it (nya_ball)
     item_kinds.SUBMITTAL: ItemAccess(
@@ -1963,10 +2074,7 @@ class ViewService:
         within the window. The user's "mark all seen" cutoff narrows the window. Another kind:
         its `ItemAccess.when` (a submittal: created, NYA first saw it, first seen, source
         updated)."""
-        if self.kind != RFI:
-            return self._new_state_at(*ITEM_ACCESS[self.kind].when(rfi), last)
-        return self._new_state_at(parse_ts(rfi.data.get("createdAt")), rfi.became_candidate_at,
-                                  rfi.first_seen_at, rfi.acc_updated_at, last)
+        return self._new_state_at(*ITEM_ACCESS[self.kind].when(rfi), last)
 
     def _new_state_at(self, created: datetime | None, joined: datetime | None,
                       first_seen: datetime, updated: datetime | None,
@@ -2052,15 +2160,21 @@ class ViewService:
         if self._wants(fields, BACK_FIELD):
             row[BACK_FIELD] = back_iso
         due_iso = None
+        rv = rfi.round_view  # a round row of a reopened RFI (`expand_rounds`), else None
         if derived is not None:
             extra = derived.get(rfi.data.get("id")) or {}
-            received = self._received(rfi.data, extra, ctx.get("received"))
+            received = self._round_received(rfi, extra, ctx.get("received"))
             if self._wants(fields, RECEIVED_FIELD):
                 row[RECEIVED_FIELD] = received.isoformat() if received else None
             if self._wants(fields, RESPONDED_FIELD):
-                # blank without a receipt date ("at/after Received by NYA")
-                responded = (inc3_log.first_response_at(rfi.data, received, ctx["user_id"])
-                             if received is not None else None)
+                # blank without a receipt date ("at/after Received by NYA"); a round: before
+                # its end
+                if rv is None:
+                    responded = (inc3_log.first_response_at(rfi.data, received, ctx["user_id"])
+                                 if received is not None else None)
+                else:
+                    responded = rfi_rounds.round_responded(rv.rfi_data, received, rv.end,
+                                                           ctx["user_id"])
                 row[RESPONDED_FIELD] = responded.isoformat() if responded else None
             rt = ctx.get("review_time")
             due_iso = self.review_due_iso(received, rt)
@@ -2070,7 +2184,10 @@ class ViewService:
                 row[INC3_LOG_FIELD] = inc3_log.log_row(
                     row, user_id=ctx["user_id"], received=received,
                     attachment_names=[f["name"] for f in display_files(extra) or []],
-                    fields=self._log_fields(ctx), review_time=rt)
+                    fields=self._log_fields(ctx), review_time=rt,
+                    round_no=rv.round_no if rv is not None else None,
+                    round_start=rv.start if rv is not None else None,
+                    round_end=rv.end if rv is not None else None)
         if hl_due:  # a rule reads "NYA due (calculated)": the value the column shows
             row["flags"] = ctx["highlights"].row(self.highlight_data(
                 rfi, received if derived is not None else None, due_iso, ctx))
@@ -2082,7 +2199,24 @@ class ViewService:
             out = pick_fields(row, fields)
         if back_iso is not None:
             out["_backWithNya"] = back_iso  # a marker, not a column: kept whatever `fields`
+        if rv is not None:  # a round row: its key, RFI id and round (kept whatever `fields`)
+            out["id"] = rv.key
+            out["rfiId"] = rfi.data.get("id")
+            out["round"] = rv.round_no
+            out["roundCount"] = rv.count
+            out["isCurrentRound"] = rv.is_current
+            if not rv.is_current:
+                out["_blank"] = rfi_rounds.blank_reasons(rv.rfi_data)
         return out
+
+    def _round_received(self, rfi: StoredRfi, extra: dict, spec) -> datetime | None:
+        """"Received by NYA" of a table row: the RFI's own (`_received`; round 1 too), a later
+        round's own (`RoundView.received`)."""
+        rv = rfi.round_view
+        if rv is not None and rv.round_no > 1:
+            return rv.received
+        data = rv.rfi_data if rv is not None else rfi.data
+        return self._received(data, extra, spec)
 
     @staticmethod
     def review_due_iso(received: datetime | None, rt) -> str | None:
@@ -2630,11 +2764,23 @@ class ViewService:
         if scope_ok and inv_ok:
             if gen is not None:
                 snap = self._snapshot(("gen", split_generation(gen)[0]))
-                return snap.view_rows(want), [], snap.group_counts(), snap.versions
+                return snap.view_rows(want), [], snap.group_counts(), snap.row_versions()
+            if rfi_rounds.enabled() and self.store.rfi_round_ids(self.project_id):
+                # review rounds: every listed row, split by each round row's own group
+                rows = _listed_round_rows(self.store.view_rows(self.project_id, None))
+                counts = dict.fromkeys(VIEW_GROUPS.values(), 0)
+                for r in rows:
+                    if r.view_group in counts:
+                        counts[r.view_group] += 1
+                return ([r for r in rows if want is None or r.view_group == want], [], counts,
+                        None)
             return (self.store.view_rows(self.project_id, want), [],
                     self.store.view_group_counts(self.project_id), None)
         rows, warnings = self._scope(cctx, user, scope)
-        rows = [r for r in rows if not r.ignored]  # void / private: in no group (as view_rows)
+        # void / private: in no group (as view_rows); a reopened RFI: its round rows
+        rows = [x for r in rows if not r.ignored
+                for x in (_listed_round_rows((r,)) if r.view_group is not None
+                          and r.nya_first_seen_at is not None else (r,))]
         if isinstance(inv, CompileError):
             log.warning("project %s: received rule not usable, stored groups shown: %s",
                         self.project_id, "; ".join(inv.messages))
@@ -2674,6 +2820,12 @@ class ViewService:
             out["notices"] = {"goneFromAcc": int(health.get("gone_from_acc") or 0),
                               "detailWaiting": int(health.get("detail_waiting") or 0),
                               "ungrouped": int(health.get("ungrouped") or 0)}
+            if self.kind == RFI and rfi_rounds.enabled():
+                # reopened RFIs whose rounds came from the sync only (log not read yet): their
+                # round dates are approximate until `--backfill-history`; only when any
+                unsplit = int(self.store.rfi_rounds_health(self.project_id).get("unsplit") or 0)
+                if unsplit:
+                    out["notices"]["roundsUnsplit"] = unsplit
             if gen is not None:  # the client re-reads the RFIs in no view only when it moves
                 out["viewStamp"] = hashlib.sha1(
                     repr(self._ctx_key(gen, "unlisted")).encode()).hexdigest()[:16]
@@ -2735,12 +2887,16 @@ class ViewService:
         signature carries its revision (`submittal_rules.signature_suffix`): a new review round
         makes an earlier decision stale."""
         data = rfi.data
+        if self.kind == RFI and rfi.round_view is not None:
+            # every round row of an RFI places alike: label rules, signature and the one
+            # decision (per RFI, keyed by the bare id) read the RFI's own data
+            data = rfi.round_view.rfi_data
         meta = {"signature": None, "decision": None, "decisionVersion": None,
                 "decisionStale": False, "matchedBy": "", "reason": ""}
         base = plan.base
         if base is None:
             if plan.filter is not None:
-                meta.update(plan.filter.explain(data))
+                meta.update(plan.filter.explain(rfi.data))
             return "items", meta
         sig = base.signature(data)
         if self.kind != RFI:
@@ -2818,15 +2974,20 @@ class ViewService:
         remember = []
         evaluated = 0
         out = []
+        # a reopened RFI is listed when any of its round rows is (one entry per RFI)
+        found: dict[str, tuple[StoredRfi, bool]] = {}
         for rfi in rows:
             if not rfi.has_detail:
                 continue
-            rid = rfi.data.get("id")
+            bare = rfi.data.get("id")
+            if found.get(bare, (None, False))[1]:
+                continue
+            rid = _rfi_row_id(rfi)
             listed = _MISS
             rkey = None
             if memo is not None and rid and versions.get(rid) is not None:
                 rkey = (versions[rid], tuple(
-                    None if (d := decisions.get(rid)) is None
+                    None if (d := decisions.get(bare)) is None
                     else (d.decision, d.version, d.signature)
                     for _, decisions, _ in plans))
                 listed = memo.get(rid, rkey)
@@ -2836,11 +2997,14 @@ class ViewService:
                              for plan, decisions, saved in plans)
                 if rkey is not None:
                     remember.append((rid, rkey, listed))
+            found[bare] = (found.get(bare, (rfi, False))[0], bool(listed))
+        for bare, (rfi, listed) in found.items():
             if listed:
                 continue
-            out.append({"id": str(rid or ""),
-                        "number": str(rfi.data.get("customIdentifier") or ""),
-                        "title": str(rfi.data.get("title") or "")})
+            data = rfi.round_view.rfi_data if rfi.round_view is not None else rfi.data
+            out.append({"id": str(bare or ""),
+                        "number": str(data.get("customIdentifier") or ""),
+                        "title": str(data.get("title") or "")})
         if memo is not None:
             memo.put_many(remember, versions)
         out.sort(key=lambda r: (r["number"] == "", r["number"]))
@@ -2862,7 +3026,8 @@ class ViewService:
             if rid in decisions:  # decision-first: as the view places it
                 if self._place(rfi, plan, decisions)[0] is None:
                     return False
-            elif plan.base.bucket(data) is None:
+            elif plan.base.bucket(rfi.round_view.rfi_data if self.kind == RFI
+                                  and rfi.round_view is not None else data) is None:
                 return False
         return matches_query(data, saved, self.kind)
 
@@ -2875,7 +3040,9 @@ class ViewService:
         bucket, meta = self._place(rfi, plan, decisions)
         if bucket is None or not matches_query(rfi.data, saved, self.kind):
             return None
-        if terms and not (matches_query(rfi.data, terms, self.kind) if self.kind == RFI
+        # an RFI's review-round row also matches its label ("4487.1 (reopened)", `_rfi_hay`)
+        if terms and not (matches_query(rfi.data, terms, self.kind)
+                          if self.kind == RFI and rfi.round_view is None
                           else _terms_match(ITEM_ACCESS[self.kind].hay(rfi), terms)):
             return None
         return bucket, meta
@@ -2967,11 +3134,12 @@ class ViewService:
                 rid = rfi.row_key or _SubmittalItem(rfi, names).id  # no row key: raises
             else:
                 if not rfi.has_detail:
-                    pending += 1
+                    pending_items.add(rfi.data.get("id"))  # once per RFI (round rows)
                 rid = acc_id(rfi)
             got = _MISS
             if memo_get is not None and rid and (version := vget(rid)) is not None:
-                d = dget(rid)
+                # RFI decisions are per RFI (the bare id), never per round row
+                d = dget(rid if sub else rfi.data.get("id"))
                 rkey = (version, None if d is None else (d.decision, d.version, d.signature))
                 got = memo_get(rid, rkey)
                 if got is _MISS:
@@ -2998,8 +3166,9 @@ class ViewService:
         placed = [p for p in results if p is not None]
         # one stable sort of every bucket at once: a bucket's rows keep the order a sort of
         # that bucket alone gives (and so does any subset of them, e.g. after `q`)
-        if self.kind == RFI:
-            placed.sort(key=lambda p: str(p.row.get("customIdentifier") or ""), reverse=True)
+        if self.kind == RFI:  # one RFI's round rows: the current (highest) round first
+            placed.sort(key=lambda p: (str(p.row.get("customIdentifier") or ""),
+                                       p.row.get("round") or 1), reverse=True)
         else:  # numbered first, newest number first; unnumbered last
             placed.sort(key=_PLACED_ORDER, reverse=True)
         return _GroupResult(placed, pending, warnings, counts_by_group, len(rfis), ctx,
@@ -3092,16 +3261,18 @@ class ViewService:
         _, cctx = self._cached_ctx(gen, "conditions", lambda: (
             self._conditions_ctx(project=project, gen=gen)))
         rows, _, _, _ = self._group_rows(cctx, user, group, project, gen)
-        by_id = {r.data.get("id"): r for r in rows}
+        by_id = {_rfi_row_id(r): r for r in rows}
         missing = [i for i in ids if i not in by_id]
         if missing:  # the snapshot and the group disagree: say so, never count other rows
             log.warning("view %s group %s: %d listed RFI(s) not in the row snapshot",
                         view["id"], group, len(missing))
         listed = [i for i in ids if i in by_id]
-        derived = self.store.get_rfi_derived(self.project_id, listed) if listed else {}
+        bare = sorted({by_id[i].data.get("id") for i in listed})
+        derived = self.store.get_rfi_derived(self.project_id, bare) if bare else {}
         spec = built.ctx.get("received")
         items = [people_tally.TallyItem(
-            by_id[i], self.shown_received(by_id[i].data, derived.get(i) or {}, spec))
+            by_id[i], self._round_received(
+                by_id[i], derived.get(by_id[i].data.get("id")) or {}, spec), row_id=i)
             for i in listed]
         user_id = built.ctx.get("user_id")
         ball = people_tally.Ball(
@@ -3452,6 +3623,12 @@ class ViewService:
         frontend's lookup names, like the table. `activity` / `comments` (synced ACC activity
         log and comments, None until a sync read them) are id-free: their people, locations,
         type and custom attributes are resolved here (`backend.history`)."""
+        focus = 1
+        if rfi_id:
+            try:  # a round row's key opens its RFI on that round (`rfi_rounds.row_key`)
+                rfi_id, focus = rfi_rounds.parse_row_key(rfi_id)
+            except ValueError:
+                raise NotFound() from None
         rfi = self.store.get_rfi(self.project_id, rfi_id) if rfi_id else None
         if rfi is None or rfi.deleted_at is not None:
             raise NotFound()
@@ -3485,6 +3662,31 @@ class ViewService:
         awaiting = bool(self.highlight_data(rfi, received, None, ball_ctx)[NYA_AWAITING_KEY])
         responded = (inc3_log.first_response_at(data, received, cctx.connection_user_id)
                      if received is not None else None)
+        # review rounds: the rounds (words and times, no ids) and the round the row opened;
+        # its own Received / Responded by NYA, and awaiting only on the current round
+        rounds_out = None
+        if rfi.rounds and rfi_rounds.enabled():
+            rounds_out = rfi_rounds.summary(rfi.rounds, data.get("customIdentifier"))
+            for r in rounds_out:  # each round's own Responded by NYA (round 1: the RFI's received)
+                got = (received if r["round"] == 1
+                       else rfi_rounds.round_from_iso(r["receivedByNyaAt"]))
+                if r["round"] == 1 and received is not None:
+                    r["receivedByNyaAt"] = received.isoformat()
+                end = rfi_rounds.round_from_iso(r["endsAt"])
+                at = rfi_rounds.round_responded(data, got, end, cctx.connection_user_id)
+                r["respondedByNyaAt"] = at.isoformat() if at else None
+            row = round_row(rfi, rfi_rounds.row_key(rfi_id, focus)) if focus else None
+            if row is not None and row.round_view is not None:
+                rv = row.round_view
+                if rv.round_no > 1:
+                    received = rv.received
+                responded = rfi_rounds.round_responded(data, received, rv.end,
+                                                       cctx.connection_user_id)
+                awaiting = awaiting and rv.is_current
+            elif focus != 1:
+                raise NotFound()
+        elif focus != 1:
+            raise NotFound()
         timeline_ctx = {"people": people, "locations": locations,
                         "types": types, "attr_labels": labels, "option_map": option_map,
                         "date_keys": dates}
@@ -3519,6 +3721,9 @@ class ViewService:
             "hasDetail": rfi.has_detail,
             # why the RFI is in the views: NYA's first sighting (current data or history)
             "involvement": self._involvement(extra),
+            # a reopened RFI (two or more review rounds): every round and the one this panel
+            # opened on (absent otherwise: one round, today's payload)
+            **({"rounds": rounds_out, "focusRound": focus} if rounds_out else {}),
         }
 
     @staticmethod
@@ -3600,6 +3805,13 @@ class ViewService:
         if self.kind != RFI:
             return self._kind_decide_view(view, rfi_id, decision, expected_version, signature,
                                           user)
+        # a round row decides for its RFI (decisions are per RFI, user decision 2026-12-09);
+        # the answer is the clicked row
+        row_id = rfi_id
+        try:
+            rfi_id, _ = rfi_rounds.parse_row_key(rfi_id)
+        except ValueError:
+            raise Conflict(None, None, {}) from None
         ctx, cctx = self._conditions_ctx()
         plan = self._plan(view, cctx, [])
         if plan.base is None:
@@ -3622,9 +3834,9 @@ class ViewService:
                                           expected_version, signature, evaluate,
                                           f"{user.oid}|{user.upn}")
         except Conflict:
-            row, bucket, people = self._current_view(plan, rfi_id, user, ctx, in_scope)
+            row, bucket, people = self._current_view(plan, row_id, user, ctx, in_scope)
             raise Conflict(row, bucket, people) from None
-        row, bucket, people = self._current_view(plan, rfi_id, user, ctx, in_scope)
+        row, bucket, people = self._current_view(plan, row_id, user, ctx, in_scope)
         return {"row": row, "bucket": bucket, "internalPeople": people}
 
     def _current_view(self, plan: _ViewPlan, rfi_id: str, user, ctx: dict,
@@ -3636,9 +3848,16 @@ class ViewService:
         none). Another kind: `_kind_current_view`."""
         if self.kind != RFI:
             return self._kind_current_view(plan, rfi_id, user, ctx, in_scope)
-        rfi = self.store.get_rfi(self.project_id, rfi_id)
+        try:  # a round row: its RFI, then the row (`round_row`)
+            bare, _ = rfi_rounds.parse_row_key(rfi_id)
+        except ValueError:
+            return None, None, {}
+        rfi = self.store.get_rfi(self.project_id, bare)
         if (rfi is None or rfi.deleted_at is not None or rfi.nya_first_seen_at is None
                 or not in_scope(rfi.data)):
+            return None, None, {}
+        rfi = round_row(rfi, rfi_id)
+        if rfi is None or rfi.nya_first_seen_at is None:
             return None, None, {}
         if plan.filter is not None and not plan.filter.matches(rfi.data):
             return None, None, {}
@@ -3739,9 +3958,16 @@ class ViewService:
         `_kind_listed_in_view`."""
         if self.kind != RFI:
             return self._kind_listed_in_view(view, rfi_id)
-        rfi = self.store.get_rfi(self.project_id, rfi_id)
+        try:  # a round row (`rfi_rounds.row_key`): listed by its own mark and group
+            bare, _ = rfi_rounds.parse_row_key(rfi_id)
+        except ValueError:
+            return False
+        rfi = self.store.get_rfi(self.project_id, bare)
         if (rfi is None or rfi.deleted_at is not None or rfi.nya_first_seen_at is None
                 or rfi.view_group is None or rfi.ignored):
+            return False
+        rfi = round_row(rfi, rfi_id)
+        if rfi is None or rfi.nya_first_seen_at is None or rfi.view_group is None:
             return False
         gen = self._generation()
         ctx, cctx = self._cached_ctx(gen, "conditions", lambda: self._conditions_ctx())
@@ -3755,12 +3981,13 @@ class ViewService:
         else:
             self._listed_plans.move_to_end(key)
         plan, in_scope = hit
-        if not in_scope(rfi.data):
+        # scope is per RFI (its own data); the view filter reads the row (a round's overlay)
+        if not in_scope(rfi.round_view.rfi_data if rfi.round_view is not None else rfi.data):
             return False
         if plan.filter is not None and not plan.filter.matches(rfi.data):
             return False
-        d = self.store.get_view_decision(self.project_id, view["id"], rfi_id)
-        bucket, _ = self._place(rfi, plan, {rfi_id: d} if d is not None else {})
+        d = self.store.get_view_decision(self.project_id, view["id"], bare)
+        bucket, _ = self._place(rfi, plan, {bare: d} if d is not None else {})
         return bucket is not None
 
     def mark_seen(self, view, user, cutoff: Any, *, project: dict | None = None) -> dict:

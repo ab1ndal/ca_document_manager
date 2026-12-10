@@ -17,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, ContextManager, Iterable, Protocol, runtime_checkable
 
 from backend import item_kinds, submittal_revisions, submittal_rules
+from backend.rfi_rounds import RfiRound
 from backend.rfi_columns import extract_columns  # noqa: F401 - re-exported
 from backend.rfi_rules import (  # noqa: F401 - re-exported: backend.store.X keeps working
     OPEN_STATUSES,
@@ -464,6 +465,12 @@ class StoredRfi:
     history_inaccessible_at: datetime | None = None
     # First current involvement actually observed on an upsert, never a rule refresh.
     nya_observed_at: datetime | None = None
+    # Review rounds (migration 30, `rfi_rounds`): the stored rounds of an RFI ACC reopened
+    # (two or more, round order); () = one round (today's single row). Read with every row.
+    rounds: tuple[RfiRound, ...] = ()
+    # Set only on a table row of a multi-round RFI built by the view path
+    # (`views.expand_rounds`): its `rfi_rounds.RoundView`; None = the RFI's own row.
+    round_view: Any = None
 
     @property
     def ignored(self) -> bool:
@@ -2900,6 +2907,39 @@ class Store(Protocol):
     def rfi_rows_versioned(self, project_id: str, ids) -> dict[str, tuple[str, StoredRfi, bool]]:
         """Live rows of `ids` (None = every live row) -> `(version, row, in_scope)`, each
         version read with its row (as `rfi_versions` would list it)."""
+        ...
+
+    # review rounds (migration 30, `backend/rfi_rounds.py`): stored only for RFIs with two or
+    # more rounds; never deleted or renumbered. A view input (rows part of `view_generation`;
+    # an RFI's row version moves with its rounds). Every StoredRfi read carries its `rounds`.
+    def upsert_rfi_rounds(self, project_id: str,
+                          rounds: dict[str, list[RfiRound]]) -> int:
+        """Write each RFI's planned rounds (`rfi_rounds.plan_rounds` / `derive_values`):
+        insert new round numbers, update a stored round only when its start, source, received
+        date or mark differ (IS DISTINCT FROM: a quiet pass writes nothing and keeps every
+        cache). A stored round missing from the list is kept (never deleted). An RFI id with
+        `~` or a round below 1 -> ValueError (nothing written). Returns rows written."""
+        ...
+
+    def rfi_round_inputs(self, project_id: str, ids: Iterable[str]) -> dict[str, dict]:
+        """What the rounds pass reads per stored RFI of `ids` (deleted ones too), one read:
+        `{"data", "log": stored activity entries or None, "logCurrent": bool
+        (`history.log_is_current`), "receivedAt": received_at_v2, "nyaFirstSeenAt",
+        "firstSeenAt", "rounds": tuple[RfiRound]}`."""
+        ...
+
+    def rfi_round_ids(self, project_id: str, since: datetime | None = None, *,
+                      pending: bool = False) -> list[str]:
+        """Ids (byte order) of RFIs with stored rounds; `since`: only those whose RFI row was
+        written at/after it (the sync's end-of-run pass); `pending`: only those with a round
+        still from the sync (source 'sync') or no round marked yet (never planned): the pass
+        retries them every run until their log settles them."""
+        ...
+
+    def rfi_rounds_health(self, project_id: str) -> dict:
+        """`{"unsplit": n}`: live, NYA-marked, not ignored RFIs with a round the sync saw
+        reopen (source 'sync') whose activity log has not confirmed it yet (the coverage
+        notice "reopened RFIs whose rounds are not split from history yet")."""
         ...
 
     # locks

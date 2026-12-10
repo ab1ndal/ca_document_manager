@@ -51,6 +51,11 @@ Every view splits its RFIs into groups, picked with the switch above the table:
 The groups follow ACC: an RFI moves between them by itself when its status or assignee
 changes. You never set a group by hand.
 
+**Reopened RFIs** get one row per review round, like the Excel log: "4487.1" for the first
+round and "4487.1 (reopened)" for the next. Each round has its own received and answered dates
+and its own NYA columns; earlier rounds sit under Closed as "Earlier round". Accept / Reject
+applies to the RFI, so all its rounds move together.
+
 ## Needs review, Accept and Reject
 
 Inside each group a view can hold two lists:

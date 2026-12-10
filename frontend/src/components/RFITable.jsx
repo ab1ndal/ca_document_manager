@@ -20,7 +20,7 @@ import { cellLockOf, cutEditable, fromEditor, internalColumn, internalEditable }
 import TakeOverDialog from "@/components/internal/TakeOverDialog.jsx";
 import IdleCountdown from "@/components/internal/IdleCountdown.jsx";
 import { useItemKind } from "@/hooks/useItemKind";
-import { DEFAULT_KIND, isSuperseded, kindUi, numberLabel, rowTint } from "@/lib/itemKinds";
+import { DEFAULT_KIND, isEarlierRound, isSuperseded, kindUi, legendFor, numberLabel, roundHint, roundOf, roundSuffix, rowTint } from "@/lib/itemKinds";
 
 ModuleRegistry.registerModules([AllCommunityModule]);
 const STATUS_KEYS = new Set(["status", "previousStatus"]);
@@ -40,15 +40,20 @@ const CLAMP = { 2: "line-clamp-2", 4: "line-clamp-4" };
  * row leaves blank on purpose (`_blank[key]`: an earlier revision's open-round field) shows a
  * muted "—" that says why on hover, never an unexplained gap.
  */
+/** Why a cell is blank on purpose (`_blank[key]`), when its value is empty; else null. */
+const blankWhy = (value, data, colDef) =>
+  (isEmpty(value) || (Array.isArray(value) && !value.length) ? data?._blank?.[colDef?.field] : null) || null;
+
+/** The muted "—" of a cell left blank on purpose, saying why on hover and to screen readers. */
+const BlankMark = ({ why }) => (
+  <div className="text-slate-600" title={`Blank: ${why}`}>
+    —<span className="sr-only"> (blank: {why})</span>
+  </div>
+);
+
 const TextCell = ({ value, valueFormatted, clamp, tooltip, data, colDef }) => {
-  const why = isEmpty(value) ? data?._blank?.[colDef?.field] : null;
-  if (why) {
-    return (
-      <div className="text-slate-600" title={`Blank: ${why}`}>
-        —<span className="sr-only"> (blank: {why})</span>
-      </div>
-    );
-  }
+  const why = blankWhy(value, data, colDef);
+  if (why) return <BlankMark why={why} />;
   const text = valueFormatted ?? (isEmpty(value) ? "-" : String(value));
   const hover = tooltip ? tooltip(value) : clamp ? text : "";
   const title = hover && (clamp || hover !== text) && text !== "-" ? hover : undefined;
@@ -64,7 +69,8 @@ const TextCell = ({ value, valueFormatted, clamp, tooltip, data, colDef }) => {
  * plus a "Back with NYA" pill (in words, never colour alone) when an RFI is a new round of one
  * NYA answered before (`_backWithNya` = the date it came back; never set on submittals).
  * A submittal revision row adds a quiet " rev N" (same face, muted, tabular numerals) and, on
- * an earlier revision, a muted second line naming the current one.
+ * an earlier revision, a muted second line naming the current one; a review round row of a
+ * reopened RFI adds " (reopened)" and a muted "Round 2 of 2" / "Earlier round · 1 of 2" line.
  */
 const TAG = "inline-flex min-w-0 max-w-full items-center gap-1 rounded-full border px-1.5 py-px text-[11px] font-semibold leading-4 whitespace-nowrap";
 const STATE_TAG = {
@@ -136,6 +142,21 @@ export const RfiNumberCell = (props) => {
       </div>
     );
   }
+  // a review round row of a reopened RFI: " (reopened)" quiet after the number, and a muted
+  // second line placing the round ("Round 2 of 2", "Earlier round · 1 of 2")
+  if (ui.kind === DEFAULT_KIND && roundOf(props.data) !== null) {
+    const suffix = roundSuffix(props.data);
+    return (
+      <div title={numberLabel(props.data, ui)}>
+        <div>
+          {isEmpty(props.value) ? <span className="text-slate-500">{ui.noNumber}</span> : <span>{props.valueFormatted ?? String(props.value)}</span>}
+          {suffix ? <span className="whitespace-nowrap text-slate-600">{suffix}</span> : null}
+        </div>
+        <div className="text-xs leading-4 text-slate-600 tabular-nums">{roundHint(props.data)}</div>
+        <RowMarks row={marks} flagDefs={props.flagDefs} back={back} />
+      </div>
+    );
+  }
   return (
     <div>
       {unnumbered ? <div className="text-slate-500">{ui.noNumber}</div> : <TextCell {...props} />}
@@ -153,7 +174,8 @@ export const RfiNumberCell = (props) => {
 export const DownloadCell = (props) => {
   const ui = useItemKind();
   const hasFiles = ui.kind === DEFAULT_KIND ? !!props.value : Number(props.value) > 0;
-  const itemId = props.data?.id;
+  // files are per RFI: a review round's row downloads its RFI's files
+  const itemId = props.data?.rfiId || props.data?.id;
   const number = numberLabel(props.data, ui);
   const shownNumber = number || ui.noun;
   const { api, onToast, canDownload } = props.context || {};
@@ -198,8 +220,10 @@ export const DownloadCell = (props) => {
  * A submittal party list (`partylist`: `[{name, isNya, response?, open?}]`, names only): one
  * line per party, NYA's marked, a reviewer's response word after its name.
  */
-export const PartyListCell = ({ value }) => {
+export const PartyListCell = ({ value, data, colDef }) => {
   const parties = Array.isArray(value) ? value.filter((p) => p && typeof p === "object" && p.name) : [];
+  const why = parties.length ? null : blankWhy(value, data, colDef);
+  if (why) return <BlankMark why={why} />;
   if (!parties.length) return <span>-</span>;
   return (
     <ul className="space-y-0.5">
@@ -249,7 +273,10 @@ const ResponsesCell = (props) => {
   const people = context?.lookups?.people;
   const [expanded, setExpanded] = useState(false);
 
-  if (!Array.isArray(value) || value.length === 0) return <span>-</span>;
+  if (!Array.isArray(value) || value.length === 0) {
+    const why = blankWhy(value, props.data, props.colDef);
+    return why ? <BlankMark why={why} /> : <span>-</span>;
+  }
 
   const sorted = [...value].sort((a, b) => bestTime(b) - bestTime(a));
   const shown = expanded ? sorted : sorted.slice(0, 2);
@@ -293,9 +320,10 @@ const ResponsesCell = (props) => {
 
 // Stable row identity: background reloads update rows in place (scroll/selection kept).
 const getRowId = (p) => String(p.data.id);
-// An earlier submittal revision: its record cells are muted (index.css `row-superseded`); NYA
-// cells keep full contrast, so they never look read-only.
-const getRowClass = (p) => (isSuperseded(p.data) ? "row-superseded" : undefined);
+// An earlier submittal revision or an earlier review round of a reopened RFI: its record cells
+// are muted (index.css `row-superseded`); NYA cells keep full contrast, so they never look
+// read-only.
+const getRowClass = (p) => (isSuperseded(p.data) || isEarlierRound(p.data) ? "row-superseded" : undefined);
 
 const newStateText = (v) => (v === "new" ? "New" : v === "updated" ? "Updated" : "");
 
@@ -883,7 +911,7 @@ const RFITable = ({
           <span className="text-slate-500">{editableShown ? editHelp(ui.kind) : `Click a row (or press Enter) to read the full ${ui.countOne}.`}</span>
         ) : null}
         <span className="font-semibold text-slate-700">Row colour</span>
-        {ui.legend.map((l) => (
+        {legendFor(ui, data).map((l) => (
           <span key={l.label} className="flex items-center gap-1.5">
             <span className={`h-3 w-3 shrink-0 rounded-full border ${l.swatch}`} aria-hidden="true" />
             {l.label}

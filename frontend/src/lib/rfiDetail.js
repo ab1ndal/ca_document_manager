@@ -274,3 +274,76 @@ export function involvementText(involvement) {
   const where = involvement.source === "history" ? "in the RFI's history" : "in ACC";
   return `Why it's here: NYA took part — first seen ${since} ${where}`;
 }
+
+// ---------------------------------------------------------------- review rounds (reopened RFIs)
+// A reopened RFI's detail carries `rounds` ([{round, label, startedAt, endsAt, receivedByNyaAt,
+// nyaPart, isCurrent}]) and `focusRound` (the row the panel opened on); an RFI never reopened
+// carries neither, and the panel reads as before.
+
+/** The detail's review rounds, newest first (as the submittal panel's revisions); [] when none. */
+export function roundsNewestFirst(rounds) {
+  if (!Array.isArray(rounds)) return [];
+  return rounds
+    .filter((r) => r && Number.isInteger(r.round))
+    .slice()
+    .sort((a, b) => b.round - a.round);
+}
+
+/** The round with number `n` of the detail's rounds, else null. */
+/** `wantRound` of an RFI opened by number without a round (Find, a `?rfi=` link): the
+ *  newest round NYA took part in, not round 1. */
+export const CURRENT_ROUND = "current";
+
+/** The newest round of the detail's `rounds` NYA took part in (its row is listed), or null. */
+export function latestNyaRound(rounds) {
+  if (!Array.isArray(rounds)) return null;
+  return [...rounds].filter((r) => r?.nyaPart && Number.isInteger(r.round))
+    .sort((a, b) => b.round - a.round)[0] ?? null;
+}
+
+export function roundOfDetail(rounds, n) {
+  if (!Array.isArray(rounds) || !Number.isInteger(n)) return null;
+  return rounds.find((r) => r?.round === n) ?? null;
+}
+
+/**
+ * The responses of each round: {round number -> responses newest first}. A response belongs to
+ * the round its `createdAt` falls in, [startedAt, endsAt) (round 1 from the start, the current
+ * round with no end); one without a readable time goes to the current round, so none is lost.
+ */
+export function responsesByRound(responses, rounds) {
+  const list = roundsNewestFirst(rounds);
+  const out = new Map(list.map((r) => [r.round, []]));
+  if (!list.length) return out;
+  const latest = list[0].round;
+  for (const resp of Array.isArray(responses) ? responses : []) {
+    const at = time(resp?.createdAt) ?? time(resp?.updatedAt);
+    const home = at === null
+      ? latest
+      : (list.find((r) => (time(r.startedAt) ?? -Infinity) <= at && at < (time(r.endsAt) ?? Infinity))?.round ?? latest);
+    out.get(home).push(resp);
+  }
+  for (const [k, v] of out) out.set(k, sortResponses(v));
+  return out;
+}
+
+/**
+ * The round to copy NYA values from into round `focus`: the highest earlier round NYA took
+ * part in (`nyaPart`: it has a row of its own), else null (round 1, or none earlier). The
+ * server picks its source the same way and names it (`fromRound`).
+ */
+export function previousNyaRound(rounds, focus) {
+  if (!Array.isArray(rounds) || !Number.isInteger(focus) || focus < 2) return null;
+  let best = null;
+  for (const r of rounds) {
+    if (!r?.nyaPart || !Number.isInteger(r.round) || r.round >= focus) continue;
+    if (!best || r.round > best.round) best = r;
+  }
+  return best;
+}
+
+/** "Reopened Sep 8, 2026" (a later round's start) or "" (round 1, or no known start). */
+export function roundStartText(round) {
+  if (!round || round.round < 2 || !round.startedAt) return "";
+  return `Reopened ${formatDate(round.startedAt)}`;
+}
