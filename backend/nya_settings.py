@@ -35,7 +35,7 @@ from backend.conditions.history import nya_ref_rule
 logger = logging.getLogger(__name__)
 
 RECEIVED_KEY = "received:rfi"
-LOCK_WAIT = 45.0  # both locks together (the browser gives up at 120 s)
+LOCK_WAIT = 45.0  # both locks together (the browser gives up at 60 s)
 LOCK_RETRY = 1.0
 EXAMPLES = 10
 CANT_SEE = ("ACC doesn't let this app read a company's full member list. People are added "
@@ -231,7 +231,7 @@ def apply(store, pid: str, doc, *, version: int, preview_hash: str | None, by: s
           sleep=time.sleep, wait: float | None = None) -> dict:
     """Confirm (see the module doc). `preview_hash` None: no check (the CLI's `--confirm`
     after printing its own preview). The two lock waits share one budget (`wait`, default
-    `LOCK_WAIT`), so a confirm answers `sync_running` well inside the browser's 120 s timeout
+    `LOCK_WAIT`), so a confirm answers `sync_running` inside the browser's 60 s timeout
     instead of saving after it gave up. The document, its `pendingRemovals` and the received
     rule's switch to the NYA people are written in ONE transaction with one audit row
     (whatever kinds are on: the rule never stays on the connection alone once the setting is

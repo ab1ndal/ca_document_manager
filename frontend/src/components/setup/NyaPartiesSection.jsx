@@ -86,12 +86,20 @@ export default function NyaPartiesSection({ api, onToast }) {
       if (!d.people.added.includes(key) && !how[key]) d.people.added.push(key);
       return d;
     });
+  // Taking out keeps the person (pick, hand addition or company member) with a dated removal,
+  // so RFIs and submittals from before that day still count; only a person added in this
+  // unsaved edit is simply dropped (they never counted).
+  const saved = new Set([
+    ...(state.doc?.people?.added || []),
+    ...(state.doc?.picks || []).filter((p) => p.kind === "user").map((p) => p.id),
+  ]);
   const takeOut = (key) =>
     update((d) => {
-      d.people.added = d.people.added.filter((u) => u !== key);
-      if (how[key]?.startsWith("Company in ACC") && !d.people.removed.some((r) => r.id === key)) {
-        d.people.removed.push({ id: key, at: todayIso() });
+      if (!saved.has(key) && !how[key]) {
+        d.people.added = d.people.added.filter((u) => u !== key);
+        return d;
       }
+      if (!d.people.removed.some((r) => r.id === key)) d.people.removed.push({ id: key, at: todayIso() });
       return d;
     });
 

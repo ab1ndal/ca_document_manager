@@ -5,6 +5,10 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "
 import { Note } from "@/components/setup/parts";
 import { NYA_WORDS, describeNyaError, isPreviewStale, previewLines } from "@/lib/nyaParties";
 
+// The server waits up to 45 s for both sync locks (`nya_settings.LOCK_WAIT`), then answers
+// `sync_running`; 60 s leaves a margin for the writes after it.
+export const APPLY_TIMEOUT_MS = 60000;
+
 function Examples({ title, items }) {
   if (!items?.length) return null;
   return (
@@ -55,7 +59,7 @@ export default function NyaPartiesPreviewSheet({ open, onOpenChange, api, doc, v
     setBusy(true);
     setError("");
     try {
-      const out = await api.put("/settings/nya", { version, doc, previewHash: preview.previewHash }, { timeoutMs: 120000 });
+      const out = await api.put("/settings/nya", { version, doc, previewHash: preview.previewHash }, { timeoutMs: APPLY_TIMEOUT_MS });
       onApplied?.(out);
     } catch (err) {
       setError(describeNyaError(err));

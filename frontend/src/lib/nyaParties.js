@@ -9,7 +9,7 @@ export const NYA_WORDS = {
   noPicks: "None yet. Add NYA's company to include everyone at NYA.",
   noPeople: "No one besides the ACC login yet.",
   unnamed: (kind) => (kind === "company" ? "Unnamed company" : "Unnamed role"),
-  takenOut: (day) => (day ? `Taken out on ${day}` : "Taken out"),
+  takenOut: (day) => (day ? `Taken out ${dayInWords(day)}` : "Taken out"),
   applied: "Saved. RFIs and submittals are being sorted again.",
   sticky: "RFIs and submittals that start counting as NYA's stay listed even if you change this later.",
   ruleNotUsed: "Your Received-by rule doesn't use NYA's people, so RFIs won't change.",
@@ -20,6 +20,7 @@ const CODES = {
   preview_stale: "Something changed since this preview. Review the changes again.",
   stale_settings: "Someone else changed this setting. Reload to see it.",
   bad_settings: "This setting can't be saved as it is.",
+  moved_to_shared: "This setting has moved to \"What counts as NYA\" in Project setup. Reload the page to use it.",
   received_rule_invalid: "The Received-by rule can't be used right now, so the preview can't run.",
 };
 
@@ -31,6 +32,15 @@ export function describeNyaError(err) {
 }
 
 export const isPreviewStale = (err) => err?.body?.error === "preview_stale";
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** "2026-12-09" -> "Dec 9, 2026" (read as a calendar day, no time zone shift). */
+export function dayInWords(day) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(day || ""));
+  if (!m || !MONTHS[Number(m[2]) - 1]) return String(day || "");
+  return `${MONTHS[Number(m[2]) - 1]} ${Number(m[3])}, ${m[1]}`;
+}
 
 export function todayIso() {
   const d = new Date();
