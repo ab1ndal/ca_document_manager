@@ -92,9 +92,18 @@ const PEOPLE_FIELDS = [
   ["closedBy", "Closed by", "userId"],
 ];
 
-/** People by role -> [{label, value}]; names from lookups, unknown -> neutral text. */
-export function peopleRows(rfi, people) {
+// people ACC keeps only for the RFI's current review round (the server blanks the same on an
+// earlier round's table row: assignedTo, coReviewers, and answeredBy with answeredAt)
+export const CURRENT_ROUND_PEOPLE = new Set(["assignedTo", "coReviewers", "answeredBy"]);
+
+/**
+ * People by role -> [{label, value}]; names from lookups, unknown -> neutral text.
+ * `earlierRound`: the panel shows an earlier review round, so the current-round-only roles
+ * come back as `{label, value: null, earlierRound: true}` (shown as a blank with the reason).
+ */
+export function peopleRows(rfi, people, { earlierRound = false } = {}) {
   return PEOPLE_FIELDS.flatMap(([key, label, type]) => {
+    if (earlierRound && CURRENT_ROUND_PEOPLE.has(key)) return [{ label, value: null, earlierRound: true }];
     const raw = rfi?.[key];
     if (isEmpty(raw)) return [];
     const value = formatLookupValue(raw, type, { people });

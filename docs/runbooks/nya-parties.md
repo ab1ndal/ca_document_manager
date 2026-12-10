@@ -24,7 +24,7 @@ an assignee / co-reviewer (RFIs) or ball in court / manager / reviewer (submitta
   (`nya_member_found`; bookkeeping in config `nya_parties_known`, not a view input).
 - **Typed matching**: company / role picks match only entries of that `type`; never untyped ids or
   plain text.
-- **Answers by NYA people (D5)**: off by default (`answersByPeople` in the doc, no UI switch yet).
+- **Answers by NYA people (D5)**: off by default (`answersByPeople` in the doc); Project setup -> What counts as NYA -> "Count answers by any NYA person as NYA's answer" (2.13.0), saved through Review changes -> Apply. UCSF: on since 2026-12-10 (CLI apply).
   On: a response by any NYA person counts for the #53 "answered as co-reviewer" group rule and
   "Responded by NYA". The "with NYA since" / awaiting state still uses the account only.
 - **Marks are permanent.** Removing a pick undoes only submittal marks that pick alone made;

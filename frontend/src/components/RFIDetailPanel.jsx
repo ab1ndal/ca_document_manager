@@ -61,6 +61,13 @@ export { DownloadMessage };
 // an earlier review round row: ACC keeps its due date only for the current round
 const EARLIER_ACC_NOTE = "Earlier round: ACC keeps this only for the current round";
 
+/** A value ACC keeps only for the current round, on an earlier round: "—" with the reason. */
+function EarlierBlank() {
+  return (
+    <span className="text-slate-600" title={EARLIER_ACC_NOTE}>—<span className="sr-only"> ({EARLIER_ACC_NOTE})</span></span>
+  );
+}
+
 const DUE_TONE = {
   overdue: "border-rose-200 bg-rose-50 text-rose-800",
   today: "border-amber-200 bg-amber-50 text-amber-900",
@@ -455,7 +462,10 @@ function RfiBody({
   const ourState = ourDue
     ? nyaDueChip({ status: rfi.status, dueDate: ourDue, awaiting, respondedAt: responded })
     : null;
-  const peopleList = peopleRows(rfi, people);
+  // an earlier round: the roles ACC keeps only for the current round read "—" with the reason
+  const peopleList = peopleRows(rfi, people, { earlierRound: earlier }).map((r) =>
+    r.earlierRound ? { label: r.label, value: <EarlierBlank /> } : r
+  );
   const details = detail ? detailRows(detail) : [];
   const keyDates = historyRows(rfi, received);
   // null = a sync has not read them yet; names are resolved by the server (no ids)
@@ -472,9 +482,7 @@ function RfiBody({
           ) : null}
         </Fact>
         <Fact label="Due (ACC)">
-          {earlier ? (
-            <span className="text-slate-600" title={EARLIER_ACC_NOTE}>—<span className="sr-only"> ({EARLIER_ACC_NOTE})</span></span>
-          ) : rfi.dueDate ? formatCalendarDate(rfi.dueDate) : "None"}
+          {earlier ? <EarlierBlank /> : rfi.dueDate ? formatCalendarDate(rfi.dueDate) : "None"}
           {due ? (
             <span className={`mt-1 flex w-fit rounded-full border px-2 py-0.5 text-[11px] font-semibold ${DUE_TONE[due.kind]}`}>{due.text}</span>
           ) : null}

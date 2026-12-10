@@ -819,7 +819,8 @@ export default function MainPage({
   const companyUnknown = data?.notices?.companyUnknown === true;
   const goneFromAcc = Number(data?.notices?.goneFromAcc ?? 0);
   const detailWaiting = Number(data?.notices?.detailWaiting ?? 0);
-  const roundsUnsplit = Number(data?.notices?.roundsUnsplit ?? 0);
+  // reopened RFIs kept in "With NYA now" until the ACC log confirms their new round (everyone)
+  const roundsUnconfirmed = Number(data?.roundsUnconfirmed ?? 0);
   const ungrouped = Number(data?.notices?.ungrouped ?? 0);
   const offline = v.fromCache && !!v.error;
   const canDecide = isInc && !!data && !v.fromCache;
@@ -1099,9 +1100,9 @@ export default function MainPage({
         detailFailing,
         filesFailing,
         companyUnknown,
-        roundsUnsplit,
+        roundsUnconfirmed,
       }),
-    [warnings, historyUnread, goneFromAcc, ungrouped, detailWaiting, unlisted, managerNotices, kind, sourceName, detailUnread, detailFailing, filesFailing, companyUnknown, roundsUnsplit]
+    [warnings, historyUnread, goneFromAcc, ungrouped, detailWaiting, unlisted, managerNotices, kind, sourceName, detailUnread, detailFailing, filesFailing, companyUnknown, roundsUnconfirmed]
   );
 
   const header = (

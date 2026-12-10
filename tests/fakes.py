@@ -3186,8 +3186,16 @@ class InMemoryStore:
             orr = None if old is None else reopen_stamp(
                 old.columns["status"], cols["status"], old.row_updated_at,
                 stored.get("open_round_at"))
+            # a current round only the sync saw (a reopen in this write, or a stored latest
+            # round 'sync') counts as not answered until the log confirms it (as Postgres)
+            unconfirmed = old is not None and (
+                (old.row_updated_at is not None
+                 and rfi_rounds.is_reopen(old.columns["status"], cols["status"]))
+                or rfi_rounds.current_unconfirmed(stored.get("rounds")))
             grp = view_group(cols["status"], inv, inv and answered_as_reviewer(
-                data, nya_parties.answerers(answer_set, user), round_start(None if old is None else stored.get("received_v2"), orr)))
+                data, nya_parties.answerers(answer_set, user),
+                None if unconfirmed else round_start(
+                    None if old is None else stored.get("received_v2"), orr)))
             if old is None:
                 became = now if (sc if scope is None else enters_with_nya(
                     grp, is_new=True, prev_group=None, prev_deleted=False)) else None
@@ -3303,8 +3311,48 @@ class InMemoryStore:
                 if (p != project_id or r.deleted_at is not None
                         or e.get("nya_first_seen_at") is None or self._ignored(r, e)):
                     continue
-                n += any(x.start_source == "sync" for x in e.get("rounds") or ())
+                n += rfi_rounds.current_unconfirmed(e.get("rounds"))
             return {"unsplit": n}
+
+    def unconfirmed_round_ids(self, project_id) -> list[str]:
+        with self._lock:
+            d = self._derived.get(project_id, {})
+            out = [rid for (p, rid), r in self._rfis.items()
+                   if p == project_id and r.deleted_at is None
+                   and rfi_rounds.current_unconfirmed((d.get(rid) or {}).get("rounds"))]
+            return sorted(out, key=lambda x: x.encode("utf-8"))
+
+    def regroup_after_rounds(self, project_id, ids, *, involved=None) -> int:
+        from backend import nya_parties
+
+        ids = sorted({str(i) for i in ids or () if i and rfi_rounds.SEP not in str(i)})
+        if not ids:
+            return 0
+        answer_set = self._answer_set(project_id)  # as Postgres: before the transaction
+        with self._lock:
+            d = self._derived.get(project_id, {})
+            user = self._identity_user(project_id)
+            answerers = nya_parties.answerers(answer_set, user)
+            written = 0
+            for rid in ids:
+                r = self._rfis.get((project_id, rid))
+                e = d.get(rid)
+                if r is None or r.deleted_at is not None or not e or e.get("view_group") is None:
+                    continue
+                got = rfi_rounds.regroup_plan(
+                    e.get("rounds"), copy.deepcopy(r.data), r.columns["status"],
+                    e.get("received_v2"), e.get("open_round_at"), involved=involved,
+                    user_id=user, answerers=answerers)
+                if got is None or got == (e.get("view_group"), e.get("open_round_at")):
+                    continue
+                if enters_with_nya(got[0], is_new=False, prev_group=e.get("view_group"),
+                                   prev_deleted=False):
+                    r.became_candidate_at = self.now()  # as the upsert (Postgres alike)
+                e["view_group"], e["open_round_at"] = got
+                written += 1
+            if written:
+                self._moved(rows=True)
+            return written
 
     def _write_involvement(self, derived, rid, inv, grp, user, now, *, stale,
                            observed=True, open_round_at=...) -> None:
@@ -3550,9 +3598,11 @@ class InMemoryStore:
                 orr = e.get("open_round_at")
                 if orr is None and r.columns["status"] in OPEN_STATUSES:
                     orr = last_open_round_at(e.get("acts"))  # #53: as Postgres
+                # a current round only the sync saw: not answered until the log confirms it
                 grp = view_group(r.columns["status"], inv, inv and answered_as_reviewer(
                     r.data, nya_parties.answerers(answer_set, user),
-                    round_start(e.get("received_v2"), orr)))
+                    None if rfi_rounds.current_unconfirmed(e.get("rounds"))
+                    else round_start(e.get("received_v2"), orr)))
                 if inv and e.get("nya_first_seen_at") is None:
                     marked += 1
                 if e.get("view_group") != grp:
@@ -5053,7 +5103,7 @@ _GENERATION_NEUTRAL = frozenset({
     "try_sync_lock", "view_generation", "rfi_versions",
     "rfi_rows_versioned",
     # review rounds (migration 30): reads
-    "rfi_round_inputs", "rfi_round_ids", "rfi_rounds_health",
+    "rfi_round_inputs", "rfi_round_ids", "rfi_rounds_health", "unconfirmed_round_ids",
     # response dashboard reads
     "rfi_received", "nya_seen_accounts", "conditions_since",
     # writes no view reads
@@ -5099,7 +5149,7 @@ _GENERATION_SELF = frozenset({
     "mark_history_stale",
     "set_received_v2", "record_discovered", "set_catalog_names", "upsert_search_rows",
     "upsert_detail_rows", "create_internal_column", "add_internal_columns",
-    "upsert_rfi_rounds",
+    "upsert_rfi_rounds", "regroup_after_rounds",
     # Text -> Person conversion (Task 5b): rewrites views only when one lists a source
     "convert_internal_columns_to_person",
 })

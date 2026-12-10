@@ -289,3 +289,85 @@ def test_check_plans():
                 {"a": [RfiRound(2, at(1), "guess")]}):
         with pytest.raises(ValueError):
             rr.check_plans(bad)
+
+
+# ---------------------------------------------------------------- unconfirmed rounds (B1-B4)
+
+def test_current_unconfirmed_reads_only_the_latest_round():
+    first = RfiRound(1, None, "first")
+    assert not rr.current_unconfirmed(None) and not rr.current_unconfirmed([])
+    assert not rr.current_unconfirmed([first])
+    assert rr.current_unconfirmed([first, RfiRound(2, at(1), "sync")])
+    assert not rr.current_unconfirmed([first, RfiRound(2, at(1), "log")])
+    # an earlier sync round under a confirmed latest one: the current round is confirmed
+    assert not rr.current_unconfirmed([RfiRound(3, at(5), "log"), first,
+                                       RfiRound(2, at(1), "sync")])
+    assert rr.current_unconfirmed([first, RfiRound(2, at(1), "log"),
+                                   RfiRound(3, at(5), "sync")])
+
+
+def test_listed_rounds_mark_an_unconfirmed_current_round():
+    rounds = [RfiRound(1, None, "first", nya_first_seen_at=at(0)),
+              RfiRound(2, at(3), "sync", at(3), at(3))]
+    one, two = rr.listed_rounds("rfi-1", rounds)
+    assert one.confirmed and not one.answer_unknown
+    assert not two.confirmed and two.answer_unknown
+    confirmed = rr.listed_rounds("rfi-1", [rounds[0], RfiRound(2, at(3), "log", at(3), at(3))])
+    assert not confirmed[1].answer_unknown
+
+
+def _coreviewer(*responses) -> dict:
+    return {"id": "rfi-1", "status": "open", "assignedTo": [{"id": OTHER}],
+            "coReviewers": [{"id": NYA}], "responses": list(responses)}
+
+
+def test_regroup_plan():
+    first = RfiRound(1, None, "first")
+    data = _coreviewer(response(2))  # NYA answered after the sync's early start (day 1)
+    yes = lambda d: True  # noqa: E731
+    assert rr.regroup_plan([first], data, "open", at(0), None, involved=yes, user_id=NYA,
+                           answerers=NYA) is None  # one round: nothing to do
+    sync = [first, RfiRound(2, at(1), "sync")]
+    # only the sync saw the round: not answered (group 1), the stamp kept
+    assert rr.regroup_plan(sync, data, "open", at(0), at(1), involved=yes, user_id=NYA,
+                           answerers=NYA) == (1, at(1))
+    # the log puts the reopen after NYA's response: still not answered, start moved
+    late = [first, RfiRound(2, at(3), "log")]
+    assert rr.regroup_plan(late, data, "open", at(0), at(1), involved=yes, user_id=NYA,
+                           answerers=NYA) == (1, at(3))
+    # the log confirms a reopen before the response: answered as co-reviewer (group 2)
+    early = [first, RfiRound(2, at(1.5), "log")]
+    assert rr.regroup_plan(early, data, "open", at(0), at(1), involved=yes, user_id=NYA,
+                           answerers=NYA) == (2, at(1.5))
+    # not involved: group 2; a rule that raises counts as not involved
+    assert rr.regroup_plan(late, data, "open", at(0), None, involved=lambda d: False,
+                           user_id=NYA, answerers=NYA) == (2, at(3))
+    assert rr.regroup_plan(late, data, "open", at(0), None, involved=lambda d: 1 / 0,
+                           user_id=NYA, answerers=NYA) == (2, at(3))
+    # the fallback rule (assigned to the account) without `involved`
+    assert rr.regroup_plan(late, {**data, "assignedTo": [{"id": NYA}]}, "open", at(0), None,
+                           involved=None, user_id=NYA, answerers=NYA) == (1, at(3))
+    assert rr.regroup_plan(late, data, "closed", at(0), None, involved=yes, user_id=NYA,
+                           answerers=NYA) == (3, at(3))
+
+
+def test_dashboard_round_inputs_drop_answers_of_an_unconfirmed_round():
+    from types import SimpleNamespace
+
+    from backend.dashboard import _round_inputs
+    data = {**_coreviewer(response(0.5), response(4)), "customIdentifier": "0100"}
+    rounds = [RfiRound(1, None, "first", nya_first_seen_at=at(0)),
+              RfiRound(2, at(3), "sync", at(3), at(3))]
+    two = rr.listed_rounds("rfi-1", rounds)[1]
+    row = SimpleNamespace(data=data, round_view=_with_data(two, data))
+    got, received, _ = _round_inputs(row, {}, None)
+    assert got["responses"] == [] and received == at(3) and got["id"] == "rfi-1~2"
+    confirmed = _with_data(rr.listed_rounds("rfi-1", [
+        rounds[0], RfiRound(2, at(3), "log", at(3), at(3))])[1], data)
+    got, _, _ = _round_inputs(SimpleNamespace(data=data, round_view=confirmed), {}, None)
+    assert [r["id"] for r in got["responses"]] == ["r4"]
+
+
+def _with_data(view, data):
+    from dataclasses import replace
+    return replace(view, rfi_data=data)

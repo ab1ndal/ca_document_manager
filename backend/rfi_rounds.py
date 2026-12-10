@@ -36,7 +36,8 @@ from datetime import datetime
 from typing import Any, Callable, Iterable
 
 from backend.rfi_columns import parse_ts
-from backend.rfi_rules import OPEN_STATUSES, answer_ids
+from backend.rfi_rules import (OPEN_STATUSES, answer_ids, answered_as_reviewer,
+                               fallback_involved, round_start, view_group)
 
 SEP = "~"
 # the `RFI_ROUNDS` kill switch (backend.settings: default on); the app sets it at startup
@@ -129,6 +130,44 @@ class RfiRound:
         return (self.started_at, self.start_source, self.received_at,
                 self.nya_first_seen_at) == (other.started_at, other.start_source,
                                             other.received_at, other.nya_first_seen_at)
+
+
+def current_unconfirmed(rounds: Iterable[RfiRound] | None) -> bool:
+    """Whether an RFI's current (latest stored) round is only the sync's (`start_source`
+    'sync': its start is the row's previous write, not yet confirmed by the activity log).
+    Until the log confirms it the round counts as not answered by NYA (it stays in "With NYA
+    now", awaiting / overdue, its Responded by NYA blank), so nobody skips an RFI they think
+    was already answered."""
+    latest = max(rounds or (), key=lambda r: r.round_no, default=None)
+    return latest is not None and latest.round_no > 1 and latest.start_source == "sync"
+
+
+def regroup_plan(rounds: Iterable[RfiRound] | None, data: dict, status: str | None,
+                 received: datetime | None, open_round_at: datetime | None, *,
+                 involved: Callable[[dict], bool] | None, user_id: str | None,
+                 answerers) -> tuple[int, datetime | None] | None:
+    """`Store.regroup_after_rounds` for one stored RFI: (view group, open_round_at) after its
+    rounds were planned, or None (fewer than two stored rounds: nothing to do). A current round
+    the log confirmed (`log`) sets `open_round_at` to its start (the sync's stamp is earlier
+    than ACC's real reopen); the group is today's rule (`view_group` + #53
+    `answered_as_reviewer` from `round_start`) except that a current round only the sync saw
+    counts as not answered (`current_unconfirmed`). `involved(data)`: the received rule on
+    current data (None: the fallback, assigned to `user_id`; a rule that raises counts as
+    not involved)."""
+    rounds = sorted(rounds or (), key=lambda r: r.round_no)
+    if not rounds or rounds[-1].round_no < 2:
+        return None
+    latest = rounds[-1]
+    orr = open_round_at
+    if latest.start_source == "log" and latest.started_at is not None:
+        orr = latest.started_at
+    try:
+        inv = (bool(involved(data)) if involved is not None
+               else fallback_involved(data, user_id))
+    except Exception:  # noqa: BLE001 - as the rounds pass: a broken rule is not involved
+        inv = False
+    since = None if current_unconfirmed(rounds) else round_start(received, orr)
+    return view_group(status, inv, inv and answered_as_reviewer(data, answerers, since)), orr
 
 
 def _ts(value) -> datetime | None:
@@ -410,9 +449,18 @@ class RoundView:
     is_current: bool
     key: str
     mark: datetime | None = None  # the round's own NYA mark
+    # False for a round only the sync saw (`start_source` 'sync', not confirmed by the log):
+    # the current one counts as not answered (`answer_unknown`)
+    confirmed: bool = True
     # the RFI's stored data (an earlier row's `data` is `overlay_data`): the label rules,
     # decision signature and responses read it, so every round row places alike
     rfi_data: Any = field(default=None, compare=False, repr=False)
+
+    @property
+    def answer_unknown(self) -> bool:
+        """The current round, not confirmed by the activity log yet (`current_unconfirmed`):
+        no NYA response counts in it (Responded by NYA blank, the dashboard's not answered)."""
+        return self.is_current and not self.confirmed
 
 
 def listed_rounds(rfi_id: str, rounds: Iterable[RfiRound]) -> list[RoundView]:
@@ -431,7 +479,7 @@ def listed_rounds(rfi_id: str, rounds: Iterable[RfiRound]) -> list[RoundView]:
                              round_end(rounds, i),
                              (r.received_at or r.started_at) if r.round_no > 1 else None,
                              i == len(rounds) - 1, row_key(rfi_id, r.round_no),
-                             r.nya_first_seen_at))
+                             r.nya_first_seen_at, confirmed=r.start_source != "sync"))
     return out
 
 

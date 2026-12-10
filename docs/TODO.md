@@ -8,7 +8,16 @@ Deploy branch: `main` (PR -> merge = deploy).
 
 Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs the user
 
-## RESUME HERE (2026-12-09 afternoon) - 2.5.0 live
+## RESUME HERE (2026-12-10) - 2.12.0 live, 2.13.0 in review
+
+**Live:** 2.12.0 (shared "What counts as NYA"). **Applied on UCSF 2026-12-10** (CLI, user OK): company NYA + its 15 people, NYA Team login, answers by any NYA person on; 3 RFIs newly listed (00767, 02368, 05412), 32 received dates, 2 submittals; backups + snapshots `backups/*-20261210.json`.
+**Branch `feat/rounds-safety-nya-answers` (2.13.0):** reopened RFIs whose current round only the sync saw stay "With NYA now" until the log confirms the round (count for everyone), earlier-round panel blanks current people, setup switch for "answers by any NYA person". Plan `docs/superpowers/plans/2026-12-10-rounds-safety-nya-answers.md`.
+**Foundry ready (2026-12-10):** `cadoc-manager-resource` deployments gpt-6-luna, gpt-6.1-sol, Decision-1.1, text-embedding-3-small; KV `foundry-api-key` / `foundry-endpoint`; API managed identity has "Cognitive Services OpenAI User" (Decision needs a custom MaaS-only role when used). Next on AI: update plan PR #54.
+**Engr backfills:** submittal 00782 rev 0 = "RO, JB" (IB typo, one-off). Open **(you)**: 5 revisions with two different log teams (00473 r4, 00536 r1, 00680 r3, 00800 r0, 00801 r0).
+**Next (user-picked order):** this branch -> Excel log import (Goal 1, PR #46 review) -> add / remove an item in a view by number (design talk) -> Phase 2 INC views across kinds (one view per increment, both kinds) -> AI columns.
+**Done since the sections below (not ticked there):** one row per review round (2.10), Submittals on + per revision, Edit views, "Only new" toggle, shared NYA parties.
+
+## 2026-12-09 afternoon - 2.5.0 live
 
 **Live:** 2.5.0 (PR #47, tag `v2.5.0`): "Only new and updated (N)" toggle above the table (per user + view, follows the highlight chips; Find / `?rfi=` unaffected) + Edit views follow-ups (out-of-range stored label shows "INC 8 (not in the label set)", "Advanced: groups" resets per view, Table columns pinned to the shown view, leave prompt before Edit views closes). Codex: no findings; Claude: minor only (below). PR #46: Excel import plan with the 2026-12-09 answers (migration 29), awaits the user's review. Local branches / worktrees pruned (only `main`).
 

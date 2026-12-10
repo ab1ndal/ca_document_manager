@@ -5,7 +5,7 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { Note, Section } from "@/components/setup/parts";
 import NyaPartiesPreviewSheet from "@/components/setup/NyaPartiesPreviewSheet";
-import { NYA_WORDS, describeNyaError, todayIso } from "@/lib/nyaParties";
+import { NYA_WORDS, answersByPeopleOn, describeNyaError, todayIso } from "@/lib/nyaParties";
 
 const PATH = "/settings/nya";
 
@@ -103,6 +103,17 @@ export default function NyaPartiesSection({ api, onToast }) {
       return d;
     });
 
+  // "Answers by any NYA person": kept in the doc only when on
+  const setAnswers = (on) =>
+    update((d) => {
+      if (on) d.answersByPeople = true;
+      else delete d.answersByPeople;
+      return d;
+    });
+  const answersBefore = answersByPeopleOn(state.doc);
+  const answersNow = answersByPeopleOn(doc);
+  const answersChange = answersBefore === answersNow ? null : answersNow ? "on" : "off";
+
   const q = query.trim().toLowerCase();
   const groupMatches = q
     ? (state.options?.groups || []).filter((o) => !picked.has(o.key) && o.name.toLowerCase().includes(q)).slice(0, 8)
@@ -198,6 +209,20 @@ export default function NyaPartiesSection({ api, onToast }) {
         ) : null}
       </div>
 
+      <div className="flex items-start gap-3">
+        <Switch
+          id="nya-answers"
+          className="mt-0.5"
+          checked={answersNow}
+          onCheckedChange={setAnswers}
+          aria-describedby="nya-answers-help"
+        />
+        <div className="flex min-w-0 flex-col gap-0.5">
+          <label htmlFor="nya-answers" className="text-sm font-medium text-slate-900">{NYA_WORDS.answersLabel}</label>
+          <p id="nya-answers-help" className="text-sm text-slate-600">{NYA_WORDS.answersHelp}</p>
+        </div>
+      </div>
+
       <Note tone="info">{state.note}</Note>
 
       <div className="flex flex-wrap items-center gap-2">
@@ -211,6 +236,7 @@ export default function NyaPartiesSection({ api, onToast }) {
         api={api}
         doc={doc}
         version={state.version}
+        answers={answersChange}
         onApplied={(out) => {
           setPreviewOpen(false);
           if (out?.setting) {

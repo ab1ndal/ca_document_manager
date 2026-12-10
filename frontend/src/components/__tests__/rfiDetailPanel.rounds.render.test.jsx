@@ -20,6 +20,9 @@ const RFI = {
   title: "NMA at grid 4",
   status: "answered",
   question: "Is an NMA required?",
+  assignedTo: ["u1"],
+  coReviewers: ["u2"],
+  createdBy: "u3",
   dueDate: "2026-09-15",
   createdAt: "2026-08-20T17:00:00Z",
   responses: [
@@ -47,11 +50,13 @@ async function open({ id, row, body = {}, nya = true }) {
   const api = { get: vi.fn(async () => detail(id === "abc" ? 1 : 2)), post: vi.fn() };
   render(
     <RFIDetailPanel open rfiId={id} row={row} list={[row]} api={api} onClose={() => {}} onNavigate={() => {}}
-      lookups={{ people: {} }} nyaFields={nya ? <p>fields</p> : null} bodyProps={body} />
+      lookups={{ people: PEOPLE }} nyaFields={nya ? <p>fields</p> : null} bodyProps={body} />
   );
   await flush();
   return api;
 }
+
+const PEOPLE = { u1: "Ann Assignee", u2: "Cole Reviewer", u3: "Cara Creator" };
 
 const row2 = { id: "abc~2", rfiId: "abc", customIdentifier: "4487.1", round: 2, roundCount: 2, isCurrentRound: true };
 const row1 = { id: "abc", rfiId: "abc", customIdentifier: "4487.1", round: 1, roundCount: 2, isCurrentRound: false };
@@ -74,9 +79,28 @@ describe("RFIDetailPanel review rounds", () => {
     const onOpenRound = vi.fn();
     await open({ id: "abc", row: row1, body: { onOpenRound } });
     expect(screen.getByText("Earlier round")).toBeTruthy();
-    expect(screen.getByText(/ACC keeps this only for the current round/)).toBeTruthy();
+    expect(screen.getByText("Due (ACC)").parentElement.textContent).toMatch(/ACC keeps this only for the current round/);
     fireEvent.click(screen.getByRole("button", { name: "Open round 2" }));
     expect(onOpenRound).toHaveBeenCalledWith({ id: "abc~2", round: 2, rfiId: "abc" });
+  });
+
+  it("an earlier round blanks the people ACC keeps only for the current round, with the reason", async () => {
+    await open({ id: "abc", row: row1 });
+    const people = screen.getByText("Assigned to").closest("dl");
+    for (const label of ["Assigned to", "Co-reviewers"]) {
+      const dd = within(people).getByText(label).nextElementSibling;
+      expect(dd.textContent).toMatch(/^—/);
+      expect(dd.querySelector("[title]").getAttribute("title")).toBe("Earlier round: ACC keeps this only for the current round");
+    }
+    expect(screen.queryByText("Ann Assignee")).toBeNull();
+    expect(screen.queryByText("Cole Reviewer")).toBeNull();
+    expect(within(people).getByText("Cara Creator")).toBeTruthy();
+  });
+
+  it("the current round shows the current people", async () => {
+    await open({ id: "abc~2", row: row2 });
+    expect(screen.getByText("Ann Assignee")).toBeTruthy();
+    expect(screen.getByText("Cole Reviewer")).toBeTruthy();
   });
 
   it("a link's round switches to that round's row once the rounds are known", async () => {

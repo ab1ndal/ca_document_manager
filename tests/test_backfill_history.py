@@ -733,3 +733,30 @@ def test_backfill_surfaces_page_cap_cuts_and_unreadable_entries(clock, monkeypat
     assert ("some ACC lists were cut at the page limit (the rest was not read): "
             "activity logs 2") in out["warnings"]
     assert any("1 entry could not be read" in w for w in out["warnings"])
+
+
+@pytest.mark.parametrize("mode", ["backfill", "full"])
+def test_unconfirmed_round_logs_are_read_first(clock, monkeypatch, mode):
+    """A reopened RFI whose current round only the sync saw leads the crawl (its log confirms
+    the round; until then it is kept with NYA, not answered)."""
+    from backend.rfi_rounds import RfiRound
+
+    def first_read(mark: str | None) -> str:
+        store, acc, rfis = env(clock, monkeypatch, n=5, comments=0)
+        if mark is not None:
+            target = rfis[int(mark)]["id"]
+            start = clock() - timedelta(hours=1)
+            store.upsert_rfi_rounds(PID, {target: [RfiRound(1, None, "first"),
+                                                   RfiRound(2, start, "sync")]})
+            assert store.unconfirmed_round_ids(PID) == [target]
+        if mode == "backfill":
+            sync.backfill_history(acc, store, PID, expect_platform=NO_PICK_CHECK,
+                                  sleep=no_sleep)
+        else:
+            run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)
+        return calls(acc, "rfi_activities")[0], [r["id"] for r in rfis]
+
+    plain, ids = first_read(None)
+    other = next(str(i) for i, rid in enumerate(ids) if rid != plain)
+    got, ids = first_read(other)
+    assert got == ids[int(other)]

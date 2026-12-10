@@ -243,7 +243,7 @@ def log_row(row: dict, *, user_id: str | None, received: datetime | None,
             attachment_names, fields: LogFields,
             review_time: ReviewTime | None = None, round_no: int | None = None,
             round_start: datetime | None = None, round_end: datetime | None = None,
-            responses: list | None = None) -> dict:
+            responses: list | None = None, answer_unknown: bool = False) -> dict:
     """One sheet row. `row` is the flattened view row with the raw RFI fields (responses,
     answeredAt, officialResponse, dueDate, locations as names, custom attributes as labels);
     `received` is the "received by NYA" time (activity log, else openedAt/createdAt);
@@ -253,10 +253,14 @@ def log_row(row: dict, *, user_id: str | None, received: datetime | None,
     cut to the round's window `[round_start, round_end)` (Returned, Response, Engr and the
     answered-twice note read only the round's), the RFI Number "4487.1 (reopened)" from round
     2 on; an earlier round's row has no ACC answer date or official response (blanked on the
-    row)."""
+    row). `answer_unknown`: the current round only the sync saw (not confirmed by the
+    activity log, `RoundView.answer_unknown`): no NYA response counts in it yet (Returned,
+    Response, Engr blank, as "Responded by NYA"; ACC's answeredAt / officialResponse too)."""
     if round_no is not None:
         row = _window({**row, "responses": responses if responses is not None
                        else row.get("responses")}, round_start, round_end)
+        if answer_unknown:  # nor ACC's answer date / official response (an earlier answer)
+            row = {**row, "responses": [], "answeredAt": None, "officialResponse": None}
     rec = pt_date(received)
     returned = pt_date(returned_at(row, received, user_id))
     text = response_text(row, user_id)

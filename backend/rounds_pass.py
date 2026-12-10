@@ -35,13 +35,14 @@ class PassResult:
     moved: int = 0
     written: int = 0
     unsplit: int = 0  # stored sync rounds whose log is not read / not current yet
+    regrouped: int = 0  # RFIs whose group / round start moved after their rounds
     warnings: dict[str, list[str]] = field(default_factory=dict)
     # RFI id -> round 2's planned start, of every RFI with two or more rounds (written or not:
     # the backfill's dry run lists late values from it)
     round2: dict[str, datetime] = field(default_factory=dict)
 
     def merge(self, other: "PassResult") -> None:
-        for k in ("read", "multi", "added", "moved", "written", "unsplit"):
+        for k in ("read", "multi", "added", "moved", "written", "unsplit", "regrouped"):
             setattr(self, k, getattr(self, k) + getattr(other, k))
         self.round2.update(other.round2)
         for code, labels in other.warnings.items():
@@ -49,7 +50,8 @@ class PassResult:
 
     def counts(self) -> dict[str, int]:
         return {"rounds_rfis": self.multi, "rounds_added": self.added,
-                "rounds_moved": self.moved, "rounds_written": self.written}
+                "rounds_moved": self.moved, "rounds_written": self.written,
+                "rounds_regrouped": self.regrouped}
 
     def warning_lines(self) -> list[str]:
         """Plain-words run warnings (`sync_runs.warnings`), with the codes for searching."""
@@ -120,6 +122,7 @@ def plan_rfis(store, project_id: str, ids: Iterable[str], *,
         inputs = store.rfi_round_inputs(project_id, ids[i:i + batch])
         plans: dict[str, list[rfi_rounds.RfiRound]] = {}
         kept: set[str] | None = None  # read once per batch, only when an RFI splits
+        multi: list[str] = []  # the batch's RFIs with two or more rounds
         for rid, inp in inputs.items():
             if rfi_rounds.SEP in rid:
                 continue  # never an ACC id; a row key never names a stored RFI
@@ -135,6 +138,7 @@ def plan_rfis(store, project_id: str, ids: Iterable[str], *,
             if len(plan.rounds) < 2:
                 continue
             out.multi += 1
+            multi.append(rid)
             if starts is None and any(r.start_source == "sync" for r in plan.rounds):
                 out.unsplit += 1
             try:
@@ -163,4 +167,10 @@ def plan_rfis(store, project_id: str, ids: Iterable[str], *,
             out.written += store.upsert_rfi_rounds(project_id, plans)
         elif plans:
             out.written += sum(len(v) for v in plans.values())
+        if multi and write:
+            # the groups follow the rounds: a round the log confirmed moves `open_round_at` to
+            # its start, a round only the sync saw counts as not answered (every multi-round
+            # RFI of the batch, written or not, so rows stored before this rule heal too;
+            # guarded: a quiet pass writes nothing)
+            out.regrouped += store.regroup_after_rounds(project_id, multi, involved=involved)
     return out

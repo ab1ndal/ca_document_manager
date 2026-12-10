@@ -82,6 +82,15 @@ describe("peopleRows", () => {
     const text = JSON.stringify(peopleRows({ answeredBy: "SECRETID123" }, {}));
     expect(text).not.toContain("SECRETID123");
   });
+  it("an earlier round blanks the current-round-only roles, keeps the rest", () => {
+    const rfi = { assignedTo: [{ id: "U1", type: "user" }], managerId: "U2", answeredBy: "U1" };
+    expect(peopleRows(rfi, PEOPLE, { earlierRound: true })).toEqual([
+      { label: "Assigned to", value: null, earlierRound: true },
+      { label: "Manager", value: "Bo Chen" },
+      { label: "Co-reviewers", value: null, earlierRound: true },
+      { label: "Answered by", value: null, earlierRound: true },
+    ]);
+  });
 });
 
 describe("detailRows", () => {

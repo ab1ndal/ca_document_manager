@@ -1719,6 +1719,15 @@ class _Run:
         tried_at = self.store.history_attempted(self.pid, [j[0]["id"] for j in rest])
         rest.sort(key=lambda j: (1, tried_at[j[0]["id"]]) if j[0]["id"] in tried_at else (0,))
         due = lead + rest
+        # reopened RFIs whose current round only the sync saw lead every crawl (incremental and
+        # full): until their log confirms the round they are kept with NYA, not answered;
+        # oldest attempt first among them, so one that keeps failing rotates behind the others
+        unconfirmed = set(self.store.unconfirmed_round_ids(self.pid)) & {
+            j[0]["id"] for j in due}
+        if unconfirmed:
+            tried_u = self.store.history_attempted(self.pid, sorted(unconfirmed))
+            due.sort(key=lambda j: (0, *((1, tried_u[j[0]["id"]]) if j[0]["id"] in tried_u
+                                        else (0,))) if j[0]["id"] in unconfirmed else (1,))
         if budget is None:
             budget = FULL_ACTIVITY_BUDGET_SECONDS if full else INCREMENTAL_ACTIVITY_BUDGET_SECONDS
         deadline = time.monotonic() + budget

@@ -51,8 +51,12 @@ class Ball:
 
 
 def item_state(item: TallyItem, ball: Ball) -> str:
-    """`nya_ball.ball_state` of one group-1 RFI."""
+    """`nya_ball.ball_state` of one group-1 RFI; a current review round the activity log has
+    not confirmed yet (`RoundView.answer_unknown`) is always awaiting."""
     rfi = item.rfi
+    rv = getattr(rfi, "round_view", None)
+    if rv is not None and rv.answer_unknown:
+        return "awaiting"
     return nya_ball.ball_state(
         rfi.data, received_at=item.received_at, became_candidate_at=rfi.became_candidate_at,
         first_seen_at=rfi.first_seen_at, conditions_since=ball.conditions_since,

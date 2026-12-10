@@ -827,6 +827,9 @@ class _HealthCache:
 
 
 HEALTH_CACHE = _HealthCache()
+# `Store.rfi_rounds_health` (the group payload's `roundsUnconfirmed`, every viewer), the same
+# way per (cache store, project, view generation)
+ROUNDS_HEALTH_CACHE = _HealthCache()
 # "RFIs in no view" (`ViewService.unlisted_rfis`), per (cache store, project, generation,
 # Pacific date); sized with HEALTH_CACHE (`ProjectRegistry.syncable`)
 UNLISTED_CACHE = _HealthCache()
@@ -841,6 +844,7 @@ def size_coverage_caches(projects: int) -> None:
     """One coverage entry (counts, unlisted RFIs and their memo) per project and cache store:
     every project fits (`max(16, 2 x projects)`)."""
     HEALTH_CACHE.size_for(projects)
+    ROUNDS_HEALTH_CACHE.size_for(projects)
     UNLISTED_CACHE.size_for(projects)
     UNLISTED_MEMOS.max_items = max(_HealthCache.MIN_ITEMS, 2 * int(projects))
 
@@ -2176,6 +2180,8 @@ class ViewService:
                 if rv is None:
                     responded = (inc3_log.first_response_at(rfi.data, received, ctx["answerers"])
                                  if received is not None else None)
+                elif rv.answer_unknown:  # a current round the log has not confirmed yet:
+                    responded = None     # not answered (it stays with NYA until confirmed)
                 else:
                     responded = rfi_rounds.round_responded(rv.rfi_data, received, rv.end,
                                                            ctx["answerers"])
@@ -2191,7 +2197,8 @@ class ViewService:
                     fields=self._log_fields(ctx), review_time=rt,
                     round_no=rv.round_no if rv is not None else None,
                     round_start=rv.start if rv is not None else None,
-                    round_end=rv.end if rv is not None else None)
+                    round_end=rv.end if rv is not None else None,
+                    answer_unknown=rv is not None and rv.answer_unknown)
         if hl_due:  # a rule reads "NYA due (calculated)": the value the column shows
             row["flags"] = ctx["highlights"].row(self.highlight_data(
                 rfi, received if derived is not None else None, due_iso, ctx))
@@ -2252,6 +2259,8 @@ class ViewService:
             first_seen_at=rfi.first_seen_at, conditions_since=ctx.get("conditions_since"),
             user_id=user_id,
             earlier_accounts=self._earlier_accounts(ctx, user_id)) == "awaiting"
+        if rfi.view_group == 1 and rfi.round_view is not None and rfi.round_view.answer_unknown:
+            awaiting = True  # a current round the log has not confirmed: not answered yet
         return {**rfi.data, NYA_REVIEW_FIELD: due_iso, NYA_AWAITING_KEY: awaiting}
 
     def with_highlight_values(self, datas: list[dict], cctx: ConditionContext) -> list[dict]:
@@ -2809,6 +2818,9 @@ class ViewService:
         by_key = {k: int(counts.get(g, 0)) for k, g in VIEW_GROUPS.items()}
         by_key["all"] = sum(by_key.values())
         out: dict[str, Any] = {"group": group, "groupCounts": by_key, "coverage": None}
+        unconfirmed = self._rounds_unconfirmed(gen)
+        if unconfirmed:  # every viewer: kept in "With NYA now" until the log confirms them
+            out["roundsUnconfirmed"] = unconfirmed
         if group == DEFAULT_GROUP and not notices:
             return out
         if gen is None:
@@ -2823,16 +2835,25 @@ class ViewService:
             out["notices"] = {"goneFromAcc": int(health.get("gone_from_acc") or 0),
                               "detailWaiting": int(health.get("detail_waiting") or 0),
                               "ungrouped": int(health.get("ungrouped") or 0)}
-            if self.kind == RFI and rfi_rounds.enabled():
-                # reopened RFIs whose rounds came from the sync only (log not read yet): their
-                # round dates are approximate until `--backfill-history`; only when any
-                unsplit = int(self.store.rfi_rounds_health(self.project_id).get("unsplit") or 0)
-                if unsplit:
-                    out["notices"]["roundsUnsplit"] = unsplit
             if gen is not None:  # the client re-reads the RFIs in no view only when it moves
                 out["viewStamp"] = hashlib.sha1(
                     repr(self._ctx_key(gen, "unlisted")).encode()).hexdigest()[:16]
         return out
+
+    def _rounds_unconfirmed(self, gen: str | None) -> int:
+        """Reopened RFIs whose current round only the sync saw (`Store.rfi_rounds_health`,
+        not confirmed by the activity log yet): they stay in "With NYA now", not answered,
+        until it is. RFI views with review rounds on only; once per generation
+        (`ROUNDS_HEALTH_CACHE`) when the caller read one."""
+        if self.kind != RFI or not rfi_rounds.enabled():
+            return 0
+        if gen is None:
+            got = self.store.rfi_rounds_health(self.project_id)
+        else:
+            got = ROUNDS_HEALTH_CACHE.get(
+                (id(self._cache_store), self.project_id, gen),
+                lambda: self.store.rfi_rounds_health(self.project_id), self._cache_store)
+        return int(got.get("unsplit") or 0)
 
     def _kind_group_payload(self, group: str, counts: dict[int, int], notices: bool,
                             gen: str | None, ctx: dict) -> dict:
@@ -3671,21 +3692,26 @@ class ViewService:
         rounds_out = None
         if rfi.rounds and rfi_rounds.enabled():
             rounds_out = rfi_rounds.summary(rfi.rounds, data.get("customIdentifier"))
+            # a current round only the sync saw counts as not answered until the log confirms
+            unconfirmed = rfi_rounds.current_unconfirmed(rfi.rounds)
             for r in rounds_out:  # each round's own Responded by NYA (round 1: the RFI's received)
                 got = (received if r["round"] == 1
                        else rfi_rounds.round_from_iso(r["receivedByNyaAt"]))
                 if r["round"] == 1 and received is not None:
                     r["receivedByNyaAt"] = received.isoformat()
                 end = rfi_rounds.round_from_iso(r["endsAt"])
-                at = rfi_rounds.round_responded(data, got, end, answerers)
+                at = (None if unconfirmed and r["isCurrent"]
+                      else rfi_rounds.round_responded(data, got, end, answerers))
                 r["respondedByNyaAt"] = at.isoformat() if at else None
             row = round_row(rfi, rfi_rounds.row_key(rfi_id, focus)) if focus else None
             if row is not None and row.round_view is not None:
                 rv = row.round_view
                 if rv.round_no > 1:
                     received = rv.received
-                responded = rfi_rounds.round_responded(data, received, rv.end, answerers)
-                awaiting = awaiting and rv.is_current
+                responded = (None if rv.answer_unknown
+                             else rfi_rounds.round_responded(data, received, rv.end, answerers))
+                awaiting = (awaiting or (rv.answer_unknown and rfi.view_group == 1)
+                            ) and rv.is_current
             elif focus != 1:
                 raise NotFound()
         elif focus != 1:

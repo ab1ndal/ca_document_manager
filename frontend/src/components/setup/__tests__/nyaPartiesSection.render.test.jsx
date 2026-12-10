@@ -117,6 +117,44 @@ describe("NyaPartiesSection take out", () => {
   });
 });
 
+describe("NyaPartiesSection answers by any NYA person", () => {
+  const LABEL = "Count answers by any NYA person as NYA's answer";
+
+  it("off by default; turning it on sends answersByPeople and the preview says so", async () => {
+    const api = apiWith();
+    render(<NyaPartiesSection api={api} onToast={vi.fn()} />);
+    const sw = await screen.findByRole("switch", { name: LABEL });
+    expect(sw.getAttribute("aria-checked")).toBe("false");
+    expect(
+      screen.getByText(
+        "Their responses in ACC set Responded by NYA and take a co-reviewer RFI out of With NYA now. Off: only the connected ACC account's answers count."
+      )
+    ).toBeTruthy();
+    fireEvent.click(sw);
+    expect(screen.getByRole("button", { name: "Review changes" }).disabled).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Review changes" }));
+    await waitFor(() => expect(api.post).toHaveBeenCalled());
+    expect(api.post.mock.calls[0][1].doc.answersByPeople).toBe(true);
+    expect(await screen.findByText("Answers by any NYA person will count")).toBeTruthy();
+  });
+
+  it("turning a saved on off drops the key; back on again is no change", async () => {
+    const on = { ...STATE, doc: { ...STATE.doc, answersByPeople: true } };
+    const api = apiWith({ get: vi.fn(() => Promise.resolve(on)) });
+    render(<NyaPartiesSection api={api} onToast={vi.fn()} />);
+    const sw = await screen.findByRole("switch", { name: LABEL });
+    expect(sw.getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(sw);
+    fireEvent.click(sw);
+    expect(screen.getByRole("button", { name: "Review changes" }).disabled).toBe(true);
+    fireEvent.click(sw);
+    fireEvent.click(screen.getByRole("button", { name: "Review changes" }));
+    await waitFor(() => expect(api.post).toHaveBeenCalled());
+    expect("answersByPeople" in api.post.mock.calls[0][1].doc).toBe(false);
+    expect(await screen.findByText("Only the connected account's answers will count")).toBeTruthy();
+  });
+});
+
 describe("nyaParties words", () => {
   it("names a day in words", () => {
     expect(dayInWords("2026-12-09")).toBe("Dec 9, 2026");

@@ -3016,9 +3016,29 @@ class Store(Protocol):
         ...
 
     def rfi_rounds_health(self, project_id: str) -> dict:
-        """`{"unsplit": n}`: live, NYA-marked, not ignored RFIs with a round the sync saw
-        reopen (source 'sync') whose activity log has not confirmed it yet (the coverage
-        notice "reopened RFIs whose rounds are not split from history yet")."""
+        """`{"unsplit": n}`: live, NYA-marked, not ignored RFIs whose **current** (latest
+        stored) round is one the sync saw reopen (source 'sync', `rfi_rounds.
+        current_unconfirmed`) and the activity log has not confirmed yet (the group payload's
+        `roundsUnconfirmed`, for every viewer: kept in "With NYA now" until confirmed)."""
+        ...
+
+    def unconfirmed_round_ids(self, project_id: str) -> list[str]:
+        """Ids (byte order) of live RFIs whose current round is still only the sync's
+        (`rfi_rounds.current_unconfirmed`): the activity crawl reads their logs first."""
+        ...
+
+    def regroup_after_rounds(self, project_id: str, ids: Iterable[str], *,
+                             involved: Callable[[dict], bool] | None = None) -> int:
+        """After the rounds pass wrote rounds (`rounds_pass.plan_rfis`): for each live, grouped
+        RFI of `ids` with two or more stored rounds, under its rfis row lock,
+        `rfi_rounds.regroup_plan`: a current round the log confirmed ('log') sets
+        `rfi_derived.open_round_at` to its start, and `view_group` is recomputed with the
+        upsert's rule (a current round only the sync saw counts as not answered).
+        `involved(data)`: the received rule on current data (None: the fallback, assigned to
+        the connected account). Marks are never touched; an RFI moved into group 1 from
+        another group gets `became_candidate_at` = now (as the upsert, `enters_with_nya`). Writes only what changed (IS DISTINCT
+        FROM: a quiet pass keeps every cache); returns rows written. Ids with `~` are
+        skipped."""
         ...
 
     # locks

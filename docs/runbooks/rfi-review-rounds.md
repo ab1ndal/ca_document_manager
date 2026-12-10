@@ -38,8 +38,12 @@ Plan: `docs/superpowers/plans/2026-12-09-rfi-review-rounds.md`. Migration 30 (`r
   reopen found later between two listed rounds folds into the round it falls in (warning
   `round_inserted_late`); a round the log no longer shows is kept (`round_vanished:<n>`).
 - Rounds are stored only for RFIs with two or more rounds; single-round RFIs have no `rfi_rounds` rows.
-- Coverage notice (managers): `roundsUnsplit` = reopened RFIs whose rounds came from the sync only (log not
-  read yet): their round dates are approximate until the history backfill reads the log.
+- Unconfirmed current round (2.13.0): while the current round came from the sync only (log not read
+  yet, start = the row's previous write, earlier than the real reopen), NYA counts as not answered in it:
+  the RFI stays in "With NYA now" (awaiting / overdue) and the round's "Responded by NYA" is blank. The
+  sync reads those logs first; once the log confirms the round, `regroup_after_rounds` regroups it.
+  Everyone on an RFI view sees the count (`roundsUnconfirmed`: "N reopened RFIs are kept in With NYA now
+  until their new round is confirmed from the ACC activity log."); it replaced the managers' `roundsUnsplit`.
 
 - Round 1 stays listed whenever its row (the bare id, today's single row) holds an NYA value or a
   decision, even when NYA joined only after the reopen: nothing typed before the split is hidden.

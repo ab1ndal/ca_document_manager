@@ -12,6 +12,11 @@ export const NYA_WORDS = {
   takenOut: (day) => (day ? `Taken out ${dayInWords(day)}` : "Taken out"),
   applied: "Saved. RFIs and submittals are being sorted again.",
   sticky: "RFIs and submittals that start counting as NYA's stay listed even if you change this later.",
+  answersLabel: "Count answers by any NYA person as NYA's answer",
+  answersHelp:
+    "Their responses in ACC set Responded by NYA and take a co-reviewer RFI out of With NYA now. Off: only the connected ACC account's answers count.",
+  answersOn: "Answers by any NYA person will count",
+  answersOff: "Only the connected account's answers will count",
   ruleNotUsed: "Your Received-by rule doesn't use NYA's people, so RFIs won't change.",
 };
 
@@ -50,10 +55,18 @@ export function todayIso() {
 
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
-/** The preview's per-kind lines, in words. */
-export function previewLines(preview) {
+/** `answersByPeople` from a settings doc (kept only when true; absent = off). */
+export const answersByPeopleOn = (doc) => doc?.answersByPeople === true;
+
+/**
+ * The preview's per-kind lines, in words. `answers` ("on" | "off" | null): the "answers by any
+ * NYA person" switch changed in this edit -> one line saying what counts from now on.
+ */
+export function previewLines(preview, { answers = null } = {}) {
   const k = preview?.kinds || {};
   const lines = [];
+  if (answers === "on") lines.push(NYA_WORDS.answersOn);
+  if (answers === "off") lines.push(NYA_WORDS.answersOff);
   if (k.rfi) {
     lines.push(`Will start counting as NYA's: ${plural(k.rfi.newlyMarked, "RFI", "RFIs")}`);
     if (k.rfi.receivedChanged) lines.push(`Received by NYA changes on ${plural(k.rfi.receivedChanged, "RFI", "RFIs")}`);

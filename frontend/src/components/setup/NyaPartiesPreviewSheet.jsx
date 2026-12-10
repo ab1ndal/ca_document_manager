@@ -33,9 +33,10 @@ function Examples({ title, items }) {
 /**
  * The "What counts as NYA" preview: counts per document type and examples (numbers and
  * titles, never ids), then Apply (disabled until the preview loaded). A stale preview (409
- * `preview_stale`) is run again.
+ * `preview_stale`) is run again. `answers` ("on" | "off" | null): the "answers by any NYA
+ * person" switch changed in this edit (its own line first).
  */
-export default function NyaPartiesPreviewSheet({ open, onOpenChange, api, doc, version, onApplied }) {
+export default function NyaPartiesPreviewSheet({ open, onOpenChange, api, doc, version, onApplied, answers = null }) {
   const [preview, setPreview] = useState(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -85,7 +86,7 @@ export default function NyaPartiesPreviewSheet({ open, onOpenChange, api, doc, v
           {preview ? (
             <>
               <ul className="flex flex-col gap-1 text-sm text-slate-900">
-                {previewLines(preview).map((l) => <li key={l}>{l}</li>)}
+                {previewLines(preview, { answers }).map((l) => <li key={l}>{l}</li>)}
               </ul>
               {rfi && !rfi.ruleUsesNya ? <Note tone="info">{NYA_WORDS.ruleNotUsed}</Note> : null}
               <Examples title="RFIs that start counting" items={rfi?.examples} />
