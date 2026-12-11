@@ -25,8 +25,8 @@ const mayEdit = (params) => {
 export const internalEditable = (params) => mayEdit(params) && !isCut(params);
 
 /**
- * A cut Notes cell the user may edit: not editable as is (its value is a preview); double-click
- * or Enter first reads the whole text, then opens the editor.
+ * A cut Notes cell the user may edit: not editable as is (its value is a preview); a click,
+ * Enter or F2 first reads the whole text, then opens the editor.
  */
 export const cutEditable = (params) => mayEdit(params) && isCut(params);
 
@@ -69,6 +69,27 @@ function lockKey(params) {
   return true;
 }
 
+/**
+ * Tab or Enter in an open editor whose first input's reservation is still on its way: held until
+ * the answer (the grid context's `lockBarrier`), so the save never goes without it.
+ */
+const barrierKey = (params) => !!params.context?.lockBarrier?.(params);
+
+/**
+ * Tab / Shift+Tab in an open editor: save it, then move focus to the next / previous cell of
+ * any column without opening that cell (the grid's own Tab opens the next editable one).
+ */
+export function tabKey(params) {
+  const e = params.event;
+  if (!params.editing || e?.type !== "keydown" || e.key !== "Tab") return false;
+  e.preventDefault?.();
+  const grid = params.api;
+  grid.stopEditing(false);
+  if (e.shiftKey) grid.tabToPreviousCell();
+  else grid.tabToNextCell();
+  return true;
+}
+
 /** The updated mark of a teammate's value (`context.flash`), from its arrival time. */
 function flashClass(params) {
   const at = params.context?.flash?.[`${params.data?.id}|${params.colDef?.field}`];
@@ -92,7 +113,7 @@ export function internalColumn(field, canEditInternal, getPeople = undefined) {
     headerName: columnHeader(field),
     headerTooltip: canEditInternal ? HEADER_TIP_EDIT : HEADER_TIP_READ,
     headerComponentParams: { innerHeaderComponent: canEditInternal ? NyaEditableHeader : NyaHeader },
-    // the NYA zone: a tinted column (header and cells); a click selects, it never opens the RFI
+    // the NYA zone: a tinted column (header and cells); one click edits an editable cell
     headerClass: "nya-header",
     flex: 1,
     minWidth: MIN_COL_WIDTH.text,
@@ -102,7 +123,7 @@ export function internalColumn(field, canEditInternal, getPeople = undefined) {
     comparator: internalComparator(column, getPeople),
     cellRenderer: InternalCell,
     cellClass: (p) => (internalEditable(p) || cutEditable(p) ? "nya-cell nya-editable" : "nya-cell") + flashClass(p),
-    suppressKeyboardEvent: (p) => retryKey(p) || lockKey(p),
+    suppressKeyboardEvent: (p) => retryKey(p) || lockKey(p) || barrierKey(p) || tabKey(p),
   };
   if (t === "text") return { ...col, cellEditor: "agTextCellEditor", cellEditorParams: { maxLength: 500 }, cellRendererParams: { clamp: 2 } };
   if (t === "notes") {

@@ -7,7 +7,7 @@ import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { UnnamedHeader, fieldColumn } from "../RFITable.jsx";
 import { NyaHeader, NyaEditableHeader } from "../internal/InternalCell.jsx";
-import { DEFAULT_COL_DEF, MIN_COL_WIDTH } from "@/lib/gridDefaults";
+import { DEFAULT_COL_DEF, HEADER_CHROME_PX, HEADER_MARK_PX, MIN_COL_WIDTH, headerMinWidth } from "@/lib/gridDefaults";
 import ErrorBoundary from "../ErrorBoundary.jsx";
 import { NAME_MISSING } from "@/lib/fieldCatalog";
 
@@ -83,6 +83,29 @@ describe("header wrap and horizontal scroll", () => {
       expect(col.width, f.key).toBeGreaterThan(0);
       expect(col.minWidth ?? DEFAULT_COL_DEF.minWidth, f.key).toBeLessThanOrEqual(col.width);
     }
+  });
+
+  it("a header word never splits: each column is at least its longest word wide", () => {
+    const measure = (text) => text.length * 10; // a stand-in for the header font
+    const long = { key: "x1", type: "string", label: "Responsibility" }; // 14 letters
+    const col = fieldColumn(long, {}, true, undefined, undefined, measure);
+    expect(col.minWidth).toBeGreaterThanOrEqual(140 + HEADER_CHROME_PX);
+    expect(col.minWidth).toBe(Math.max(MIN_COL_WIDTH.text, headerMinWidth("Responsibility", measure)));
+    // a fixed-width column grows to fit (its width never falls under its minimum)
+    const date = fieldColumn({ key: "d1", type: "date", label: "Superintendent reviewed" }, {}, true, undefined, undefined, measure);
+    expect(date.minWidth).toBe(140 + HEADER_CHROME_PX);
+    expect(date.width).toBe(date.minWidth);
+    // NYA and unnamed headers keep room for their marks
+    const nya = fieldColumn({ key: "nya:9", label: "Responsibility", internal: { id: 9, type: "text", name: "Responsibility" } }, {}, true, undefined, undefined, measure);
+    expect(nya.minWidth).toBe(140 + HEADER_CHROME_PX + HEADER_MARK_PX.nya);
+    // short headers keep the usual minimum
+    expect(fieldColumn({ key: "x2", type: "string", label: "Title words" }, {}, true, undefined, undefined, measure).minWidth).toBe(MIN_COL_WIDTH.text);
+  });
+
+  it("header CSS wraps between words only (no overflow-wrap: anywhere)", () => {
+    const css = fs.readFileSync(fileURLToPath(new URL("../../index.css", import.meta.url)), "utf8");
+    expect(css).not.toMatch(/overflow-wrap:\s*anywhere/);
+    expect(css).toMatch(/\.ag-header-cell-wrap-text \.grid-header-text\s*\{[^}]*word-break:\s*normal/);
   });
 
   it("the grid never fits columns into the viewport (that hides the horizontal scrollbar)", () => {

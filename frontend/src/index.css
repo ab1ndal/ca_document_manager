@@ -39,7 +39,8 @@ button {
 }
 
 /* Wrapped table headers (wrapHeaderText): at most 3 lines, then an ellipsis, so a long name
-   never makes the header row taller than that. Words break only when one alone is too long. */
+   never makes the header row taller than that. They wrap between words only: every column is
+   at least as wide as its header's longest word (lib/gridDefaults.js `withHeaderRoom`). */
 .ag-header-cell-wrap-text .ag-header-cell-text,
 .ag-header-cell-wrap-text .grid-header-text {
   display: -webkit-box;
@@ -47,12 +48,11 @@ button {
   -webkit-line-clamp: 3;
   line-clamp: 3;
   overflow: hidden;
-  overflow-wrap: anywhere;
   word-break: normal;
 }
 
-/* RFI table zones by column: the team's NYA columns are tinted (header and cells) and a click
-   there selects the cell instead of opening the RFI, so they never show the "open" pointer. */
+/* RFI table zones by column: the team's NYA columns are tinted (header and cells); one click on
+   an editable cell edits it (the cell cursor), a double-click anywhere opens the RFI. */
 .ag-header-cell.nya-header {
   background-color: #eef6fd;
 }

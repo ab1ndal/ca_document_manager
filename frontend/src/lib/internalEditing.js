@@ -6,17 +6,19 @@ import { finishedLine, refusedToast } from "@/lib/cellLocks";
 
 /** The table's help line while NYA cells are editable, in the kind's words. */
 export const editHelp = (kind = DEFAULT_KIND) =>
-  `Click a row (or press Enter) to read the full ${kindUi(kind).countOne}. NYA columns (tinted, with a pencil) are your team's: click a cell, then type, press Enter or double-click to edit. A shortened note opens with Enter or F2 (typing doesn't edit it).`;
+  `${readHelp(kind)} NYA columns (tinted, with a pencil) are your team's: click a cell (or type, or press Enter) to edit it; Tab saves and moves on. A shortened note opens with a click, Enter or F2 (typing doesn't edit it).`;
+/** The table's help line when nothing in it is editable. */
+export const readHelp = (kind = DEFAULT_KIND) => `Double-click a row (or press Enter) to read the full ${kindUi(kind).countOne}.`;
 export const EDIT_HELP = editHelp();
 export const HEADER_TIP_EDIT =
-  "Your team's column. Click a cell, then type, press Enter or double-click to edit; a shortened note opens with Enter or F2.";
+  "Your team's column. Click a cell (or type, or press Enter) to edit it; Tab saves and moves on. A shortened note opens with a click, Enter or F2.";
 export const HEADER_TIP_READ = "Your team's column (view only)";
 export const NOT_SAVED = "Not saved";
 export const CONFLICT_MARK = "Your change wasn't saved";
 export const cutMark = (kind = DEFAULT_KIND) => `Shortened here; open the ${kindUi(kind).countOne} to read the full text.`;
 export const CUT_MARK = cutMark();
 // a shortened note the user may edit: typing doesn't start the editor (the whole text is read first)
-export const CUT_MARK_EDIT = "Shortened here; press Enter or F2 (or double-click) to edit the full text. Typing doesn't edit it.";
+export const CUT_MARK_EDIT = "Shortened here; click (or press Enter or F2) to edit the full text. Typing doesn't edit it.";
 
 export const BACK_PILL = "Back with NYA";
 /** Tooltip of the "Back with NYA" pill on the RFI number cell. */

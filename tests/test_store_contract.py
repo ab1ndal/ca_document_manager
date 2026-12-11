@@ -5771,6 +5771,51 @@ def test_internal_column_update_stale_version(store, clock):
     assert audit["before"]["name"] == "Status" and audit["after"]["name"] == "NYA status"
 
 
+def test_internal_column_text_to_notes(store, clock):
+    """Text -> Notes is the only type change: versioned, audited (type before / after), no
+    value rewritten; the column then takes Notes-length values. Any other change is refused."""
+    from backend import internal_columns as ic
+    from backend.errors import StaleInternalColumn
+
+    _ic_setup(store)
+    draft = _ic_col(store, "Draft")
+    _ic_set(store, draft, "r1", "short reply")
+    vc = store.get_view_def(P, "inc-3")["created_at"]
+    before = store.get_internal_values(P, [draft["id"]], "inc-3", vc)[draft["id"]]
+    assert before.type == "text"
+    with pytest.raises(ic.InvalidValue) as e:
+        _ic_set(store, draft, "r2", "x" * 600)  # over Text's 500
+    assert e.value.code == "too_long"
+
+    upd = store.update_internal_column(P, draft["id"], expected_version=1, by=IC_BY,
+                                       by_name=IC_NAME, type_="notes")
+    assert upd["type"] == "notes" and upd["version"] == 2 and upd["name"] == "Draft"
+    after = store.get_internal_values(P, [draft["id"]], "inc-3", vc)[draft["id"]]
+    assert after.type == "notes" and after.cells == before.cells  # nothing rewritten
+    assert _ic_set(store, {**draft, **upd}, "r2", "x" * 600)["version"] == 1
+    audit = _ic_audits(store, "internal_column_updated")[0]["detail"]  # newest first
+    assert audit["before"]["type"] == "text" and audit["after"]["type"] == "notes"
+
+    # the same type is no change; every other change is refused, nothing written
+    same = store.update_internal_column(P, draft["id"], expected_version=2, by=IC_BY,
+                                        type_="notes", name="Draft reply")
+    assert same["type"] == "notes" and same["version"] == 3
+    assert "type" not in _ic_audits(store, "internal_column_updated")[0]["detail"]["before"]
+    status = _ic_col(store, "Status", type_="choice", options=[{"label": "Open"}])
+    for col_id, version, to in ((draft["id"], 3, "text"), (status["id"], 1, "notes"),
+                                (draft["id"], 3, "person"), (status["id"], 1, "bogus")):
+        with pytest.raises(ic.InvalidColumn) as e:
+            store.update_internal_column(P, col_id, expected_version=version, by=IC_BY,
+                                         type_=to)
+        assert e.value.code == "type_change_not_allowed"
+    stored = {c["id"]: c for c in store.list_internal_columns(P)}
+    assert stored[draft["id"]]["version"] == 3 and stored[draft["id"]]["type"] == "notes"
+    assert stored[status["id"]]["type"] == "choice"
+    with pytest.raises(StaleInternalColumn):
+        store.update_internal_column(P, draft["id"], expected_version=1, by=IC_BY,
+                                     type_="notes")
+
+
 def test_internal_column_limit_200(store, clock, monkeypatch):
     from backend import internal_columns as ic
 

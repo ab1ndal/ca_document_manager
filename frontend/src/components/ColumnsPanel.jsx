@@ -8,7 +8,7 @@ import { ColumnsEditor } from "@/components/columns/ColumnList";
 import NyaColumnsSection from "@/components/columns/NyaColumnsSection";
 import { canManageColumn } from "@/lib/internalColumnsPanel";
 import { viewPath } from "@/lib/api";
-import { columnsDirty, lockedKeys, panelSubtitle, saveScopeText, savedToastText } from "@/lib/columnsPanel";
+import { columnsDirty, lockedKeys, requiredKeys, panelSubtitle, saveScopeText, savedToastText } from "@/lib/columnsPanel";
 import { WHAT_TITLE, draftFromView, putBody, ruleSentence, saveOutcome } from "@/lib/viewsConfig";
 import { cn } from "@/lib/utils";
 import { useItemKind } from "@/hooks/useItemKind";
@@ -221,6 +221,7 @@ function ColumnsSheet({
                 viewId={viewId}
                 fieldsFailed={fieldsFailed}
                 locked={locked}
+                required={requiredKeys(kindNow)}
                 onOpenSetupFields={onOpenSetupFields ? () => leave(onOpenSetupFields) : null}
                 onEditNya={setEditNya}
                 canEditNya={canEditNya}

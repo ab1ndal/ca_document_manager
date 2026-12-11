@@ -1992,9 +1992,10 @@ class Store(Protocol):
 
     def update_internal_column(self, project_id: str, col_id: str, *, expected_version: int,
                                by: str, by_name: str | None = None, name: str | None = None,
-                               options: list | None = None) -> dict:
-        """Unknown -> KeyError; stale -> StaleInternalColumn(current); InvalidColumn;
-        DuplicateName. Audit `internal_column_updated` {column, before, after}."""
+                               options: list | None = None, type_: str | None = None) -> dict:
+        """Unknown -> KeyError; stale -> StaleInternalColumn(current); InvalidColumn (incl.
+        `type_change_not_allowed`: only Text -> Notes); DuplicateName. Audit
+        `internal_column_updated` {column, before, after} (`type` in both when it changed)."""
         ...
 
     def set_internal_column_archived(self, project_id: str, col_id: str, archived: bool, *,

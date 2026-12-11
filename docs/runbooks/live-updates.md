@@ -127,15 +127,16 @@ Two people (or two browsers with two Entra accounts: an engineer and an Admin / 
 same view with a NYA column (e.g. INC 3 with an NYA text column):
 
 1. Both open the view. The status line says "Live".
-2. A opens an NYA cell and types. Within 1 s B sees "<A> is editing" on that cell; typing or Enter
-   there gives the toast "<A> is editing this cell right now. Try again when they finish."
+2. A clicks an NYA cell: B sees nothing yet (the table reserves a cell at the first input, not
+   when its editor opens). A types. Within 1 s B sees "<A> is editing" on that cell; typing or
+   Enter there gives the toast "<A> is editing this cell right now. Try again when they finish."
 3. A saves (Enter). Within 1 s B sees the new value with a short amber ring and the cell is free.
-4. A opens the cell again and stops typing. From 10 s idle a countdown shows; at 30 s the value
+4. A opens the cell again, types and stops. From 10 s idle a countdown shows; at 30 s the value
    is saved, "Saved. Others can edit this cell now." is announced, and B can edit.
-5. A opens the cell; B (Admin / PM) presses Enter on it: "Take over from <A>?" -> Take over. B
+5. A opens the cell and types; B (Admin / PM) presses Enter on it: "Take over from <A>?" -> Take over. B
    edits; A gets "<B> took over this cell. Your text is kept: Review."
-6. A opens a cell, then closes the tab. B sees the cell free within ~10 s (at most 20 s).
-7. A opens a cell in tab 1, then the same cell in tab 2: "Editing in your other tab" -> Edit here.
+6. A types in a cell, then closes the tab. B sees the cell free within ~10 s (at most 20 s).
+7. A types in a cell in tab 1, then in the same cell in tab 2: "Editing in your other tab" -> Edit here.
 8. Open the detail panel of the same RFI in B while A saves: the field updates; with B's own
    unsaved text in it, B sees "Changed by <A>. Your text is kept".
 9. Screen reader (NVDA / VoiceOver): a locked cell reads as read-only with "<A> is editing"; the

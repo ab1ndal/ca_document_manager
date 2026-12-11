@@ -921,11 +921,14 @@ export default function MainPage({
   const pendingCutRef = useRef(null);
   const handleEditCut = useCallback(
     async (row, column) => {
+      const opened = openSeqRef.current;
       const ok = await v.loadFullInternal(row.id, column.key);
       if (!ok) {
         toast(fullFailed(kind), "error");
         return;
       }
+      // a double-click opened the item meanwhile: its first click's editor never opens
+      if (openSeqRef.current !== opened) return;
       pendingCutRef.current = { rfiId: row.id, key: column.key };
     },
     [v, toast, kind]

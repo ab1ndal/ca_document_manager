@@ -14,7 +14,9 @@ import {
   IDLE_ANNOUNCE_AT,
   IDLE_CLOSED,
   IDLE_SAVED,
+  IDLE_UNUSED,
   LOCK_HEARTBEAT_MS,
+  LOCK_IDLE_MS,
   OTHER_TAB_TOAST,
   EDIT_HERE,
   TAKEN_OVER_BY_YOU,
@@ -162,11 +164,15 @@ const answerOf = (e) => lockAnswerKind(Number.isFinite(e?.status) ? e.status : 0
  * useCellLock({api, viewId, session, renewSession, liveStatus, locks, onHeld, onLost, onAnnounce,
  * onEditHere, toast, kind})
  *
- * - `begin({row, column, readEditorValue, cancelEditor, commitEditor, editorEl, original?})`:
+ * - `begin({row, column, readEditorValue, cancelEditor, commitEditor, editorEl, original?, lockOn?})`:
  *   the editor is open; reserve its cell (4 s timeout, nothing waits). A second begin ends the
  *   first. `editorEl` = the editor's element (or a function returning it); input inside it
- *   (keys, selection, scroll, pointer) counts as activity.
+ *   (keys, selection, scroll, pointer) counts as activity. `lockOn: "input"` (the table): no
+ *   reservation yet, nothing shown to others; `input(handle)` reserves at the first input, and
+ *   a refusal then closes the editor without keeping the input (the cell says who edits).
  *   Returns the editor's handle.
+ * - `input(handle)`: the first input in an editor begun with `lockOn: "input"` (later calls do
+ *   nothing).
  * - `end(handle?)`: the editor closed. Frees the cell unless a save with the reservation is
  *   underway (`saveOptions`): its `onSettled` frees it when the save failed (the server frees
  *   it with a save that went through). Checks one microtask later, so the grid's order of
@@ -257,6 +263,7 @@ export function useCellLock({
   const finish = useCallback(
     (cur, { free = true } = {}) => {
       cur.ended = true;
+      clearTimeout(cur.unusedTimer);
       stopTimers(cur);
       if (free && !cur.saving) release(cur);
       if (currentRef.current === cur) {
@@ -280,6 +287,21 @@ export function useCellLock({
       }
       if (changed) latest.current.onHeld?.(cur.row, cur.column, value, reason, by ?? null, !!byYou);
       return changed;
+    },
+    [finish]
+  );
+
+  // Close the editor without saving and without keeping what was typed (a refused first input).
+  const closeDiscarding = useCallback(
+    (cur) => {
+      cur.lease = null;
+      finish(cur, { free: false });
+      try {
+        cur.cancelEditor?.();
+      } catch {
+        // ignored
+      }
+      return false;
     },
     [finish]
   );
@@ -414,11 +436,16 @@ export function useCellLock({
         kindOf = answerOf(e);
       }
       if (cur.ended || currentRef.current !== cur) {
-        // the editor closed meanwhile (or another opened): never keep the cell
+        // the editor closed meanwhile (or another opened): never keep the cell, unless its save
+        // waits for this answer (`whenLocked`): it goes with the lease, the server frees it
         if (kindOf === "held" && res?.lease) {
           cur.lease = res.lease;
           cur.released = false;
-          release(cur);
+          if (!cur.saveWaiting) release(cur);
+        } else if (kindOf === "refused" && cur.saveWaiting) {
+          // the waiting save is dropped (the first input is discarded): say who edits
+          const name = err?.holder ?? err?.body?.name ?? null;
+          say(err?.otherTab ?? err?.body?.otherTab ? OTHER_TAB_TOAST : lockedToast(name), "info");
         }
         return kindOf;
       }
@@ -434,7 +461,8 @@ export function useCellLock({
             lost(cur, name, otherTab);
             break;
           }
-          const changed = closeHolding(cur, "locked", name, false);
+          // a reservation asked at the first input: the input is discarded, the editor closes
+          const changed = cur.onInput ? closeDiscarding(cur) : closeHolding(cur, "locked", name, false);
           if (otherTab) {
             const row = cur.row;
             const column = cur.column;
@@ -484,7 +512,7 @@ export function useCellLock({
       }
       return kindOf;
     },
-    [closeHolding, lost, release, reserved, say, show, stopTimers, unreserved]
+    [closeDiscarding, closeHolding, lost, release, reserved, say, show, stopTimers, unreserved]
   );
 
   const beat = useCallback(
@@ -539,7 +567,7 @@ export function useCellLock({
   }, [startTimers]);
 
   const begin = useCallback(
-    ({ row, column, readEditorValue, cancelEditor, commitEditor, editorEl, original } = {}) => {
+    ({ row, column, readEditorValue, cancelEditor, commitEditor, editorEl, original, lockOn } = {}) => {
       const prev = currentRef.current;
       if (prev && !prev.ended) finish(prev);
       if (!row?.id || !column) return null;
@@ -565,19 +593,63 @@ export function useCellLock({
         announced: new Set(),
         saving: false,
         ended: false,
+        // the table reserves at the first input, not when the editor opens
+        onInput: lockOn === "input",
+        waiting: lockOn === "input",
       };
       currentRef.current = cur;
       if (offRef.current || !cur.viewId) {
         cur.mode = "unlocked"; // live updates are off: no reservation, nothing said
+        cur.waiting = false;
         show(cur);
+        return cur;
+      }
+      if (cur.waiting) {
+        // nothing reserved or shown until the first input; an editor nobody types in closes
+        // unsaved after the idle time, so it never keeps an old base version open for long
+        cur.unusedTimer = setTimeout(() => {
+          if (cur.ended || !cur.waiting || currentRef.current !== cur) return;
+          finish(cur);
+          try {
+            cur.cancelEditor?.();
+          } catch {
+            // ignored
+          }
+          announce(IDLE_UNUSED);
+        }, LOCK_IDLE_MS);
         return cur;
       }
       show(cur);
       void acquire(cur);
       return cur;
     },
-    [acquire, finish, show]
+    [acquire, announce, finish, show]
   );
+
+  const input = useCallback(
+    (handle) => {
+      const cur = currentRef.current;
+      if (!cur || cur.ended || !cur.waiting || (handle && handle !== cur)) return;
+      cur.waiting = false;
+      clearTimeout(cur.unusedTimer);
+      cur.lastInputAt = Date.now();
+      show(cur);
+      cur.lockPending = acquire(cur).then((kind) => {
+        cur.lockPending = null;
+        return kind;
+      });
+    },
+    [acquire, show]
+  );
+
+  // The editor of this cell while its first input's reservation is on its way, else null.
+  const pendingCell = useCallback((itemId, columnId) => {
+    const cur = currentRef.current;
+    const matches = cur && cur.itemId === itemId && (cur.columnId === columnId || cur.key === columnId);
+    return matches && cur.lockPending ? cur : null;
+  }, []);
+  // The commit barrier (keys): the in-flight reservation (-> its answer kind), or null.
+  const lockPending = useCallback((itemId, columnId) => pendingCell(itemId, columnId)?.lockPending ?? null, [pendingCell]);
 
   const end = useCallback(
     async (handle) => {
@@ -590,12 +662,10 @@ export function useCellLock({
     [finish]
   );
 
-  const saveOptions = useCallback(
-    (itemId, columnId) => {
+  // What a save of this editor's cell sends (its lease, the tab session, how it ended).
+  const optionsFor = useCallback(
+    (cur) => {
       const session = latest.current.session;
-      const cur = currentRef.current;
-      const matches = cur && cur.itemId === itemId && (cur.columnId === columnId || cur.key === columnId);
-      if (!matches) return session ? { session } : {};
       cur.saving = true; // the server frees the cell with this save
       const lease = cur.lease;
       let settled = false;
@@ -613,6 +683,34 @@ export function useCellLock({
       return lease ? { lease, session, onSettled } : session ? { session, onSettled } : { onSettled };
     },
     [release]
+  );
+
+  const saveOptions = useCallback(
+    (itemId, columnId) => {
+      const session = latest.current.session;
+      const cur = currentRef.current;
+      const matches = cur && cur.itemId === itemId && (cur.columnId === columnId || cur.key === columnId);
+      if (!matches) return session ? { session } : {};
+      return optionsFor(cur);
+    },
+    [optionsFor]
+  );
+
+  // The commit barrier (saves): a save of a cell whose first input's reservation is on its way
+  // waits for the answer -> {kind, options}: "refused" = drop the save (the input is discarded;
+  // the toast says who edits), else save with `options` (the lease when held). Null when no
+  // reservation is on its way (save at once with `saveOptions`).
+  const whenLocked = useCallback(
+    (itemId, columnId) => {
+      const cur = pendingCell(itemId, columnId);
+      if (!cur) return null;
+      cur.saveWaiting = true;
+      return cur.lockPending.then((kind) => {
+        cur.saveWaiting = false;
+        return kind === "refused" ? { kind } : { kind, options: optionsFor(cur) };
+      });
+    },
+    [optionsFor, pendingCell]
   );
 
   const handleUnlock = useCallback(
@@ -648,7 +746,7 @@ export function useCellLock({
       const cur = currentRef.current;
       if (!e?.persisted || !cur || cur.ended) return;
       cur.lastInputAt = Date.now();
-      if (offRef.current) return;
+      if (offRef.current || cur.waiting) return; // no input yet: nothing to reserve again
       cur.mode = "acquiring";
       show(cur);
       void acquire(cur);
@@ -670,5 +768,5 @@ export function useCellLock({
     [finish]
   );
 
-  return { begin, end, saveOptions, handleUnlock, retryAllowed, editing };
+  return { begin, input, end, lockPending, whenLocked, saveOptions, handleUnlock, retryAllowed, editing };
 }

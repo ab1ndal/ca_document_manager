@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AllCommunityModule, ModuleRegistry, themeQuartz } from 'ag-grid-community';
 import { AgGridReact } from 'ag-grid-react';
-import { DEFAULT_COL_DEF, MIN_COL_WIDTH } from '@/lib/gridDefaults';
+import { DEFAULT_COL_DEF, HEADER_MARK_PX, MIN_COL_WIDTH, headerFontOf, headerTextMeasure, withHeaderRoom } from '@/lib/gridDefaults';
 import { Button } from "@/components/ui/button";
 import { Badge, NewStateBadge, NyaBadge } from "@/components/Badges";
 import { formatDate, formatDateTime } from "@/lib/dates";
@@ -15,7 +15,7 @@ import { downloadErrorText, fetchItemZip, isBusyError, saveBlob } from "@/lib/at
 import { isDownloadUnavailable } from "@/lib/submittalDetail";
 import { daysLateWords } from "@/lib/personTally";
 import { sameInternalValue } from "@/lib/internalColumns";
-import { BACK_PILL, FLASH_FADE_MS, FLASH_MS, backTip, editHelp } from "@/lib/internalEditing";
+import { BACK_PILL, FLASH_FADE_MS, FLASH_MS, backTip, editHelp, readHelp } from "@/lib/internalEditing";
 import { EDIT_HERE, OTHER_TAB_TOAST, cellKey, focusedChangeLine, lockedToast } from "@/lib/cellLocks";
 import { cellLockOf, cutEditable, fromEditor, internalColumn, internalEditable } from "@/components/internal/internalColumnDef";
 import TakeOverDialog from "@/components/internal/TakeOverDialog.jsx";
@@ -338,10 +338,17 @@ const getRowClass = (p) => (isSuperseded(p.data) || isEarlierRound(p.data) ? "ro
 
 const newStateText = (v) => (v === "new" ? "New" : v === "updated" ? "Updated" : "");
 
-// A click opens the detail panel unless it was meant for a control inside the cell (Download,
-// "Show all") or ended a text selection (cells allow copying text).
+// A click meant for a control inside the cell (Download, "Show all", Retry) or one that ended a
+// text selection (cells allow copying text) never starts an editor; a double-click on a
+// control never opens the item.
 const isControlClick = (event) => !!event?.target?.closest?.("button, a, input, select, textarea, [role='button']");
 const isSelectingText = () => !!window.getSelection?.()?.toString();
+/** How an editor was started stays known this long (the grid says "started" a turn later). */
+const START_REASON_MS = 1000;
+// Keys that start an editor with what they type: that editor reserves its cell at once.
+const isTypingKey = (e) =>
+  e.key === "Backspace" || e.key === "Delete" ||
+  (typeof e.key === "string" && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey);
 
 /** The grid's rows in display order (after its sort and column filters). */
 function displayedRows(gridApi) {
@@ -375,7 +382,7 @@ function refreshCellKeys(gridApi, keys) {
 const isEditKey = (e) =>
   e.key === "Enter" || e.key === "F2" || e.key === "Backspace" || e.key === "Delete" ||
   (typeof e.key === "string" && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey);
-/** A refused key or double-click says who is editing at most this often per cell. */
+/** A refused key says who is editing at most this often per cell. */
 const LOCKED_TOAST_EVERY_MS = 5000;
 /** A cell just taken over stays editable here until the stream's own lock event arrives. */
 const CLAIM_MS = 5000;
@@ -409,10 +416,20 @@ export function UnnamedHeader({ displayName }) {
   );
 }
 
-/** Column sizing and rendering by field key/type: narrow fixed columns for short values. */
+/**
+ * Column sizing and rendering by field key/type: narrow fixed columns for short values; every
+ * column at least as wide as its header's longest word (`measure`, the header font), so a
+ * header wraps between words and never splits one.
+ */
 // exported for its tests (column sizes, header wrapping)
 // eslint-disable-next-line react-refresh/only-export-components
-export function fieldColumn(field, lookups, canEditInternal, kind = DEFAULT_KIND, getPeople = undefined) {
+export function fieldColumn(field, lookups, canEditInternal, kind = DEFAULT_KIND, getPeople = undefined, measure = headerTextMeasure()) {
+  const nya = field.internal && !field.notLoaded;
+  const marks = nya ? HEADER_MARK_PX.nya : field.unnamed ? HEADER_MARK_PX.unnamed : 0;
+  return withHeaderRoom(baseColumn(field, lookups, canEditInternal, kind, getPeople), measure, marks);
+}
+
+function baseColumn(field, lookups, canEditInternal, kind, getPeople) {
   const ui = kindUi(kind);
   if (field.internal && !field.notLoaded) return internalColumn(field, canEditInternal, getPeople);
   const key = field.key;
@@ -533,6 +550,17 @@ const RFITable = ({
   // cells this tab just took over: editable here before the stream says so
   const claimed = useRef({});
   const lockedSaidAt = useRef(new Map());
+  // how the next editor starts ({reason: click | key | typed | takeover, at}): an editor opened
+  // by a click, Enter or F2 reserves its cell at the first input; typing or a take-over at once
+  const startReason = useRef(null);
+  // Double-click provenance: `clickSeq` counts first clicks (detail 1, native, at once);
+  // `clickEdit` = the cell whose editor a first click opened (or whose shortened note it began
+  // to load) and that click's number ({rowId, colId, seq}). A double-click whose first click is
+  // that click opens the item and cancels the editor; one inside an editor opened before the
+  // click pair selects text. `dblSeq` = the click pair a double-click already handled.
+  const clickSeq = useRef(0);
+  const clickEdit = useRef(null);
+  const dblSeq = useRef(-1);
   const [takeOver, setTakeOver] = useState(null); // {row, column, lock} while the dialog asks
   const afterClose = useRef(null);
   const latest = useRef({});
@@ -565,8 +593,26 @@ const RFITable = ({
   }, [peopleReader, people]);
   const getPeople = peopleReader.get;
 
+  // Column widths are measured in the font the headers really render in: read from a drawn
+  // header once the web fonts are in (until then the app's font stands in).
+  const [headerFont, setHeaderFont] = useState(null);
+  useEffect(() => {
+    if (!gridApi) return undefined;
+    let live = true;
+    Promise.resolve(document.fonts?.ready).then(() => {
+      const el = live ? rootRef.current?.querySelector(".ag-header-cell-text, .grid-header-text") : null;
+      const font = el ? headerFontOf(el) : "";
+      // a usable canvas font names a size and a family
+      if (live && /\d+(\.\d+)?px\s+\S/.test(font)) setHeaderFont(font);
+    });
+    return () => {
+      live = false;
+    };
+  }, [gridApi]);
+  const measure = useMemo(() => headerTextMeasure(headerFont ?? undefined), [headerFont]);
+
   const colDefs = useMemo(() => {
-    const fieldCols = enabledFields.map((f) => fieldColumn(f, lookups, canEditInternal, ui.kind, getPeople));
+    const fieldCols = enabledFields.map((f) => fieldColumn(f, lookups, canEditInternal, ui.kind, getPeople, measure));
     const topFlagBorder = (p) => {
       const top = topFlagDef(p.data, flagDefs);
       return top ? { borderLeft: "4px solid " + paletteEntry(top.color).marker } : null;
@@ -582,7 +628,7 @@ const RFITable = ({
       const col = fieldCols[numberAt];
       fieldCols[numberAt] = {
         ...col,
-        width: 140,
+        width: Math.max(140, col.minWidth),
         cellRendererParams: { ...col.cellRendererParams, marks: true, flagDefs },
         // a colDef cellStyle replaces the default one: keep its padding and wrapping
         cellStyle: (p) => ({ ...DEFAULT_COL_DEF.cellStyle, ...topFlagBorder(p) }),
@@ -624,7 +670,7 @@ const RFITable = ({
     }
     cols.push(...fieldCols);
     return cols;
-  }, [enabledFields, lookups, showFlags, flagDefs, canEditInternal, ui.kind, ui.numberKey, getPeople]);
+  }, [enabledFields, lookups, showFlags, flagDefs, canEditInternal, ui.kind, ui.numberKey, getPeople, measure]);
 
   // Open the editor of this RFI's cell, found by id (sort / filter may have moved its row).
   // These read the grid from a ref set as it becomes ready: a key handled (or a take over
@@ -653,6 +699,7 @@ const RFITable = ({
       const k = cellKey(row.id, column.key);
       claimed.current[k] = Date.now() + CLAIM_MS;
       refreshCellKeys(apiRef.current, [k]);
+      startReason.current = { reason: "takeover", at: Date.now() };
       editCellOf(row, column);
       return true;
     },
@@ -662,16 +709,49 @@ const RFITable = ({
     if (takeOverRef) takeOverRef.current = runTakeOver;
   }, [takeOverRef, runTakeOver]);
   const askTakeOver = useCallback((row, column, lock) => setTakeOver({ row, column, lock }), []);
+  // The first input in the open editor (a keystroke, a paste, a person added): reserve its cell.
+  const editorInput = useCallback(() => {
+    const handle = editorLockRef.current;
+    if (handle) latest.current.cellLock?.input?.(handle);
+  }, []);
+  // The commit barrier (keys): Tab / Enter while the first input's reservation is on its way
+  // wait for the answer; then the editor saves with it (and Tab moves on). A refusal closes the
+  // editor in the hook (the input is discarded, the toast says who edits).
+  const lockBarrier = useCallback((p) => {
+    const e = p.event;
+    if (!p.editing || e?.type !== "keydown" || (e.key !== "Tab" && e.key !== "Enter") || !p.data) return false;
+    const column = p.colDef?.context?.internal;
+    const pending = column ? latest.current.cellLock?.lockPending?.(p.data.id, column.id) : null;
+    if (!pending) return false;
+    e.preventDefault?.();
+    const grid = p.api;
+    const rowId = String(p.data.id);
+    const colId = p.column.getColId();
+    const { key, shiftKey } = e;
+    void pending.then((kind) => {
+      if (kind === "refused" || grid.isDestroyed()) return;
+      const open = grid.getEditingCells().some(
+        (c) => c.column.getColId() === colId && String(grid.getDisplayedRowAtIndex(c.rowIndex)?.id) === rowId
+      );
+      if (!open) return;
+      grid.stopEditing(false);
+      if (key === "Tab") {
+        if (shiftKey) grid.tabToPreviousCell();
+        else grid.tabToNextCell();
+      }
+    });
+    return true;
+  }, []);
   const editHere = useCallback((row, column) => void runTakeOver(row, column), [runTakeOver]);
 
   const gridContext = useMemo(
     () => ({
       lookups, api, onToast, canDownload, flagDefs, canEditInternal, readOnlyInternal, lastChange, onRetryInternal,
       locks, flash, edits, canTakeOver, claimed, onAskTakeOver: askTakeOver, onEditHere: editHere, onReviewInternal,
-      internalPeople: people, personPicker,
+      internalPeople: people, personPicker, onEditorInput: editorInput, lockBarrier,
     }),
     [lookups, api, onToast, canDownload, flagDefs, canEditInternal, readOnlyInternal, lastChange, onRetryInternal,
-      locks, flash, edits, canTakeOver, claimed, askTakeOver, editHere, onReviewInternal, people, personPicker]
+      locks, flash, edits, canTakeOver, claimed, askTakeOver, editHere, onReviewInternal, people, personPicker, editorInput, lockBarrier]
   );
   // Person labels changed (a merge, a people reload): redraw the Person columns only.
   useEffect(() => {
@@ -779,11 +859,21 @@ const RFITable = ({
     const base = opened && opened.id === e.data.id && opened.key === column.key ? opened : null;
     if (sameInternalValue((base ? base.value : e.oldValue) ?? null, value)) return;
     const baseOpts = base ? { baseVersion: base.version, baseValue: base.value } : {};
-    // a save with this tab's reservation: the server frees the cell with it
-    const lockOpts = cellLock?.saveOptions ? cellLock.saveOptions(e.data.id, column.id) : null;
     // the person picker says when an added person is inactive (a PM / Admin chose to show them)
     const allowInactive = column.type === "person" && e.newValue?.allowInactive ? { allowInactive: true } : {};
-    onEditInternal?.(e.data, column, value, { ...baseOpts, ...(lockOpts || {}), ...allowInactive });
+    const row = e.data;
+    // the commit barrier (saves): the first input's reservation is still on its way -> the save
+    // waits for it; a refusal drops it (the input is discarded, the hook says who edits)
+    const waiting = cellLock?.whenLocked?.(row.id, column.id);
+    if (waiting) {
+      void waiting.then((ans) => {
+        if (ans?.kind !== "refused") onEditInternal?.(row, column, value, { ...baseOpts, ...(ans?.options || {}), ...allowInactive });
+      });
+      return;
+    }
+    // a save with this tab's reservation: the server frees the cell with it
+    const lockOpts = cellLock?.saveOptions ? cellLock.saveOptions(row.id, column.id) : null;
+    onEditInternal?.(row, column, value, { ...baseOpts, ...(lockOpts || {}), ...allowInactive });
   };
   // The editor opened (the grid allowed it): reserve the cell; nothing waits on that.
   const handleEditingStarted = (e) => {
@@ -796,11 +886,16 @@ const RFITable = ({
       version: e.data._internal?.[column.key] ?? null,
     };
     const lock = latest.current.cellLock;
+    const started = startReason.current;
+    startReason.current = null;
     if (!lock?.begin) return;
+    const fresh = started && Date.now() - started.at < START_REASON_MS;
+    const atOnce = fresh && (started.reason === "typed" || started.reason === "takeover");
     const gridApi2 = e.api;
     editorLockRef.current = lock.begin({
       row: e.data,
       column,
+      ...(atOnce ? {} : { lockOn: "input" }),
       readEditorValue: () => {
         const inst = gridApi2.getCellEditorInstances?.({ rowNodes: [e.node], columns: [e.column] })?.[0];
         return inst ? fromEditor(column, inst.getValue()) : undefined;
@@ -849,21 +944,41 @@ const RFITable = ({
     else gridApi.onSortChanged();
   }, [gridApi, lookups]);
 
-  // Row click or Enter on a focused cell opens the RFI; Previous / Next follow the shown order.
+  // Enter on a focused source cell or a double-click anywhere opens the RFI; Previous / Next
+  // follow the shown order.
   const openRow = (params) => onOpenRfi?.(params.data, displayedRows(params.api));
-  // Zones by column: a click on an NYA cell only selects it (typing, Enter or double-click
-  // edits it); the source columns open the RFI.
-  const onNyaCell = (target) => !!target?.closest?.('[col-id^="nya:"]');
   // A cut note: read its whole text first (the page opens the editor once it lands).
   const editCut = (params) => {
     if (!params.colDef?.context?.internal || !cutEditable(params)) return false;
     onEditCut?.(params.data, params.colDef.context.internal);
     return true;
   };
-  const handleRowClicked = (params) => {
-    if (!params.data || isControlClick(params.event) || isSelectingText()) return;
-    if (onNyaCell(params.event?.target)) return;
-    openRow(params);
+  // One click on an editable NYA cell edits it in place (a Choice / Yes-No list opens at once; a
+  // cut note reads its whole text first); a click anywhere else only selects. Decided by the
+  // clicked column, never by the click's DOM target: the grid hands this event over a turn
+  // later, when an editor may have replaced that target (the traced double-click bug).
+  // The second click of a double-click (detail 2) never starts one.
+  const handleCellClicked = (params) => {
+    const e = params.event;
+    if (!params.data || !params.colDef?.context?.internal || !params.node) return;
+    if ((e?.detail ?? 0) > 1 || isControlClick(e) || isSelectingText()) return;
+    if (dblSeq.current === clickSeq.current) return; // its double-click came first: no editor
+    const grid = params.api;
+    if (grid.isDestroyed?.()) return;
+    const colId = params.column.getColId();
+    if (grid.getEditingCells().some((c) => c.rowIndex === params.node.rowIndex && c.column.getColId() === colId)) return;
+    const opened = { rowId: String(params.data.id), colId, seq: clickSeq.current };
+    if (editCut(params)) {
+      clickEdit.current = opened; // its editor opens once the whole text is in
+      return;
+    }
+    if (!internalEditable(params)) return;
+    clickEdit.current = opened;
+    startReason.current = { reason: "click", at: Date.now() };
+    const type = params.colDef.context.internal.type;
+    // a select editor started by Enter shows its list at once (AG Grid's SelectCellEditor)
+    const key = type === "choice" || type === "yesno" ? { key: "Enter" } : {};
+    grid.startEditingCell({ rowIndex: params.node.rowIndex, colKey: colId, ...key });
   };
   const handleCellKeyDown = (params) => {
     const e = params.event;
@@ -894,14 +1009,73 @@ const RFITable = ({
     e.preventDefault();
     openRow(params);
   };
-  const handleCellDoubleClicked = (params) => {
-    const lock = lockedCell(params);
-    if (lock) {
-      sayLocked(params, lock);
-      return;
-    }
-    editCut(params);
-  };
+  // A double-click anywhere on a row opens the item: an editor its first click just opened is
+  // cancelled first (nothing saved; it reserved nothing). A native listener, so a double-click
+  // that lands in that editor (inline or the grid's popup layer) counts too.
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!root || !onOpenRfi) return undefined;
+    const onDoubleClick = (e) => {
+      const grid = apiRef.current;
+      if (!grid || grid.isDestroyed()) return;
+      const target = e.target instanceof Element ? e.target : e.target?.parentElement;
+      if (!target || target.closest(".ag-header")) return;
+      const editing = grid.getEditingCells?.()[0] ?? null;
+      const editingNode = editing ? grid.getDisplayedRowAtIndex(editing.rowIndex) : null;
+      const inEditor = !!editing && !!target.closest(".ag-popup-editor, .ag-cell-inline-editing, .ag-popup");
+      const opened = clickEdit.current;
+      dblSeq.current = clickSeq.current;
+      // the editor was opened by this double-click's own first click (by provenance, not time)
+      const justOpened =
+        !!editing && !!opened && opened.seq === clickSeq.current &&
+        opened.rowId === String(editingNode?.id) && opened.colId === editing.column.getColId();
+      let rowId;
+      if (inEditor) {
+        if (!justOpened) return; // inside an editor open before the click pair: selecting text
+        rowId = opened.rowId;
+      } else {
+        if (isControlClick(e)) return;
+        rowId = target.closest(".ag-row[row-id]")?.getAttribute("row-id") ?? null;
+      }
+      const node = rowId != null ? grid.getRowNode(rowId) : null;
+      if (!node?.data) return;
+      if (justOpened) grid.stopEditing(true);
+      clickEdit.current = null;
+      onOpenRfi(node.data, displayedRows(grid));
+    };
+    // count first clicks as they happen (the grid's cellClicked comes a turn later)
+    const onClick = (e) => {
+      if ((e.detail ?? 0) <= 1) clickSeq.current += 1;
+    };
+    root.addEventListener("click", onClick, true);
+    root.addEventListener("dblclick", onDoubleClick);
+    return () => {
+      root.removeEventListener("click", onClick, true);
+      root.removeEventListener("dblclick", onDoubleClick);
+    };
+  }, [onOpenRfi]);
+  // The first input in the open editor reserves its cell (the Person picker says so itself).
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!root) return undefined;
+    const onInput = (e) => {
+      const el = editorElement(root);
+      if (el && e.target instanceof Node && el.contains(e.target)) editorInput();
+    };
+    // how the next editor starts: typed (reserve at once) or a key like Enter / F2
+    const onKeyDown = (e) => {
+      const grid = apiRef.current;
+      if (!grid || grid.isDestroyed() || grid.getEditingCells().length) return;
+      startReason.current = { reason: isTypingKey(e) ? "typed" : "key", at: Date.now() };
+    };
+    const types = ["input", "paste", "compositionstart"];
+    for (const t of types) root.addEventListener(t, onInput, true);
+    root.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      for (const t of types) root.removeEventListener(t, onInput, true);
+      root.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [editorInput]);
 
   // external filters ("Back with NYA", the tally strip's ids): header filters keep working
   const isExternalFilterPresent = useMemo(() => () => backOnlyRef.current || !!idSetRef.current, []);
@@ -919,7 +1093,7 @@ const RFITable = ({
     <div className="flex h-full flex-col">
       <div className="flex shrink-0 flex-wrap items-center gap-x-5 gap-y-1 border-b border-slate-100 px-4 pb-1.5 text-xs text-slate-600">
         {onOpenRfi ? (
-          <span className="text-slate-500">{editableShown ? editHelp(ui.kind) : `Click a row (or press Enter) to read the full ${ui.countOne}.`}</span>
+          <span className="text-slate-500">{editableShown ? editHelp(ui.kind) : readHelp(ui.kind)}</span>
         ) : null}
         <span className="font-semibold text-slate-700">Row colour</span>
         {legendFor(ui, data).map((l) => (
@@ -945,14 +1119,13 @@ const RFITable = ({
           getRowStyle={getRowStyle}
           getRowClass={getRowClass}
           onGridReady={handleGridReady}
-          onRowClicked={onOpenRfi ? handleRowClicked : undefined}
+          onCellClicked={handleCellClicked}
           onCellKeyDown={handleCellKeyDown}
-          rowClass={onOpenRfi ? "cursor-pointer" : undefined}
+          suppressClickEdit={true}
           context={gridContext}
           overlayNoRowsTemplate={overlay}
           readOnlyEdit={true}
           onCellEditRequest={handleEditRequest}
-          onCellDoubleClicked={handleCellDoubleClicked}
           onCellEditingStarted={handleEditingStarted}
           onCellEditingStopped={handleEditingStopped}
           onModelUpdated={handleModelUpdated}
