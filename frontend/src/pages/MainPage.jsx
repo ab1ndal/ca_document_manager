@@ -1452,7 +1452,7 @@ export default function MainPage({
               ) : null}
 
               <CardHeader className="flex flex-col gap-2 space-y-0 px-4 pb-2 pt-3">
-                <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                <div data-testid="results-title-row" className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                     <h2 ref={resultsHeadingRef} tabIndex={-1} className="text-xl font-semibold leading-none tracking-tight rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600">{shownView}</h2>
                     {data ? (
@@ -1475,6 +1475,15 @@ export default function MainPage({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex min-w-0 flex-wrap items-center gap-x-3">
+                      <LiveStatus status={live.status} />
+                      <SyncStatus
+                        sync={data?.sync}
+                        refreshInfo={v.refreshInfo}
+                        onSyncNow={v.syncNow}
+                        canFullSync={allowFullSync}
+                      />
+                    </div>
                     <Button
                       variant="outline"
                       size="sm"
@@ -1505,8 +1514,8 @@ export default function MainPage({
                     ) : null}
                   </div>
                 </div>
-                {/* One row on wide screens: which RFIs, highlights, then sync state on the right. */}
-                <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5">
+                {/* One row on wide screens: which RFIs, the table toggles, highlights, then ⓘ and "Here now". */}
+                <div data-testid="results-show-row" className="flex flex-wrap items-center gap-x-5 gap-y-1.5">
                 {shownGroupCounts ? (
                   <GroupSwitch value={group} counts={shownGroupCounts} onChange={handleGroupChange} />
                 ) : null}
@@ -1560,15 +1569,6 @@ export default function MainPage({
                     ) : null}
                   </div>
                 ) : null}
-                <div className="flex min-w-0 flex-wrap items-center gap-x-3 sm:ml-auto">
-                  <LiveStatus status={live.status} />
-                  <SyncStatus
-                    sync={data?.sync}
-                    refreshInfo={v.refreshInfo}
-                    onSyncNow={v.syncNow}
-                    canFullSync={allowFullSync}
-                  />
-                </div>
                 </div>
               </CardHeader>
 

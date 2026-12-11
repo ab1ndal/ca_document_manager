@@ -92,4 +92,12 @@ describe("MainPage compact layout", () => {
     expect(within(menu).getByText("Jo Park")).toBeTruthy();
     expect(within(menu).getByRole("menuitem", { name: "Sign out" })).toBeTruthy();
   });
+
+  it("sync status (Sync now) sits in the title row, next to the view's actions", async () => {
+    await open(stubApi());
+    const title = screen.getByTestId("results-title-row");
+    expect(within(title).getByRole("button", { name: "Sync now" })).toBeTruthy();
+    expect(within(title).getByRole("button", { name: /Refresh/ })).toBeTruthy();
+    expect(within(screen.getByTestId("results-show-row")).queryByRole("button", { name: "Sync now" })).toBeNull();
+  });
 });

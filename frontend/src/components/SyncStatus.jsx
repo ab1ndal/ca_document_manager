@@ -1,6 +1,7 @@
 import React, { useState } from "react";
-import { RefreshCw } from "lucide-react";
+import { MoreHorizontal, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { describeSyncError } from "@/lib/setup";
 import { describeRefresh, describeSynced } from "@/lib/syncStatus";
@@ -8,8 +9,8 @@ import { useItemKind } from "@/hooks/useItemKind";
 
 /**
  * One-line sync state: last ACC sync (PT), "Checking ACC…" while the background refresh runs,
- * refresh problems (never a blocking error), and Sync now (+ Full sync when `canFullSync`, set
- * apart from Sync now and confirmed first: it re-reads every item and takes a while). `sync` is
+ * refresh problems (never a blocking error), and Sync now (+ Full sync when `canFullSync`, in the
+ * "More sync actions" menu and confirmed first: it re-reads every item and takes a while). `sync` is
  * the view response's own (the page's kind: a submittal page shows the submittal sync).
  */
 export default function SyncStatus({ sync, refreshInfo, onSyncNow, canFullSync = false }) {
@@ -50,9 +51,18 @@ export default function SyncStatus({ sync, refreshInfo, onSyncNow, canFullSync =
         {starting ? "Starting…" : "Sync now"}
       </Button>
       {canFullSync ? (
-        <Button variant="link" size="sm" className="ml-4 text-xs text-slate-600" onClick={() => setConfirmFull(true)} disabled={starting} title={`Re-read every ${ui.countOne} from ACC (slow)`}>
-          Full sync…
-        </Button>
+        <DropdownMenu modal={false}>
+          <DropdownMenuTrigger asChild>
+            <Button variant="ghost" size="icon" className="h-7 w-7 text-slate-600" disabled={starting} aria-label="More sync actions" title="More sync actions">
+              <MoreHorizontal aria-hidden="true" />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            <DropdownMenuItem onSelect={() => setConfirmFull(true)} title={`Re-read every ${ui.countOne} from ACC (slow)`}>
+              Full sync…
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
       ) : null}
       {canFullSync ? (
         <Dialog open={confirmFull} onOpenChange={setConfirmFull}>
