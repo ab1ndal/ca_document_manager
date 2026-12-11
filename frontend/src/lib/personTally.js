@@ -3,6 +3,8 @@
 // GET /views/{v}/column-tally (backend/app_internal.py); RFI ids there only feed the table
 // filter, never the screen.
 
+import { dueColumnName } from "@/lib/dashboard";
+
 const PICK_PREFIX = "cadocmgr.tally.";
 const STATUS_DEFAULT_NAME = "nya status";
 
@@ -75,10 +77,10 @@ export function chipShort(entry) {
   return String(entry?.initials || "").trim() || String(entry?.label || "");
 }
 
-/** A person chip's visible count: "12 · 3 overdue", "9". */
+/** A person chip's visible count: "26 (7 late)", "9". */
 export function chipCount(entry) {
   const n = entry?.awaiting ?? 0;
-  return entry?.overdue ? `${n} · ${entry.overdue} overdue` : String(n);
+  return entry?.overdue ? `${n} (${entry.overdue} late)` : String(n);
 }
 
 /** Status words after a name: "(inactive)", "(left NYA)", "" (mirrors people.js displaySuffix). */
@@ -95,6 +97,33 @@ export function chipName(entry, noun = "RFIs") {
   const over = entry?.overdue ? `, ${entry.overdue} overdue` : "";
   return `${who}: ${entry?.awaiting ?? 0} awaiting${over}. Show these ${noun}`;
 }
+
+const days = (n) => `${n} ${n === 1 ? "day" : "days"}`;
+
+/** The headline's numbers; null without a person part. `awaiting` = the group less what others hold. */
+export function headlineParts(data) {
+  const person = data?.person;
+  if (!person) return null;
+  const total = data.groupTotal ?? 0;
+  return {
+    total,
+    awaiting: total - (person.answeredWaiting?.count ?? 0),
+    overdue: person.overdue?.count ?? 0,
+    oldestDays: person.overdue?.oldestDays ?? null,
+    dueName: dueColumnName(data.overdueBy),
+  };
+}
+
+/** "17 overdue (past Due (ACC), oldest 36 days)". */
+export const overdueWords = (n, dueName, oldestDays) => `${n} overdue (past ${dueName}, oldest ${days(oldestDays)})`;
+
+/** A row's tag: "1 day late", "36 days late". */
+export const daysLateWords = (d) => `${days(d)} late`;
+
+export const OVERDUE_FILTER_KEY = "overdue";
+
+/** Days late per row id of the strip's overdue summary. */
+export const daysLateFor = (data) => data?.person?.overdue?.daysLate ?? {};
 
 /** The visible filter pill: "Filtered: AG (12)". */
 export function filterPillText(filter) {
@@ -150,6 +179,7 @@ export const tallyScope = (viewId, chosen) => `${viewId}\u0000${chosen?.person |
 export function filterIds(data, filter) {
   if (filter.scope != null && data?.scope != null && filter.scope !== data.scope) return null;
   if (filter.key === "answered") return data?.person?.answeredWaiting?.count ? data.person.answeredWaiting.rfiIds : null;
+  if (filter.key === OVERDUE_FILTER_KEY) return data?.person?.overdue?.count ? data.person.overdue.rfiIds : null;
   if (filter.key.startsWith("s:")) {
     const part = statusParts(data?.status).find((p) => p.key === filter.key);
     return part && part.count ? part.ids : null;
