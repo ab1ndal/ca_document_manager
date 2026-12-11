@@ -32,6 +32,22 @@ Git Bash: prefix `az` calls that take resource ids with `MSYS_NO_PATHCONV=1`.
   While the server's `LISTEN` connection is down, its streams end (`bye{listener_down}`) and new
   ones are refused (503 `live_busy`); when it is back, tabs reconnect with their cursor and catch
   up as above.
+- **Presence** (spec `docs/superpowers/specs/2026-12-11-live-presence-design.md`). Each tab
+  reports its focused cell (or the RFI open in the detail panel) with
+  `POST /api/projects/<pid>/views/<view>/presence` (`view` access; body `{session, item, label,
+  column, where: table|panel, leave?}`; 204): at most one send per 250 ms, a heartbeat every
+  10 s while visible, a `leave` on `pagehide`. The route checks access and shape only (never a
+  row read), drops a session over 8 sends a second (still 204, counted) and sends one
+  `pg_notify` of kind `presence` on a **request** connection (never the `live` pool). Every
+  instance's `LiveHub` keeps the presence of every project and view it hears, in memory only
+  (nothing stored, no audit, never a view input, never a pre-warm), drops an entry after 30 s
+  without a heartbeat, and sends the view's streams a `presence` event batched per 100 ms
+  (never to the sender's own tab). A new stream gets a snapshot after its catch-up (only when
+  someone is there; the tab clears its presence at every `hello`). A closed stream's session
+  gets a `leave` 10 s later unless it came back (a reconnect after `bye` keeps the person shown).
+  While the listener is down the map is cleared; heartbeats refill it within 10 s.
+  The stream now opens in **every** view, NYA columns or not: a view without them runs
+  presence-only (`hello.columns` empty, no `since`, no cells).
 
 ## 2. Kill switch
 
@@ -69,6 +85,19 @@ stream byte: 401 (token), 503 `live_off`, 400 `bad_session`, 404 (project or vie
 403 (no access), 503 `live_busy` (300 streams on this instance), 429 `too_many_streams`
 (8 sessions of one user on this instance).
 
+Stream counts with presence: still one stream per tab (a tab shows one view at a time; a view
+switch replaces the stream), but now every open tab has one, not only tabs on a view with NYA
+columns. The caps stay: 300 streams per instance is far above NYA's team (a few dozen people,
+a few tabs each); a person with more than 8 tabs open on one instance gets 429 in the 9th (that
+tab is not live and shows no presence; it retries). Watch `subscribers` after the release.
+
+Presence by hand: `curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type:
+application/json" -d '{"session":"opsCheck0000000002","item":null,"where":"table"}'
+"https://<api host>/api/projects/<pid>/views/<view id>/presence"` -> 204, and the `curl -N`
+stream above (another session) gets `event: presence` with
+`{"entries":[{"key","person","name","item","label","column","where","otherTab"}]}` (a leave:
+`{"key","leave":true}`; a snapshot adds `"snapshot":true`).
+
 ## 4. Admin health
 
 `GET /api/admin/health` (Admins) has a `live` part for the instance that answered:
@@ -80,6 +109,8 @@ stream byte: 401 (token), 503 `live_off`, 400 `bad_session`, 404 (project or vie
 | `lastNotifyAgoS` | seconds since this instance last received a notify (null: none since start) |
 | `subscribers`, `perProject` | open streams on this instance, in total and per project id |
 | `events1h`, `resyncs1h`, `overflow1h`, `enrichFailures1h` | last hour on this instance: notifies handled, `resync` events sent, tab queues that overflowed, failed value reads (each becomes a `resync{gap}`) |
+| `presenceEntries` | presence entries held in this instance's memory (every project; each instance holds them all) |
+| `presenceIn1h`, `presenceOut1h`, `presenceDropped1h` | last hour on this instance: presence notifies heard, presence events sent to its streams, sends dropped by the per-session rate limit |
 | `locksActive` | live lock rows in the database (every project, every instance) |
 | `notifyQueueUsage` | `pg_notification_queue_usage()` (0..1; anything above ~0.01 means a listener is stuck) |
 
@@ -96,6 +127,8 @@ lost / reconnected, enrich or catch-up failures, closed streams' released locks)
 | `overflow1h` > 0 | a tab can't read fast enough (slow network or a stalled tab) | usually harmless: the tab reloads once |
 | locks never clear | the stream-close sweep, the stream or the `pagehide` release | `locksActive`; `live: released ... cell lock(s) of a closed stream` lines; a lease runs out after 20 s in any case, so a lock that stays longer is being renewed by an open tab |
 | "X is editing" shows for minutes | an engineer is really editing (max hold 15 min) or a tab is left open on an editor | an Admin / PM can take over |
+| nobody's presence shows | the stream is down for that tab, or the sends fail (Network tab: `presence` not 204) | `subscribers`, `presenceIn1h` |
+| `presenceDropped1h` high | a tab sends faster than 8 a second (a client bug; the throttle is 250 ms) | the frontend throttle |
 | values reach other tabs only after a reload | the stream is down for those tabs (`subscribers`), or `LIVE_UPDATES=0` | `enabled`, `listener`, the browser status line ("Live updates are off for now") |
 
 ## 6. Scale-out
