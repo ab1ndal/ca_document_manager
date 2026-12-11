@@ -108,9 +108,9 @@ const firstName = (name) => {
  * The outlines as CSS: one rule per occupied cell on AG Grid's `row-id` / `col-id` attributes
  * (a presence change restyles, never re-renders a row). Tag = the latest person's first name,
  * "+N" for the others there; no tag when someone else holds the cell's lock (its chip names
- * the editor).
+ * the editor). `scope` = a selector prefix (the table's root), so no other grid is touched.
  */
-export function presenceCss(state, { numberKey, locks } = {}) {
+export function presenceCss(state, { numberKey, locks, scope = "" } = {}) {
   const rules = [];
   for (const [k, list] of cellPresence(state, numberKey)) {
     const cut = k.indexOf("|");
@@ -118,7 +118,7 @@ export function presenceCss(state, { numberKey, locks } = {}) {
     const col = k.slice(cut + 1);
     const top = list[list.length - 1];
     const color = personColor(top.person).outline;
-    const sel = `.ag-row[row-id="${cssStr(item)}"] .ag-cell[col-id="${cssStr(col)}"]`;
+    const sel = `${scope ? `${scope} ` : ""}.ag-row[row-id="${cssStr(item)}"] .ag-cell[col-id="${cssStr(col)}"]`;
     rules.push(`${sel} { outline: 2px solid ${color}; outline-offset: -2px; }`);
     const lock = locks?.[k];
     if (lock && !lock.you) continue;

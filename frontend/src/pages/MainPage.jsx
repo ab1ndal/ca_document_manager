@@ -41,6 +41,7 @@ import { activeFlagDefs, filterByFlags, flagChip, flagCounts, flagName, toggleFl
 import { NotFoundError, TimeoutError, takeOverCellLock, viewPath } from "@/lib/api";
 import { TAKE_OVER_FAILED } from "@/lib/cellLocks";
 import { useLiveView } from "@/hooks/useLiveView";
+import { usePresence } from "@/hooks/usePresence";
 import { useCellLock, useEditSession } from "@/hooks/useCellLock";
 import { projectKey } from "@/lib/viewCache";
 import { can, isProjectGoneError } from "@/lib/projects";
@@ -53,7 +54,7 @@ import { REVIEW_HEADING_ID } from "@/lib/focus";
 import { clientErrors, emptyCondition } from "@/lib/conditions";
 import { describeSetupError } from "@/lib/setup";
 import { DEFAULT_GROUP, exportGroupOf, groupFromUrl, searchWithGroup } from "@/lib/viewGroups";
-import { DEFAULT_KIND, kindParam, kindUi } from "@/lib/itemKinds";
+import { DEFAULT_KIND, kindParam, kindUi, numberLabel } from "@/lib/itemKinds";
 import { firstReadState, kindHref, switchKinds } from "@/lib/kindLocation";
 import { buildNotices, isDisconnectedWarning } from "@/lib/notices";
 import { readUiFlag, writeUiFlag } from "@/lib/uiPrefs";
@@ -1004,6 +1005,8 @@ export default function MainPage({
     session: editSession,
     dispatch: v.dispatch,
     readAt: v.readAt,
+    // a view without NYA columns: presence only, once its server rows are here
+    rowsLoaded: !!data && !v.fromCache,
     data,
     onColumns: () => {
       reloadFields();
@@ -1017,6 +1020,14 @@ export default function MainPage({
   useEffect(() => {
     setLiveCoverage({ coveredSince: live.coveredSince, covered: live.covered });
   }, [setLiveCoverage, live.coveredSince, live.covered]);
+  // live presence: this tab's focused cell (the table) or open item (the detail panel)
+  const presence = usePresence({ api, viewId: v.view, session: editSession, status: live.status, helloSeq: live.helloSeq });
+  const panelRow = openPlacement?.row ?? openListedRow ?? openRfi?.row;
+  const panelLabel = openRfi ? numberLabel(panelRow, ui) : null;
+  const { setPanel } = presence;
+  useEffect(() => {
+    setPanel(openRfi?.id ? { item: String(openRfi.id), label: panelLabel, column: null } : null);
+  }, [setPanel, openRfi?.id, panelLabel]);
   // the table's one polite status line: countdown, idle save
   const [announcement, setAnnouncement] = useState(null);
   const onAnnounce = useCallback((text) => setAnnouncement({ text, at: Date.now() }), []);
@@ -1669,6 +1680,8 @@ export default function MainPage({
                     onEditInternal={handleEditInternal}
                     onRetryInternal={retryCell}
                     locks={live.locks}
+                    presence={live.presence}
+                    onPresence={presence.setTable}
                     flash={v.flash}
                     edits={v.edits}
                     canTakeOver={allowSettings}

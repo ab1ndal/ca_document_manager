@@ -124,6 +124,11 @@ describe("cellPresence / presenceCss", () => {
     expect(css).not.toContain("content:");
   });
 
+  it("scoped to the table's root", () => {
+    expect(presenceCss(state(entry()), { numberKey: "n", scope: "[data-presence-grid]" }))
+      .toMatch(/^\[data-presence-grid\] \.ag-row/);
+  });
+
   it("nothing for an empty map", () => {
     expect(presenceCss(initialPresence, { numberKey: "n" })).toBe("");
   });

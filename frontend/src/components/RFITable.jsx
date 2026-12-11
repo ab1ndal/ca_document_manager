@@ -20,6 +20,8 @@ import { EDIT_HERE, OTHER_TAB_TOAST, cellKey, focusedChangeLine, lockedToast } f
 import { cellLockOf, cutEditable, fromEditor, internalColumn, internalEditable } from "@/components/internal/internalColumnDef";
 import TakeOverDialog from "@/components/internal/TakeOverDialog.jsx";
 import IdleCountdown from "@/components/internal/IdleCountdown.jsx";
+import PresenceBar from "@/components/PresenceBar.jsx";
+import { barPeople, presenceCss, presenceTip } from "@/lib/presence";
 import { useItemKind } from "@/hooks/useItemKind";
 import { DEFAULT_KIND, isEarlierRound, isSuperseded, kindUi, legendFor, numberLabel, roundHint, roundOf, roundSuffix, rowTint } from "@/lib/itemKinds";
 
@@ -520,6 +522,10 @@ const RFITable = ({
   // the Person picker's people (people-directory Task 9): {people, canSeeInactive, canManage,
   // loading, error, reload, onOpenSetup}
   personPicker,
+  // live presence (spec 2026-12-11-live-presence-design.md): the others in this view
+  // (useLiveView's `presence`) and where this tab's focused cell is ({item, label, column})
+  presence = null,
+  onPresence,
 }) => {
   const ui = useItemKind();
   const shownEmpty = emptyMessage ?? `No ${ui.countMany} in this list`;
@@ -566,6 +572,43 @@ const RFITable = ({
   useEffect(() => {
     latest.current = { onToast, onTakeOver, cellLock, onFlashExpire };
   });
+
+  // Others' cells: one generated style element (row-id / col-id selectors), so a presence
+  // event restyles cells and never re-renders a row.
+  const presenceStyle = useMemo(
+    () => presenceCss(presence, { numberKey: ui.numberKey, locks, scope: "[data-presence-grid]" }),
+    [presence, locks, ui.numberKey]
+  );
+  const barList = useMemo(() => barPeople(presence), [presence]);
+  const describePresence = (p) => {
+    const e = p.entry;
+    const grid = gridApi && !gridApi.isDestroyed() ? gridApi : null;
+    const node = e.item && grid ? grid.getRowNode(String(e.item)) : null;
+    const inList = !!node && node.rowIndex != null;
+    const col = e.where === "table" && e.column && grid ? grid.getColumn(e.column) : null;
+    const columnName = col ? grid.getDisplayNameForColumn(col, null) : null;
+    return { text: presenceTip({ name: p.name, you: p.you, label: e.label, noun: ui.noun, columnName, where: e.where, inList }), inList };
+  };
+  const goToPresence = (e) => {
+    const grid = apiRef.current;
+    if (!grid || grid.isDestroyed()) return;
+    const node = grid.getRowNode(String(e.item));
+    if (!node || node.rowIndex == null) return;
+    const size = grid.paginationGetPageSize?.();
+    if (size) grid.paginationGoToPage(Math.floor(node.rowIndex / size));
+    grid.ensureNodeVisible(node);
+    const colId = e.where === "panel" ? ui.numberKey : e.column;
+    const shown = colId && grid.getColumn(colId) ? colId : null;
+    if (shown) grid.ensureColumnVisible(shown);
+    grid.flashCells(shown ? { rowNodes: [node], columns: [shown] } : { rowNodes: [node] });
+  };
+  const handleCellFocused = (e) => {
+    if (!onPresence || e.rowPinned || e.rowIndex == null || !e.column) return;
+    const node = e.api.getDisplayedRowAtIndex(e.rowIndex);
+    if (!node?.data) return;
+    const column = typeof e.column === "string" ? e.column : e.column.getColId?.();
+    onPresence({ item: String(node.data.id), label: numberLabel(node.data, ui), column: column || null });
+  };
 
   const handleGridReady = (params) => {
     apiRef.current = params.api;
@@ -1031,9 +1074,11 @@ const RFITable = ({
             {l.label}
           </span>
         ))}
+        <PresenceBar people={barList} describe={describePresence} onPick={goToPresence} />
       </div>
 
-      <div ref={rootRef} className="min-h-0 w-full flex-1 overflow-hidden">
+      <div ref={rootRef} data-presence-grid="" className="min-h-0 w-full flex-1 overflow-hidden">
+        {presenceStyle ? <style data-presence="">{presenceStyle}</style> : null}
         <AgGridReact
           rowData={data || []}
           columnDefs={colDefs}
@@ -1049,6 +1094,7 @@ const RFITable = ({
           getRowClass={getRowClass}
           onGridReady={handleGridReady}
           onCellClicked={handleCellClicked}
+          onCellFocused={handleCellFocused}
           onCellKeyDown={handleCellKeyDown}
           suppressClickEdit={true}
           context={gridContext}
