@@ -48,6 +48,19 @@ Git Bash: prefix `az` calls that take resource ids with `MSYS_NO_PATHCONV=1`.
   While the listener is down the map is cleared; heartbeats refill it within 10 s.
   The stream now opens in **every** view, NYA columns or not: a view without them runs
   presence-only (`hello.columns` empty, no `since`, no cells).
+  **What people see** (`lib/presence.js`, `hooks/usePresence.js`, `components/PresenceBar.jsx`,
+  `RFITable.jsx`): each other person in the view gets a 2 px outline in their colour (8 colours
+  from the server's `person`, same person = same colour everywhere) with their first name on
+  the cell they are on ("Ana +2" when several share it; no name when someone else holds that
+  cell's lock: the lock chip names the editor); someone with the detail panel open is shown on
+  that row's number cell. The outlines are one generated `<style>` on AG Grid's `row-id` /
+  `col-id` attributes, so a presence event never re-renders a row. "Here now" in the table's
+  top strip: one initials chip per person, tooltip "Ana Ruiz · RFI 06090 · Engr" / "on RFI
+  06090"; click = go to their page, scroll and flash their cell; a row this list doesn't show:
+  "not in this list", the chip does nothing. Your own other tabs: one "You" chip ("You (other
+  tab)"), never an outline. The tab sends only while its stream is `live`, re-sends after every
+  `hello`, and leaves the old view at once on a view switch. Live off (503 / no stream): no
+  presence UI and no sends.
 
 ## 2. Kill switch
 
