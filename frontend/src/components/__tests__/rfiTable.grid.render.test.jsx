@@ -109,6 +109,23 @@ describe("RFITable on a mounted grid", () => {
     }
   });
 
+  it("column widths are measured in the font the headers really render in", async () => {
+    const style = document.createElement("style");
+    style.textContent = ".ag-header-cell-text { font: 600 15px Manrope, sans-serif; }";
+    document.head.appendChild(style);
+    onTestFinished(() => style.remove());
+    const fonts = [];
+    vi.stubGlobal("OffscreenCanvas", class {
+      getContext() {
+        return { set font(f) { fonts.push(f); }, measureText: (t) => ({ width: t.length * 9 }) };
+      }
+    });
+    onTestFinished(() => vi.unstubAllGlobals());
+    mount({ fields: [FIELDS[0], { key: "x", label: "Responsibility matrix", type: "string", enabled: true, order: 1 }], data: [ROWS[0]] });
+    await screen.findByText("001");
+    await waitFor(() => expect(fonts.some((f) => f.includes("600") && f.includes("15px") && f.includes("Manrope"))).toBe(true));
+  });
+
   it("one click on a Choice cell opens its option list at once", async () => {
     // jsdom has no layout (offsetParent is always null): the list is placed against the body
     const offsetParent = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetParent");
@@ -174,6 +191,80 @@ describe("RFITable on a mounted grid", () => {
     act(() => grid().stopEditing(true));
   });
 
+  // Double-click by provenance, not by time: the click pair's first click opened the editor.
+  async function clickOpen(props = {}) {
+    const data = [{ id: "a", customIdentifier: "001", "nya:ref": "R-7" }];
+    const onOpenRfi = vi.fn();
+    const { grid } = mount({ onOpenRfi, canEditInternal: true, fields: [FIELDS[0], nya(TEXT, 1)], data, ...props });
+    fireEvent.click(await screen.findByText("R-7"), { detail: 1 });
+    const input = await waitFor(() => {
+      const el = document.querySelector(".ag-cell-inline-editing input");
+      expect(el).toBeTruthy();
+      return el;
+    });
+    return { grid, input, onOpenRfi };
+  }
+
+  it("a slow double-click (the OS allows it) still opens the item and cancels its editor", async () => {
+    const { grid, input, onOpenRfi } = await clickOpen();
+    await new Promise((r) => setTimeout(r, 900));
+    fireEvent.click(input, { detail: 2 });
+    fireEvent.doubleClick(input, { detail: 2 });
+    await waitFor(() => expect(onOpenRfi).toHaveBeenCalledTimes(1));
+    expect(grid().getEditingCells()).toHaveLength(0);
+  });
+
+  it("a new click pair inside an editor already open selects text, even right after it opened", async () => {
+    const { grid, input, onOpenRfi } = await clickOpen();
+    fireEvent.click(input, { detail: 1 });
+    fireEvent.click(input, { detail: 2 });
+    fireEvent.doubleClick(input, { detail: 2 });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(onOpenRfi).not.toHaveBeenCalled();
+    expect(grid().getEditingCells()).toHaveLength(1);
+    act(() => grid().stopEditing(true));
+  });
+
+  it("a double-click landing in a shortened note's editor (opened after its full text loaded) opens the item", async () => {
+    // jsdom has no layout (offsetParent is always null): the popup is placed against the body
+    const offsetParent = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetParent");
+    Object.defineProperty(HTMLElement.prototype, "offsetParent", { configurable: true, get: () => document.body });
+    onTestFinished(() => Object.defineProperty(HTMLElement.prototype, "offsetParent", offsetParent));
+    const onEditCut = vi.fn();
+    const onOpenRfi = vi.fn();
+    const props = { canEditInternal: true, onEditCut, onOpenRfi, fields: [FIELDS[0], FIELDS[3]], onGridReadyApi: () => {} };
+    let gridApi = null;
+    const { rerender } = render(
+      <div style={{ height: 600, width: 1200 }}>
+        <RFITable {...props} data={[ROWS[2]]} lookups={{}} onGridReadyApi={(api) => { gridApi = api; }} />
+      </div>
+    );
+    const cell = await waitFor(() => {
+      const el = document.querySelector('[row-id="c"] [col-id="nya:notes"]');
+      if (!el) throw new Error("notes cell not rendered");
+      return el;
+    });
+    fireEvent.click(cell, { detail: 1 });
+    await waitFor(() => expect(onEditCut).toHaveBeenCalled());
+    // what the page does once the whole text loaded: the row is whole, then the editor opens
+    rerender(
+      <div style={{ height: 600, width: 1200 }}>
+        <RFITable {...props} data={[{ ...ROWS[2], _internalTrunc: [] }]} lookups={{}} onGridReadyApi={(api) => { gridApi = api; }} />
+      </div>
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    act(() => gridApi.startEditingCell({ rowIndex: 0, colKey: "nya:notes" }));
+    const popup = await waitFor(() => {
+      const el = document.querySelector(".ag-popup-editor textarea");
+      expect(el).toBeTruthy();
+      return el;
+    });
+    fireEvent.click(popup, { detail: 2 });
+    fireEvent.doubleClick(popup, { detail: 2 });
+    await waitFor(() => expect(onOpenRfi).toHaveBeenCalledWith(expect.objectContaining({ id: "c" }), expect.any(Array)));
+    expect(gridApi.getEditingCells()).toHaveLength(0);
+  });
+
   it("Tab saves the edit and moves focus to the next cell without opening it", async () => {
     const NOTE = { id: "note", key: "nya:note", name: "Our note", type: "text" };
     const onEditInternal = vi.fn();
@@ -222,6 +313,99 @@ describe("RFITable on a mounted grid", () => {
     expect(cellLock.input).toHaveBeenCalledWith({ h: 1 });
     await waitFor(() => expect(grid().getEditingCells()).toHaveLength(0));
     expect(onEditInternal).not.toHaveBeenCalled();
+  });
+
+  // The commit barrier: a save never overtakes the first input's reservation.
+  function barrierLock() {
+    const state = { pending: null, begun: null, grant: null };
+    const lock = {
+      begin: vi.fn((arg) => {
+        state.begun = arg;
+        return { h: 1 };
+      }),
+      input: vi.fn(() => {
+        state.pending = new Promise((r) => {
+          state.grant = r;
+        }).then((kind) => {
+          state.pending = null;
+          if (kind === "refused") state.begun.cancelEditor(); // what the hook does
+          return kind;
+        });
+      }),
+      lockPending: vi.fn(() => state.pending),
+      whenLocked: vi.fn(() => null),
+      end: vi.fn(),
+      saveOptions: vi.fn(() => ({ lease: "L", session: "S" })),
+    };
+    return { lock, state };
+  }
+  async function openTyped(props) {
+    const NOTE = { id: "note", key: "nya:note", name: "Our note", type: "text" };
+    const data = [{ id: "a", customIdentifier: "001", "nya:ref": "R-7", "nya:note": "N-1" }];
+    const { grid } = mount({ canEditInternal: true, fields: [FIELDS[0], nya(TEXT, 1), nya(NOTE, 2)], data, ...props });
+    const text = await screen.findByText("R-7");
+    act(() => grid().setFocusedCell(0, "nya:ref"));
+    fireEvent.click(text, { detail: 1 });
+    const input = await waitFor(() => {
+      const el = document.querySelector(".ag-cell-inline-editing input");
+      expect(el).toBeTruthy();
+      return el;
+    });
+    fireEvent.input(input, { target: { value: "R-8" } });
+    return { grid, input };
+  }
+
+  it("Tab right after the first input waits for the reservation, then saves with it and moves", async () => {
+    const { lock, state } = barrierLock();
+    const onEditInternal = vi.fn();
+    const { grid, input } = await openTyped({ cellLock: lock, onEditInternal });
+    expect(lock.input).toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: "Tab" });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(grid().getEditingCells()).toHaveLength(1);
+    expect(onEditInternal).not.toHaveBeenCalled();
+    await act(async () => state.grant("held"));
+    await waitFor(() => expect(onEditInternal).toHaveBeenCalledTimes(1));
+    expect(onEditInternal.mock.calls[0][3]).toMatchObject({ lease: "L", session: "S" });
+    expect(grid().getEditingCells()).toHaveLength(0);
+    expect(grid().getFocusedCell().column.getColId()).toBe("nya:note");
+  });
+
+  it("Enter right after the first input, then a refusal: nothing saved, the editor closes", async () => {
+    const { lock, state } = barrierLock();
+    const onEditInternal = vi.fn();
+    const { grid, input } = await openTyped({ cellLock: lock, onEditInternal });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(grid().getEditingCells()).toHaveLength(1);
+    await act(async () => state.grant("refused"));
+    await waitFor(() => expect(grid().getEditingCells()).toHaveLength(0));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(onEditInternal).not.toHaveBeenCalled();
+  });
+
+  it("a save that closes the editor otherwise (a click elsewhere) waits for the answer", async () => {
+    for (const answer of [{ kind: "held", options: { lease: "L2", session: "S" } }, { kind: "refused" }]) {
+      const { lock } = barrierLock();
+      let settle;
+      lock.whenLocked = vi.fn(() => new Promise((r) => {
+        settle = r;
+      }));
+      const onEditInternal = vi.fn();
+      const { grid } = await openTyped({ cellLock: lock, onEditInternal });
+      act(() => grid().stopEditing(false));
+      await waitFor(() => expect(lock.whenLocked).toHaveBeenCalledWith("a", "ref"));
+      expect(onEditInternal).not.toHaveBeenCalled();
+      await act(async () => settle(answer));
+      await new Promise((r) => setTimeout(r, 20));
+      if (answer.kind === "held") {
+        expect(onEditInternal).toHaveBeenCalledTimes(1);
+        expect(onEditInternal.mock.calls[0][3]).toMatchObject({ lease: "L2", baseValue: "R-7" });
+      } else {
+        expect(onEditInternal).not.toHaveBeenCalled();
+      }
+      cleanup();
+    }
   });
 
   it("typing on a selected cell starts an editor that reserves its cell at once", async () => {

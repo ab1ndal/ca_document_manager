@@ -26,8 +26,8 @@ const mayEdit = (params) => {
 export const internalEditable = (params) => mayEdit(params) && !isCut(params);
 
 /**
- * A cut Notes cell the user may edit: not editable as is (its value is a preview); double-click
- * or Enter first reads the whole text, then opens the editor.
+ * A cut Notes cell the user may edit: not editable as is (its value is a preview); a click,
+ * Enter or F2 first reads the whole text, then opens the editor.
  */
 export const cutEditable = (params) => mayEdit(params) && isCut(params);
 
@@ -69,6 +69,12 @@ function lockKey(params) {
   e.preventDefault?.();
   return true;
 }
+
+/**
+ * Tab or Enter in an open editor whose first input's reservation is still on its way: held until
+ * the answer (the grid context's `lockBarrier`), so the save never goes without it.
+ */
+const barrierKey = (params) => !!params.context?.lockBarrier?.(params);
 
 /**
  * Tab / Shift+Tab in an open editor: save it, then move focus to the next / previous cell of
@@ -118,7 +124,7 @@ export function internalColumn(field, canEditInternal, getPeople = undefined) {
     comparator: internalComparator(column, getPeople),
     cellRenderer: InternalCell,
     cellClass: (p) => (internalEditable(p) || cutEditable(p) ? "nya-cell nya-editable" : "nya-cell") + flashClass(p),
-    suppressKeyboardEvent: (p) => retryKey(p) || lockKey(p) || tabKey(p),
+    suppressKeyboardEvent: (p) => retryKey(p) || lockKey(p) || barrierKey(p) || tabKey(p),
   };
   if (t === "text") return { ...col, cellEditor: "agTextCellEditor", cellEditorParams: { maxLength: 500 }, cellRendererParams: { clamp: 2 } };
   if (t === "notes") {

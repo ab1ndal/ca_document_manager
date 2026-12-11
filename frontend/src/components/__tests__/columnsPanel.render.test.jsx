@@ -329,6 +329,27 @@ describe("ColumnsPanel removing ACC columns", () => {
     expect(api.put.mock.calls[0][1].columns.map((c) => c.key)).not.toContain("status");
   });
 
+  it("a required column saved off keeps its switch but never gets the ✕", () => {
+    const view = { ...VIEW, columns: [col("customIdentifier", "RFI#"), col("title", "Title", { enabled: false }), col("dueDate", "Due", { enabled: false }), col("status", "Status")] };
+    renderView({ view });
+    expect(showSwitch("Title")).toBeTruthy(); // saved off: a switch, not the lock
+    expect(removeButton("Title")).toBeNull();
+    expect(removeButton("Due")).toBeNull();
+    expect(removeButton("Status")).toBeTruthy();
+  });
+
+  it("removing moves focus to the next row's ✕ (else Add column) and says so", () => {
+    const fieldSource = { catalog: { ...SOURCE.catalog, fields: [...SOURCE.catalog.fields, { key: "location", name: "Location", origin: "builtin", category: "location" }] } };
+    const view = { ...VIEW, columns: [...COLUMNS, col("location", "Location")] };
+    renderView({ view, fieldSource });
+    fireEvent.click(removeButton("Status"));
+    expect(document.activeElement).toBe(removeButton("Location"));
+    expect(screen.getByText("Status removed from this view")).toBeTruthy();
+    fireEvent.click(removeButton("Location"));
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: /Add column/ }));
+    expect(screen.getByText("Location removed from this view")).toBeTruthy();
+  });
+
   it("a column ACC no longer lists can be removed too; setup-hidden ones can't", async () => {
     const GONE = "7c5a2c1e-1111-2222-3333-444455556666";
     const view = { ...VIEW, columns: [...COLUMNS, col(GONE, "Old trade")] };
