@@ -224,6 +224,99 @@ describe("RFITable on a mounted grid", () => {
     expect(onEditInternal).not.toHaveBeenCalled();
   });
 
+  // The commit barrier: a save never overtakes the first input's reservation.
+  function barrierLock() {
+    const state = { pending: null, begun: null, grant: null };
+    const lock = {
+      begin: vi.fn((arg) => {
+        state.begun = arg;
+        return { h: 1 };
+      }),
+      input: vi.fn(() => {
+        state.pending = new Promise((r) => {
+          state.grant = r;
+        }).then((kind) => {
+          state.pending = null;
+          if (kind === "refused") state.begun.cancelEditor(); // what the hook does
+          return kind;
+        });
+      }),
+      lockPending: vi.fn(() => state.pending),
+      whenLocked: vi.fn(() => null),
+      end: vi.fn(),
+      saveOptions: vi.fn(() => ({ lease: "L", session: "S" })),
+    };
+    return { lock, state };
+  }
+  async function openTyped(props) {
+    const NOTE = { id: "note", key: "nya:note", name: "Our note", type: "text" };
+    const data = [{ id: "a", customIdentifier: "001", "nya:ref": "R-7", "nya:note": "N-1" }];
+    const { grid } = mount({ canEditInternal: true, fields: [FIELDS[0], nya(TEXT, 1), nya(NOTE, 2)], data, ...props });
+    const text = await screen.findByText("R-7");
+    act(() => grid().setFocusedCell(0, "nya:ref"));
+    fireEvent.click(text, { detail: 1 });
+    const input = await waitFor(() => {
+      const el = document.querySelector(".ag-cell-inline-editing input");
+      expect(el).toBeTruthy();
+      return el;
+    });
+    fireEvent.input(input, { target: { value: "R-8" } });
+    return { grid, input };
+  }
+
+  it("Tab right after the first input waits for the reservation, then saves with it and moves", async () => {
+    const { lock, state } = barrierLock();
+    const onEditInternal = vi.fn();
+    const { grid, input } = await openTyped({ cellLock: lock, onEditInternal });
+    expect(lock.input).toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: "Tab" });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(grid().getEditingCells()).toHaveLength(1);
+    expect(onEditInternal).not.toHaveBeenCalled();
+    await act(async () => state.grant("held"));
+    await waitFor(() => expect(onEditInternal).toHaveBeenCalledTimes(1));
+    expect(onEditInternal.mock.calls[0][3]).toMatchObject({ lease: "L", session: "S" });
+    expect(grid().getEditingCells()).toHaveLength(0);
+    expect(grid().getFocusedCell().column.getColId()).toBe("nya:note");
+  });
+
+  it("Enter right after the first input, then a refusal: nothing saved, the editor closes", async () => {
+    const { lock, state } = barrierLock();
+    const onEditInternal = vi.fn();
+    const { grid, input } = await openTyped({ cellLock: lock, onEditInternal });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(grid().getEditingCells()).toHaveLength(1);
+    await act(async () => state.grant("refused"));
+    await waitFor(() => expect(grid().getEditingCells()).toHaveLength(0));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(onEditInternal).not.toHaveBeenCalled();
+  });
+
+  it("a save that closes the editor otherwise (a click elsewhere) waits for the answer", async () => {
+    for (const answer of [{ kind: "held", options: { lease: "L2", session: "S" } }, { kind: "refused" }]) {
+      const { lock } = barrierLock();
+      let settle;
+      lock.whenLocked = vi.fn(() => new Promise((r) => {
+        settle = r;
+      }));
+      const onEditInternal = vi.fn();
+      const { grid } = await openTyped({ cellLock: lock, onEditInternal });
+      act(() => grid().stopEditing(false));
+      await waitFor(() => expect(lock.whenLocked).toHaveBeenCalledWith("a", "ref"));
+      expect(onEditInternal).not.toHaveBeenCalled();
+      await act(async () => settle(answer));
+      await new Promise((r) => setTimeout(r, 20));
+      if (answer.kind === "held") {
+        expect(onEditInternal).toHaveBeenCalledTimes(1);
+        expect(onEditInternal.mock.calls[0][3]).toMatchObject({ lease: "L2", baseValue: "R-7" });
+      } else {
+        expect(onEditInternal).not.toHaveBeenCalled();
+      }
+      cleanup();
+    }
+  });
+
   it("typing on a selected cell starts an editor that reserves its cell at once", async () => {
     const cellLock = { begin: vi.fn(() => ({ h: 1 })), input: vi.fn(), end: vi.fn(), saveOptions: vi.fn(() => ({})) };
     const data = [{ id: "a", customIdentifier: "001", "nya:ref": "R-7" }];

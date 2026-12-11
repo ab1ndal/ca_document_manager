@@ -22,9 +22,14 @@ can't change.
 | Enter | as today (start / commit editing) | as today (Enter on a locked cell says who) | open the detail panel (as today) |
 
 - A cut Notes cell (over 200 characters) keeps today's path: one click loads the full text, then edits.
-- **Edit lock is taken at the first input** (keystroke, option pick, person add), not when the editor
+- **Edit lock is taken at the first input** (keystroke, paste, person add), not when the editor
   opens. Clicking or tabbing through cells takes no lock and shows nothing to others. If the lock is
   refused (someone else got it), the editor closes, the input is discarded, and the cell says who is editing.
+  A save never overtakes that lock: Tab / Enter (or any other close) right after the first input wait
+  for its answer, then save with it (refused: nothing saved).
+  A Choice / Yes-No pick saves at once (the pick ends the editor), so it takes no lock first: the save is
+  the input, and a cell someone else holds refuses it as any unlocked save (423, kept as a held edit).
+- An editor opened by a click and left without any input closes unsaved after 30 s (the idle time).
 - Keyboard users keep everything they have today (Enter, typing to start an edit, Esc cancels).
 - The hint line above the table (`editHelp`) is reworded to the new gestures.
 

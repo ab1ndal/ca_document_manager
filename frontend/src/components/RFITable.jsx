@@ -695,16 +695,44 @@ const RFITable = ({
     const handle = editorLockRef.current;
     if (handle) latest.current.cellLock?.input?.(handle);
   }, []);
+  // The commit barrier (keys): Tab / Enter while the first input's reservation is on its way
+  // wait for the answer; then the editor saves with it (and Tab moves on). A refusal closes the
+  // editor in the hook (the input is discarded, the toast says who edits).
+  const lockBarrier = useCallback((p) => {
+    const e = p.event;
+    if (!p.editing || e?.type !== "keydown" || (e.key !== "Tab" && e.key !== "Enter") || !p.data) return false;
+    const column = p.colDef?.context?.internal;
+    const pending = column ? latest.current.cellLock?.lockPending?.(p.data.id, column.id) : null;
+    if (!pending) return false;
+    e.preventDefault?.();
+    const grid = p.api;
+    const rowId = String(p.data.id);
+    const colId = p.column.getColId();
+    const { key, shiftKey } = e;
+    void pending.then((kind) => {
+      if (kind === "refused" || grid.isDestroyed()) return;
+      const open = grid.getEditingCells().some(
+        (c) => c.column.getColId() === colId && String(grid.getDisplayedRowAtIndex(c.rowIndex)?.id) === rowId
+      );
+      if (!open) return;
+      grid.stopEditing(false);
+      if (key === "Tab") {
+        if (shiftKey) grid.tabToPreviousCell();
+        else grid.tabToNextCell();
+      }
+    });
+    return true;
+  }, []);
   const editHere = useCallback((row, column) => void runTakeOver(row, column), [runTakeOver]);
 
   const gridContext = useMemo(
     () => ({
       lookups, api, onToast, canDownload, flagDefs, canEditInternal, readOnlyInternal, lastChange, onRetryInternal,
       locks, flash, edits, canTakeOver, claimed, onAskTakeOver: askTakeOver, onEditHere: editHere, onReviewInternal,
-      internalPeople: people, personPicker, onEditorInput: editorInput,
+      internalPeople: people, personPicker, onEditorInput: editorInput, lockBarrier,
     }),
     [lookups, api, onToast, canDownload, flagDefs, canEditInternal, readOnlyInternal, lastChange, onRetryInternal,
-      locks, flash, edits, canTakeOver, claimed, askTakeOver, editHere, onReviewInternal, people, personPicker, editorInput]
+      locks, flash, edits, canTakeOver, claimed, askTakeOver, editHere, onReviewInternal, people, personPicker, editorInput, lockBarrier]
   );
   // Person labels changed (a merge, a people reload): redraw the Person columns only.
   useEffect(() => {
@@ -812,11 +840,21 @@ const RFITable = ({
     const base = opened && opened.id === e.data.id && opened.key === column.key ? opened : null;
     if (sameInternalValue((base ? base.value : e.oldValue) ?? null, value)) return;
     const baseOpts = base ? { baseVersion: base.version, baseValue: base.value } : {};
-    // a save with this tab's reservation: the server frees the cell with it
-    const lockOpts = cellLock?.saveOptions ? cellLock.saveOptions(e.data.id, column.id) : null;
     // the person picker says when an added person is inactive (a PM / Admin chose to show them)
     const allowInactive = column.type === "person" && e.newValue?.allowInactive ? { allowInactive: true } : {};
-    onEditInternal?.(e.data, column, value, { ...baseOpts, ...(lockOpts || {}), ...allowInactive });
+    const row = e.data;
+    // the commit barrier (saves): the first input's reservation is still on its way -> the save
+    // waits for it; a refusal drops it (the input is discarded, the hook says who edits)
+    const waiting = cellLock?.whenLocked?.(row.id, column.id);
+    if (waiting) {
+      void waiting.then((ans) => {
+        if (ans?.kind !== "refused") onEditInternal?.(row, column, value, { ...baseOpts, ...(ans?.options || {}), ...allowInactive });
+      });
+      return;
+    }
+    // a save with this tab's reservation: the server frees the cell with it
+    const lockOpts = cellLock?.saveOptions ? cellLock.saveOptions(row.id, column.id) : null;
+    onEditInternal?.(row, column, value, { ...baseOpts, ...(lockOpts || {}), ...allowInactive });
   };
   // The editor opened (the grid allowed it): reserve the cell; nothing waits on that.
   const handleEditingStarted = (e) => {
