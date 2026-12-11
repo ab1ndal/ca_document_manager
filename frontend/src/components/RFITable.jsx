@@ -343,11 +343,6 @@ const newStateText = (v) => (v === "new" ? "New" : v === "updated" ? "Updated" :
 // control never opens the item.
 const isControlClick = (event) => !!event?.target?.closest?.("button, a, input, select, textarea, [role='button']");
 const isSelectingText = () => !!window.getSelection?.()?.toString();
-/**
- * A double-click whose first click opened an editor (at most this long before) cancels that
- * editor; a double-click inside an editor open longer (selecting a word) leaves it alone.
- */
-const DOUBLE_CLICK_MS = 800;
 /** How an editor was started stays known this long (the grid says "started" a turn later). */
 const START_REASON_MS = 1000;
 // Keys that start an editor with what they type: that editor reserves its cell at once.
@@ -558,8 +553,14 @@ const RFITable = ({
   // how the next editor starts ({reason: click | key | typed | takeover, at}): an editor opened
   // by a click, Enter or F2 reserves its cell at the first input; typing or a take-over at once
   const startReason = useRef(null);
-  // the editor the last single click opened ({rowId, colId, at}): a double-click cancels it
+  // Double-click provenance: `clickSeq` counts first clicks (detail 1, native, at once);
+  // `clickEdit` = the cell whose editor a first click opened (or whose shortened note it began
+  // to load) and that click's number ({rowId, colId, seq}). A double-click whose first click is
+  // that click opens the item and cancels the editor; one inside an editor opened before the
+  // click pair selects text. `dblSeq` = the click pair a double-click already handled.
+  const clickSeq = useRef(0);
   const clickEdit = useRef(null);
+  const dblSeq = useRef(-1);
   const [takeOver, setTakeOver] = useState(null); // {row, column, lock} while the dialog asks
   const afterClose = useRef(null);
   const latest = useRef({});
@@ -943,15 +944,19 @@ const RFITable = ({
     const e = params.event;
     if (!params.data || !params.colDef?.context?.internal || !params.node) return;
     if ((e?.detail ?? 0) > 1 || isControlClick(e) || isSelectingText()) return;
+    if (dblSeq.current === clickSeq.current) return; // its double-click came first: no editor
     const grid = params.api;
     if (grid.isDestroyed?.()) return;
     const colId = params.column.getColId();
     if (grid.getEditingCells().some((c) => c.rowIndex === params.node.rowIndex && c.column.getColId() === colId)) return;
-    if (editCut(params)) return;
+    const opened = { rowId: String(params.data.id), colId, seq: clickSeq.current };
+    if (editCut(params)) {
+      clickEdit.current = opened; // its editor opens once the whole text is in
+      return;
+    }
     if (!internalEditable(params)) return;
-    const now = Date.now();
-    clickEdit.current = { rowId: String(params.data.id), colId, at: now };
-    startReason.current = { reason: "click", at: now };
+    clickEdit.current = opened;
+    startReason.current = { reason: "click", at: Date.now() };
     const type = params.colDef.context.internal.type;
     // a select editor started by Enter shows its list at once (AG Grid's SelectCellEditor)
     const key = type === "choice" || type === "yesno" ? { key: "Enter" } : {};
@@ -1001,12 +1006,14 @@ const RFITable = ({
       const editingNode = editing ? grid.getDisplayedRowAtIndex(editing.rowIndex) : null;
       const inEditor = !!editing && !!target.closest(".ag-popup-editor, .ag-cell-inline-editing, .ag-popup");
       const opened = clickEdit.current;
+      dblSeq.current = clickSeq.current;
+      // the editor was opened by this double-click's own first click (by provenance, not time)
       const justOpened =
-        !!editing && !!opened && Date.now() - opened.at < DOUBLE_CLICK_MS &&
+        !!editing && !!opened && opened.seq === clickSeq.current &&
         opened.rowId === String(editingNode?.id) && opened.colId === editing.column.getColId();
       let rowId;
       if (inEditor) {
-        if (!justOpened) return; // a double-click inside an editor in use: selecting text
+        if (!justOpened) return; // inside an editor open before the click pair: selecting text
         rowId = opened.rowId;
       } else {
         if (isControlClick(e)) return;
@@ -1018,8 +1025,16 @@ const RFITable = ({
       clickEdit.current = null;
       onOpenRfi(node.data, displayedRows(grid));
     };
+    // count first clicks as they happen (the grid's cellClicked comes a turn later)
+    const onClick = (e) => {
+      if ((e.detail ?? 0) <= 1) clickSeq.current += 1;
+    };
+    root.addEventListener("click", onClick, true);
     root.addEventListener("dblclick", onDoubleClick);
-    return () => root.removeEventListener("dblclick", onDoubleClick);
+    return () => {
+      root.removeEventListener("click", onClick, true);
+      root.removeEventListener("dblclick", onDoubleClick);
+    };
   }, [onOpenRfi]);
   // The first input in the open editor reserves its cell (the Person picker says so itself).
   useEffect(() => {

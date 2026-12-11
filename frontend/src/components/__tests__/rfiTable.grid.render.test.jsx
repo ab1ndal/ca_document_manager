@@ -174,6 +174,80 @@ describe("RFITable on a mounted grid", () => {
     act(() => grid().stopEditing(true));
   });
 
+  // Double-click by provenance, not by time: the click pair's first click opened the editor.
+  async function clickOpen(props = {}) {
+    const data = [{ id: "a", customIdentifier: "001", "nya:ref": "R-7" }];
+    const onOpenRfi = vi.fn();
+    const { grid } = mount({ onOpenRfi, canEditInternal: true, fields: [FIELDS[0], nya(TEXT, 1)], data, ...props });
+    fireEvent.click(await screen.findByText("R-7"), { detail: 1 });
+    const input = await waitFor(() => {
+      const el = document.querySelector(".ag-cell-inline-editing input");
+      expect(el).toBeTruthy();
+      return el;
+    });
+    return { grid, input, onOpenRfi };
+  }
+
+  it("a slow double-click (the OS allows it) still opens the item and cancels its editor", async () => {
+    const { grid, input, onOpenRfi } = await clickOpen();
+    await new Promise((r) => setTimeout(r, 900));
+    fireEvent.click(input, { detail: 2 });
+    fireEvent.doubleClick(input, { detail: 2 });
+    await waitFor(() => expect(onOpenRfi).toHaveBeenCalledTimes(1));
+    expect(grid().getEditingCells()).toHaveLength(0);
+  });
+
+  it("a new click pair inside an editor already open selects text, even right after it opened", async () => {
+    const { grid, input, onOpenRfi } = await clickOpen();
+    fireEvent.click(input, { detail: 1 });
+    fireEvent.click(input, { detail: 2 });
+    fireEvent.doubleClick(input, { detail: 2 });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(onOpenRfi).not.toHaveBeenCalled();
+    expect(grid().getEditingCells()).toHaveLength(1);
+    act(() => grid().stopEditing(true));
+  });
+
+  it("a double-click landing in a shortened note's editor (opened after its full text loaded) opens the item", async () => {
+    // jsdom has no layout (offsetParent is always null): the popup is placed against the body
+    const offsetParent = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetParent");
+    Object.defineProperty(HTMLElement.prototype, "offsetParent", { configurable: true, get: () => document.body });
+    onTestFinished(() => Object.defineProperty(HTMLElement.prototype, "offsetParent", offsetParent));
+    const onEditCut = vi.fn();
+    const onOpenRfi = vi.fn();
+    const props = { canEditInternal: true, onEditCut, onOpenRfi, fields: [FIELDS[0], FIELDS[3]], onGridReadyApi: () => {} };
+    let gridApi = null;
+    const { rerender } = render(
+      <div style={{ height: 600, width: 1200 }}>
+        <RFITable {...props} data={[ROWS[2]]} lookups={{}} onGridReadyApi={(api) => { gridApi = api; }} />
+      </div>
+    );
+    const cell = await waitFor(() => {
+      const el = document.querySelector('[row-id="c"] [col-id="nya:notes"]');
+      if (!el) throw new Error("notes cell not rendered");
+      return el;
+    });
+    fireEvent.click(cell, { detail: 1 });
+    await waitFor(() => expect(onEditCut).toHaveBeenCalled());
+    // what the page does once the whole text loaded: the row is whole, then the editor opens
+    rerender(
+      <div style={{ height: 600, width: 1200 }}>
+        <RFITable {...props} data={[{ ...ROWS[2], _internalTrunc: [] }]} lookups={{}} onGridReadyApi={(api) => { gridApi = api; }} />
+      </div>
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    act(() => gridApi.startEditingCell({ rowIndex: 0, colKey: "nya:notes" }));
+    const popup = await waitFor(() => {
+      const el = document.querySelector(".ag-popup-editor textarea");
+      expect(el).toBeTruthy();
+      return el;
+    });
+    fireEvent.click(popup, { detail: 2 });
+    fireEvent.doubleClick(popup, { detail: 2 });
+    await waitFor(() => expect(onOpenRfi).toHaveBeenCalledWith(expect.objectContaining({ id: "c" }), expect.any(Array)));
+    expect(gridApi.getEditingCells()).toHaveLength(0);
+  });
+
   it("Tab saves the edit and moves focus to the next cell without opening it", async () => {
     const NOTE = { id: "note", key: "nya:note", name: "Our note", type: "text" };
     const onEditInternal = vi.fn();
