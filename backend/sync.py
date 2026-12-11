@@ -545,6 +545,27 @@ class _Run:
         finally:
             self.timed("rounds", t)
 
+    def autofill(self) -> None:
+        """Auto-filled NYA columns (`backend.autofill.run_pass`): DB only, lock held, after the
+        rounds pass. Fenced first; any other failure is one warning (the next sync retries)."""
+        from backend import autofill
+
+        self.guard()
+        t = time.monotonic()
+        try:
+            got = autofill.run_pass(self.store, self.pid, run={"trigger": "sync"})
+            for key in ("filled", "updated"):
+                if got.get(key):
+                    self.add(f"autofill_{key}", got[key])
+        except Fenced:
+            raise
+        except Exception as e:  # noqa: BLE001 - next sync retries
+            logger.warning("sync %s %s: auto-fill not run: %s", self.pid, self.kind,
+                           error_text(e, limit=200))
+            self.warn("auto-filled NYA columns not refreshed (retried next run)")
+        finally:
+            self.timed("autofill", t)
+
     # ------------------------------------------------------------ helpers
 
     def add(self, key: str, n: int) -> None:
@@ -1981,6 +2002,7 @@ def _run_body(acc: AccLike, store: Store, project_id: str, kind: str, lock: Sync
         run.record_history_names()  # after the fields: names land on rows recorded just now
         run.refresh_scope()  # re-scope on a changed scope hash, then received v2 re-derivation
         run.plan_rounds(run_start)  # review rounds of the RFIs this run wrote (DB only)
+        run.autofill()  # auto-filled NYA columns (DB only, after the rounds)
         run.guard()  # still the same connection before publishing a watermark
     except ProjectGone:
         logger.info("sync %s %s stopped: project deleted", project_id, kind)

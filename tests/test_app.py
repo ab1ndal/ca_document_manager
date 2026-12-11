@@ -313,6 +313,8 @@ PROTECTED = [
      {"rfiId": "x", "columnId": "hot", "value": "A", "expectedVersion": None}, "edit_internal"),
     ("POST", f"{BASE}/views/INC%203/internal-values/carry-forward", {"itemId": "x"},
      "edit_internal"),
+    ("POST", f"{BASE}/views/INC%203/internal-values/dismiss",
+     {"rfiId": "x", "columnId": "hot", "values": ["x"]}, "edit_internal"),
     ("POST", f"{BASE}/views/INC%203/internal-values/carry-forward/undo",
      {"itemId": "x", "cells": [{"column": "hot", "version": 1}]}, "edit_internal"),
     ("POST", f"{BASE}/views/INC%203/internal-columns/copy",

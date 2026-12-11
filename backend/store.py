@@ -1697,6 +1697,8 @@ def split_generation(gen: str) -> tuple[str, str]:
 PREWARM_RECENT_KEY = "view_prewarm_recent"
 VIEW_GENERATION_SKIP_CONFIG = ("rfi_types_at", "locations_at", "open_detail_cursor",
                                "shadow:conditions", PREWARM_RECENT_KEY,
+                               # the auto-fill pass state (`backend.autofill.STATE_KEY`)
+                               "autofill_pass",
                                "log_layouts", "log_review_days",
                                # the document-type read checks (`app.item_kind_check_key`)
                                "item_kind_check:rfi", "item_kind_check:submittal")

@@ -1635,17 +1635,46 @@ def test_internal_value_audit_names_revision(clock):
     assert audit["detail"]["itemNumber"] == "03 30 00-12 rev 2"
 
 
-def test_patch_autofill_rule(env):
+def test_patch_autofill_rule(env, monkeypatch):
+    from backend import autofill
+
+    started = []
+    monkeypatch.setattr(autofill, "start_background", lambda *a: started.append(a[1:]))
     c = col(env, name="Reference detail", scope="project", viewId=None)
     url = f"{BASE}/internal-columns/{c['id']}"
     r = env.http.patch(url, headers=PM_AUTH, json={"version": 1,
                                                    "autofill": {"rule": "detail_refs"}})
     assert r.status_code == 200, r.text
     assert r.json()["autofill"] == {"rule": "detail_refs", "v": 1}
+    assert len(started) == 1 and started[0][1] == c["id"]  # the pass runs at once
     r = env.http.patch(url, headers=PM_AUTH, json={"version": 2, "name": "Ref detail"})
+    assert len(started) == 1
     assert r.json()["autofill"] == {"rule": "detail_refs", "v": 1}  # absent = unchanged
     r = env.http.patch(url, headers=PM_AUTH, json={"version": 3,
                                                    "autofill": {"rule": "attachments"}})
     assert r.status_code == 400 and r.json()["error"] == "autofill_wrong_type"
     r = env.http.patch(url, headers=PM_AUTH, json={"version": 3, "autofill": None})
     assert r.status_code == 200 and r.json()["autofill"] is None
+
+
+def test_autofill_suggestions_and_dismiss(env, monkeypatch):
+    from backend import autofill
+
+    monkeypatch.setattr(autofill, "start_background", lambda *a: None)
+    c = col(env, name="Reference detail", scope="project", viewId=None)
+    list_on(env, "inc-3", c["key"])
+    url = f"{BASE}/views/inc-3/internal-values/dismiss"
+    body = {"rfiId": R1, "columnId": c["id"], "values": ["1/S1.1"]}
+    r = env.http.post(url, headers=AUTH, json=body)
+    assert r.status_code == 400 and r.json()["error"] == "no_autofill_rule"
+    env.http.patch(f"{BASE}/internal-columns/{c['id']}", headers=PM_AUTH,
+                   json={"version": 1, "autofill": {"rule": "detail_refs"}})
+    title = row_of(rows(env, fields=f"title,{c['key']}"))["title"]
+    assert put(env, "typed", column=c["id"]).status_code == 200
+    monkeypatch.setattr(autofill, "compute", lambda rule, data, view, derived: "1/S1.1; 2/S2.2")
+    got = row_of(rows(env, fields=f"title,{c['key']}"))
+    assert got["_suggest"] == {c["key"]: ["1/S1.1", "2/S2.2"]}, title
+    r = env.http.post(url, headers=AUTH, json=body)
+    assert r.status_code == 200 and r.json() == {"dismissed": 1}
+    got = row_of(rows(env, fields=f"title,{c['key']}"))
+    assert got["_suggest"] == {c["key"]: ["2/S2.2"]}

@@ -161,6 +161,12 @@ class ValueBody(_Body):
     allowInactive: bool = False
 
 
+class DismissBody(_Body):
+    rfiId: str = Field(min_length=1, max_length=96)
+    columnId: str = Field(pattern=_ID)
+    values: list[str] = Field(min_length=1, max_length=50)
+
+
 class CarryBody(_Body):
     itemId: str = Field(min_length=1, max_length=96)
     session: str | None = Field(None, max_length=64)
@@ -745,6 +751,9 @@ def add_internal_routes(app: FastAPI) -> None:
                 ValueError) as e:
             return _write_errors(e, ctx)
         forget_internal_stamp(ctx.pid)
+        if out.get("autofill") and out.get("autofill") != column.get("autofill"):
+            from backend import autofill
+            autofill.start_background(store, ctx.pid, col_id)  # fill at once, not next sync
         return json_response(column_json(out))
 
     def _archive(request: Request, col_id: str, body: VersionBody, ctx: ProjectCtx,
@@ -1005,6 +1014,23 @@ def add_internal_routes(app: FastAPI) -> None:
         out = _cell_json(cell)
         return json_response({**out, "internalPeople": _people(store, ctx.pid,
                                                                 [(column, out["value"])])})
+
+    @app.post(f"{base}/views/{{view}}/internal-values/dismiss")
+    def dismiss_suggestions(request: Request, view: str, body: DismissBody,
+                            ctx: ProjectCtx = Depends(project_access("edit_internal"))):
+        """Auto-fill suggestions a person dismissed on one cell (references as found, files by
+        ref): they never come back on that cell. Not a value write: no version, no event."""
+        store = store_of(request)
+        saved = _visible_view(store, ctx, view)
+        column, _ = _check_cell_target(store, ctx, saved, body.columnId, body.rfiId)
+        if not column.get("autofill"):
+            return _err("no_autofill_rule", 400)
+        try:
+            n = store.dismiss_autofill(ctx.pid, column_id=column["id"], item_id=body.rfiId,
+                                       values=body.values, by=_by(ctx))
+        except ValueError as e:
+            return _err(str(e), 400)
+        return json_response({"dismissed": n})
 
     # ------------------------------------------------------------ carry-forward
 
