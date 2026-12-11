@@ -27,50 +27,65 @@ Branch `feat/grid-editing-columns`. No migration. Release: minor bump of `backen
 ## Steps
 
 ### 1. Click model (frontend)
-- [ ] `RFITable.jsx`: `suppressClickEdit`; drop `onRowClicked` / `handleRowClicked` /
+- [x] `RFITable.jsx`: `suppressClickEdit`; drop `onRowClicked` / `handleRowClicked` /
       `onNyaCell` / `handleCellDoubleClicked`; `onCellClicked`: a first click (`event.detail < 2`)
       on an editable NYA cell starts its editor (`key: "Enter"` for choice / yesno), a cut note
       loads its whole text (`editCut`), controls / text selections / locked cells only select.
-- [ ] Native `dblclick` on the table root: open the detail panel for the row under the pointer
+- [x] Native `dblclick` on the table root: open the detail panel for the row under the pointer
       (or the editor's row); an editor opened by that double-click's first click (< 800 ms) is
       cancelled first; a double-click inside an older editor (selecting text) or on a control
       does nothing.
-- [ ] Tab / Shift+Tab while editing (not the Person picker, which keeps Tab inside it): save,
+- [x] Tab / Shift+Tab while editing (not the Person picker, which keeps Tab inside it): save,
       then `tabToNextCell` / `tabToPreviousCell` without opening (`internalColumnDef.js`).
-- [ ] Lock at first input: `useCellLock.begin({..., lockOn: "input"})` waits; `input(handle)`
+- [x] Lock at first input: `useCellLock.begin({..., lockOn: "input"})` waits; `input(handle)`
       reserves; a refused first-input reservation cancels the editor without a held edit and
       says who is editing. RFITable: editors opened by a click / Enter / F2 / programmatic start
       lock on input; editors started by typing or a take-over lock at once. Input = `input` /
       `paste` / `compositionstart` inside the editor, or a Person team change
       (`context.onEditorInput`).
-- [ ] Words: `editHelp`, `HEADER_TIP_EDIT`, `CUT_MARK_EDIT`, the non-edit help line.
-- [ ] Tests: traced bug; one click edits (text caret, choice list open); one click on an ACC
+- [x] Words: `editHelp`, `HEADER_TIP_EDIT`, `CUT_MARK_EDIT`, the non-edit help line.
+- [x] Tests: traced bug; one click edits (text caret, choice list open); one click on an ACC
       cell only selects; double-click on NYA / ACC / locked cell opens the panel, cancels the
       first-click editor, no lock call; Tab saves and moves without opening; lock on first
       input only; refused lock closes the editor. Hook tests for `lockOn: "input"`.
 
 ### 2. Remove ACC columns (frontend)
-- [ ] `viewsConfig.js` `removeColumn(cols, key, locked?)` refuses `nya:` and locked keys
+- [x] `viewsConfig.js` `removeColumn(cols, key, locked?)` refuses `nya:` and locked keys
       (the archived NYA row's "Take off this view" uses `takeOffColumn`, the old unchecked drop).
-- [ ] `ColumnList.jsx`: ✕ "Remove from this view" on listed non-locked, non-NYA rows and on
+- [x] `ColumnList.jsx`: ✕ "Remove from this view" on listed non-locked, non-NYA rows and on
       "No longer in ACC's field list" rows. Words in `columnsPanel.js`.
-- [ ] Tests: helper refuses locked / `nya:`; ✕ only on removable rows; removal reappears under Add.
+- [x] Tests: helper refuses locked / `nya:`; ✕ only on removable rows; removal reappears under Add.
 
 ### 3. Text → Notes (backend + dialog)
-- [ ] `internal_columns.plan_column_update(type=)`: `notes` only from `text` (same type = no
+- [x] `internal_columns.plan_column_update(type=)`: `notes` only from `text` (same type = no
       change), else `InvalidColumn("type_change_not_allowed")`.
-- [ ] Both stores' `update_internal_column(type=)`; audit before/after carry `type` when it
+- [x] Both stores' `update_internal_column(type=)`; audit before/after carry `type` when it
       changes; `Store` protocol; route `PatchColumnBody.type`.
-- [ ] Contract test (both stores): allowed, refused, version bump, audit, values unchanged;
+- [x] Contract test (both stores): allowed, refused, version bump, audit, values unchanged;
       route test 400 / 409.
-- [ ] Dialog: "Change to Notes" (Text columns only) + its sentence; sends `{type: "notes"}`.
+- [x] Dialog: "Change to Notes" (Text columns only) + its sentence; sends `{type: "notes"}`.
 
 ### 4. Headers never break mid-word
-- [ ] Remove `overflow-wrap: anywhere` (`index.css`).
-- [ ] `gridDefaults.js` `headerMinWidth(header, measure)`: longest word width + padding + icons;
+- [x] Remove `overflow-wrap: anywhere` (`index.css`).
+- [x] `gridDefaults.js` `headerMinWidth(header, measure)`: longest word width + padding + icons;
       `RFITable` raises each column's `minWidth` to it (canvas `measureText`, header font).
-- [ ] Tests: long word -> `minWidth` ≥ measured width; CSS no longer has `overflow-wrap: anywhere`.
+- [x] Tests: long word -> `minWidth` ≥ measured width; CSS no longer has `overflow-wrap: anywhere`.
 
 ### 5. Release
-- [ ] CLAUDE.md / docs words for the clicks, the PATCH body; `backend/VERSION` minor bump.
-- [ ] Fast suite, Postgres contract file, vitest, lint, build all green.
+- [x] CLAUDE.md / docs words for the clicks, the PATCH body; `backend/VERSION` minor bump.
+- [x] Fast suite, Postgres contract file, vitest, lint, build all green.
+
+## Done (2026-12-11): notes and deviations
+
+- A Choice / Yes-No pick saves at once (AG Grid stops the select editor on a pick), so it takes
+  no reservation first: the save itself is the input; a cell someone holds answers 423 as before.
+- The Person picker keeps Tab inside it (its own keyboard model, unchanged); Tab saves and moves
+  in every other editor.
+- The detail panel still reserves a field on focus (the spec covers the table only).
+- A double-click cancels an editor its first click opened at most 800 ms before
+  (`DOUBLE_CLICK_MS`); a double-click inside an editor open longer is left to the editor.
+- A cut note's one-click full-text load no longer opens its editor when a double-click opened the
+  item meanwhile (`MainPage` `handleEditCut` checks `openSeqRef`).
+- Added: the admin Activity log says "Changed NYA column "X" from Text to Notes".
+- Header width uses canvas `measureText` with the quartz header font; without a canvas (tests) an
+  estimate of 0.6 em per character.
