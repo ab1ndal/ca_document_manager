@@ -12483,6 +12483,30 @@ def test_update_autofilled_values_only_autofill_cells(store, clock, live):
     assert meta["r2"]["updatedBy"] == IC_BY
 
 
+def test_update_autofilled_values_many_cells_send_one_columns_event(store, clock, live):
+    from backend import internal_columns as ic
+
+    ref, _files = _af_setup(store)
+    n = ic.AUTOFILL_CELL_EVENTS_MAX + 1
+    ids = [f"r{i:03d}" for i in range(n)]
+    store.set_internal_values_bulk(P, column_id=ref["id"], items=[(i, "1/S1.1") for i in ids],
+                                   by=AF_BY, by_name=AF_NAME, audit_run={})
+    live.take()
+    out = store.update_autofilled_values(P, column_id=ref["id"], by=AF_BY, by_name=AF_NAME,
+                                         audit_run={}, items=[(i, "2/S2.2", 1) for i in ids])
+    assert len(out["written"]) == n
+    assert _kinds(live.take()) == [("columns", "project", None)]
+
+
+def test_internal_cells_meta_of_some_items(store, clock):
+    ref, _files = _af_setup(store)
+    _ic_set(store, ref, "r1", "a")
+    _ic_set(store, ref, "r2", "b")
+    assert set(store.internal_cells_meta(P, ref["id"])) == {"r1", "r2"}
+    assert set(store.internal_cells_meta(P, ref["id"], ["r2", "r9"])) == {"r2"}
+    assert store.internal_cells_meta(P, ref["id"], []) == {}
+
+
 def test_autofill_dismissed(store, clock):
     ref, files = _af_setup(store)
     assert store.dismiss_autofill(P, column_id=ref["id"], item_id="r1",

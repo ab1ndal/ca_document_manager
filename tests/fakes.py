@@ -2708,8 +2708,12 @@ class InMemoryStore:
                 self._internal_vals[(project_id, column_id, item_id)] = {
                     "value": copy.deepcopy(value), "version": version + 1, "updatedAt": now,
                     "updatedBy": by, "updatedByName": by_name}
-                events.append(cl.cell_notify(project_id, column_id, item_id, version + 1))
-                written.append(item_id)
+                written.append((item_id, version + 1))
+            if len(written) > ic.AUTOFILL_CELL_EVENTS_MAX:
+                events.append(cl.columns_notify(project_id, col["scope"], col.get("viewId")))
+            else:
+                events.extend(cl.cell_notify(project_id, column_id, i, v) for i, v in written)
+            written = [i for i, _ in written]
             if written:
                 self._audit_add(project_id, by, "internal_values_autofill_updated",
                                 ic.autofill_update_audit(col, written=written, skipped=skipped,
@@ -2718,12 +2722,13 @@ class InMemoryStore:
         self._emit(events)
         return {"written": written, "skipped": skipped, "locked": held}
 
-    def internal_cells_meta(self, project_id, column_id) -> dict[str, dict]:
+    def internal_cells_meta(self, project_id, column_id, item_ids=None) -> dict[str, dict]:
+        items = None if item_ids is None else set(item_ids)
         with self._lock:
             return {i: {"value": copy.deepcopy(v["value"]), "version": v["version"],
                         "updatedBy": v["updatedBy"], "updatedAt": v["updatedAt"]}
                     for (p, c, i), v in self._internal_vals.items()
-                    if p == project_id and c == column_id}
+                    if p == project_id and c == column_id and (items is None or i in items)}
 
     def dismiss_autofill(self, project_id, *, column_id, item_id, values, by) -> int:
         values = ic.dismiss_values(values)

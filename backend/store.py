@@ -2097,13 +2097,16 @@ class Store(Protocol):
         identity: no person wrote it since) and the value differs; a live cell lock of anyone
         -> `locked`, untouched; anything else -> `skipped`. Validated as single saves
         (InvalidValue), unknown column KeyError, archived ValueError("archived"). Per written
-        cell one live `cell` notify; one `internal_values_autofill_updated` audit per call
-        that wrote anything. -> {"written": [ids], "skipped": [ids], "locked": [ids]}."""
+        cell one live `cell` notify, or one `columns` notify for the column's scope when more
+        than `AUTOFILL_CELL_EVENTS_MAX` were written; one `internal_values_autofill_updated`
+        audit per call that wrote anything. -> {"written": [ids], "skipped": [ids], "locked": [ids]}."""
         ...
 
-    def internal_cells_meta(self, project_id: str, column_id: str) -> dict[str, dict]:
+    def internal_cells_meta(self, project_id: str, column_id: str,
+                            item_ids: list[str] | None = None) -> dict[str, dict]:
         """{item id: {value (None = cleared), version, updatedBy, updatedAt}} of every stored
-        cell of one column, tombstones included (the auto-fill pass; not a request path)."""
+        cell of one column (only `item_ids` when given: the suggestions of a rows request),
+        tombstones included."""
         ...
 
     def dismiss_autofill(self, project_id: str, *, column_id: str, item_id: str,

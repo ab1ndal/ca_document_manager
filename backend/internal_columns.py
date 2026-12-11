@@ -956,6 +956,9 @@ def inactive_audits(audit: dict, added_inactive: list[tuple[str, str]]) -> list[
 # Shared by both stores' `set_internal_values_bulk` (one column, many cells, fill-empty only).
 
 BULK_MAX = 5000  # cells per call
+# `update_autofilled_values`: up to this many written cells send one live `cell` event each;
+# more (a rule change rewrites a column) send one `columns` event, as the bulk fill
+AUTOFILL_CELL_EVENTS_MAX = 50
 
 
 def bulk_normalize(column: dict, items) -> list[tuple[str, object]]:

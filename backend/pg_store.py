@@ -3857,27 +3857,38 @@ class PostgresStore:
             now = self.now()
             written = []
             for item_id, value, version in sorted(writes, key=lambda w: w[0]):
-                conn.execute(
+                n = conn.execute(
                     "UPDATE internal_values SET value = %(v)s, version = version + 1,"
                     " updated_at = %(now)s, updated_by = %(by)s, updated_by_name = %(name)s"
                     " WHERE project_id = %(p)s AND column_id = %(c)s AND item_id = %(i)s"
                     " AND version = %(exp)s AND updated_by = %(by)s",
                     {"p": project_id, "c": column_id, "i": item_id, "now": now, "by": by,
                      "name": by_name, "exp": version,
-                     "v": None if value is None else Jsonb(value)})
-                _notify(conn, cl.cell_notify(project_id, column_id, item_id, version + 1))
-                written.append(item_id)
+                     "v": None if value is None else Jsonb(value)}).rowcount
+                if n == 1:
+                    written.append((item_id, version + 1))
+                else:  # the row moved under the guarded UPDATE: not written
+                    skipped.append(item_id)
+            if len(written) > ic.AUTOFILL_CELL_EVENTS_MAX:
+                _notify(conn, cl.columns_notify(project_id, col["scope"], col.get("viewId")))
+            else:
+                for item_id, version in written:
+                    _notify(conn, cl.cell_notify(project_id, column_id, item_id, version))
+            written = [i for i, _ in written]
             if written:
                 self._audit(conn, project_id, by, "internal_values_autofill_updated",
                             ic.autofill_update_audit(col, written=written, skipped=skipped,
                                                      locked=held, audit_run=audit_run))
         return {"written": written, "skipped": skipped, "locked": held}
 
-    def internal_cells_meta(self, project_id, column_id) -> dict[str, dict]:
+    def internal_cells_meta(self, project_id, column_id, item_ids=None) -> dict[str, dict]:
+        sql = ("SELECT item_id, value, version, updated_by, updated_at FROM internal_values"
+               " WHERE project_id = %(p)s AND column_id = %(c)s")
+        if item_ids is not None:
+            sql += " AND item_id = ANY(%(i)s)"
         with self._tx() as conn:
-            rows = conn.execute(
-                "SELECT item_id, value, version, updated_by, updated_at FROM internal_values"
-                " WHERE project_id = %s AND column_id = %s", (project_id, column_id)).fetchall()
+            rows = conn.execute(sql, {"p": project_id, "c": column_id,
+                                      "i": list(item_ids or [])}).fetchall()
         return {r[0]: {"value": r[1], "version": r[2], "updatedBy": r[3], "updatedAt": r[4]}
                 for r in rows}
 
