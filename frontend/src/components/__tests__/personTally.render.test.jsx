@@ -18,6 +18,7 @@ const AZ = "bbbbbbbbbbbb";
 const entry = (over) => ({ awaiting: 0, overdue: 0, answeredWaiting: 0, lead: 0, rfiIds: [], overdueIds: [], answeredIds: [], ...over });
 const ANSWER = {
   groupTotal: 9,
+  overdueBy: "acc",
   today: "2026-12-06",
   warnings: [],
   person: {
@@ -28,6 +29,7 @@ const ANSWER = {
     ],
     unassigned: entry({ label: "Unassigned", awaiting: 2, rfiIds: ["r4", "r5"], answeredWaiting: 1, answeredIds: ["r9"] }),
     answeredWaiting: { count: 4, rfiIds: ["r6", "r7", "r8", "r9"] },
+    overdue: { count: 1, rfiIds: ["r2"], daysLate: { r2: 5 }, oldestDays: 5 },
   },
   status: {
     column: { name: "NYA status" },
@@ -36,7 +38,7 @@ const ANSWER = {
   },
 };
 
-function Harness({ api, columns = [ENGR, STATUS], onFilterSpy, viewId = "inc-3", refreshKey = 0 }) {
+function Harness({ api, columns = [ENGR, STATUS], onFilterSpy, viewId = "inc-3", refreshKey = 0, canChangeOverdueBy }) {
   const [filter, setFilter] = useState(null);
   return (
     <>
@@ -46,6 +48,7 @@ function Harness({ api, columns = [ENGR, STATUS], onFilterSpy, viewId = "inc-3",
         viewId={viewId}
         columns={columns}
         refreshKey={refreshKey}
+        canChangeOverdueBy={canChangeOverdueBy}
         filter={filter}
         onFilter={(f) => {
           onFilterSpy?.(f);
@@ -72,7 +75,8 @@ describe("PersonTally", () => {
     const un = screen.getByRole("button", { name: "Unassigned: 2 awaiting. Show these RFIs" });
     expect(az.compareDocumentPosition(es) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(es.compareDocumentPosition(un) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(screen.getByText("1 overdue")).toBeTruthy();
+    expect(screen.getByText("(1 late)")).toBeTruthy();
+    expect(screen.queryByText("1 overdue")).toBeNull();
     expect(api.get).toHaveBeenCalledWith("/views/inc-3/column-tally?person=engr&status=nya-status", expect.anything());
   });
 
@@ -84,7 +88,7 @@ describe("PersonTally", () => {
     expect(az.getAttribute("aria-pressed")).toBe("true");
     expect(screen.getByText("Filtered: AZ (3)")).toBeTruthy();
     expect(screen.getByText("3 RFIs shown")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Ana Zhou (AZ): 1 overdue. Show these RFIs" }));
+    fireEvent.click(screen.getByRole("button", { name: "Ana Zhou (AZ): 1 late (overdue). Show these RFIs" }));
     expect(screen.getByTestId("shown").textContent).toBe("r2");
     fireEvent.click(screen.getByRole("button", { name: "Clear filter Ana Zhou (AZ)" }));
     expect(screen.getByTestId("shown").textContent).toBe("all");
@@ -185,5 +189,87 @@ describe("PersonTally", () => {
     expect(await screen.findByRole("button", { name: AZ_CHIP })).toBeTruthy();
     expect(api.get).toHaveBeenCalledWith("/views/inc-3/column-tally?person=engr2&status=nya-status", expect.anything());
     expect(api.get).toHaveBeenCalledTimes(2);
+  });
+
+  describe("overdue summary", () => {
+    it("headline names the total, awaiting and the overdue date with the oldest lateness", async () => {
+      const { container } = render(<Harness api={makeApi()} />);
+      await screen.findByRole("button", { name: AZ_CHIP });
+      expect(container.textContent).toContain("With NYA now: 9 · 5 awaiting · 1 overdue (past Due (ACC), oldest 5 days)");
+    });
+
+    it("the headline names the other date when the project counts against NYA due", async () => {
+      const { container } = render(<Harness api={makeApi({ ...ANSWER, overdueBy: "review_time" })} />);
+      await screen.findByRole("button", { name: AZ_CHIP });
+      expect(container.textContent).toContain("past NYA due (calculated)");
+    });
+
+    it("no overdue part at 0", async () => {
+      const none = { ...ANSWER, person: { ...ANSWER.person, overdue: { count: 0, rfiIds: [], daysLate: {}, oldestDays: null } } };
+      const { container } = render(<Harness api={makeApi(none)} />);
+      await screen.findByRole("button", { name: /^Ana Zhou.*awaiting/ });
+      expect(container.textContent).toContain("With NYA now: 9 · 5 awaiting");
+      expect(container.textContent).not.toMatch(/ overdue \(past/);
+      expect(screen.queryByRole("button", { name: /^\d+ overdue \(past / })).toBeNull();
+    });
+
+    it("Show overdue filters to the summary's RFIs with their days late", async () => {
+      const spy = vi.fn();
+      render(<Harness api={makeApi()} onFilterSpy={spy} />);
+      fireEvent.click(await screen.findByRole("button", { name: /^\d+ overdue \(past / }));
+      expect(spy).toHaveBeenCalledWith(
+        expect.objectContaining({ key: "overdue", overdue: true, short: "overdue", ids: ["r2"], daysLate: { r2: 5 } })
+      );
+      expect(screen.getByText("Filtered: overdue (1)")).toBeTruthy();
+    });
+
+    it("a chip is one chip with its late part inside, filtering to that person's overdue RFIs", async () => {
+      const spy = vi.fn();
+      render(<Harness api={makeApi()} onFilterSpy={spy} />);
+      const late = await screen.findByRole("button", { name: "Ana Zhou (AZ): 1 late (overdue). Show these RFIs" });
+      const main = screen.getByRole("button", { name: AZ_CHIP });
+      expect(main.textContent).toContain("3");
+      expect(main.contains(late)).toBe(false);
+      expect(late.textContent).toBe("(1 late)");
+      expect(late.parentElement.contains(main)).toBe(true);
+      fireEvent.click(late);
+      expect(spy).toHaveBeenCalledWith(expect.objectContaining({ key: "p:p1", overdue: true, ids: ["r2"], daysLate: { r2: 5 } }));
+    });
+
+    it("the change link shows only with canChangeOverdueBy and overdue RFIs, beside the date name", async () => {
+      const { unmount } = render(<Harness api={makeApi()} />);
+      await screen.findByRole("button", { name: AZ_CHIP });
+      expect(screen.queryByRole("link", { name: "change" })).toBeNull();
+      unmount();
+      const { container, unmount: u2 } = render(<Harness api={makeApi()} canChangeOverdueBy />);
+      await screen.findByRole("button", { name: AZ_CHIP });
+      const link = screen.getByRole("link", { name: "change" });
+      expect(link.getAttribute("href")).toBe("?project=p1&page=setup#document-types");
+      expect(link.className).toContain("ml-2"); // spaced from the headline text before it
+      expect(link.previousElementSibling.textContent).toMatch(/overdue \(past/);
+      u2();
+      const none = { ...ANSWER, person: { ...ANSWER.person, overdue: { count: 0, rfiIds: [], daysLate: {}, oldestDays: null } } };
+      render(<Harness api={makeApi(none)} canChangeOverdueBy />);
+      await screen.findByRole("button", { name: /^Ana Zhou.*awaiting/ });
+      expect(screen.queryByRole("link", { name: "change" })).toBeNull();
+      expect(container).toBeTruthy();
+    });
+
+    it("the headline button's accessible name is its visible words", async () => {
+      render(<Harness api={makeApi()} />);
+      const b = await screen.findByRole("button", { name: /^\d+ overdue \(past / });
+      expect(b.getAttribute("aria-label")).toBeNull();
+    });
+
+    it("a refresh with the same ids but new days late updates the filter's daysLate", async () => {
+      const spy = vi.fn();
+      const later = { ...ANSWER, person: { ...ANSWER.person, overdue: { ...ANSWER.person.overdue, daysLate: { r2: 6 }, oldestDays: 6 } } };
+      const api = { get: vi.fn() };
+      api.get.mockResolvedValueOnce(ANSWER).mockResolvedValue(later);
+      const { rerender } = render(<Harness api={api} onFilterSpy={spy} refreshKey={0} />);
+      fireEvent.click(await screen.findByRole("button", { name: /^\d+ overdue \(past / }));
+      rerender(<Harness api={api} onFilterSpy={spy} refreshKey={1} />);
+      await waitFor(() => expect(spy).toHaveBeenLastCalledWith(expect.objectContaining({ key: "overdue", ids: ["r2"], daysLate: { r2: 6 } })));
+    });
   });
 });

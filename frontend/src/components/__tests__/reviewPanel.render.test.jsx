@@ -41,6 +41,15 @@ describe("ReviewPanel", () => {
   });
 });
 
+describe("ReviewPanel days late tag", () => {
+  it("shows a row's own days late (overdue filter) and nothing otherwise", () => {
+    const rows = [{ id: "a", number: "100", title: "t", _daysLate: 36 }, { id: "b", number: "127", title: "u" }];
+    const html = renderToStaticMarkup(<ReviewPanel review={rows} open onOpenChange={() => {}} onDecide={() => {}} />);
+    expect(html).toContain("36 days late");
+    expect(html.match(/ late/g)).toHaveLength(1);
+  });
+});
+
 describe("remembered open/closed", () => {
   it("is per user and defaults to closed when nothing (or no storage) is there", () => {
     expect(uiPrefKey("user-a", "reviewOpen")).not.toBe(uiPrefKey("user-b", "reviewOpen"));

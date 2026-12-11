@@ -5,6 +5,7 @@ import json
 import logging
 from datetime import date, timedelta
 
+from backend import review_time
 from backend.people_tally import Ball, TallyItem, choice_counts, counts
 from backend.store import StoredRfi
 from tests.fixtures import BASE_TIME, NYA_USER_ID, iso
@@ -158,3 +159,47 @@ def test_tally_people_carry_local_keys_not_ids():
     assert out["unassigned"]["key"] == "unassigned"
     text = json.dumps(out)
     assert ES not in text and AZ not in text and "personId" not in text
+
+
+def test_tally_overdue_summary_team_rfi_once():
+    out = counts([item("r1", due="2026-11-10"), item("r2", due="2026-11-18"), item("r3")],
+                 {"r1": [ES, AZ], "r2": [ES]}, PEOPLE, today=TODAY, ball=BALL)
+    assert out["overdue"] == {"count": 2, "rfiIds": ["r1", "r2"],
+                              "daysLate": {"r1": 10, "r2": 2}, "oldestDays": 10}
+    assert by_label(out)["Ana Zhou (AZ)"]["overdueIds"] == ["r1"]
+
+
+def test_tally_overdue_summary_includes_unassigned_excludes_answered_and_closed():
+    out = counts([item("r1", due="2026-11-10"), item("r2", due="2026-11-10", answered=True),
+                  item("r3", due="2026-11-10", status="closed")], {}, PEOPLE, today=TODAY,
+                 ball=BALL)
+    assert out["overdue"]["rfiIds"] == ["r1"]
+
+
+def test_tally_overdue_summary_empty():
+    out = counts([item("r1", due="2026-11-20")], {}, PEOPLE, today=TODAY, ball=BALL)
+    assert out["overdue"] == {"count": 0, "rfiIds": [], "daysLate": {}, "oldestDays": None}
+
+
+RT5 = review_time.ReviewTime(5, review_time.BUSINESS)
+BALL_RT = Ball(user_id=NYA_USER_ID, overdue_by=review_time.REVIEW, review_time=RT5)
+
+
+def test_tally_overdue_summary_review_time():
+    # item() received = BASE_TIME + 1 day = 2026-11-02 (PT); ACC due ignored under review time
+    out = counts([item("r1", due="2026-11-19")], {}, PEOPLE, today=TODAY, ball=BALL_RT)
+    due = review_time.due_date(date(2026, 11, 2), RT5)
+    assert out["overdue"]["daysLate"] == {"r1": (TODAY - due).days}
+
+
+def test_tally_overdue_summary_review_time_without_received():
+    it = item("r1", due="2026-11-01")
+    out = counts([TallyItem(it.rfi, None)], {}, PEOPLE, today=TODAY, ball=BALL_RT)
+    assert out["overdue"]["count"] == 0
+
+
+def test_tally_overdue_summary_uses_row_key():
+    it = item("r1", due="2026-11-10")
+    out = counts([TallyItem(it.rfi, it.received_at, row_id="r1~2")], {}, PEOPLE,
+                 today=TODAY, ball=BALL)
+    assert out["overdue"]["rfiIds"] == ["r1~2"]
