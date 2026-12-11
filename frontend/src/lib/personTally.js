@@ -98,6 +98,13 @@ export function chipName(entry, noun = "RFIs") {
   return `${who}: ${entry?.awaiting ?? 0} awaiting${over}. Show these ${noun}`;
 }
 
+/** The late button's accessible name, with its visible words: "Ana Zhou (AZ): 1 late (overdue). Show these RFIs". */
+export function chipLateName(entry, noun = "RFIs") {
+  const marker = statusMarker(entry?.status);
+  const who = [entry?.label, marker].filter(Boolean).join(" ");
+  return `${who}: ${entry?.overdue ?? 0} late (overdue). Show these ${noun}`;
+}
+
 const days = (n) => `${n} ${n === 1 ? "day" : "days"}`;
 
 /** The headline's numbers; null without a person part. `awaiting` = the group less what others hold. */

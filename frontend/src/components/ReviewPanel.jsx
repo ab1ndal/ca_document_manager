@@ -6,6 +6,7 @@ import { Badge, NewStateBadge } from "@/components/Badges";
 import { reasonLabel, statusLabel } from "@/lib/labels";
 import { REVIEW_HEADING_ID } from "@/lib/focus";
 import { useItemKind } from "@/hooks/useItemKind";
+import { daysLateWords } from "@/lib/personTally";
 import { DEFAULT_KIND, numberLabel } from "@/lib/itemKinds";
 
 // The row's name in the page kind's words ("05887", "03 30 00-12 rev 1"; without a number:
@@ -20,6 +21,7 @@ function RowSummary({ row, onOpen }) {
       <div className="flex flex-wrap items-center gap-2">
         <span className="font-semibold text-slate-800">{numberOf(row, ui)}</span>
         <NewStateBadge state={row.newState} />
+        {Number.isInteger(row._daysLate) ? <span className="text-xs text-red-700 tabular-nums">{daysLateWords(row._daysLate)}</span> : null}
         {row.decisionStale ? (
           <Badge className="border-amber-200 bg-amber-50 text-amber-800" title={`The evidence changed since this ${ui.countOne} was decided`}>
             Signals changed

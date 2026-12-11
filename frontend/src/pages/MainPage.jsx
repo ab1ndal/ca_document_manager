@@ -954,6 +954,8 @@ export default function MainPage({
     [showTally, tallyFilter]
   );
   const inTally = useCallback((rows) => (tallyIds ? (rows || []).filter((r) => tallyIds.has(String(r?.id))) : rows), [tallyIds]);
+  // the Needs review list is narrowed by the same filter: its rows carry the days late too
+  const reviewRows = useMemo(() => withDaysLate(inTally(data?.review), overdueDays), [inTally, data?.review, overdueDays]);
   // what the filtered table (with "Back with NYA") and the review list show: the announced count
   const tallyShown = useMemo(() => {
     if (!tallyIds) return null;
@@ -1562,7 +1564,7 @@ export default function MainPage({
                   <ReviewPanel
                     open={reviewOpen}
                     onOpenChange={changeReviewOpen}
-                    review={inTally(data.review)}
+                    review={reviewRows}
                     accepted={inTally(acceptedRows)}
                     rejected={inTally(data.rejected)}
                     onDecide={v.decide}

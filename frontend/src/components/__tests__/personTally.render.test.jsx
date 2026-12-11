@@ -88,7 +88,7 @@ describe("PersonTally", () => {
     expect(az.getAttribute("aria-pressed")).toBe("true");
     expect(screen.getByText("Filtered: AZ (3)")).toBeTruthy();
     expect(screen.getByText("3 RFIs shown")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Ana Zhou (AZ): 1 overdue. Show these RFIs" }));
+    fireEvent.click(screen.getByRole("button", { name: "Ana Zhou (AZ): 1 late (overdue). Show these RFIs" }));
     expect(screen.getByTestId("shown").textContent).toBe("r2");
     fireEvent.click(screen.getByRole("button", { name: "Clear filter Ana Zhou (AZ)" }));
     expect(screen.getByTestId("shown").textContent).toBe("all");
@@ -210,13 +210,13 @@ describe("PersonTally", () => {
       await screen.findByRole("button", { name: /^Ana Zhou.*awaiting/ });
       expect(container.textContent).toContain("With NYA now: 9 · 5 awaiting");
       expect(container.textContent).not.toMatch(/ overdue \(past/);
-      expect(screen.queryByRole("button", { name: "Show overdue" })).toBeNull();
+      expect(screen.queryByRole("button", { name: /^\d+ overdue \(past / })).toBeNull();
     });
 
     it("Show overdue filters to the summary's RFIs with their days late", async () => {
       const spy = vi.fn();
       render(<Harness api={makeApi()} onFilterSpy={spy} />);
-      fireEvent.click(await screen.findByRole("button", { name: "Show overdue" }));
+      fireEvent.click(await screen.findByRole("button", { name: /^\d+ overdue \(past / }));
       expect(spy).toHaveBeenCalledWith(
         expect.objectContaining({ key: "overdue", overdue: true, short: "overdue", ids: ["r2"], daysLate: { r2: 5 } })
       );
@@ -226,7 +226,7 @@ describe("PersonTally", () => {
     it("a chip is one chip with its late part inside, filtering to that person's overdue RFIs", async () => {
       const spy = vi.fn();
       render(<Harness api={makeApi()} onFilterSpy={spy} />);
-      const late = await screen.findByRole("button", { name: "Ana Zhou (AZ): 1 overdue. Show these RFIs" });
+      const late = await screen.findByRole("button", { name: "Ana Zhou (AZ): 1 late (overdue). Show these RFIs" });
       const main = screen.getByRole("button", { name: AZ_CHIP });
       expect(main.textContent).toContain("3");
       expect(main.contains(late)).toBe(false);
@@ -236,16 +236,29 @@ describe("PersonTally", () => {
       expect(spy).toHaveBeenCalledWith(expect.objectContaining({ key: "p:p1", overdue: true, ids: ["r2"], daysLate: { r2: 5 } }));
     });
 
-    it("the change link shows only with canChangeOverdueBy", async () => {
+    it("the change link shows only with canChangeOverdueBy and overdue RFIs, beside the date name", async () => {
       const { unmount } = render(<Harness api={makeApi()} />);
       await screen.findByRole("button", { name: AZ_CHIP });
       expect(screen.queryByRole("link", { name: "change" })).toBeNull();
       unmount();
-      render(<Harness api={makeApi()} canChangeOverdueBy />);
+      const { container, unmount: u2 } = render(<Harness api={makeApi()} canChangeOverdueBy />);
       await screen.findByRole("button", { name: AZ_CHIP });
       const link = screen.getByRole("link", { name: "change" });
       expect(link.getAttribute("href")).toBe("?project=p1&page=setup#document-types");
       expect(link.className).toContain("ml-2"); // spaced from the headline text before it
+      expect(link.previousElementSibling.textContent).toMatch(/overdue \(past/);
+      u2();
+      const none = { ...ANSWER, person: { ...ANSWER.person, overdue: { count: 0, rfiIds: [], daysLate: {}, oldestDays: null } } };
+      render(<Harness api={makeApi(none)} canChangeOverdueBy />);
+      await screen.findByRole("button", { name: /^Ana Zhou.*awaiting/ });
+      expect(screen.queryByRole("link", { name: "change" })).toBeNull();
+      expect(container).toBeTruthy();
+    });
+
+    it("the headline button's accessible name is its visible words", async () => {
+      render(<Harness api={makeApi()} />);
+      const b = await screen.findByRole("button", { name: /^\d+ overdue \(past / });
+      expect(b.getAttribute("aria-label")).toBeNull();
     });
 
     it("a refresh with the same ids but new days late updates the filter's daysLate", async () => {
@@ -254,7 +267,7 @@ describe("PersonTally", () => {
       const api = { get: vi.fn() };
       api.get.mockResolvedValueOnce(ANSWER).mockResolvedValue(later);
       const { rerender } = render(<Harness api={api} onFilterSpy={spy} refreshKey={0} />);
-      fireEvent.click(await screen.findByRole("button", { name: "Show overdue" }));
+      fireEvent.click(await screen.findByRole("button", { name: /^\d+ overdue \(past / }));
       rerender(<Harness api={api} onFilterSpy={spy} refreshKey={1} />);
       await waitFor(() => expect(spy).toHaveBeenLastCalledWith(expect.objectContaining({ key: "overdue", ids: ["r2"], daysLate: { r2: 6 } })));
     });

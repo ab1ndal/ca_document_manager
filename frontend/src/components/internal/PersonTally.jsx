@@ -5,7 +5,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { columnTally } from "@/lib/api";
 import {
   ANSWERED_WORDS, COUNT_STATUS_PROMPT, TALLY_FAILED, TALLY_PREPARING, tallyInfo, TEAM_FOOTNOTE,
-  chipCount, chipName, chipShort, daysLateFor, daysLateSubset, filterIds, filterPillText, headlineParts, OVERDUE_FILTER_KEY, overdueWords, personChips, sharedRfis, readPicks, resolvePicks, shownText,
+  chipCount, chipLateName, chipName, chipShort, daysLateFor, daysLateSubset, filterIds, filterPillText, headlineParts, OVERDUE_FILTER_KEY, overdueWords, personChips, sharedRfis, readPicks, resolvePicks, shownText,
   statusMarker, statusParts, tallyColumns, tallyScope, writePicks,
 } from "@/lib/personTally";
 
@@ -78,7 +78,7 @@ function PersonChip({ entry, filter, onFilter, noun, scope, data }) {
           <button
             type="button"
             aria-pressed={lateOn}
-            aria-label={`${full}: ${entry.overdue} overdue. Show these ${noun}`}
+            aria-label={chipLateName(entry, noun)}
             onClick={() => pick(true)}
             className={`rounded-full px-1 focus-visible:outline-2 focus-visible:outline-sky-600 ${lateOn ? "bg-red-800 text-white" : "text-red-800 hover:bg-red-100"}`}
           >
@@ -223,7 +223,6 @@ export default function PersonTally({ api, projectId, viewId, viewCreatedAt = nu
               <button
                 type="button"
                 aria-pressed={filter?.key === OVERDUE_FILTER_KEY}
-                aria-label="Show overdue"
                 onClick={() =>
                   onFilter(
                     filter?.key === OVERDUE_FILTER_KEY
@@ -235,15 +234,15 @@ export default function PersonTally({ api, projectId, viewId, viewCreatedAt = nu
               >
                 {overdueWords(head.overdue, head.dueName, head.oldestDays ?? 0)}
               </button>
+              {canChangeOverdueBy ? (
+                <a
+                  href={`?project=${encodeURIComponent(projectId)}&page=setup#document-types`}
+                  className="ml-2 rounded-sm text-sky-800 underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-sky-600"
+                >
+                  change
+                </a>
+              ) : null}
             </>
-          ) : null}
-          {canChangeOverdueBy ? (
-            <a
-              href={`?project=${encodeURIComponent(projectId)}&page=setup#document-types`}
-              className="ml-2 rounded-sm text-sky-800 underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-sky-600"
-            >
-              change
-            </a>
           ) : null}
         </p>
       ) : null}

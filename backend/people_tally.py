@@ -121,8 +121,8 @@ def counts(items: list[TallyItem], values: dict[str, object], people: dict[str, 
     answeredWaiting, lead, rfiIds, overdueIds, answeredIds}], unassigned: {label, ...},
     unknown?: {label, ...}, answeredWaiting: {count, rfiIds}, overdue: {count, rfiIds,
     daysLate, oldestDays}}` (`overdue` = every overdue RFI once, whoever holds it, most late
-    first; `daysLate` = calendar days past the due day; no due date is sent). `values`: rfi id -> the
-    stored Person value; `people`: `people_map` of those ids. `rfiIds` are the awaiting
+    first; `daysLate` = calendar days past the due day; no due date is sent). `values`: rfi id ->
+    the stored Person value; `people`: `people_map` of those ids. `rfiIds` are the awaiting
     RFIs (the chip's number), `answeredIds` the answered-waiting ones (apart). People sorted
     by `sort_key` (shared with the dashboard's rows); inactive / left people kept with their
     status. `key` = `p<n>` in that order, local to this answer (no person id leaves the
