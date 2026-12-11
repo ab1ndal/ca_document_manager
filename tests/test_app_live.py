@@ -23,7 +23,7 @@ from backend.auth import User
 from fastapi.testclient import TestClient
 from tests import fixtures as fx
 from tests.fakes import InMemoryStore
-from tests.test_app import (AUTH, BASE, PM_AUTH, P, SETTINGS, USER, FakeValidator,
+from tests.test_app import (AUTH, BASE, OUTSIDER_AUTH, PM_AUTH, P, SETTINGS, USER, FakeValidator,
                             FakePool, _NoListener, make)
 from tests.test_app_conditions import EMPTY, new_view
 from tests.test_app_internal import col, list_on, rows
@@ -1063,3 +1063,154 @@ def test_cell_lock_per_revision_row(clock):
     c = acquire(e, view="sub-inc-3", item=row_key(SUB_ID, 1), column="engr", session=S4,
                 headers=PM_AUTH)
     assert c.status_code == 423, c.text
+
+
+# ====================================================================== presence
+
+def presence_url(view="inc-3"):
+    return f"{BASE}/views/{view}/presence"
+
+
+def post_presence(http, *, session=S1, headers=AUTH, view="inc-3", **body):
+    body.setdefault("item", R1)
+    body.setdefault("label", "05887")
+    body.setdefault("column", "nya:hot")
+    body.setdefault("where", "table")
+    return http.post(presence_url(view), headers=headers, json={"session": session, **body})
+
+
+def test_presence_reaches_other_streams_never_the_sender(env, fast):
+    with TestClient(env.app) as c:
+        with open_stream(c, session=S3, headers=PM_AUTH) as r:
+            s = Live(r)
+            s.until("hello")
+            assert post_presence(c, session=S3, headers=PM_AUTH).status_code == 204  # own
+            r2 = post_presence(c, session=S1, item=R1, column="title", label="05887")
+            assert r2.status_code == 204 and r2.content == b""
+            data, _ = s.until("presence")
+            assert data["entries"] == [{
+                "key": cl.session_hash(S1),
+                "person": cl.person_key(cl.holder_hash("oid-user|user@nya.com")),
+                "name": "Ursula", "item": R1, "label": "05887", "column": "title",
+                "where": "table", "otherTab": False}]
+            assert S1 not in json.dumps(s.seen)
+            assert post_presence(c, session=S1, leave=True, where=None, item=None,
+                                 label=None, column=None).status_code == 204
+            data, _ = s.until("presence")
+            assert data["entries"] == [{"key": cl.session_hash(S1), "leave": True}]
+
+
+def test_presence_snapshot_for_a_new_stream(env, fast):
+    with TestClient(env.app) as c:
+        assert post_presence(c, session=S1, where="panel", column=None).status_code == 204
+        with open_stream(c, session=S3, headers=PM_AUTH) as r:
+            s = Live(r)
+            assert s.next()[0] == "hello"
+            ev, data, _ = s.next()
+            assert ev == "presence" and data["snapshot"] is True
+            [entry] = data["entries"]
+            assert (entry["where"], entry["item"], entry["column"]) == ("panel", R1, None)
+
+
+def test_presence_only_stream_in_a_view_without_nya_columns(env, fast):
+    with TestClient(env.app) as c:
+        with open_stream(c, view="inc-2", session=S3, headers=PM_AUTH) as r:
+            s = Live(r)
+            hello, _ = s.until("hello")
+            assert hello["columns"] == [] and hello["locks"] == []
+            assert hello["coveredFrom"] is None
+            assert post_presence(c, view="inc-2", session=S1, column="title").status_code == 204
+            data, _ = s.until("presence")
+            assert [e["column"] for e in data["entries"]] == ["title"]
+            assert post_presence(c, view="inc-3", session=S1).status_code == 204
+            assert s.quiet() == []  # another view's presence never reaches this one
+
+
+def test_presence_refusals(env):
+    mine = new_view(env, AUTH, name="Mine only").json()
+    with TestClient(env.app) as c:
+        _refused(post_presence(c, session="short"), 400, "bad_session")
+        _refused(post_presence(c, view=mine["id"], session=S3, headers=PM_AUTH), 404,
+                 "not_found")
+        _refused(post_presence(c, view="nope"), 404, "not_found")
+        _refused(post_presence(c, headers=OUTSIDER_AUTH, session=S4), 403, "forbidden")
+        assert post_presence(c, headers={}).status_code == 401
+        for bad in ({"item": "has space"}, {"item": "x" * 97}, {"column": "a/b"},
+                    {"label": "x" * 41}, {"label": "two\nlines"}, {"label": ""},
+                    {"where": "sidebar"}, {"where": None}, {"session": "x" * 65}):
+            r = post_presence(c, **bad)
+            assert 400 <= r.status_code < 500, (bad, r.status_code)
+        assert env.app.state.live.stats().presence_in_1h == 0
+    env.app.state.settings = dataclasses.replace(SETTINGS, live_updates=False)
+    _refused(post_presence(env.http), 503, "live_off")
+
+
+def test_presence_rate_limited_per_session_still_204(env, monkeypatch):
+    with TestClient(env.app) as c:
+        hub = env.app.state.live
+        monkeypatch.setattr(hub, "_mono", lambda: 5000.0)  # no refill during the burst
+        codes = [post_presence(c).status_code for _ in range(cl.PRESENCE_RATE_PER_SECOND + 3)]
+        assert codes == [204] * (cl.PRESENCE_RATE_PER_SECOND + 3)
+        stats = hub.stats()
+        assert stats.presence_in_1h == cl.PRESENCE_RATE_PER_SECOND
+        assert stats.presence_dropped_1h == 3
+        assert post_presence(c, session=S2).status_code == 204  # its own bucket
+        assert hub.stats().presence_in_1h == cl.PRESENCE_RATE_PER_SECOND + 1
+
+
+def test_presence_never_prewarms_or_moves_generation(env, monkeypatch):
+    kicks: list = []
+    monkeypatch.setattr(env.app.state.registry, "kick_prewarm",
+                        lambda *a, **kw: kicks.append(a))
+    before = env.store.view_generation(P), env.store.internal_stamp(P)
+    with TestClient(env.app) as c:
+        assert post_presence(c).status_code == 204
+        assert post_presence(c, leave=True).status_code == 204
+    assert kicks == []
+    assert (env.store.view_generation(P), env.store.internal_stamp(P)) == before
+    assert runtime._NO_PREWARM.match("views/x/presence")
+
+
+def test_pg_publisher_notifies_on_a_request_connection():
+    executed: list = []
+
+    class Conn:
+        def execute(self, sql, params):
+            executed.append((sql, params))
+
+    class Pool:
+        def connection(self, timeout=None):
+            executed.append(("timeout", timeout))
+            from contextlib import nullcontext
+            return nullcontext(Conn())
+
+    app_mod._pg_publisher(Pool())("payload")
+    assert executed == [("timeout", app_mod.REQUEST_CHECKOUT_TIMEOUT),
+                        ("SELECT pg_notify(%s, %s)", (cl.CHANNEL, "payload"))]
+
+
+def test_postgres_hub_publishes_through_the_request_pool(monkeypatch, clock):
+    pools = _fake_pools(monkeypatch, clock)
+    monkeypatch.setattr(app_mod.live, "PgListener", _NoListener)
+    sent: list = []
+    monkeypatch.setattr(app_mod, "_pg_publisher",
+                        lambda pool: (lambda text: sent.append((pool, text))))
+    app = create_app(settings=SETTINGS, validator=FakeValidator(), sync_every=0)
+    with TestClient(app):
+        app.state.live.publish("x")
+        assert sent == [(app.state.pools["request"], "x")]
+    assert len(pools) == 4
+
+
+def test_presence_route_not_logged_when_ok(env, caplog):
+    route = "/api/projects/{pid}/views/{view}/presence"
+
+    def lines():
+        return [r for r in caplog.records if r.name == "backend.request"
+                and getattr(r, "data", {}).get("route") == route]
+
+    with TestClient(env.app) as c, caplog.at_level(logging.INFO, logger="backend.request"):
+        assert post_presence(c).status_code == 204
+        assert lines() == []
+        assert post_presence(c, session="short").status_code == 400  # failing: logged
+        assert [r.data["status"] for r in lines()] == [400]

@@ -294,3 +294,90 @@ def test_no_io_imports():
     src = pathlib.Path(cl.__file__).read_text(encoding="utf-8")
     for mod in ("psycopg", "fastapi", "starlette", "backend.app", "backend.pg_store"):
         assert not re.search(rf"^\s*(from|import)\s+{re.escape(mod)}\b", src, re.M), mod
+
+
+# ---------------------------------------------------------------- presence
+
+SESSION = "sessionAAAAAAAAAAAA1"
+
+
+def presence(**kw):
+    base = dict(project_id="p1", view_id="inc-3", session_hash=cl.session_hash(SESSION),
+                holder_hash=cl.holder_hash(KEY), name="Maria Lopez", item="r1~2",
+                label="4487.1 (reopened)", column="nya:hot", where="table", leave=False,
+                at_ms=1_700_000_000_000)
+    base.update(kw)
+    return cl.presence_notify(**base)
+
+
+def test_presence_constants():
+    assert cl.PRESENCE_TTL_SECONDS == 30
+    assert cl.PRESENCE_BATCH_SECONDS == 0.1
+    assert cl.PRESENCE_RATE_PER_SECOND == 8
+    assert cl.PRESENCE_LABEL_MAX == 40
+    assert cl.PRESENCE_WHERE == ("table", "panel")
+
+
+def test_presence_roundtrip_carries_hashes_only():
+    text = presence()
+    assert SESSION not in text and KEY not in text
+    p = cl.decode(text)
+    assert p["k"] == "presence" and p["p"] == "p1" and p["w"] == "inc-3"
+    assert p["s"] == cl.session_hash(SESSION) and len(p["s"]) == 16
+    assert (p["i"], p["e"], p["c"], p["x"], p["a"]) == (
+        "r1~2", "4487.1 (reopened)", "nya:hot", "table", 1_700_000_000_000)
+    assert "g" not in p
+
+
+def test_presence_without_cell_and_leave():
+    p = cl.decode(presence(item=None, label=None, column=None))
+    assert "i" not in p and "e" not in p and "c" not in p and p["x"] == "table"
+    leave = cl.decode(presence(item=None, label=None, column=None, where=None, leave=True,
+                               name=None))
+    assert leave["g"] == 1 and "x" not in leave
+
+
+def test_presence_refused_shapes():
+    with pytest.raises(ValueError):
+        presence(where="sidebar")
+    with pytest.raises(ValueError):
+        presence(where=None)  # not a leave: where is required
+    with pytest.raises(ValueError):
+        cl.encode("presence", p="p1", w="inc-3", s="a" * 16, h="b" * 16, x="table")  # no a
+    for bad in ('{"k":"presence","p":"p1","w":"v","s":"a","h":"b","a":1,"x":"nope"}',
+                '{"k":"presence","p":"p1","w":"v","s":"a","h":"b","a":"1","x":"table"}'):
+        assert cl.decode(bad) is None
+
+
+def test_presence_worst_case_under_cap():
+    text = presence(name="\U0001F600" * 120, label="\U0001F600" * 40, item="i" * 96,
+                    column="c" * 96, project_id="p" * 40, view_id="v" * 63)
+    assert len(text.encode()) < cl.PAYLOAD_MAX_BYTES
+    assert cl.decode(text)["n"] == "\U0001F600" * cl.PRESENCE_NAME_MAX
+
+
+def test_presence_input_checks():
+    assert cl.valid_presence_key("6f1c-uuid~2") and cl.valid_presence_key("nya:hot")
+    assert not cl.valid_presence_key("") and not cl.valid_presence_key("x" * 97)
+    assert not cl.valid_presence_key("has space")
+    assert cl.valid_label("4487.1 (reopened)") and cl.valid_label("03 30 00-12 rev 2")
+    assert not cl.valid_label("") and not cl.valid_label("x" * 41)
+    assert not cl.valid_label("bad\nline") and not cl.valid_label(5)
+
+
+def test_presence_json_for_viewer():
+    p = cl.decode(presence())
+    me = cl.holder_hash(KEY)
+    out = cl.presence_json(p, me)
+    assert out == {"key": cl.session_hash(SESSION), "person": cl.person_key(me),
+                   "name": "Maria Lopez", "item": "r1~2", "label": "4487.1 (reopened)",
+                   "column": "nya:hot", "where": "table", "otherTab": True}
+    other = cl.presence_json(p, cl.holder_hash("oid-2|x@nya.com"))
+    assert other["otherTab"] is False
+    assert me not in orjson.dumps(out).decode()
+    assert len(cl.person_key(me)) == 8 and cl.person_key(me) != me[:8]
+    nameless = cl.presence_json(cl.decode(presence(name=None, item=None, label=None,
+                                                   column=None)), None)
+    assert nameless["name"] == "A teammate" and nameless["item"] is None
+    leave = cl.decode(presence(where=None, leave=True))
+    assert cl.presence_json(leave, me) == {"key": cl.session_hash(SESSION), "leave": True}

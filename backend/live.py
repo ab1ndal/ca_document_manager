@@ -14,7 +14,15 @@ are reached only through `loop.call_soon_threadsafe` (`_deliver`).
 
 Queue items are `LiveEvent`s: `FRAME` (SSE bytes to write as is), `BYE` (write, then end the
 stream), and two markers the stream route acts on: `COLUMNS` (recompute the column set and send
-`columns{columns, columnsStamp}`) and `RECHECK` (re-run the access + visibility check now)."""
+`columns{columns, columnsStamp}`) and `RECHECK` (re-run the access + visibility check now).
+
+Presence (docs/superpowers/specs/2026-12-11-live-presence-design.md): every hub keeps the
+presence of every project and view it hears (`presence` notifies of all processes, also for
+projects without a local stream), in memory only, aged out after `PRESENCE_TTL_SECONDS`. Changes
+reach the view's local streams batched per `PRESENCE_BATCH_SECONDS` (latest per session, never
+the sender's own session); a new stream gets a snapshot queued at `subscribe` (only when someone
+is there: a client clears its presence at every `hello`); a closed stream's session gets a
+`leave`, published after the sweep grace unless the session came back on that view."""
 from __future__ import annotations
 
 import asyncio
@@ -73,6 +81,11 @@ class Subscriber:
     queue: asyncio.Queue
     loop: asyncio.AbstractEventLoop
     opened_at: datetime | None = None
+    session_hash: str = ""  # cl.session_hash(session): presence entries are keyed by it
+
+    def __post_init__(self):
+        if not self.session_hash:
+            self.session_hash = cl.session_hash(self.session)
 
     @classmethod
     def new(cls, *, pid: str, view_id: str, kind: str, session: str, user_key: str,
@@ -97,6 +110,10 @@ class HubStats:
     resyncs_1h: int
     overflows_1h: int
     enrich_failures_1h: int
+    presence_entries: int = 0
+    presence_in_1h: int = 0
+    presence_out_1h: int = 0
+    presence_dropped_1h: int = 0
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -194,8 +211,16 @@ class LiveHub:
                  max_streams: int = cl.LIVE_MAX_STREAMS,
                  max_sessions_per_user: int = cl.LIVE_MAX_SESSIONS_PER_USER,
                  listening: bool = True,
-                 listener_ok_at: Callable[[], datetime | None] | None = None):
+                 listener_ok_at: Callable[[], datetime | None] | None = None,
+                 publish: Callable[[str], None] | None = None,
+                 presence_batch_s: float = cl.PRESENCE_BATCH_SECONDS,
+                 mono: Callable[[], float] = time.monotonic):
         self.store = store
+        # sends a NOTIFY payload to every process (Postgres: pg_notify on a request
+        # connection); None = this process only (in-memory store, tests)
+        self._publish = publish or self.on_notify
+        self._presence_batch = presence_batch_s
+        self._mono = mono
         # whether the events of every other process reach this one (a `PgListener` is
         # LISTENing); while not, `subscribe` refuses (LiveBusy) and no stream is open
         self._listening = listening
@@ -219,6 +244,14 @@ class LiveHub:
         self._resyncs = _HourCounter()
         self._overflows = _HourCounter()
         self._enrich_failures = _HourCounter()
+        # (pid, view) -> session hash -> (presence payload, monotonic time heard)
+        self._presence: dict[tuple[str, str], dict[str, tuple[dict, float]]] = {}
+        self._presence_pending: dict[tuple[str, str], set[str]] = {}
+        self._presence_sweeping = False
+        self._buckets: dict[str, list[float]] = {}  # session hash -> [tokens, monotonic]
+        self._presence_in = _HourCounter()
+        self._presence_out = _HourCounter()
+        self._presence_dropped = _HourCounter()
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="live") \
             if enabled else None
         self._timers = _Timers(self._submit) if enabled else None
@@ -270,6 +303,14 @@ class LiveHub:
                 sub.opened_at = self._clock()
             self._subs.setdefault(sub.pid, set()).add(sub)
             self._count += 1
+            here = self._presence.get((sub.pid, sub.view_id), {})
+            snapshot = [cl.presence_json(payload, sub.user_hash)
+                        for sh, (payload, _) in sorted(here.items())
+                        if sh != sub.session_hash]
+        if snapshot:
+            with self._lock:
+                self._presence_out.add()
+            self._deliver(sub, _event("presence", {"entries": snapshot, "snapshot": True}))
         if replaced:
             bye = _event("bye", {"reason": "replaced"}, retry=cl.BYE_RETRY_MS, type_=BYE)
             for old in replaced:
@@ -298,6 +339,8 @@ class LiveHub:
             removed = self._remove(sub)
         if removed and self._timers is not None and not self._closed:
             self._later(self._sweep_delay, self._sweep, sub.session, sub.user_key)
+            self._later(self._sweep_delay, self._presence_close, sub.pid, sub.view_id,
+                        sub.session, sub.user_hash, self._now_ms())
 
     def _sweep(self, session: str, user_key: str) -> None:
         with self._lock:
@@ -312,6 +355,144 @@ class LiveHub:
             return
         if gone:
             logger.info("live: released %d cell lock(s) of a closed stream", len(gone))
+
+    # ------------------------------------------------------------ presence
+
+    def _now_ms(self) -> int:
+        return int(self._clock().timestamp() * 1000)
+
+    def publish(self, text: str) -> None:
+        """Send a NOTIFY payload to every process (this one included)."""
+        self._publish(text)
+
+    def publish_presence(self, *, pid: str, view_id: str, session: str, user_key: str,
+                         name: str | None, item: str | None, label: str | None,
+                         column: str | None, where: str | None, leave: bool) -> None:
+        """One tab's position (or leave) to every process; stamped with the hub's time."""
+        self.publish(cl.presence_notify(
+            project_id=pid, view_id=view_id, session_hash=cl.session_hash(session),
+            holder_hash=cl.holder_hash(user_key), name=name, item=item, label=label,
+            column=column, where=where, leave=leave, at_ms=self._now_ms()))
+
+    def allow_presence(self, session: str) -> bool:
+        """The per-session token bucket (`PRESENCE_RATE_PER_SECOND`, burst the same): False =
+        drop this update (counted)."""
+        rate = float(cl.PRESENCE_RATE_PER_SECOND)
+        now = self._mono()
+        key = cl.session_hash(session)
+        with self._lock:
+            tokens, last = self._buckets.get(key, (rate, now))
+            tokens = min(rate, tokens + (now - last) * rate)
+            if tokens < 1:
+                self._buckets[key] = [tokens, now]
+                self._presence_dropped.add()
+                return False
+            self._buckets[key] = [tokens - 1, now]
+            self._schedule_presence_sweep()
+            return True
+
+    def _schedule_presence_sweep(self) -> None:
+        """With the lock held: start the age-out pass loop unless it runs."""
+        if not self._presence_sweeping and self._timers is not None and not self._closed:
+            self._presence_sweeping = True
+            self._timers.call_later(cl.PRESENCE_SWEEP_SECONDS, self._presence_tick)
+
+    def _on_presence(self, payload: dict) -> None:
+        key = (payload["p"], payload["w"])
+        sh = payload["s"]
+        with self._lock:
+            self._presence_in.add()
+            entries = self._presence.get(key)
+            current = entries.get(sh) if entries else None
+            if current is not None and current[0]["a"] > payload["a"]:
+                return  # older than what is held (a late leave of a closed stream)
+            if payload.get("g") == 1:
+                if current is None:
+                    return
+                del entries[sh]
+                if not entries:
+                    del self._presence[key]
+            else:
+                self._presence.setdefault(key, {})[sh] = (payload, self._mono())
+                self._schedule_presence_sweep()
+            start = self._mark_presence(key, sh)
+        if start:
+            self._later(self._presence_batch, self._presence_flush, key)
+
+    def _mark_presence(self, key: tuple[str, str], sh: str) -> bool:
+        """With the lock held: note a changed entry of a view watched here; True = a new batch
+        (the caller schedules its flush)."""
+        if not any(s.view_id == key[1] for s in self._subs.get(key[0], ())):
+            return False
+        pending = self._presence_pending.get(key)
+        if pending is None:
+            self._presence_pending[key] = {sh}
+            return True
+        pending.add(sh)
+        return False
+
+    def _presence_flush(self, key: tuple[str, str]) -> None:
+        """Worker: one `presence{entries}` per local stream of the view, the latest state of
+        each changed session (gone = leave), never the stream's own session."""
+        with self._lock:
+            changed = self._presence_pending.pop(key, None)
+            if not changed:
+                return
+            held = self._presence.get(key, {})
+            items = [(sh, held[sh][0] if sh in held else None) for sh in sorted(changed)]
+        for sub in self._targets(key[0], lambda s: s.view_id == key[1]):
+            entries = [cl.presence_json(p, sub.user_hash) if p is not None
+                       else {"key": sh, "leave": True}
+                       for sh, p in items if sh != sub.session_hash]
+            if entries:
+                with self._lock:
+                    self._presence_out.add()
+                self._deliver(sub, _event("presence", {"entries": entries}))
+
+    def presence_sweep(self) -> None:
+        """Drop entries not refreshed for `PRESENCE_TTL_SECONDS` (their watchers get a leave)
+        and token buckets idle for a minute."""
+        now = self._mono()
+        flush: list[tuple[str, str]] = []
+        with self._lock:
+            for key in list(self._presence):
+                entries = self._presence[key]
+                for sh in [sh for sh, (_, at) in entries.items()
+                           if now - at >= cl.PRESENCE_TTL_SECONDS]:
+                    del entries[sh]
+                    if self._mark_presence(key, sh):
+                        flush.append(key)
+                if not entries:
+                    del self._presence[key]
+            for sh in [sh for sh, (_, at) in self._buckets.items() if now - at >= 60]:
+                del self._buckets[sh]
+        for key in flush:
+            self._later(self._presence_batch, self._presence_flush, key)
+
+    def _presence_tick(self) -> None:
+        self.presence_sweep()
+        with self._lock:
+            self._presence_sweeping = False
+            if self._presence or self._buckets:
+                self._schedule_presence_sweep()
+
+    def _presence_close(self, pid: str, view_id: str, session: str, user_hash: str,
+                        closed_ms: int) -> None:
+        """Worker, the sweep grace after a stream closed: publish the session's leave on that
+        view, unless the session streams that view here again or its entry is newer than the
+        close (it came back through another process) or gone."""
+        sh = cl.session_hash(session)
+        with self._lock:
+            if any(s.session == session and s.view_id == view_id
+                   for s in self._subs.get(pid, ())):
+                return
+            held = self._presence.get((pid, view_id), {}).get(sh)
+            if held is None or held[0]["a"] > closed_ms:
+                return
+        self.publish(cl.presence_notify(
+            project_id=pid, view_id=view_id, session_hash=sh, holder_hash=user_hash,
+            name=None, item=None, label=None, column=None, where=None, leave=True,
+            at_ms=closed_ms))
 
     # ------------------------------------------------------------ notify
 
@@ -329,6 +510,9 @@ class LiveHub:
         if payload is None:
             return
         pid, kind = payload["p"], payload["k"]
+        if kind == "presence":  # held for every project, watched here or not
+            self._on_presence(payload)
+            return
         with self._lock:
             if pid not in self._subs:
                 return  # nobody here watches that project: no read, no work
@@ -450,6 +634,9 @@ class LiveHub:
         reconnects with its cursor, after the listener is back, and catches up there."""
         with self._lock:
             self._listening = False
+            # re-learned from the heartbeats once the listener is back (no catch-up)
+            self._presence.clear()
+            self._presence_pending.clear()
         self._end_all("listener_down")
 
     def on_reconnect(self, since: datetime) -> None:
@@ -571,7 +758,11 @@ class LiveHub:
                             per_project={p: len(s) for p, s in self._subs.items()},
                             events_1h=self._events.total(), resyncs_1h=self._resyncs.total(),
                             overflows_1h=self._overflows.total(),
-                            enrich_failures_1h=self._enrich_failures.total())
+                            enrich_failures_1h=self._enrich_failures.total(),
+                            presence_entries=sum(len(e) for e in self._presence.values()),
+                            presence_in_1h=self._presence_in.total(),
+                            presence_out_1h=self._presence_out.total(),
+                            presence_dropped_1h=self._presence_dropped.total())
 
 
 def _clear(q: asyncio.Queue) -> None:
