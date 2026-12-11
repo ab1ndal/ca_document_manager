@@ -19,27 +19,60 @@ Spec `docs/superpowers/specs/2026-12-11-autofill-columns-design.md`, plan
 - Writes are written by "Auto-fill" (audit `internal_values_bulk_set` for fills,
   `internal_values_autofill_updated` for updates). Nothing moves the view caches.
 
-## Rollout (per project)
+## Rollout (UCSF, project `b473ef72-b524-429c-bb7e-a657af7433ea`)
 
-1. Deploy (migration 32 runs at startup; expand only).
-2. **Excel import first**, so the log's hand-typed values are person values the rule never
-   overwrites:
+Run every CLI from a worktree of the deployed `main` (never a branch whose migrations live
+lacks), against live only on purpose: `ENV_FILE=.env.production PG_ALLOW_REMOTE=1`. The log
+copy is git-ignored (`backups/INC3-log-2026-12-11.xlsx`).
+
+1. **Deploy 2.16.0** (migration 32 runs at startup; expand only). Check `/api/health`.
+2. **SSK# becomes a Files column.** Project setup -> NYA columns: archive the empty Text column
+   "SSK#" (values kept; it holds none), then create a project Files column "SSK#" with
+   "Fill automatically: ACC attachments whose name contains SSK". The whole-column pass runs in
+   the background under the sync lock (waits up to 5 min); the audit log shows the bulk fill.
+3. **Dry run of the log import** (writes nothing), one run for every mapped column
+   (`docs/mappings/inc3-log-backfill-19361.json`; the INC 3 columns are found in the view
+   named "INC 3", the rest at project scope):
 
    ```bash
-   python -m backend.log_text_import_cli --project <id> --xlsx <log.xlsx>            # dry run
-   python -m backend.log_text_import_cli --project <id> --xlsx <log.xlsx> --confirm --by <upn>
+   ENV_FILE=.env.production PG_ALLOW_REMOTE=1 python -m backend.log_text_import_cli \
+     --project <id> --xlsx backups/INC3-log-2026-12-11.xlsx \
+     --mapping docs/mappings/inc3-log-backfill-19361.json --create-column > backups/import-dry.json
    ```
 
-   Defaults: sheet `RFIs`, header "Detail Ref", column "Reference detail" (a project-scope
-   Text column; create it first if missing). Review the dry run: `conflictsStored` (a
-   different value already stored), `tooLong`, `numberMatchesSeveralRfis` and the round lists
-   are never written; exit 1 = something listed. Re-running is safe (empty cells only).
-   With the import's `--by` the cells count as written by that person.
-3. **Then turn the rule on** for "Reference detail" (Detail references) and, if wanted, a Files
-   column (e.g. "SSK#", contains "SSK"). The whole-column pass runs in the background under
-   the project's sync lock (waits up to 5 min); check the audit log for the bulk fill.
-4. INC 3 log export: "Detail Ref" reads the "Reference detail" column. "SSK#" comes from the
-   view's Files column when it has one (even blank), else from the attachment names as before.
+   Per column: `wouldWrite`, `alreadySame`, `alreadyDifferent` (never written), `unparseable`
+   (cleaning refused: listed, never written), `skipped` (Detail Ref 1509.2, 4739),
+   `notesAsWritten` (Drawing / Spec Impact notes written as typed), `notFound` /
+   `voidDraftPrivateOrDeleted`, round lists. "Critical enough to merit R&R" says
+   `would create`. Exit 1 = something listed: review it, it is not an error by itself.
+4. **The user OKs the dry run** (send the counts and lists, RFI numbers only).
+5. **Confirm** (creates the R&R yes/no column, audited, then fills empty cells only as the
+   operator; one `log_text_import` audit):
+
+   ```bash
+   ENV_FILE=.env.production PG_ALLOW_REMOTE=1 python -m backend.log_text_import_cli \
+     --project <id> --xlsx backups/INC3-log-2026-12-11.xlsx \
+     --mapping docs/mappings/inc3-log-backfill-19361.json --create-column \
+     --confirm --by <upn> > backups/import-confirm.json
+   ```
+
+   Re-running is safe (empty cells only); `locked` cells (someone editing) are listed: run
+   again later.
+6. **Turn on the "Reference detail" rule** (Edit column -> Fill automatically: Detail
+   references). It fills cells the log left empty; imported cells are person-written, so new
+   finds show as "+N" suggestions (Add / dismiss in the cell or the detail panel).
+7. **SSK# check report** (read only):
+
+   ```bash
+   ENV_FILE=.env.production PG_ALLOW_REMOTE=1 python -m backend.log_text_import_cli \
+     --project <id> --xlsx backups/INC3-log-2026-12-11.xlsx --ssk-check > backups/ssk-check.json
+   ```
+
+   Per RFI number: `match`, `differ` (only in log / only in ACC), `onlyInLog`, `onlyInAcc`.
+   Hand the lists to the team; nothing is written.
+
+INC 3 log export: "Detail Ref" reads the "Reference detail" column; "SSK#" comes from the
+view's Files column when it has one (even blank), else from the attachment names as before.
 
 ## Rollback
 
