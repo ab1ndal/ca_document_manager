@@ -2,7 +2,7 @@
 // The real AG Grid, mounted: header filter on an NYA column, Enter / click opening the RFI,
 // the "Back with NYA" pill and toolbar filter, and a cut note read in full before editing.
 import React from "react";
-import { describe, it, expect, afterEach, beforeAll, vi } from "vitest";
+import { describe, it, expect, afterEach, beforeAll, onTestFinished, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import RFITable from "../RFITable.jsx";
 import { BACK_PILL } from "@/lib/internalEditing";
@@ -110,6 +110,10 @@ describe("RFITable on a mounted grid", () => {
   });
 
   it("one click on a Choice cell opens its option list at once", async () => {
+    // jsdom has no layout (offsetParent is always null): the list is placed against the body
+    const offsetParent = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetParent");
+    Object.defineProperty(HTMLElement.prototype, "offsetParent", { configurable: true, get: () => document.body });
+    onTestFinished(() => Object.defineProperty(HTMLElement.prototype, "offsetParent", offsetParent));
     const { grid } = mount({ canEditInternal: true, onOpenRfi: vi.fn(), fields: [FIELDS[0], FIELDS[2]], data: [ROWS[0]] });
     fireEvent.click(await screen.findByText("In review"), { detail: 1 });
     await waitFor(() => expect(grid().getEditingCells()).toHaveLength(1));
