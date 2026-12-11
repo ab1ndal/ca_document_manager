@@ -787,3 +787,297 @@ def test_memory_listener_stop_silences(store, clock):
     listener.stop()
     _lk_save(store, col, "r1", "y", 1)
     assert [cl.decode(t)["k"] for t in got if cl.decode(t)["k"] == "cell"] == ["cell"]
+
+
+# ---------------------------------------------------------------- presence
+
+
+class _Mono:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+def _here(hub, *, session=S_A, key=LK_A, view="inc-3", item="r1", column="nya:hot",
+          name="Ann", leave=False, pid=P, label="05887"):
+    hub.publish_presence(pid=pid, view_id=view, session=session, user_key=key, name=name,
+                         item=None if leave else item, label=None if leave else label,
+                         column=None if leave else column,
+                         where=None if leave else "table", leave=leave)
+
+
+def _presence_frames(events) -> list[dict]:
+    return [_frame_data(e) for e in events if e.name == "presence"]
+
+
+def test_presence_reaches_same_view_others_not_sender_or_other_views(make_hub):
+    hub = make_hub(presence_batch_s=0)
+
+    async def body():
+        sender = _sub(session=S_A, key=LK_A, columns=())
+        other_tab = _sub(session=S_A2, key=LK_A, columns=())
+        bo = _sub(session=S_B, key=LK_B, columns=())
+        elsewhere = _sub(session=S_C, key=LK_C, view="inc-2", columns=())
+        for s in (sender, other_tab, bo, elsewhere):
+            hub.subscribe(s)
+        _here(hub)
+        (ev,) = await _take(bo)
+        assert ev.name == "presence"
+        [entry] = _frame_data(ev)["entries"]
+        assert entry == {"key": cl.session_hash(S_A), "person": cl.person_key(cl.holder_hash(LK_A)),
+                         "name": "Ann", "item": "r1", "label": "05887", "column": "nya:hot",
+                         "where": "table", "otherTab": False}
+        assert "snapshot" not in _frame_data(ev)
+        (mine,) = await _take(other_tab)
+        assert _frame_data(mine)["entries"][0]["otherTab"] is True
+        await _quiet(sender, elsewhere)
+
+    _run(body())
+
+
+def test_presence_batched_latest_per_session(make_hub):
+    hub = make_hub(presence_batch_s=0.1)
+
+    async def body():
+        bo = _sub(session=S_B, key=LK_B, columns=())
+        hub.subscribe(bo)
+        for item in ("r1", "r2", "r3"):
+            _here(hub, item=item)
+        _here(hub, session=S_C, key=LK_C, name="Cy", item="r9")
+        events = await _drain(bo, wait=0.4)
+        [frame] = _presence_frames(events)
+        assert sorted((e["name"], e["item"]) for e in frame["entries"]) == [
+            ("Ann", "r3"), ("Cy", "r9")]
+
+    _run(body())
+
+
+def test_presence_kept_without_local_stream_and_snapshotted(make_hub):
+    hub = make_hub(presence_batch_s=0)
+
+    async def body():
+        _here(hub)  # nobody here watches P yet
+        _here(hub, session=S_B, key=LK_B, name="Bo", view="inc-2")
+        assert hub.stats().presence_entries == 2
+        me = _sub(session=S_C, key=LK_C, columns=())
+        hub.subscribe(me)
+        (ev,) = await _take(me)
+        data = _frame_data(ev)
+        assert data["snapshot"] is True
+        assert [(e["name"], e["item"]) for e in data["entries"]] == [("Ann", "r1")]
+        # own session left out of its snapshot; nobody else there: no snapshot frame at all
+        alone = _sub(session=S_B, key=LK_B, view="inc-2", columns=())
+        hub.subscribe(alone)
+        await _quiet(alone)
+
+    _run(body())
+
+
+def test_presence_positions_never_dropped_by_another_clock(make_hub, clock):
+    """`a` comes from the clock of the process that served the post: a later position stamped
+    by a slower clock still replaces the held one; only leaves are compared by time."""
+    hub = make_hub(presence_batch_s=0)
+    _here(hub, item="r1")
+    clock.advance(seconds=-2)  # the next post served by a process 2 s behind
+    _here(hub, item="r2")
+    [(payload, _)] = hub._presence[(P, "inc-3")].values()
+    assert payload["i"] == "r2"
+
+
+def test_presence_leave_only_by_its_holder(make_hub):
+    hub = make_hub(presence_batch_s=0)
+    _here(hub)
+    _here(hub, key=LK_B, leave=True)  # someone else naming that session
+    assert hub.stats().presence_entries == 1
+    assert hub.holds_presence(P, "inc-3", S_A, LK_A) is True
+    assert hub.holds_presence(P, "inc-3", S_A, LK_B) is False
+    _here(hub, leave=True)
+    assert hub.stats().presence_entries == 0
+
+
+def test_presence_snapshot_queued_under_the_hub_lock(make_hub):
+    """The snapshot is queued before the lock is let go, so a batch flushed meanwhile (a leave)
+    always lands after it (the client replaces its state with a snapshot: no ghost)."""
+    hub = make_hub(presence_batch_s=0)
+    _here(hub)
+    seen: list = []
+    real = hub._deliver
+
+    def deliver(sub, ev):
+        if ev.name == "presence":
+            seen.append(hub._lock.locked())
+        real(sub, ev)
+
+    hub._deliver = deliver
+
+    async def body():
+        hub.subscribe(_sub(session=S_B, key=LK_B, columns=()))
+
+    _run(body())
+    assert seen == [True]
+
+
+def test_presence_age_out_sends_leave(make_hub):
+    mono = _Mono()
+    hub = make_hub(presence_batch_s=0, mono=mono)
+
+    async def body():
+        bo = _sub(session=S_B, key=LK_B, columns=())
+        hub.subscribe(bo)
+        _here(hub)
+        await _take(bo)
+        mono.t += cl.PRESENCE_TTL_SECONDS - 1
+        hub.presence_sweep()
+        await _quiet(bo)
+        mono.t += 1
+        hub.presence_sweep()
+        (ev,) = await _take(bo)
+        assert _frame_data(ev)["entries"] == [{"key": cl.session_hash(S_A), "leave": True}]
+        assert hub.stats().presence_entries == 0
+
+    _run(body())
+
+
+def test_presence_leave_and_stale_leave(make_hub, clock):
+    hub = make_hub(presence_batch_s=0)
+
+    async def body():
+        bo = _sub(session=S_B, key=LK_B, columns=())
+        hub.subscribe(bo)
+        stale = cl.presence_notify(project_id=P, view_id="inc-3",
+                                   session_hash=cl.session_hash(S_A),
+                                   holder_hash=cl.holder_hash(LK_A), name=None, item=None,
+                                   label=None, column=None, where=None, leave=True,
+                                   at_ms=hub._now_ms())
+        clock.advance(seconds=1)
+        _here(hub)
+        await _take(bo)
+        hub.publish(stale)  # a leave from before the entry's last update: ignored
+        await _quiet(bo)
+        assert hub.stats().presence_entries == 1
+        _here(hub, leave=True)
+        (ev,) = await _take(bo)
+        assert _frame_data(ev)["entries"] == [{"key": cl.session_hash(S_A), "leave": True}]
+        assert hub.stats().presence_entries == 0
+
+    _run(body())
+
+
+def test_presence_stream_close_publishes_leave_unless_back(make_hub, clock):
+    hub = make_hub(presence_batch_s=0, sweep_delay_s=0.2)
+
+    async def body():
+        bo = _sub(session=S_B, key=LK_B, columns=())
+        hub.subscribe(bo)
+        ann = _sub(session=S_A, key=LK_A, columns=())
+        hub.subscribe(ann)
+        _here(hub)
+        await _take(bo)
+        clock.advance(seconds=1)
+        hub.unsubscribe(ann)
+        again = _sub(session=S_A, key=LK_A, columns=())  # a reconnect within the grace
+        hub.subscribe(again)
+        await _quiet(bo, wait=0.4)
+        assert hub.stats().presence_entries == 1
+        hub.unsubscribe(again)
+        (ev,) = await _take(bo)
+        assert _frame_data(ev)["entries"] == [{"key": cl.session_hash(S_A), "leave": True}]
+
+    _run(body())
+
+
+def test_presence_close_skipped_when_refreshed_after_close(make_hub, clock):
+    hub = make_hub(presence_batch_s=0, sweep_delay_s=0.2)
+    published = []
+    real = hub._publish
+    hub._publish = lambda text: published.append(cl.decode(text)) or real(text)
+
+    async def body():
+        ann = _sub(session=S_A, key=LK_A, columns=())
+        hub.subscribe(ann)
+        _here(hub)
+        hub.unsubscribe(ann)
+        clock.advance(seconds=1)
+        _here(hub)  # back through another process: newer than the close
+        await asyncio.sleep(0.4)
+
+    _run(body())
+    assert [p.get("g") for p in published] == [None, None]
+    assert hub.stats().presence_entries == 1
+
+
+def test_presence_listener_down_clears(make_hub):
+    hub = make_hub(presence_batch_s=0)
+    _here(hub)
+    assert hub.stats().presence_entries == 1
+    hub.on_listener_down()
+    assert hub.stats().presence_entries == 0
+
+
+def test_presence_rate_limit_per_session(make_hub):
+    mono = _Mono()
+    hub = make_hub(mono=mono)
+    allowed = [hub.allow_presence(S_A, LK_A) for _ in range(cl.PRESENCE_RATE_PER_SECOND + 3)]
+    assert allowed.count(True) == cl.PRESENCE_RATE_PER_SECOND
+    assert hub.allow_presence(S_A2, LK_A) is True  # its own session bucket, same user
+    mono.t += 0.25
+    assert [hub.allow_presence(S_A, LK_A) for _ in range(3)] == [True, True, False]
+    stats = hub.stats()
+    assert stats.presence_dropped_1h == 4
+    mono.t += 61
+    hub.presence_sweep()
+    assert hub._buckets == {}
+
+
+def test_presence_rate_limit_per_user_across_rotating_sessions(make_hub):
+    """A client inventing a new session id per update gets no more than the user bucket."""
+    mono = _Mono()
+    hub = make_hub(mono=mono)
+    n = cl.PRESENCE_USER_RATE_PER_SECOND + 5
+    allowed = [hub.allow_presence(f"rotating-session-{i:06d}", LK_A) for i in range(n)]
+    assert allowed.count(True) == cl.PRESENCE_USER_RATE_PER_SECOND
+    assert hub.allow_presence("rotating-session-other", LK_B) is True  # another person
+    assert hub.stats().presence_dropped_1h == 5
+
+
+def test_presence_entries_capped_per_user_and_view(make_hub):
+    """Every process keeps at most PRESENCE_MAX_PER_USER_VIEW entries of one person in a view;
+    a new one drops their oldest (watchers get its leave), others' entries stay."""
+    mono = _Mono()
+    hub = make_hub(presence_batch_s=0, mono=mono)
+    cap = cl.PRESENCE_MAX_PER_USER_VIEW
+
+    async def body():
+        bo = _sub(session=S_B, key=LK_B, columns=())
+        hub.subscribe(bo)
+        _here(hub, session=S_C, key=LK_C, name="Cy")
+        sessions = [f"flood-session-{i:06d}" for i in range(cap + 2)]
+        for s in sessions:
+            mono.t += 1
+            _here(hub, session=s)
+        assert hub.stats().presence_entries == cap + 1  # Ann's cap + Cy
+        events = await _drain(bo, wait=0.3)
+        leaves = {e["key"] for f in _presence_frames(events) for e in f["entries"]
+                  if e.get("leave")}
+        assert leaves == {cl.session_hash(s) for s in sessions[:2]}
+        held = hub._presence[(P, "inc-3")]
+        assert cl.session_hash(S_C) in held
+        assert {cl.session_hash(s) for s in sessions[2:]} <= set(held)
+
+    _run(body())
+
+
+def test_presence_stats_in_out(make_hub):
+    hub = make_hub(presence_batch_s=0)
+
+    async def body():
+        bo = _sub(session=S_B, key=LK_B, columns=())
+        hub.subscribe(bo)
+        _here(hub)
+        await _take(bo)
+
+    _run(body())
+    stats = hub.stats()
+    assert (stats.presence_in_1h, stats.presence_out_1h, stats.presence_entries) == (1, 1, 1)

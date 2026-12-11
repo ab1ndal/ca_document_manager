@@ -291,7 +291,9 @@ def test_admin_health_live_without_hub(env):
     body = _live_health(env.http)
     assert body == {"enabled": False, "listener": "stopped", "lastNotifyAgoS": None,
                     "subscribers": 0, "perProject": {}, "events1h": 0, "resyncs1h": 0,
-                    "overflow1h": 0, "enrichFailures1h": 0, "locksActive": 0,
+                    "overflow1h": 0, "enrichFailures1h": 0, "presenceEntries": 0,
+                    "presenceIn1h": 0, "presenceOut1h": 0, "presenceDropped1h": 0,
+                    "locksActive": 0,
                     "notifyQueueUsage": None}
 
 
@@ -315,6 +317,17 @@ def test_admin_health_live_counts_streams_locks_and_events(lenv, clock, monkeypa
     assert body["lastNotifyAgoS"] == 3
     assert body["resyncs1h"] == 0 and body["overflow1h"] == 0
     assert body["notifyQueueUsage"] is None  # Postgres only
+
+
+def test_admin_health_live_presence_counters(lenv):
+    from fastapi.testclient import TestClient
+    from tests.test_app_live import post_presence
+
+    with TestClient(lenv.app) as c:
+        assert post_presence(c).status_code == 204
+        body = _live_health(c)
+    assert body["presenceEntries"] == 1 and body["presenceIn1h"] == 1
+    assert body["presenceOut1h"] == 0 and body["presenceDropped1h"] == 0
 
 
 def test_admin_health_live_part_failure_is_contained(env, monkeypatch):

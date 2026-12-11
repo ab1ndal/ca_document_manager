@@ -134,6 +134,10 @@ def live_health(app) -> dict:
             "resyncs1h": stats.resyncs_1h if stats else 0,
             "overflow1h": stats.overflows_1h if stats else 0,
             "enrichFailures1h": stats.enrich_failures_1h if stats else 0,
+            "presenceEntries": stats.presence_entries if stats else 0,
+            "presenceIn1h": stats.presence_in_1h if stats else 0,
+            "presenceOut1h": stats.presence_out_1h if stats else 0,
+            "presenceDropped1h": stats.presence_dropped_1h if stats else 0,
             "locksActive": db.get("locksActive"),
             "notifyQueueUsage": db.get("notifyQueueUsage")}
 

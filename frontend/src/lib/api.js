@@ -427,6 +427,14 @@ export const takeOverCellLock = (api, viewId, { itemId, columnId, session }, opt
 export const cellLocks = (api, viewId, session, opts) =>
   api.get(session ? `${locksPath(viewId)}?session=${encodeURIComponent(session)}` : locksPath(viewId), opts);
 
+/**
+ * This tab's position in the view (live presence; 204, nothing stored). Positions: a short
+ * deadline (the next send or heartbeat repeats it). A `leave` on `pagehide`: keepalive, no
+ * deadline, the last token the api used (no async token call).
+ */
+export const sendPresence = (api, viewId, body, opts) =>
+  api.postNoContent(`${viewPath(viewId)}/presence`, body, { timeoutMs: 5000, ...opts });
+
 /** The absolute URL of the view's live stream for this tab (`since` is added by the reader). */
 export const liveUrl = (api, viewId, session) =>
   api.url(`${viewPath(viewId)}/live?session=${encodeURIComponent(session)}`);
