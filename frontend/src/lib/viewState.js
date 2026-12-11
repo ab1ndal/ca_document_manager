@@ -78,10 +78,12 @@ function patchInternal(data, rfiId, key, value, version, { clearEarlier = false 
         row._internalTrunc = r._internalTrunc.filter((k) => k !== key);
       }
       if (clearEarlier && Array.isArray(r._earlierRound)) row._earlierRound = r._earlierRound.filter((k) => k !== key);
-      // auto-fill suggestions the new value now holds are gone (an added "+N" too)
+      // auto-fill suggestions the new value now holds are gone (an added "+N" too); a cleared
+      // cell has none (the server offers them on a person's value only; null names no type)
       if (r._suggest?.[key]) {
         const type = Array.isArray(value) ? "files" : "text";
-        row._suggest = withSuggest(r._suggest, key, remainingSuggestions({ type }, value, r._suggest[key]));
+        const left = value == null ? [] : remainingSuggestions({ type }, value, r._suggest[key]);
+        row._suggest = withSuggest(r._suggest, key, left);
       }
       return row;
     });

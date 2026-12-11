@@ -32,4 +32,18 @@ describe("auto-fill suggestions in the view state", () => {
     });
     expect(s.data.items[0]._suggest[K]).toEqual(["2/S2"]);
   });
+
+  it("a cleared cell keeps no suggestion (a Files cell too)", () => {
+    const s0 = viewReducer(initialViewState, { type: "load/start", reqId: 1, view: "v" });
+    const f = { src: "acc", ref: "r1", name: "SSK-01.pdf" };
+    const s1 = viewReducer(s0, {
+      type: "load/success",
+      reqId: 1,
+      data: { items: [{ id: "a", [K]: [{ src: "acc", ref: "r0", name: "x.pdf" }], _internal: { [K]: 1 }, _suggest: { [K]: [f] } }], review: [], rejected: [] },
+    });
+    const s = viewReducer(s1, {
+      type: "internal/settled", rfiId: "a", key: K, viewGen: s1.viewGen, result: { value: null, version: 2 },
+    });
+    expect(s.data.items[0]._suggest?.[K]).toBeUndefined();
+  });
 });
