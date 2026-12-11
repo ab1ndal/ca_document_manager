@@ -739,6 +739,7 @@ def test_unconfirmed_round_logs_lead_incremental_crawls_only(clock, monkeypatch)
     """A reopened RFI whose current round only the sync saw leads the incremental crawl's
     reserved slots (its log confirms the round); full crawls / backfills keep their order."""
     from backend.rfi_rounds import RfiRound
+    monkeypatch.setattr(sync, "CRAWL_CHUNK", 1)  # one RFI at a time: deterministic order
     target = fx.make_rfi(status="closed")
     store, acc = make_env(clock, [target])
     run_sync(acc, store, PID, "full", now=clock, expect_platform=NO_PICK_CHECK)

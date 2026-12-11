@@ -173,6 +173,7 @@ def test_activity_names_never_override_export(clock):
 
 def test_activity_crawl_capped_nya_first_then_newest(clock, monkeypatch):
     monkeypatch.setattr(sync, "FULL_ACTIVITY_MAX_RFIS", 2)
+    monkeypatch.setattr(sync, "CRAWL_CHUNK", 1)  # one RFI at a time: deterministic order
     others = [fx.make_rfi(status="closed", assignedTo=[{"id": fx.OTHER_USER_ID, "type": "user"}])
               for _ in range(3)]
     mine = fx.make_rfi()  # oldest createdAt/updatedAt of the lot? make it older explicitly
