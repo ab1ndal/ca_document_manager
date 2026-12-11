@@ -189,3 +189,38 @@ describe("InternalColumnDialog (edit)", () => {
     expect(onArchive).toHaveBeenCalled();
   });
 });
+
+describe("InternalColumnDialog: Fill automatically", () => {
+  const save = async () => {
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    });
+  };
+
+  it("turns the detail references rule on for a project Text column", async () => {
+    const ref = { id: "rd", key: "nya:rd", name: "Reference detail", type: "text", scope: "project", version: 1, options: [] };
+    const p = open({ mode: "edit", column: ref });
+    expect(document.body.textContent).toContain("Cells people edited are never changed");
+    fireEvent.click(screen.getByRole("checkbox", { name: /Detail references from the title/ }));
+    await save();
+    expect(p.onSubmit).toHaveBeenCalledWith({ autofill: { rule: "detail_refs" } });
+  });
+
+  it("a Files column takes the name filter; turning it off sends null", async () => {
+    const ssk = { id: "ssk", key: "nya:ssk", name: "SSK#", type: "files", scope: "project", version: 3, options: [], autofill: { rule: "attachments", v: 1, contains: "SSK" } };
+    const p = open({ mode: "edit", column: ssk });
+    fireEvent.change(screen.getByLabelText("Name contains"), { target: { value: "SK-" } });
+    await save();
+    expect(p.onSubmit).toHaveBeenCalledWith({ autofill: { rule: "attachments", contains: "SK-" } });
+    cleanup();
+    const q = open({ mode: "edit", column: ssk });
+    fireEvent.click(screen.getByRole("checkbox", { name: /ACC attachments whose name contains/ }));
+    await save();
+    expect(q.onSubmit).toHaveBeenCalledWith({ autofill: null });
+  });
+
+  it("a view-scope column offers no rule", () => {
+    open({ mode: "edit", column: { id: "h", key: "nya:h", name: "Hot", type: "text", scope: "view", viewId: "v3", version: 1, options: [] } });
+    expect(screen.queryByText("Fill automatically")).toBeNull();
+  });
+});

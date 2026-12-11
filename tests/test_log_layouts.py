@@ -180,3 +180,18 @@ def test_submittal_log_header():
     assert "Due (+21 business days)" in headers
     assert not any(h.startswith("Due (+") and h.endswith(" days)")
                    and "business" not in h for h in headers)
+
+
+def test_detail_ref_is_reference_detail_in_the_app():
+    from backend import log_layouts as LL
+
+    names = [c["name"] for c in LL.preset_columns(LL.INC3_LOG)]
+    assert "Reference detail" in names and "Detail Ref" not in names
+    assert "SSK#" not in names  # the project's Files column, never a preset
+    cols = [{"key": "nya:rd", "name": "Reference detail", "type": "text"},
+            {"key": "nya:ssk", "name": "SSK#", "type": "files"}]
+    m = LL.match_log_columns(LL.INC3_LOG, cols)["mapping"]
+    assert m["Detail Ref"] == {"key": "nya:rd"} and m["SSK#"] == {"key": "nya:ssk"}
+    # a Text column named SSK# is not the sketches column
+    m = LL.match_log_columns(LL.INC3_LOG, [{"key": "nya:t", "name": "SSK#", "type": "text"}])
+    assert "SSK#" not in m["mapping"]

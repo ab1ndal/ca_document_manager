@@ -6,6 +6,7 @@ import { lockOnCell } from "@/lib/cellLocks";
 import { columnHeader } from "@/lib/fieldCatalog";
 import InternalCell, { NyaEditableHeader, NyaHeader } from "@/components/internal/InternalCell.jsx";
 import { PersonCellEditor } from "@/components/internal/PersonPicker.jsx";
+import { FilesCellEditor } from "@/components/internal/FilesPicker.jsx";
 import { PERSON_KEYS } from "@/lib/personPicker";
 import { DEFAULT_COL_DEF, MIN_COL_WIDTH } from "@/lib/gridDefaults";
 
@@ -143,6 +144,10 @@ export function internalColumn(field, canEditInternal, getPeople = undefined) {
       suppressKeyboardEvent: (p) => retryKey(p) || lockKey(p) || (!!p.editing && PERSON_KEYS.has(p.event?.key)),
       minWidth: MIN_COL_WIDTH.person,
     };
+  }
+  // a Files cell: names as download links; the editor is a checklist of the RFI's ACC files
+  if (t === "files") {
+    return { ...col, cellEditor: FilesCellEditor, cellEditorPopup: true, cellEditorPopupPosition: "under", minWidth: MIN_COL_WIDTH.wide };
   }
   if (t === "number") return { ...col, cellEditor: "agNumberCellEditor", flex: 0, width: 140, minWidth: DEFAULT_COL_DEF.minWidth };
   if (t === "yesno") {

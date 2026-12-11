@@ -44,12 +44,18 @@ describe("keys and scope", () => {
   });
 
   it("type words never show the raw type", () => {
-    expect(TYPE_WORDS).toEqual({ text: "Text", notes: "Notes", date: "Date", choice: "Choice", yesno: "Yes/No", number: "Number", person: "Person" });
+    expect(TYPE_WORDS).toEqual({ text: "Text", notes: "Notes", date: "Date", choice: "Choice", yesno: "Yes/No", number: "Number", person: "Person", files: "Files" });
     expect(LIMITS).toEqual({ text: 500, notes: 10000, name: 80, option: 80, options: 100 });
   });
 });
 
 describe("displayInternal", () => {
+  it("Files: the file names joined", () => {
+    const files = { type: "files" };
+    expect(displayInternal(files, [{ src: "acc", ref: "a", name: "SSK-01.pdf" }, { src: "acc", ref: "b", name: "x.pdf" }])).toBe("SSK-01.pdf; x.pdf");
+    expect(displayInternal(files, [])).toBeNull();
+  });
+
   it("retired and unknown option never shows an id", () => {
     expect(displayInternal(status, "o10")).toBe("In review");
     expect(displayInternal(status, "o3")).toBe("Old step (retired)");

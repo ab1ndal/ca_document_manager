@@ -1334,7 +1334,7 @@ def add_internal_routes(app: FastAPI) -> None:
         layouts = LL.view_layouts(store.get_config(ctx.pid, LL.CONFIG_KEY), kind)
         if not layouts:
             return json_response({"layouts": []})
-        listed = [{"key": c["key"], "name": c["name"]}
+        listed = [{"key": c["key"], "name": c["name"], "type": c["type"]}
                   for c in _listable_on(store, ctx.pid, saved)]
         days = (store.get_config(ctx.pid, LL.REVIEW_DAYS_KEY)
                 if any(lay.review_days_default is not None for lay in layouts) else None)
@@ -1355,6 +1355,7 @@ def add_internal_routes(app: FastAPI) -> None:
                         "headers": list(lay.headers),
                         "team": [h for h in lay.headers if h in lay.team],
                         "overridable": [h for h in lay.headers if h in lay.overridable],
+                        "columnWins": [h for h in lay.headers if h in lay.column_wins],
                         "mapping": match["mapping"], "notInLayout": match["notInLayout"],
                         "presetColumns": preset,
                         # only a layout with a "Due (+N days)" column (the RFI answer as before)
