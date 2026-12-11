@@ -313,6 +313,10 @@ def test_audit_summary_column_type_change():
               "after": {"name": "Draft", "options": [], "type": "notes"}}
     text = ap.audit_summary(_e("internal_column_updated", detail), NAMES)
     assert text == 'Changed NYA column "Draft" from Text to Notes'
+    both = {"column": "c-uuid", "before": {"name": "Draft", "options": [], "type": "text"},
+            "after": {"name": "Draft reply", "options": [], "type": "notes"}}
+    assert ap.audit_summary(_e("internal_column_updated", both), NAMES) == \
+        'Changed NYA column "Draft reply" from Text to Notes, renamed from "Draft"'
     renamed = {"column": "c-uuid", "before": {"name": "A", "options": []},
                "after": {"name": "B", "options": []}}
     assert ap.audit_summary(_e("internal_column_updated", renamed), NAMES) == \
