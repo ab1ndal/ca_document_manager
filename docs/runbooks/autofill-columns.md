@@ -17,7 +17,17 @@ Spec `docs/superpowers/specs/2026-12-11-autofill-columns-design.md`, plan
   cell someone cleared and never changes a cell a person wrote: those get a "+N" hint in the
   cell instead (dismissable through `POST .../views/{v}/internal-values/dismiss`).
 - Writes are written by "Auto-fill" (audit `internal_values_bulk_set` for fills,
-  `internal_values_autofill_updated` for updates). Nothing moves the view caches.
+  `internal_values_autofill_updated` for updates; the sync's audit `run` carries its
+  `runId`). Nothing moves the view caches.
+- Cells a pass could not write (someone editing: `locked`) are kept per column in config
+  `autofill_pass.retry` (at most 5,000) and tried again by the next passes, even when their
+  RFI did not change. ACC files a Files cell can't hold (a control character in the name) are
+  left out (one WARNING per column with the count). A column whose write was refused as a whole
+  logs a WARNING, adds the sync warning "auto-filled NYA columns: N column(s) refused a value"
+  and is read whole again by the next pass.
+- A person's Files write may add only files of the row's RFI that the app has stored (the
+  picker's listing stores them); anything else answers 400 `unknown_file`. Files already in
+  the cell stay when ACC no longer lists them.
 
 ## Rollout (UCSF, project `b473ef72-b524-429c-bb7e-a657af7433ea`)
 
@@ -79,5 +89,13 @@ view's Files column when it has one (even blank), else from the attachment names
 - Turn the rule off (dialog, or PATCH `autofill: null`): no more fills or hints; values stay.
 - Values written by Auto-fill are ordinary cell values; clear them by hand if unwanted.
 - The migration needs no rollback (additive); an older build ignores the new column / table.
-  An older build shows a `files` column's values as unknown; don't create Files columns
-  before the deploy is final.
+- **Before deploying an older build (2.15.0 or earlier), archive every Files column** (Project
+  setup -> NYA columns; values kept) and restore them after 2.16.0 is back. Checked against
+  v2.15.0: its `internal_columns.TYPES` lacks `files`, but nothing refuses to list one: the
+  overlay passes the stored list through, so the table, the detail panel and the Excel export
+  show "[object Object]" (the frontend's `displayInternal` falls back to `String(value)`), the
+  setup page calls the type "Unknown", and every edit of such a cell is refused (400: its
+  `validate_value` ends in `bad_person`). Nothing crashes, but the cells read as garbage.
+- On an older build, don't change a column with a rule to Notes (that build doesn't know
+  rules and allows it; 2.16.0 then holds a Notes column with a Text rule): turn the rule off
+  first.

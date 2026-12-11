@@ -1278,7 +1278,10 @@ CREATE INDEX rfi_rounds_marked ON rfi_rounds (project_id, nya_first_seen_at)
 
 # Migration 32 (docs/superpowers/specs/2026-12-11-autofill-columns-design.md): auto-filled NYA
 # columns. `internal_columns.autofill` = the column's rule (NULL: none); the Files type joins the
-# type check (NOT VALID + VALIDATE: no long lock on a big table); `internal_autofill_dismissed` =
+# type check. DROP / ADD CONSTRAINT takes ACCESS EXCLUSIVE on `internal_columns` for the rest of
+# the transaction anyway (NOT VALID + VALIDATE does not shorten that; the table is small, and
+# lock_timeout bounds the wait). Still expand-compatible: the new CHECK only widens the old one
+# (every stored row passes it) and older builds never write 'files'. `internal_autofill_dismissed` =
 # suggestions a person dismissed per cell (never a view input, never in `internal_stamp`). 31 stays
 # reserved for the AI-filled columns plan. Expand only.
 _MIGRATION_AUTOFILL = """SET LOCAL lock_timeout = '5s';
