@@ -56,8 +56,8 @@ describe("internalColumn", () => {
   it("header tooltip by permission", () => {
     expect(internalColumn(field(NOTES), true).headerTooltip).toBe(HEADER_TIP_EDIT);
     expect(internalColumn(field(NOTES), false).headerTooltip).toBe(HEADER_TIP_READ);
-    expect(EDIT_HELP).toContain("click a cell (or type, or press Enter) to edit it; Tab saves and moves on.");
-    expect(EDIT_HELP).toContain("Double-click a row (or press Enter) to read the full RFI.");
+    expect(EDIT_HELP).toContain("One click on an NYA cell (tinted, with a pencil) edits it (typing or Enter does too); Tab saves and moves on.");
+    expect(EDIT_HELP).toContain("Double-click a row (or press Enter on another cell) to open the full RFI.");
     expect(EDIT_HELP).toContain("A shortened note opens with a click, Enter or F2 (typing doesn't edit it).");
     expect(HEADER_TIP_EDIT).toContain("Enter or F2");
     expect(HEADER_TIP_EDIT).not.toContain("double-click");

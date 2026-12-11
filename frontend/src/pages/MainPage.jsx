@@ -203,6 +203,8 @@ export default function MainPage({
 
   const v = useView(api, { projectId, onToast: toast, kind });
   const tableApiRef = useRef(null);
+  // the Show row's end, where the table puts its ⓘ (help + row colours) and "Here now"
+  const [tableTools, setTableTools] = useState(null);
   const editsRef = useRef(v.edits);
   useEffect(() => {
     editsRef.current = v.edits;
@@ -1595,6 +1597,7 @@ export default function MainPage({
                     ) : null}
                   </div>
                 ) : null}
+                <div ref={setTableTools} className="flex min-w-0 flex-1 items-center gap-3 text-xs text-slate-600" />
                 </div>
               </CardHeader>
 
@@ -1681,6 +1684,7 @@ export default function MainPage({
                     locks={live.locks}
                     presence={live.presence}
                     onPresence={presence.setTable}
+                    toolsSlot={tableTools}
                     flash={v.flash}
                     edits={v.edits}
                     canTakeOver={allowSettings}

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { AllCommunityModule, ModuleRegistry, themeQuartz } from 'ag-grid-community';
 import { AgGridReact } from 'ag-grid-react';
 import { DEFAULT_COL_DEF, HEADER_MARK_PX, MIN_COL_WIDTH, headerFontOf, headerTextMeasure, withHeaderRoom } from '@/lib/gridDefaults';
@@ -21,6 +22,7 @@ import { cellLockOf, cutEditable, fromEditor, internalColumn, internalEditable }
 import TakeOverDialog from "@/components/internal/TakeOverDialog.jsx";
 import IdleCountdown from "@/components/internal/IdleCountdown.jsx";
 import PresenceBar from "@/components/PresenceBar.jsx";
+import TableInfo from "@/components/TableInfo.jsx";
 import { barPeople, presenceCss, presenceTip } from "@/lib/presence";
 import { useItemKind } from "@/hooks/useItemKind";
 import { DEFAULT_KIND, isEarlierRound, isSuperseded, kindUi, legendFor, numberLabel, roundHint, roundOf, roundSuffix, rowTint } from "@/lib/itemKinds";
@@ -521,6 +523,9 @@ const RFITable = ({
   // (useLiveView's `presence`) and where this tab's focused cell is ({item, label, column})
   presence = null,
   onPresence,
+  // where the ⓘ (help + row colours) and "Here now" go: an element on the page (the Show row),
+  // null while it mounts (nothing shown), undefined = a strip above the grid
+  toolsSlot,
 }) => {
   const ui = useItemKind();
   const shownEmpty = emptyMessage ?? `No ${ui.countMany} in this list`;
@@ -1133,21 +1138,22 @@ const RFITable = ({
     [shownEmpty]
   );
 
+  const tools = (
+    <>
+      <TableInfo help={onOpenRfi ? (editableShown ? editHelp(ui.kind) : readHelp(ui.kind)) : null} legend={legendFor(ui, data)} />
+      <PresenceBar people={barList} describe={describePresence} onPick={goToPresence} />
+    </>
+  );
+
   return (
     <div className="flex h-full flex-col">
-      <div className="flex shrink-0 flex-wrap items-center gap-x-5 gap-y-1 border-b border-slate-100 px-4 pb-1.5 text-xs text-slate-600">
-        {onOpenRfi ? (
-          <span className="text-slate-500">{editableShown ? editHelp(ui.kind) : readHelp(ui.kind)}</span>
-        ) : null}
-        <span className="font-semibold text-slate-700">Row colour</span>
-        {legendFor(ui, data).map((l) => (
-          <span key={l.label} className="flex items-center gap-1.5">
-            <span className={`h-3 w-3 shrink-0 rounded-full border ${l.swatch}`} aria-hidden="true" />
-            {l.label}
-          </span>
-        ))}
-        <PresenceBar people={barList} describe={describePresence} onPick={goToPresence} />
-      </div>
+      {toolsSlot === undefined ? (
+        <div className="flex shrink-0 flex-wrap items-center gap-x-5 gap-y-1 border-b border-slate-100 px-4 pb-1.5 text-xs text-slate-600">
+          {tools}
+        </div>
+      ) : toolsSlot ? (
+        createPortal(tools, toolsSlot)
+      ) : null}
 
       <div ref={rootRef} data-presence-grid="" className="min-h-0 w-full flex-1 overflow-hidden">
         {presenceStyle ? <style data-presence="">{presenceStyle}</style> : null}
