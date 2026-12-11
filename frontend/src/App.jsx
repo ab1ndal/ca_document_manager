@@ -125,7 +125,7 @@ function CenteredStatus({ children }) {
   );
 }
 
-function Spinner({ label }) {
+export function Spinner({ label }) {
   return (
     <CenteredStatus>
       <div className="h-10 w-10 animate-spin rounded-full border-4 border-nya-rule border-t-nya-ink motion-reduce:animate-none" aria-hidden="true" />
@@ -153,7 +153,7 @@ function PageLoading() {
  * permissions, so the page never waits for it. A 404/403 on the selected project (archived,
  * removed, access revoked) reloads the list and moves to another project.
  */
-function Workspace({ api, onLogout }) {
+export function Workspace({ api, onLogout }) {
   useEffect(() => {
     // Warm-up only: a failed download surfaces when the page renders (error boundary, Reload).
     loadMainPage().catch(() => {});
