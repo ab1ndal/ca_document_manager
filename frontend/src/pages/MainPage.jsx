@@ -14,6 +14,7 @@ import SubmittalDetailPanel from "@/components/SubmittalDetailPanel";
 import SyncStatus from "@/components/SyncStatus";
 import LiveStatus from "@/components/LiveStatus";
 import ProjectSwitcher from "@/components/ProjectSwitcher";
+import UserMenu from "@/components/UserMenu";
 import FindItem from "@/components/FindItem";
 import KindSwitch from "@/components/KindSwitch";
 import GroupSwitch from "@/components/GroupSwitch";
@@ -1167,10 +1168,7 @@ export default function MainPage({
             Table columns
           </Button>
         ) : null}
-        {me?.name ? <span className="hidden text-sm text-slate-500 md:inline">{me.name}</span> : null}
-        <Button variant="outline" onClick={onLogout} className="shadow-sm">
-          Sign out
-        </Button>
+        <UserMenu name={me?.name} onLogout={onLogout} />
       </div>
     </header>
   );
