@@ -354,13 +354,13 @@ def suggestions(store, project_id: str, rows: list[dict], keys: list[str], store
     if not owned:
         return
     # the stored cells (the rows carry raw JSON fragments): Auto-fill's own get no suggestion
-    cells = {c["id"]: store.internal_cells_meta(project_id, c["id"]) for c in cols}
+    owned_keys = [r.get("id") for r in owned]
+    cells = {c["id"]: store.internal_cells_meta(project_id, c["id"], owned_keys) for c in cols}
     rids = {str(r.get("rfiId") or r.get("id")).split("~", 1)[0] for r in owned}
     got = stored(rids)
     files = (store.get_rfi_derived(project_id, list(got))
              if any(c["autofill"]["rule"] == "attachments" for c in cols) else {})
-    dismissed = store.autofill_dismissed(project_id, [c["id"] for c in cols],
-                                         [r.get("id") for r in owned])
+    dismissed = store.autofill_dismissed(project_id, [c["id"] for c in cols], owned_keys)
     for r in owned:
         key = r.get("id")
         rid = str(r.get("rfiId") or key).split("~", 1)[0]
@@ -385,7 +385,11 @@ def suggestions(store, project_id: str, rows: list[dict], keys: list[str], store
                     while len(_SUGGEST_CACHE) > _SUGGEST_MAX:
                         _SUGGEST_CACHE.popitem(last=False)
             gone = dismissed.get((c["id"], key), set())
-            extra = [x for x in _missing(rule, found, cell["value"])
-                     if (x["ref"] if isinstance(x, dict) else x) not in gone]
+            if rule.get("rule") == "detail_refs":  # folded, as `_missing` compares them
+                gone = {detail_refs.fold(g) for g in gone}
+                extra = [x for x in _missing(rule, found, cell["value"])
+                         if detail_refs.fold(x) not in gone]
+            else:
+                extra = [x for x in _missing(rule, found, cell["value"]) if x["ref"] not in gone]
             if extra:
                 r.setdefault("_suggest", {})[nk] = extra

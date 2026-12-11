@@ -262,3 +262,28 @@ def test_refused_column_keeps_no_rule_hash(env, monkeypatch):
     assert ref["id"] not in store.get_config(P, af.STATE_KEY)["rules"]
     # the next pass reads the column whole, though r1 did not change
     assert _pass(store)["filled"] == 1
+
+
+def test_suggestions_read_only_the_rows_cells_and_fold_dismissed(env, monkeypatch):
+    store, ref, _ssk, _rows, _changed = env
+    _rule(store, ref, {"rule": "detail_refs"})
+    for rid in ("r1", "r9"):
+        store.set_internal_value(P, column_id=ref["id"], rfi_id=rid, value="6/S7.236",
+                                 expected_version=None, by=BY, by_name="x", audit={})
+
+    class Stored:
+        data = {**_data("6/S7.236 and 1/S1.1, 2/S2.2"), "id": "r1"}
+        rounds = ()
+        nya_first_seen_at = T0
+        round_view = None
+
+    asked = []
+    real = store.internal_cells_meta
+    monkeypatch.setattr(store, "internal_cells_meta",
+                        lambda p, c, items=None: asked.append(items) or real(p, c, items))
+    store.dismiss_autofill(P, column_id=ref["id"], item_id="r1", values=["1 / s1.1"], by=BY)
+    key = "nya:" + ref["id"]
+    out = [{"id": "r1", key: "6/S7.236"}]
+    af.suggestions(store, P, out, [key], lambda ids: {"r1": ("v1", Stored())})
+    assert asked == [["r1"]]
+    assert out[0]["_suggest"] == {key: ["2/S2.2"]}
