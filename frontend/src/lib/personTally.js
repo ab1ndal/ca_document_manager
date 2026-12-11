@@ -120,6 +120,22 @@ export const overdueWords = (n, dueName, oldestDays) => `${n} overdue (past ${du
 /** A row's tag: "1 day late", "36 days late". */
 export const daysLateWords = (d) => `${days(d)} late`;
 
+/**
+ * Rows of the overdue filter with their own `_daysLate`, worst first (ties and rows without a
+ * count keep their order, after the late ones). No map: the same array back.
+ */
+export function withDaysLate(rows, daysLate) {
+  if (!daysLate) return rows;
+  const tagged = [];
+  const rest = [];
+  for (const r of rows) {
+    const d = daysLate[String(r?.id)];
+    if (Number.isInteger(d)) tagged.push({ ...r, _daysLate: d });
+    else rest.push(r);
+  }
+  return [...tagged.sort((x, y) => y._daysLate - x._daysLate), ...rest];
+}
+
 export const OVERDUE_FILTER_KEY = "overdue";
 
 /** Days late per row id of the strip's overdue summary. */

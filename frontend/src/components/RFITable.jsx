@@ -13,6 +13,7 @@ import { activeFlagDefs, flagChip, rowFlagDefs, topFlagDef } from "@/lib/flags";
 import { paletteEntry } from "@/lib/highlightPalette";
 import { downloadErrorText, fetchItemZip, isBusyError, saveBlob } from "@/lib/attachments";
 import { isDownloadUnavailable } from "@/lib/submittalDetail";
+import { daysLateWords } from "@/lib/personTally";
 import { sameInternalValue } from "@/lib/internalColumns";
 import { BACK_PILL, FLASH_FADE_MS, FLASH_MS, backTip, editHelp } from "@/lib/internalEditing";
 import { EDIT_HERE, OTHER_TAB_TOAST, cellKey, focusedChangeLine, lockedToast } from "@/lib/cellLocks";
@@ -119,6 +120,13 @@ export function RowMarks({ row, flagDefs, back }) {
   );
 }
 
+// the overdue filter's tag, from the row's own `_daysLate` (a column sort keeps it right)
+function DaysLateTag({ row }) {
+  const d = row?._daysLate;
+  if (!Number.isInteger(d)) return null;
+  return <div className="text-xs leading-4 text-red-700 tabular-nums">{daysLateWords(d)}</div>;
+}
+
 export const RfiNumberCell = (props) => {
   const ui = useItemKind();
   const back = props.data?._backWithNya;
@@ -138,6 +146,7 @@ export const RfiNumberCell = (props) => {
             {Number.isInteger(current) ? `Superseded by rev ${current}` : "Superseded"}
           </div>
         ) : null}
+        <DaysLateTag row={props.data} />
         <RowMarks row={marks} flagDefs={props.flagDefs} />
       </div>
     );
@@ -153,6 +162,7 @@ export const RfiNumberCell = (props) => {
           {suffix ? <span className="whitespace-nowrap text-slate-600">{suffix}</span> : null}
         </div>
         <div className="text-xs leading-4 text-slate-600 tabular-nums">{roundHint(props.data)}</div>
+        <DaysLateTag row={props.data} />
         <RowMarks row={marks} flagDefs={props.flagDefs} back={back} />
       </div>
     );
@@ -160,6 +170,7 @@ export const RfiNumberCell = (props) => {
   return (
     <div>
       {unnumbered ? <div className="text-slate-500">{ui.noNumber}</div> : <TextCell {...props} />}
+      <DaysLateTag row={props.data} />
       <RowMarks row={marks} flagDefs={props.flagDefs} back={back} />
     </div>
   );

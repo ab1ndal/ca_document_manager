@@ -5,6 +5,7 @@ import { AlertTriangle, ChevronLeft, ChevronRight, CloudOff, Columns3, Eye, Layo
 import FiltersPanel from "@/components/filters/FiltersPanel";
 import RFITable from "@/components/RFITable";
 import PersonTally from "@/components/internal/PersonTally";
+import { withDaysLate } from "@/lib/personTally";
 import ExportButton from "@/components/ExportButton";
 import ConfigTab from "@/components/ConfigTab";
 import ReviewPanel from "@/components/ReviewPanel";
@@ -867,7 +868,7 @@ export default function MainPage({
   // what the toggle would show: the count on it
   const onlyNewCount = useMemo(() => flaggedRows.filter(isNewOrUpdated).length, [flaggedRows]);
   // Pending NYA edits shown in their rows; only edited row objects change (one row re-renders).
-  const tableRows = useMemo(
+  const editedRows = useMemo(
     () => rowsWithEdits(filterOnlyNew(flaggedRows, onlyNew), v.edits),
     [flaggedRows, onlyNew, v.edits]
   );
@@ -935,6 +936,10 @@ export default function MainPage({
   const [tallyFilter, setTallyFilter] = useState(null);
   const showTally = isRfi && group === DEFAULT_GROUP && !!selectedView;
   useEffect(() => setTallyFilter(null), [viewId, group, projectId]);
+  // while filtered to overdue: the rows carry their days late and come worst first (the same
+  // array as without the filter otherwise)
+  const overdueDays = showTally && tallyFilter?.overdue ? tallyFilter.daysLate : null;
+  const tableRows = useMemo(() => withDaysLate(editedRows, overdueDays), [editedRows, overdueDays]);
   // a fresh rows answer or a saved value (both replace `data`; never the cached copy) moves it,
   // once per burst (300 ms)
   const [tallyRefresh, setTallyRefresh] = useState(0);
