@@ -10,7 +10,7 @@ import { useReturnFocus } from "@/hooks/useReturnFocus";
 import { LIMITS, TYPE_WORDS } from "@/lib/internalColumns";
 import { CONTAINS_MAX, RULE_HELP, ruleBody, ruleValid, rulesFor } from "@/lib/autofill";
 import {
-  PERSON_COMING, PERSON_SCOPE, PROJECT_HELP, SCOPE_FIXED, TO_NOTES, TO_NOTES_HINT, accNameWarning, nameError, optionsDraft, optionsError, optionsPayload, scopeHelp,
+  PERSON_COMING, PERSON_SCOPE, PROJECT_HELP, SCOPE_FIXED, TO_NOTES, TO_NOTES_HINT, TO_NOTES_RULE_HINT, accNameWarning, nameError, optionsDraft, optionsError, optionsPayload, scopeHelp,
 } from "@/lib/internalColumnsPanel";
 import { cn } from "@/lib/utils";
 
@@ -167,10 +167,11 @@ function ColumnForm({ mode = "create", column = null, initialType = "text", view
             </dl>
           ) : null}
           {editing && column?.type === "text" ? (
-            <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-slate-200 px-3.5 py-2.5 text-sm">
+            <label className={cn("flex items-start gap-2.5 rounded-lg border border-slate-200 px-3.5 py-2.5 text-sm", rule ? "cursor-not-allowed" : "cursor-pointer")}>
               <input
                 type="checkbox"
                 checked={toNotes}
+                disabled={!!rule}
                 onChange={(e) => {
                   setToNotes(e.target.checked);
                   setProblem(null);
@@ -180,7 +181,7 @@ function ColumnForm({ mode = "create", column = null, initialType = "text", view
               />
               <span className="flex min-w-0 flex-col gap-0.5">
                 <span className="font-medium text-slate-800">{TO_NOTES}</span>
-                <span id={ids.notes} className="text-xs text-pretty text-slate-600">{TO_NOTES_HINT}</span>
+                <span id={ids.notes} className="text-xs text-pretty text-slate-600">{rule ? TO_NOTES_RULE_HINT : TO_NOTES_HINT}</span>
               </span>
             </label>
           ) : null}

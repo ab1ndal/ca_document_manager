@@ -219,6 +219,19 @@ describe("InternalColumnDialog: Fill automatically", () => {
     expect(q.onSubmit).toHaveBeenCalledWith({ autofill: null });
   });
 
+  it("Change to Notes is off while a rule is set, and says why", async () => {
+    const ref = { id: "rd", key: "nya:rd", name: "Reference detail", type: "text", scope: "project", version: 1, options: [], autofill: { rule: "detail_refs", v: 1 } };
+    const p = open({ mode: "edit", column: ref });
+    const box = screen.getByRole("checkbox", { name: /Change to Notes/ });
+    expect(box.disabled).toBe(true);
+    expect(document.body.textContent).toContain("Turn off Fill automatically first: a Notes column can't be filled automatically.");
+    fireEvent.click(screen.getByRole("checkbox", { name: /Detail references from the title/ })); // rule off
+    expect(box.disabled).toBe(false);
+    fireEvent.click(box);
+    await save();
+    expect(p.onSubmit).toHaveBeenCalledWith({ type: "notes", autofill: null });
+  });
+
   it("a view-scope column offers no rule", () => {
     open({ mode: "edit", column: { id: "h", key: "nya:h", name: "Hot", type: "text", scope: "view", viewId: "v3", version: 1, options: [] } });
     expect(screen.queryByText("Fill automatically")).toBeNull();
