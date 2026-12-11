@@ -185,7 +185,13 @@ export default function PersonTally({ api, projectId, viewId, viewCreatedAt = nu
     if (!data) return;
     const ids = filterIds(data, filter);
     if (ids == null) onFilter(null);
-    else if (ids.join() !== filter.ids.join()) onFilter({ ...filter, ids });
+    else {
+      // an overdue filter's days late follow the fresh counts too (a refresh or a new day)
+      const daysLate = filter.key === OVERDUE_FILTER_KEY ? daysLateFor(data) : filter.overdue ? daysLateSubset(data, ids) : undefined;
+      if (ids.join() !== filter.ids.join() || JSON.stringify(daysLate) !== JSON.stringify(filter.daysLate)) {
+        onFilter({ ...filter, ids, ...(daysLate ? { daysLate } : {}) });
+      }
+    }
   }, [data, filter, onFilter, scope]);
 
   if (!cols.person.length && !cols.status.length) return null;
@@ -234,7 +240,7 @@ export default function PersonTally({ api, projectId, viewId, viewCreatedAt = nu
           {canChangeOverdueBy ? (
             <a
               href={`?project=${encodeURIComponent(projectId)}&page=setup#document-types`}
-              className="rounded-sm text-sky-800 underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-sky-600"
+              className="ml-2 rounded-sm text-sky-800 underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-sky-600"
             >
               change
             </a>

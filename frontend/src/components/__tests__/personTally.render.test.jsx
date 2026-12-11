@@ -243,7 +243,20 @@ describe("PersonTally", () => {
       unmount();
       render(<Harness api={makeApi()} canChangeOverdueBy />);
       await screen.findByRole("button", { name: AZ_CHIP });
-      expect(screen.getByRole("link", { name: "change" }).getAttribute("href")).toBe("?project=p1&page=setup#document-types");
+      const link = screen.getByRole("link", { name: "change" });
+      expect(link.getAttribute("href")).toBe("?project=p1&page=setup#document-types");
+      expect(link.className).toContain("ml-2"); // spaced from the headline text before it
+    });
+
+    it("a refresh with the same ids but new days late updates the filter's daysLate", async () => {
+      const spy = vi.fn();
+      const later = { ...ANSWER, person: { ...ANSWER.person, overdue: { ...ANSWER.person.overdue, daysLate: { r2: 6 }, oldestDays: 6 } } };
+      const api = { get: vi.fn() };
+      api.get.mockResolvedValueOnce(ANSWER).mockResolvedValue(later);
+      const { rerender } = render(<Harness api={api} onFilterSpy={spy} refreshKey={0} />);
+      fireEvent.click(await screen.findByRole("button", { name: "Show overdue" }));
+      rerender(<Harness api={api} onFilterSpy={spy} refreshKey={1} />);
+      await waitFor(() => expect(spy).toHaveBeenLastCalledWith(expect.objectContaining({ key: "overdue", ids: ["r2"], daysLate: { r2: 6 } })));
     });
   });
 });
