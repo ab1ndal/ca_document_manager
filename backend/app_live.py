@@ -17,6 +17,10 @@
 - `POST cell-locks/take-over` (`edit_internal`; someone else's lock also `edit_settings`):
   `{itemId, columnId, session}` -> `Lock` + `lease` · 404 nothing to take over. Audited
   `cell_lock_taken_over` between different people only.
+- `POST presence` (`view`; spec docs/superpowers/specs/2026-12-11-live-presence-design.md):
+  `{session, item?, label?, column?, where: table|panel, leave?}` -> 204. Shape checks only
+  (never a row read); a session over its token bucket is dropped (still 204); else one
+  `presence` NOTIFY through the hub. Nothing stored, no view input, no pre-warm.
 
 Lock writes use the request store; the stream's own reads (hello snapshot, catch-up, access
 rechecks) go through the hub's store (its `live` pool on Postgres). Lock writes never move
@@ -33,11 +37,12 @@ import weakref
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Literal
 
 import anyio
 from fastapi import Depends, FastAPI, Query, Request
 from fastapi.responses import Response, StreamingResponse
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from backend import app_internal as ai
 from backend import cell_locks as cl
@@ -95,11 +100,58 @@ class LeaseBody(ai._Body):
     lease: str = Field(min_length=1, max_length=64)
 
 
+class PresenceBody(ai._Body):
+    session: str = Field(max_length=64)
+    item: str | None = None       # row key; None = in the view, no cell
+    label: str | None = None      # the sender's row label, display only
+    column: str | None = None     # column key
+    where: Literal["table", "panel"] | None = None
+    leave: bool = False
+
+    @model_validator(mode="after")
+    def _shape(self):
+        if not self.leave and self.where is None:
+            raise ValueError("where is required")
+        for key in (self.item, self.column):
+            if key is not None and not cl.valid_presence_key(key):
+                raise ValueError("bad item or column")
+        if self.label is not None and not cl.valid_label(self.label):
+            # display only: a label the browser could not clean is left out, the position stays
+            self.label = None
+        return self
+
+
 # ====================================================================== helpers
 
 def hub_of(request_or_app) -> live.LiveHub:
     app = getattr(request_or_app, "app", request_or_app)
     return app.state.live
+
+
+PRESENCE_VIEW_OK_SECONDS = 30   # a sender's view visibility is re-read at most this often
+_PRESENCE_VIEW_OK_MAX = 2000
+
+
+def _presence_view_check(request: Request, ctx: ProjectCtx, view: str, by: str) -> None:
+    """`ai._visible_view` (404 when not visible), remembered per app for
+    `PRESENCE_VIEW_OK_SECONDS` when it passed: positions are frequent, losing access is rare
+    (the stream's own recheck ends it within a minute)."""
+    state = request.app.state
+    seen: dict = getattr(state, "presence_view_ok", None)
+    if seen is None:
+        seen = state.presence_view_ok = {}
+    key = (ctx.pid, view, by)
+    now = time.monotonic()
+    if seen.get(key, 0.0) > now:
+        return
+    ai._visible_view(store_of(request), ctx, view)
+    if len(seen) >= _PRESENCE_VIEW_OK_MAX:
+        seen.clear()
+    seen[key] = now + PRESENCE_VIEW_OK_SECONDS
+
+
+def store_of(request: Request):
+    return request.app.state.store
 
 
 def _require_live(request: Request) -> None:
@@ -342,6 +394,32 @@ def add_live_routes(app: FastAPI) -> None:
     async def live_stream(st: _Live = Depends(live_subscription)):
         return StreamingResponse(_stream(st), media_type="text/event-stream",
                                  headers=_SSE_HEADERS)
+
+    @app.post(f"{base}/presence", status_code=204)
+    def presence(request: Request, view: str, body: PresenceBody,
+                 ctx: ProjectCtx = Depends(project_access("view"))):
+        _require_live(request)
+        session = _session(body.session)
+        hub = hub_of(request)
+        by = ai._by(ctx)
+        if body.leave:
+            # a leave is never rate limited (it would linger); one with no entry changes nothing
+            if not hub.holds_presence(ctx.pid, view, session, by):
+                return Response(status_code=204)
+        else:
+            # the buckets before the view read: an update over the limit costs no query
+            if not hub.allow_presence(session, by):
+                return Response(status_code=204)
+            # the view must be visible to the sender (a private view's owner never sees
+            # others); remembered a while, as a stream rechecks its access
+            _presence_view_check(request, ctx, view, by)
+        hub.publish_presence(pid=ctx.pid, view_id=view, session=session,
+                             user_key=by, name=ctx.user.name,
+                             item=None if body.leave else body.item,
+                             label=None if body.leave else body.label,
+                             column=None if body.leave else body.column,
+                             where=body.where, leave=body.leave)
+        return Response(status_code=204)
 
     @app.get(f"{base}/cell-locks")
     def list_locks(request: Request, view: str,

@@ -12,7 +12,13 @@ and a refused NOTIFY rolls back the write that sent it):
     s  holder session id      h  holder_hash(holder_key), never the key itself
     t  ttl in ms (lock)       r  unlock reason        b  taker's display name (<= 120)
     y  1 = the taker has the old holder's key ("Edit here")
-    o  columns scope: project | view      w  view id (columns of a view, view)
+    o  columns scope: project | view      w  view id (columns of a view, view, presence)
+
+Presence (`k` = presence; docs/superpowers/specs/2026-12-11-live-presence-design.md): `w` view,
+`s` = session_hash(session) (never the raw session), `h` holder hash, `n` name (<= 60),
+`i` item (row key), `e` the sender's row label (display only), `c` column key, `x` where
+(table | panel), `g` 1 = leave, `a` time (epoch ms; a leave applies only to entries not
+updated after it). Nothing of it is stored.
 
 Clients never see `s` or `h`: `lock_json` / `unlock_json` turn them into the viewer's
 `you` / `otherTab` / `byYou` booleans."""
@@ -61,6 +67,22 @@ LIVE_MAX_STREAMS = 300              # per process
 LIVE_MAX_SESSIONS_PER_USER = 8      # distinct sessions per user, per process
 ENRICH_WINDOW_SECONDS = 0.05
 
+# presence (who is on which cell of a view): memory only, never stored
+PRESENCE_TTL_SECONDS = 30           # an entry not refreshed for this long is gone
+PRESENCE_BATCH_SECONDS = 0.1        # fan-out per view at most every 100 ms (latest per session)
+PRESENCE_RATE_PER_SECOND = 8        # per-session token bucket (burst = rate); over: dropped
+# per-user token bucket over all their sessions, per process (a client rotating session ids
+# gets no more); burst = rate
+PRESENCE_USER_RATE_PER_SECOND = 16
+# entries one person holds in one view (every process); a new one drops their oldest
+PRESENCE_MAX_PER_USER_VIEW = LIVE_MAX_SESSIONS_PER_USER
+PRESENCE_LEAVE_PUBLISH_TIMEOUT = 0.5  # a closed stream's leave: dropped when no connection
+PRESENCE_SWEEP_SECONDS = 5          # age-out pass while anything is held
+PRESENCE_NAME_MAX = 60              # chip names; keeps the worst case under the payload cap
+PRESENCE_LABEL_MAX = 40
+PRESENCE_KEY_MAX = 96
+PRESENCE_WHERE = ("table", "panel")
+
 CHANNEL = "cadocmgr_live"
 NAME_MAX = 120
 PAYLOAD_MAX_BYTES = 1000
@@ -75,11 +97,12 @@ BYE_REASONS = ("max_age", "access", "shutdown", "view_gone", "replaced", "listen
 
 _SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 _EVENT_RE = re.compile(r"^[a-z_]+$")
+_PRESENCE_KEY_RE = re.compile(r"^[A-Za-z0-9_:.~-]{1,%d}$" % PRESENCE_KEY_MAX)
 
 # ------------------------------------------------------------------ NOTIFY payloads
 
-_STR_KEYS = frozenset("pcilnshrbow")
-_INT_KEYS = frozenset("vty")
+_STR_KEYS = frozenset("pcilnshrbowex")
+_INT_KEYS = frozenset("vtyga")
 _KEYS = _STR_KEYS | _INT_KEYS
 # kind -> keys it must carry (besides k and p)
 _REQUIRED = {
@@ -88,6 +111,7 @@ _REQUIRED = {
     "unlock": ("c", "i", "l", "r"),
     "columns": ("o",),
     "view": ("w",),
+    "presence": ("w", "s", "h", "a"),
 }
 KINDS = tuple(_REQUIRED)
 
@@ -115,6 +139,13 @@ def _check(kind: Any, fields: dict) -> str | None:
             return "scope"
         if fields["o"] == "view" and not fields.get("w"):
             return "view"
+    if kind == "presence":
+        if fields.get("g") == 1:
+            return None
+        if "g" in fields:
+            return "leave"
+        if fields.get("x") not in PRESENCE_WHERE:
+            return "where"
     return None
 
 
@@ -172,6 +203,30 @@ def valid_session(session: Any) -> bool:
     return isinstance(session, str) and bool(_SESSION_RE.match(session))
 
 
+def session_hash(session: str) -> str:
+    """16 hex characters of sha256(session): presence payloads and events carry this (the
+    entry's `key`), never the session itself."""
+    return hashlib.sha256(session.encode()).hexdigest()[:16]
+
+
+def person_key(holder_hash_: str) -> str:
+    """8 hex characters per person for the browser (same person = same presence colour on every
+    screen); derived from the holder hash with its own prefix, so it is not the holder hash."""
+    return hashlib.sha256(b"presence-person:" + holder_hash_.encode()).hexdigest()[:8]
+
+
+def valid_presence_key(text: Any) -> bool:
+    """A presence item (row key) or column key: 1-96 of [A-Za-z0-9_:.~-] (shape only; the
+    server never reads the row)."""
+    return isinstance(text, str) and bool(_PRESENCE_KEY_RE.match(text))
+
+
+def valid_label(text: Any) -> bool:
+    """A presence row label: 1-40 printable characters (display only)."""
+    return (isinstance(text, str) and 0 < len(text) <= PRESENCE_LABEL_MAX
+            and text.isprintable())
+
+
 # ------------------------------------------------------------------ client JSON
 
 def row_payload(row: dict) -> dict:
@@ -218,6 +273,28 @@ def columns_notify(project_id: str, scope: str, view_id: str | None) -> str:
 def view_notify(project_id: str, view_id: str) -> str:
     """The `view` payload of a written (created, updated, deleted, reordered) view."""
     return encode("view", p=project_id, w=view_id)
+
+
+def presence_notify(*, project_id: str, view_id: str, session_hash: str, holder_hash: str,
+                    name: str | None, item: str | None, label: str | None,
+                    column: str | None, where: str | None, leave: bool, at_ms: int) -> str:
+    """The `presence` payload of one tab's position (or its leave: `where` not needed)."""
+    return encode("presence", p=project_id, w=view_id, s=session_hash, h=holder_hash,
+                  n=name[:PRESENCE_NAME_MAX] if isinstance(name, str) else None,
+                  i=item, e=label, c=column, x=None if leave else where,
+                  g=1 if leave else None, a=at_ms)
+
+
+def presence_json(payload: dict, viewer_hash: str | None) -> dict:
+    """A presence entry as a viewer sees it: {key, person, name, item, label, column, where,
+    otherTab} (`otherTab` = the viewer in another tab); a leave -> {key, leave: true}. No
+    holder hash or session ever."""
+    if payload.get("g") == 1:
+        return {"key": payload["s"], "leave": True}
+    return {"key": payload["s"], "person": person_key(payload["h"]),
+            "name": who(payload.get("n")), "item": payload.get("i"),
+            "label": payload.get("e"), "column": payload.get("c"), "where": payload["x"],
+            "otherTab": viewer_hash is not None and payload["h"] == viewer_hash}
 
 
 def _mine(payload: dict, viewer_session: str | None, viewer_hash: str | None) -> tuple[bool, bool]:

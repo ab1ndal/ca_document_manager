@@ -110,6 +110,35 @@ describe("useLiveView", () => {
     expect(h.f.last().opts.url()).toContain("/views/v2/live");
   });
 
+  it("a view without NYA columns opens presence-only once its rows are loaded (no since)", () => {
+    const h = setup({ readAt: null, rowsLoaded: false });
+    expect(h.f.open).not.toHaveBeenCalled();
+    h.set({ rowsLoaded: true });
+    expect(h.f.open).toHaveBeenCalledTimes(1);
+    expect(h.f.last().opts.since).toBeNull();
+  });
+
+  it("presence: entries, leave and snapshot; every hello clears it and counts", async () => {
+    const h = setup();
+    expect(h.result.current.presence).toEqual({});
+    expect(h.result.current.helloSeq).toBe(0);
+    const s = h.f.last();
+    await goLive(s);
+    expect(h.result.current.helloSeq).toBe(1);
+    const e = { key: "k".repeat(16), person: "0000000a", name: "Ana", item: "r1", label: "1", column: "title", where: "table", otherTab: false };
+    s.emit("presence", { entries: [e] });
+    expect(Object.keys(h.result.current.presence)).toEqual([e.key]);
+    s.emit("presence", { entries: [{ key: e.key, leave: true }] });
+    expect(h.result.current.presence).toEqual({});
+    s.emit("presence", { entries: [e], snapshot: true });
+    expect(Object.keys(h.result.current.presence)).toEqual([e.key]);
+    await goLive(s);
+    expect(h.result.current.presence).toEqual({});
+    expect(h.result.current.helloSeq).toBe(2);
+    h.set({ viewId: "v2", readAt: null, data: null });
+    expect(h.result.current.presence).toEqual({});
+  });
+
   it("closes on unmount", () => {
     const h = setup();
     h.unmount();

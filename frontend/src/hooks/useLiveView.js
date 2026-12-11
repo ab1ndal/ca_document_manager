@@ -8,6 +8,7 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "r
 import { openLiveStream } from "@/lib/liveStream";
 import { liveUrl } from "@/lib/api";
 import { cellKey, columnKey, initialLocks, locksReducer } from "@/lib/cellLocks";
+import { initialPresence, presenceReducer } from "@/lib/presence";
 
 /** Locks are pruned (expired TTLs dropped) this often. */
 export const LOCK_PRUNE_MS = 2000;
@@ -63,12 +64,15 @@ export function coverageOf(run, readAt) {
 const NO_RUN = { valid: false, start: null, restart: false, gapReadAt: null, liveFrom: null };
 
 /**
- * useLiveView({api, projectId, viewId, session, dispatch, readAt, data, onColumns, onResync,
- * onReload, onUnlock, onBadSession, getToken?, openStream?, random?})
+ * useLiveView({api, projectId, viewId, session, dispatch, readAt, rowsLoaded, data, onColumns,
+ * onResync, onReload, onUnlock, onBadSession, getToken?, openStream?, random?})
  *
- * - Opens the view's stream once its rows have an `internalReadAt` (no NYA columns: no stream);
- *   the first connect sends `since = readAt`, so writes between the rows read and the subscribe
- *   are replayed. Reopens on a project / view change, closes on unmount.
+ * - Opens the view's stream once its rows have an `internalReadAt`; the first connect sends
+ *   `since = readAt`, so writes between the rows read and the subscribe are replayed. A view
+ *   without NYA columns (no read time) opens it once its server rows are loaded (`rowsLoaded`),
+ *   presence-only, without `since`. Reopens on a project / view change, closes on unmount.
+ * - `presence` -> the others' positions (`lib/presence`); every `hello` clears them (a snapshot
+ *   follows when anyone is there) and bumps `helloSeq`, so the tab re-sends its own position.
  * - `cells` -> dispatch `live/cells`; `hello` / `locks` -> lock snapshot; `lock` / `unlock` ->
  *   the lock state (pruned every 2 s); `unlock` also goes to `onUnlock` (the cell lock hook).
  * - `unlock{reason: "saved", version}` before that version reached the rows: the cell shows as
@@ -79,7 +83,7 @@ const NO_RUN = { valid: false, start: null, restart: false, gapReadAt: null, liv
  *   stream's cursor.
  * - `onBadSession()` -> the new session id (the stream reads `session` per attempt).
  *
- * Returns {status, statusAt, locks, coveredSince, covered}: `status` = idle (no stream) |
+ * Returns {status, statusAt, locks, coveredSince, covered, presence, helloSeq}: `status` = idle (no stream) |
  * connecting | live | reconnecting | hidden | off | stopped; `covered` = {columns: Set of column
  * ids, columnsStamp} of the last `hello` / `columns` frame.
  */
@@ -90,6 +94,7 @@ export function useLiveView({
   session,
   dispatch,
   readAt,
+  rowsLoaded = false,
   data,
   onColumns,
   onResync,
@@ -103,6 +108,8 @@ export function useLiveView({
   const [status, setStatus] = useState("idle");
   const [statusAt, setStatusAt] = useState(null);
   const [locks, locksDispatch] = useReducer(locksReducer, initialLocks);
+  const [presence, presenceDispatch] = useReducer(presenceReducer, initialPresence);
+  const [helloSeq, setHelloSeq] = useState(0);
   const [covered, setCovered] = useState(null);
   const [run, setRun] = useState(NO_RUN);
   const [guards, setGuards] = useState({});
@@ -121,10 +128,11 @@ export function useLiveView({
   // after a gap, the next rows load's read time becomes the stream's cursor
   const cursorFromLoad = useRef(false);
 
-  // Opened once per (project, view) as soon as rows with a read time are there.
+  // Opened once per (project, view) as soon as rows with a read time are there (or, in a view
+  // without NYA columns, its server rows: presence only).
   const streamKey = projectId && viewId ? `${projectId}|${viewId}` : null;
   const [readyKey, setReadyKey] = useState(null);
-  if (streamKey && readAt && readyKey !== streamKey) setReadyKey(streamKey);
+  if (streamKey && (readAt || rowsLoaded) && readyKey !== streamKey) setReadyKey(streamKey);
   const ready = !!streamKey && readyKey === streamKey;
 
   const invalidate = useCallback(() => {
@@ -145,6 +153,8 @@ export function useLiveView({
       switch (type) {
         case "hello": {
           locksDispatch({ type: "snapshot", locks: d?.locks || [], receivedAt: now });
+          presenceDispatch({ type: "clear" });
+          setHelloSeq((n) => n + 1);
           setCovered({ columns: new Set(d?.columns || []), columnsStamp: d?.columnsStamp ?? null });
           const from = d?.coveredFrom ?? null;
           pendingFrom.current = from;
@@ -230,6 +240,9 @@ export function useLiveView({
             }, Math.round(random() * RESYNC_MAX_DELAY_MS));
           }
           break;
+        case "presence":
+          presenceDispatch({ type: "event", data: d });
+          break;
         default:
           break; // tick / bye: the reader keeps the cursor and reconnects
       }
@@ -267,6 +280,7 @@ export function useLiveView({
       pendingFrom.current = null;
       setCatchingUp(false);
       locksDispatch({ type: "snapshot", locks: [], receivedAt: 0 });
+      presenceDispatch({ type: "clear" });
       setGuards({});
       setCovered(null);
       setRun(NO_RUN);
@@ -296,5 +310,5 @@ export function useLiveView({
     return next;
   }, [locks, guards, data]);
 
-  return { status, statusAt, locks: shown, coveredSince, covered };
+  return { status, statusAt, locks: shown, coveredSince, covered, presence, helloSeq };
 }
