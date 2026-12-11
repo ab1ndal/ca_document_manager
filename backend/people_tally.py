@@ -119,7 +119,9 @@ def counts(items: list[TallyItem], values: dict[str, object], people: dict[str, 
            today: date, ball: Ball) -> dict:
     """The Person part: `{people: [{personId, label, initials, status, awaiting, overdue,
     answeredWaiting, lead, rfiIds, overdueIds, answeredIds}], unassigned: {label, ...},
-    unknown?: {label, ...}, answeredWaiting: {count, rfiIds}}`. `values`: rfi id -> the
+    unknown?: {label, ...}, answeredWaiting: {count, rfiIds}, overdue: {count, rfiIds,
+    daysLate, oldestDays}}` (`overdue` = every overdue RFI once, whoever holds it, most late
+    first; `daysLate` = calendar days past the due day; no due date is sent). `values`: rfi id -> the
     stored Person value; `people`: `people_map` of those ids. `rfiIds` are the awaiting
     RFIs (the chip's number), `answeredIds` the answered-waiting ones (apart). People sorted
     by `sort_key` (shared with the dashboard's rows); inactive / left people kept with their
@@ -128,6 +130,7 @@ def counts(items: list[TallyItem], values: dict[str, object], people: dict[str, 
     entries: dict[str, _Entry] = {}
     unassigned = _Entry()
     answered_all: list[str] = []
+    days_late: dict[str, int] = {}
     unknown_values = 0
     for item in items:
         rid = _rid(item)
@@ -137,6 +140,8 @@ def counts(items: list[TallyItem], values: dict[str, object], people: dict[str, 
         overdue = nya_ball.is_overdue(state, due, today, item.rfi.data.get("status"))
         if state != "awaiting":
             answered_all.append(rid)
+        if overdue:
+            days_late[rid] = (today - due).days
         team, bad = _team(values.get(rid))
         if bad:
             unknown_values += 1
@@ -167,9 +172,13 @@ def counts(items: list[TallyItem], values: dict[str, object], people: dict[str, 
                            "status": str(info.get("status") or "active"), **e.out()}))
     rows.sort(key=lambda kr: (*sort_key(kr[1]["awaiting"], kr[1]["label"]), kr[0]))
     people_out = [{"key": f"p{n}", **row} for n, (_, row) in enumerate(rows, 1)]
+    late_ids = sorted(days_late, key=lambda r: (-days_late[r], r))
     out = {"people": people_out,
            "unassigned": {"key": "unassigned", "label": UNASSIGNED, **unassigned.out()},
-           "answeredWaiting": {"count": len(answered_all), "rfiIds": answered_all}}
+           "answeredWaiting": {"count": len(answered_all), "rfiIds": answered_all},
+           "overdue": {"count": len(late_ids), "rfiIds": late_ids,
+                       "daysLate": {r: days_late[r] for r in late_ids},
+                       "oldestDays": days_late[late_ids[0]] if late_ids else None}}
     if _UNKNOWN_KEY in entries:
         out["unknown"] = {"key": "unknown", "label": UNKNOWN_PERSON,
                           **entries[_UNKNOWN_KEY].out()}

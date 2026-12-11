@@ -1500,6 +1500,21 @@ def test_column_tally_counts_match_group(penv):
     assert "internalPeople" not in out  # labels are on the entries; no identity map
 
 
+def test_column_tally_overdue_summary(penv):
+    stored = next(r for r in fx.real_rfis() if r["id"] == R1)
+    penv.store.upsert_detail_rows(P, [{**stored, "dueDate": "2020-01-01"}])
+    listed = [r["id"] for b in ("items", "review") for r in _with_nya(penv)[b]]
+    assert R1 in listed
+    assert put_team(penv, [penv.es, penv.az], rfi=R1).status_code == 200
+    out = tally(penv, person="engr").json()
+    od = out["person"]["overdue"]
+    assert od["count"] == 1 and od["rfiIds"] == [R1]  # a team of two: counted once
+    assert od["daysLate"][R1] >= 1 and od["oldestDays"] == od["daysLate"][R1]
+    text = json.dumps(out)
+    for secret in (penv.es, penv.az, penv.hdr, "engr", "2020-01-01"):
+        assert secret not in text
+
+
 def test_column_tally_no_ids_outside_rfi_lists(penv):
     status = _status_col(penv)
     listed = [r["id"] for b in ("items", "review") for r in _with_nya(penv)[b]]
