@@ -23,6 +23,12 @@ describe("classifySaveError", () => {
     expect(classifySaveError({ status: 409, body: { error: "not_in_view" } }, col, row).kind).toBe("not_in_view");
     expect(classifySaveError({ status: 0 }, col, row)).toEqual({ kind: "failed", toast: "Couldn't save Hot for RFI 05221." });
   });
+  it("an unknown file says so in plain words", () => {
+    expect(classifySaveError({ status: 400, body: { error: "unknown_file" } }, { name: "SSK#" }, row)).toEqual({
+      kind: "invalid",
+      toast: "Couldn't save SSK# for RFI 05221: a file is not one of its files in ACC. Open the list again and pick from it.",
+    });
+  });
   it("conflict toast never says undefined", () => {
     expect(classifySaveError({ body: { error: "conflict" } }, col, row).toast).toBe("Someone changed Hot. Your text is kept: Review.");
   });

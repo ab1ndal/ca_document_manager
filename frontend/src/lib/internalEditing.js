@@ -139,6 +139,9 @@ export function classifySaveError(err, column, row, kind = DEFAULT_KIND) {
   // a Person save naming someone marked inactive / gone meanwhile: say who; the caller reloads people
   const refused = personRefusal(err);
   if (refused) return { kind: "person", toast: refused };
+  if (code === "unknown_file") {
+    return { kind: "invalid", toast: `Couldn't save ${name} for ${ident(row, kind)}: a file is not one of its files in ACC. Open the list again and pick from it.` };
+  }
   if (err?.status === 400) {
     return { kind: "invalid", toast: `Couldn't save ${name} for ${ident(row, kind)}: ${err.body?.message || "the value isn't accepted"}.` };
   }

@@ -68,6 +68,7 @@ from backend import log_layouts as LL
 from backend import people_tally
 from backend import person_convert as pconv
 from backend.access import allowed
+from backend.attachments import display_files
 from backend.api_deps import ProjectCtx, check_kind, json_response, project_access
 from backend.app_conditions import _can_edit, _stale_view, _view_json, stored_view
 from backend.conditions.fields import PT
@@ -342,6 +343,27 @@ def _with_revision_row(store, pid: str, cells: list[dict]) -> list[dict]:
 def _empty_value(value) -> bool:
     """An NYA cell with nothing in it (never written, cleared, or an empty text / team)."""
     return value is None or value == "" or value == [] or value == {}
+
+
+def _files_of_rfi(store, pid: str, column: dict, item_id: str, value, kept) -> list | None:
+    """A Files value to write on row `item_id`: the refs it adds (not in the stored cell
+    `kept`) must be among the row's RFI's stored ACC files (`display_files`, the listing the
+    Files picker writes through), named as stored there; refs already in the cell stay even
+    when ACC no longer lists them (a file may leave ACC later). Not a Files column or nothing
+    added: `value` as is. -> None when an added ref is not one of the RFI's files (a ref of
+    another RFI, or made up)."""
+    if column.get("type") != "files" or not value:
+        return value
+    had = {f.get("ref") for f in kept or [] if isinstance(f, dict)}
+    added = [f for f in value if f["ref"] not in had]
+    if not added:
+        return value
+    rid, _ = rfi_rounds.parse_row_key(item_id)
+    known = {f["ref"]: f["name"]
+             for f in display_files(store.get_rfi_derived(pid, [rid]).get(rid)) or []}
+    if any(f["ref"] not in known for f in added):
+        return None
+    return [{**f, "name": known[f["ref"]]} if f["ref"] not in had else f for f in value]
 
 
 def _carry_source(store, ctx: ProjectCtx, saved: dict, item_id: str) -> str:
@@ -997,20 +1019,28 @@ def add_internal_routes(app: FastAPI) -> None:
         session = _session_of(body.session)
         saved = _visible_view(store, ctx, view)
         column, number = _check_cell_target(store, ctx, saved, body.columnId, body.rfiId)
+        value = body.value
         try:
-            ic.validate_value(column, body.value)
+            normalized = ic.validate_value(column, value)
         except ic.InvalidValue as e:
             stored = store.get_internal_cell(ctx.pid, [column["id"]], body.rfiId)
             kept = (stored.get(column["id"]) or {}).get("value")
-            if kept is None or not ic.same_value(body.value, kept):  # a retired choice kept
+            if kept is None or not ic.same_value(value, kept):  # a retired choice kept
                 return _err(e.code, 400)
+        else:
+            if column.get("type") == "files" and normalized:
+                stored = store.get_internal_cell(ctx.pid, [column["id"]], body.rfiId)
+                value = _files_of_rfi(store, ctx.pid, column, body.rfiId, normalized,
+                                      (stored.get(column["id"]) or {}).get("value"))
+                if value is None:
+                    return _err("unknown_file", 400)
         audit = _audit_target(saved, column, _view_kind(saved), body.rfiId, number)
         # Person: adding someone inactive / left NYA needs manage_members AND the flag (the
         # store judges only the people added to the stored team, under the people locks)
         allow_inactive = body.allowInactive and allowed(ctx.access, "manage_members")
         try:
             cell = store.set_internal_value(
-                ctx.pid, column_id=column["id"], rfi_id=body.rfiId, value=body.value,
+                ctx.pid, column_id=column["id"], rfi_id=body.rfiId, value=value,
                 expected_version=body.expectedVersion, by=_by(ctx), by_name=ctx.user.name,
                 audit=audit, lease_id=body.lease, session_id=session,
                 ignore_locks=not live_on(request), allow_inactive=allow_inactive)
@@ -1108,10 +1138,15 @@ def add_internal_routes(app: FastAPI) -> None:
                 filled += 1
                 continue
             try:  # as the PUT route: a value that no longer fits (a retired choice) is skipped
-                ic.validate_value(column, value)
+                normalized = ic.validate_value(column, value)
             except ic.InvalidValue:
                 invalid += 1
                 continue
+            if column.get("type") == "files":  # every file is added: the RFI must list it
+                value = _files_of_rfi(store, ctx.pid, column, body.itemId, normalized, None)
+                if value is None:
+                    invalid += 1
+                    continue
             audit = {**_audit_target(saved, column, kind, body.itemId, number),
                      "copiedFrom": source}
             try:

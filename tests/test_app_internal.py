@@ -1706,3 +1706,32 @@ def test_detail_values_carry_autofill_suggestions(env, monkeypatch):
     env.http.post(f"{BASE}/views/inc-3/internal-values/dismiss", headers=AUTH,
                   json={"rfiId": R1, "columnId": c["id"], "values": ["2/S2.2"]})
     assert "suggest" not in field()
+
+
+def test_files_put_takes_only_the_rfis_stored_files(env):
+    """A Files write may add only refs among the row's RFI's stored ACC files (named as
+    stored); a ref of another RFI or a made-up one -> 400 unknown_file. Refs already in the
+    cell stay even once ACC no longer lists them."""
+    from backend.attachments import file_refs
+
+    c = col(env, name="SSK#", type="files", scope="project")
+    list_on(env, "inc-3", c["key"])
+    env.store.set_attachment_names(P, {R1: ["SSK-01.pdf", "SSK-02.pdf"],
+                                       R3: ["Other.pdf"]})
+    mine, theirs = file_refs(["SSK-01.pdf", "SSK-02.pdf"]), file_refs(["Other.pdf"])
+
+    def f(ref, name="typed name"):
+        return {"src": "acc", "ref": ref, "name": name}
+
+    r = put(env, [f(theirs[0])], column=c["id"])
+    assert r.status_code == 400 and r.json()["error"] == "unknown_file"
+    r = put(env, [f("bWFkZSB1cA")], column=c["id"])
+    assert r.status_code == 400 and r.json()["error"] == "unknown_file"
+    r = put(env, [f(mine[0])], column=c["id"])
+    assert r.status_code == 200, r.text
+    assert r.json()["value"] == [f(mine[0], "SSK-01.pdf")]  # the stored name, not the sent one
+    env.store.set_attachment_names(P, {R1: ["SSK-02.pdf"]})  # SSK-01 left ACC
+    r = put(env, [f(mine[0], "SSK-01.pdf"), f(file_refs(["SSK-02.pdf"])[0])],
+            column=c["id"], expected=1)
+    assert r.status_code == 200, r.text
+    assert [x["name"] for x in r.json()["value"]] == ["SSK-01.pdf", "SSK-02.pdf"]
