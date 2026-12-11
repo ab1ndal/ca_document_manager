@@ -6,6 +6,7 @@ import { DEFAULT_KIND, normalizeKind } from "./itemKinds.js";
 import { SHARED_REASON, TRY_IT_FAILED, tryItErrorText } from "./views.js";
 import { saveScopeText } from "./columnsPanel.js";
 import { viewHasColumnsText } from "./internalColumnsPanel.js";
+import { isNyaKey } from "./internalColumns.js";
 import { labelPreset, presetProblem } from "./viewRule.js";
 
 export * from "./viewRule.js";
@@ -225,7 +226,16 @@ export function saveOutcome(err) {
 const renumber = (cols) => cols.map((c, i) => ({ ...c, order: i + 1 }));
 
 export const toggleColumn = (cols, key) => cols.map((c) => (c.key === key ? { ...c, enabled: !c.enabled } : c));
-export const removeColumn = (cols, key) => renumber(cols.filter((c) => c.key !== key));
+/** Take a column off the list, unchecked (an archived NYA column's "Take off this view"). */
+export const takeOffColumn = (cols, key) => renumber(cols.filter((c) => c.key !== key));
+/** Can the ✕ remove this column from a view? Never a required (locked) or an NYA column. */
+export const isRemovableColumn = (key, locked) => !isNyaKey(key) && !locked?.has?.(key);
+/**
+ * Remove an ACC column from a view's list (its field is offered under "Add column" again); a
+ * locked (required) or NYA column stays (NYA columns keep Show / Archive).
+ */
+export const removeColumn = (cols, key, locked = undefined) =>
+  isRemovableColumn(key, locked) ? takeOffColumn(cols, key) : cols;
 
 export function addColumn(cols, field) {
   if (cols.some((c) => c.key === field.key)) return cols;

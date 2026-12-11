@@ -1,13 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Archive, ArrowDown, ArrowUp, ChevronDown, ChevronRight, CircleHelp, EyeOff, GripVertical, Lock, Pencil, Plus } from "lucide-react";
+import { Archive, ArrowDown, ArrowUp, ChevronDown, ChevronRight, CircleHelp, EyeOff, GripVertical, Lock, Pencil, Plus, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Badge } from "@/components/Badges";
 import { NAME_MISSING, NAME_MISSING_HINT } from "@/lib/fieldCatalog";
-import { ALWAYS_SHOWN, GONE_HINT, HIDDEN_GROUP, HIDDEN_HINT, availableByCategory, columnRows } from "@/lib/columnsPanel";
+import { ALWAYS_SHOWN, GONE_HINT, HIDDEN_GROUP, HIDDEN_HINT, REMOVE_COLUMN, availableByCategory, columnRows } from "@/lib/columnsPanel";
 import { ARCHIVED_HINT, NOT_LOADED_HINT } from "@/lib/internalColumnsPanel";
-import { addColumn, moveColumn, nudgeColumn, removeColumn, toggleColumn } from "@/lib/viewsConfig";
+import { addColumn, isRemovableColumn, moveColumn, nudgeColumn, removeColumn, takeOffColumn, toggleColumn } from "@/lib/viewsConfig";
 import { cn } from "@/lib/utils";
 
 /** Marks a column the team fills in (kept in this app, not in ACC). */
@@ -32,7 +32,9 @@ function NameMissing() {
  * up/down buttons per row; required columns (`locked`) show a lock and "Always shown" instead of
  * the switch. Columns Project setup hides are listed greyed at the end under "Hidden for this
  * project" (kept in `columns`, never dropped), and so are saved columns ACC's field list no
- * longer has (marked "No longer in ACC's field list"). `onOpenSetupFields`: link to setup →
+ * longer has (marked "No longer in ACC's field list"). ACC columns that aren't required, and the
+ * ones ACC no longer lists, carry a ✕ that removes them from the view's list (their field is
+ * offered under "Add column" again; applied on Save). `onOpenSetupFields`: link to setup →
  * Fields (only for people who may open setup). A move with the arrows keeps focus on the row
  * (the other arrow once it reaches the top or bottom) and is announced politely.
  */
@@ -151,6 +153,11 @@ export function ColumnRows({ columns, onChange, fieldSource, viewId = null, lock
                     <ArrowDown aria-hidden="true" />
                   </Button>
                 </div>
+                {!row.nya && isRemovableColumn(row.key, locked) ? (
+                  <RemoveButton label={row.label} disabled={disabled} onClick={() => onChange(removeColumn(columns, row.key, locked))} />
+                ) : (
+                  <span className="h-7 w-7 shrink-0" aria-hidden="true" />
+                )}
                 {row.locked ? (
                   <span className="flex w-[7.5rem] shrink-0 items-center justify-end gap-1.5 text-xs text-slate-500">
                     <Lock className="h-3.5 w-3.5" aria-hidden="true" />
@@ -198,7 +205,7 @@ export function ColumnRows({ columns, onChange, fieldSource, viewId = null, lock
                     size="sm"
                     className="h-7 shrink-0 px-2 text-xs text-slate-700"
                     disabled={disabled}
-                    onClick={() => onChange(removeColumn(columns, row.key))}
+                    onClick={() => onChange(takeOffColumn(columns, row.key))}
                     aria-label={`Take ${row.label} off this view`}
                   >
                     Take off this view
@@ -240,12 +247,33 @@ export function ColumnRows({ columns, onChange, fieldSource, viewId = null, lock
                 <EyeOff className="h-4 w-4 shrink-0" aria-hidden="true" />
                 <span className="truncate" title={row.label}>{row.label}</span>
                 {row.gone ? <span className="ml-auto shrink-0 text-xs text-slate-500">{GONE_HINT}</span> : null}
+                {row.gone ? (
+                  <RemoveButton label={row.label} disabled={disabled} onClick={() => onChange(removeColumn(columns, row.key, locked))} />
+                ) : null}
               </li>
             ))}
           </ul>
         </section>
       ) : null}
     </div>
+  );
+}
+
+/** The ✕ "Remove from this view" of an ACC column row. */
+function RemoveButton({ label, disabled, onClick }) {
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      size="icon"
+      className="h-7 w-7 shrink-0 text-slate-600 hover:text-rose-700"
+      disabled={disabled}
+      onClick={onClick}
+      aria-label={`Remove ${label} from this view`}
+      title={REMOVE_COLUMN}
+    >
+      <X aria-hidden="true" />
+    </Button>
   );
 }
 

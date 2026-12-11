@@ -12,6 +12,8 @@ export const REQUIRED_COLUMN_KEYS = new Set(["customIdentifier", "title", "quest
 export const ALWAYS_SHOWN = "Always shown";
 export const HIDDEN_GROUP = "Hidden for this project";
 export const HIDDEN_HINT = "Hidden in Project setup → Fields. Show them there to list them here again.";
+/** The ✕ on an ACC column row: drops it from the view's list (applied on Save). */
+export const REMOVE_COLUMN = "Remove from this view";
 /** A saved column whose field the catalog no longer lists (removed from the ACC template). */
 export const GONE_HINT = "No longer in ACC's field list";
 

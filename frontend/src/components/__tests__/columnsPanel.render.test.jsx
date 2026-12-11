@@ -312,6 +312,37 @@ describe("ColumnsPanel columns ACC no longer lists", () => {
   });
 });
 
+describe("ColumnsPanel removing ACC columns", () => {
+  const removeButton = (name) => screen.queryByRole("button", { name: `Remove ${name} from this view` });
+  it("a ✕ only on ACC columns that aren't required; removed, the field is offered under Add column, saved without it", async () => {
+    const { api } = renderView();
+    expect(removeButton("RFI#")).toBeNull();
+    expect(removeButton("Title")).toBeNull();
+    const x = removeButton("Status");
+    expect(x.getAttribute("title")).toBe("Remove from this view");
+    fireEvent.click(x);
+    expect(screen.queryByRole("switch", { name: "Show Status" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Add column/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Workflow fields/ }));
+    expect(screen.getByRole("button", { name: "Add Status column" })).toBeTruthy();
+    await act(async () => fireEvent.click(saveButton()));
+    expect(api.put.mock.calls[0][1].columns.map((c) => c.key)).not.toContain("status");
+  });
+
+  it("a column ACC no longer lists can be removed too; setup-hidden ones can't", async () => {
+    const GONE = "7c5a2c1e-1111-2222-3333-444455556666";
+    const view = { ...VIEW, columns: [...COLUMNS, col(GONE, "Old trade")] };
+    const { api } = renderView({ view });
+    expect(removeButton("Discipline")).toBeNull(); // hidden in setup: kept
+    fireEvent.click(removeButton("Old trade"));
+    expect(screen.queryByText("Old trade")).toBeNull();
+    await act(async () => fireEvent.click(saveButton()));
+    const keys = api.put.mock.calls[0][1].columns.map((c) => c.key);
+    expect(keys).not.toContain(GONE);
+    expect(keys).toContain(UUID);
+  });
+});
+
 describe("ColumnsPanel keyboard reorder", () => {
   it("moving a column to the top keeps focus on the row and says where it went", () => {
     renderView();
@@ -399,6 +430,10 @@ describe("ColumnsPanel: NYA columns", () => {
     expect(within(archived).getByText("Old notes")).toBeTruthy();
     expect(within(archived).getByText("Archived")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Take Hot off this view" })).toBeNull();
+    // NYA columns keep Show / Archive: no ✕ on them, on the archived one either
+    expect(screen.queryByRole("button", { name: "Remove Hot from this view" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Remove Old notes from this view" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Remove Status from this view" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Take Old notes off this view" }));
     expect(screen.queryByRole("list", { name: "Archived NYA columns" })).toBeNull();
     expect(saveButton().disabled).toBe(false); // the key left the draft; Save writes it

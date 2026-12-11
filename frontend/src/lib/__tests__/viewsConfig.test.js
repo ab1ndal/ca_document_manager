@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import {
   STALE_VIEW_TEXT, editableViews, pickView, viewListItem, replaceView, draftFromView, draftBaseFilter,
   draftChanges, isDraftDirty, putBody, saveBlockers, visibilityOptions, tryBody, tryBaseBody, saveOutcome,
-  toggleColumn, removeColumn, addColumn, moveColumn, nudgeColumn, saveBarText, NAME_REQUIRED, reconcileListing,
+  toggleColumn, removeColumn, takeOffColumn, isRemovableColumn, addColumn, moveColumn, nudgeColumn, saveBarText, NAME_REQUIRED, reconcileListing,
 } from "../viewsConfig.js";
 import { SHARED_REASON } from "../views.js";
 import { ApiError } from "../api.js";
@@ -128,6 +128,14 @@ describe("columns", () => {
   it("toggles, removes and renumbers", () => {
     expect(toggleColumn(cols, "a")[0].enabled).toBe(false);
     expect(removeColumn(cols, "a").map((c) => [c.key, c.order])).toEqual([["b", 1], ["c", 2]]);
+  });
+  it("removeColumn refuses locked (required) and NYA columns; takeOffColumn doesn't check", () => {
+    const withNya = [...cols, { key: "nya:hot", label: "Hot", enabled: true, order: 4 }];
+    expect(removeColumn(withNya, "a", new Set(["a"]))).toBe(withNya);
+    expect(removeColumn(withNya, "nya:hot")).toBe(withNya);
+    expect(isRemovableColumn("b", new Set(["a"]))).toBe(true);
+    expect(isRemovableColumn("nya:hot", new Set())).toBe(false);
+    expect(takeOffColumn(withNya, "nya:hot").map((c) => c.key)).toEqual(["a", "b", "c"]);
   });
   it("adds once", () => {
     expect(addColumn(cols, { key: "d", label: "D", type: "string" })[3]).toMatchObject({ key: "d", order: 4, enabled: true });
