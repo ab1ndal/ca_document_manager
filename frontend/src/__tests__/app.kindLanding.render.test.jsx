@@ -42,7 +42,7 @@ vi.mock("../pages/MainPage", () => ({
   ),
 }));
 
-const { default: App } = await import("../App.jsx");
+const { default: App } = await import("../MsalApp.jsx");
 const { projectKey } = await import("../lib/viewCache.js");
 
 const PROJECT = { id: P1, name: "Zeta Hospital", status: "active", permissions: ["view"] };

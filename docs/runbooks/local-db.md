@@ -123,6 +123,16 @@ Without `PG_ALLOW_REMOTE=1`, `APP_ENV=dev` refuses a non-local `PG_HOST`. Never 
 branch whose migrations the live database does not have (repo rule 5). Prefer read-only `psql`
 for looking.
 
+## Dev sign-in (no Microsoft Entra)
+
+To use the app locally without signing in with Entra:
+
+1. Backend `.env.local`: `AUTH_MODE=dev` (the existing guards stay: `APP_ENV=dev`, loopback `BIND_HOST`, local `FRONTEND_URL`). The API then treats every request as a fixed local Admin and ignores the bearer token.
+2. `frontend/.env.local`: `VITE_AUTH_MODE=dev` and `VITE_API_BASE_URL=http://localhost:8000`.
+3. Run `poetry run python -m backend.main` from the repo root and `npm run dev` in `frontend/`.
+
+The page shows an amber "Dev sign-in - local only" bar; Sign out reloads the page. The bypass works only on the Vite dev server (`import.meta.env.DEV`) with a localhost API; a production build never contains it.
+
 ## Undo
 
 Delete `.env.local`. The backend then reads no env file by default; the live settings are used

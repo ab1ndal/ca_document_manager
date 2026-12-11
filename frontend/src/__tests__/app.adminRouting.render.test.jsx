@@ -41,7 +41,7 @@ vi.mock("../pages/AdminPage", () => ({
 vi.mock("../pages/MainPage", () => ({ default: ({ project }) => <div data-testid="main-page">{project.name}</div> }));
 vi.mock("../pages/ProjectPickerPage", () => ({ default: () => <div data-testid="picker-page">picker</div> }));
 
-const { default: App } = await import("../App.jsx");
+const { default: App } = await import("../MsalApp.jsx");
 
 const PROJECT = { id: P1, name: "Zeta Hospital", status: "active", permissions: ["view"] };
 

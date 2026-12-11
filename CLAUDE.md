@@ -64,7 +64,7 @@ The backend reads one env file from the current directory (run from the repo roo
 - `LOG_FORMAT` (`json` default | `text`; anything else is a startup error) — server log lines (`backend/logfmt.py`): `json` = one compact JSON object per line (`ts` UTC, `level`, `logger`, `msg`, `rid` request id, `run` the `sync_runs` id of the sync thread, the record's `extra={"data": ...}` keys merged at the top level, `exc`; lines capped at 16 KB, tracebacks at 8 KB, `truncated: true` when cut); `text` = the old `asctime level logger: msg` line plus the data as compact JSON (the rollback lever: an App Setting + restart, no deploy). Never logged: query strings, headers, bodies, user names/emails/oids, tokens, ACC bodies. Reading them: `docs/runbooks/observability.md`.
 - `APP_VERSION` (`backend/version.py`; normally unset) — overrides the release in `backend/VERSION` (else `2.0.0-dev`); the serving build is that plus `+<commit[:12]>` when the deploy package carries `backend/BUILD` (written by CI); shown by `/api/health`, the admin routes and stamped on every `sync_runs` row.
 
-The frontend uses `VITE_API_BASE_URL` (defaults to `http://localhost:8000` if unset).
+The frontend uses `VITE_API_BASE_URL` (defaults to `http://localhost:8000` if unset); `VITE_AUTH_MODE=dev` skips Entra sign-in on the Vite dev server only, against a localhost API, and pairs with the backend `AUTH_MODE=dev` (`docs/runbooks/local-db.md`).
 
 ## Projects, setup and CLIs
 
