@@ -2516,11 +2516,12 @@ class InMemoryStore:
         return cur
 
     def update_internal_column(self, project_id, col_id, *, expected_version, by,
-                               by_name=None, name=None, options=None, type_=None) -> dict:
+                               by_name=None, name=None, options=None, type_=None,
+                               autofill=ic.UNSET) -> dict:
         with self._lock:
             cur = self._icol_for_write(project_id, col_id, expected_version)
             changes = ic.plan_column_update(self._icol_list(project_id), cur, name=name,
-                                            options=options, type_=type_)
+                                            options=options, type_=type_, autofill=autofill)
             new = {**copy.deepcopy(cur), **changes, "version": cur["version"] + 1,
                    "updatedAt": self.now(), "updatedBy": by, "updatedByName": by_name}
             self._icols(project_id)[col_id] = new
@@ -2649,7 +2650,8 @@ class InMemoryStore:
         return out
 
     def set_internal_values_bulk(self, project_id, *, column_id, items, by, by_name,
-                                 audit_run, allow_inactive=False) -> dict:
+                                 audit_run, allow_inactive=False,
+                                 refill_cleared_by=None) -> dict:
         events: list[str] = []
         with self._lock:
             col = self._internal_cols.get(project_id, {}).get(column_id)
@@ -2667,7 +2669,8 @@ class InMemoryStore:
                       if (lk := self._cell_locks.get((project_id, column_id, i))) is not None
                       and lk["expires_at"] > now}
             writes, skipped, held = ic.plan_bulk(
-                col, normalized, stored, locked, people, allow_inactive=allow_inactive)
+                col, normalized, stored, locked, people, allow_inactive=allow_inactive,
+                refill_cleared_by=refill_cleared_by)
             for item_id, value, row, _ in writes:
                 self._internal_vals[(project_id, column_id, item_id)] = {
                     "value": copy.deepcopy(value), "version": (row["version"] if row else 0) + 1,
@@ -2682,6 +2685,88 @@ class InMemoryStore:
         self._emit(events)
         return {"written": [w[0] for w in writes], "skipped_not_empty": skipped,
                 "locked": held}
+
+    def update_autofilled_values(self, project_id, *, column_id, items, by, by_name,
+                                 audit_run) -> dict:
+        events: list[str] = []
+        with self._lock:
+            col = self._internal_cols.get(project_id, {}).get(column_id)
+            if col is None:
+                raise KeyError(column_id)
+            if col["archivedAt"] is not None:
+                raise ValueError("archived")
+            planned = ic.autofill_normalize(col, items)
+            now = self.now()
+            stored = {i: self._internal_vals[(project_id, column_id, i)]
+                      for i, _, _ in planned if (project_id, column_id, i) in self._internal_vals}
+            locked = {i for i, _, _ in planned
+                      if (lk := self._cell_locks.get((project_id, column_id, i))) is not None
+                      and lk["expires_at"] > now}
+            writes, skipped, held = ic.plan_autofill_updates(planned, stored, locked, by=by)
+            written = []
+            for item_id, value, version in sorted(writes, key=lambda w: w[0]):
+                self._internal_vals[(project_id, column_id, item_id)] = {
+                    "value": copy.deepcopy(value), "version": version + 1, "updatedAt": now,
+                    "updatedBy": by, "updatedByName": by_name}
+                events.append(cl.cell_notify(project_id, column_id, item_id, version + 1))
+                written.append(item_id)
+            if written:
+                self._audit_add(project_id, by, "internal_values_autofill_updated",
+                                ic.autofill_update_audit(col, written=written, skipped=skipped,
+                                                         locked=held, audit_run=audit_run))
+                self._ibump(project_id, col.get("itemKind") or "rfi")
+        self._emit(events)
+        return {"written": written, "skipped": skipped, "locked": held}
+
+    def internal_cells_meta(self, project_id, column_id) -> dict[str, dict]:
+        with self._lock:
+            return {i: {"value": copy.deepcopy(v["value"]), "version": v["version"],
+                        "updatedBy": v["updatedBy"], "updatedAt": v["updatedAt"]}
+                    for (p, c, i), v in self._internal_vals.items()
+                    if p == project_id and c == column_id}
+
+    def dismiss_autofill(self, project_id, *, column_id, item_id, values, by) -> int:
+        values = ic.dismiss_values(values)
+        with self._lock:
+            got = self.__dict__.setdefault("_autofill_dismissed", {})
+            n = 0
+            for v in values:
+                key = (project_id, column_id, item_id, v)
+                if key not in got:
+                    got[key] = (self.now(), by)
+                    n += 1
+            return n
+
+    def autofill_dismissed(self, project_id, column_ids, item_ids=None):
+        cols, items = set(column_ids), None if item_ids is None else set(item_ids)
+        out: dict = {}
+        with self._lock:
+            for (p, c, i, v) in self.__dict__.get("_autofill_dismissed", {}):
+                if p == project_id and c in cols and (items is None or i in items):
+                    out.setdefault((c, i), set()).add(v)
+        return out
+
+    def rfi_ids_changed_since(self, project_id, since) -> list[str]:
+        """In memory: rows written at/after `since` (their `row_updated_at`) or whose row /
+        derived version moved since this method last saw them (stamped at that call; Postgres
+        compares write times; the pass asks once per run, so the sets agree)."""
+        with self._lock:
+            seen = self.__dict__.setdefault("_changed_seen", {})
+            out = []
+            now = self.now()
+            for (p, rid), r in self._rfis.items():
+                if p != project_id:
+                    continue
+                version = self._row_version(project_id, rid, r)
+                got = seen.get((p, rid))
+                if got is None:  # first look: the row's own write time
+                    seen[(p, rid)] = got = (version, r.row_updated_at
+                                            or datetime.min.replace(tzinfo=UTC))
+                elif got[0] != version:
+                    seen[(p, rid)] = got = (version, now)
+                if got[1] >= since:
+                    out.append(rid)
+            return sorted(out, key=lambda x: x.encode("utf-8"))
 
     # ------------------------------------------------------------ cell locks + live (24)
 
@@ -5149,6 +5234,9 @@ _GENERATION_NEUTRAL = frozenset({
     "internal_stamp", "count_internal_values", "internal_column_values",
     "update_internal_column", "set_internal_column_archived", "set_internal_value",
     "views_owning_internal_columns", "internal_columns_converted",
+    # auto-filled NYA columns (migration 32): never a view input
+    "set_internal_values_bulk", "update_autofilled_values", "internal_cells_meta",
+    "dismiss_autofill", "autofill_dismissed", "rfi_ids_changed_since",
     # NYA cell edit locks + live reads (migration 24): never a view input
     "add_live_listener", "acquire_cell_lock", "renew_cell_lock", "release_cell_lock",
     "take_over_cell_lock", "release_session_locks", "internal_columns_stamp",

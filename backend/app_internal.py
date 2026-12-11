@@ -139,6 +139,9 @@ class PatchColumnBody(_Body):
     options: list | None = Field(None, max_length=200)
     # only Text -> Notes (else 400 type_change_not_allowed)
     type: str | None = Field(None, max_length=20)
+    # the column's auto-fill rule (`internal_columns.check_autofill`); null clears it, absent
+    # leaves it as it is
+    autofill: dict | None = None
 
 
 class VersionBody(_Body):
@@ -219,7 +222,8 @@ def _by(ctx: ProjectCtx) -> str:
 def column_json(column: dict) -> dict:
     """A column as the API answers it: people by display name only."""
     out = {k: column.get(k) for k in ("id", "key", "itemKind", "name", "type", "scope",
-                                      "viewId", "options", "archivedAt", "version",
+                                      "viewId", "options", "autofill", "archivedAt",
+                                      "version",
                                       "createdAt", "updatedAt", "orphaned")}
     out["createdBy"] = who(column.get("createdByName"))
     out["updatedBy"] = who(column.get("updatedByName"))
@@ -731,10 +735,12 @@ def add_internal_routes(app: FastAPI) -> None:
         store = store_of(request)
         column = _column(store, ctx.pid, col_id)
         _check_definition_rights(store, ctx, column)
+        rule = body.autofill if "autofill" in body.model_fields_set else ic.UNSET
         try:
             out = store.update_internal_column(
                 ctx.pid, col_id, expected_version=body.version, by=_by(ctx),
-                by_name=ctx.user.name, name=body.name, options=body.options, type_=body.type)
+                by_name=ctx.user.name, name=body.name, options=body.options, type_=body.type,
+                autofill=rule)
         except (ic.InvalidColumn, DuplicateName, StaleInternalColumn, KeyError,
                 ValueError) as e:
             return _write_errors(e, ctx)

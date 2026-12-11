@@ -1633,3 +1633,19 @@ def test_internal_value_audit_names_revision(clock):
     [audit] = _audits(env, "internal_value_set")
     assert audit["detail"]["rfi"] == key
     assert audit["detail"]["itemNumber"] == "03 30 00-12 rev 2"
+
+
+def test_patch_autofill_rule(env):
+    c = col(env, name="Reference detail", scope="project", viewId=None)
+    url = f"{BASE}/internal-columns/{c['id']}"
+    r = env.http.patch(url, headers=PM_AUTH, json={"version": 1,
+                                                   "autofill": {"rule": "detail_refs"}})
+    assert r.status_code == 200, r.text
+    assert r.json()["autofill"] == {"rule": "detail_refs", "v": 1}
+    r = env.http.patch(url, headers=PM_AUTH, json={"version": 2, "name": "Ref detail"})
+    assert r.json()["autofill"] == {"rule": "detail_refs", "v": 1}  # absent = unchanged
+    r = env.http.patch(url, headers=PM_AUTH, json={"version": 3,
+                                                   "autofill": {"rule": "attachments"}})
+    assert r.status_code == 400 and r.json()["error"] == "autofill_wrong_type"
+    r = env.http.patch(url, headers=PM_AUTH, json={"version": 3, "autofill": None})
+    assert r.status_code == 200 and r.json()["autofill"] is None

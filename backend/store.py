@@ -1992,10 +1992,13 @@ class Store(Protocol):
 
     def update_internal_column(self, project_id: str, col_id: str, *, expected_version: int,
                                by: str, by_name: str | None = None, name: str | None = None,
-                               options: list | None = None, type_: str | None = None) -> dict:
+                               options: list | None = None, type_: str | None = None,
+                               autofill=UNSET) -> dict:
         """Unknown -> KeyError; stale -> StaleInternalColumn(current); InvalidColumn (incl.
-        `type_change_not_allowed`: only Text -> Notes); DuplicateName. Audit
-        `internal_column_updated` {column, before, after} (`type` in both when it changed)."""
+        `type_change_not_allowed`: only Text -> Notes; the auto-fill rule codes of
+        `internal_columns.check_autofill`); DuplicateName. `autofill`: the column's rule
+        (None clears; not given: unchanged). Audit `internal_column_updated` {column, before,
+        after} (`type` / `autofill` in both when they changed)."""
         ...
 
     def set_internal_column_archived(self, project_id: str, col_id: str, archived: bool, *,
@@ -2058,7 +2061,8 @@ class Store(Protocol):
     def set_internal_values_bulk(self, project_id: str, *, column_id: str,
                                  items: list[tuple[str, object]], by: str,
                                  by_name: str | None, audit_run: dict | None,
-                                 allow_inactive: bool = False) -> dict:
+                                 allow_inactive: bool = False,
+                                 refill_cleared_by: str | None = None) -> dict:
         """Fill many EMPTY cells of one NYA column in one transaction (the Excel-log
         backfills; item-kind agnostic: RFI ids or submittal row keys). `items` = [(item id,
         value)], distinct ids (ValueError("duplicate_item")), at most
@@ -2076,7 +2080,45 @@ class Store(Protocol):
         used, `run` = `audit_run`) and ONE `columns` live notify for the column's scope (open
         tables reload their columns and rows), in the same transaction; no per-cell
         `internal_value_set` / `cell` events. -> {"written": [ids], "skipped_not_empty":
-        [ids], "locked": [ids]} (the call's item order)."""
+        [ids], "locked": [ids]} (the call's item order).
+        `refill_cleared_by` (the auto-fill pass): a cleared row is refilled only when its last
+        writer (`updated_by`) is that identity; a row someone else cleared counts as
+        `skipped_not_empty` (None: every cleared row is refilled, as above)."""
+        ...
+
+    def update_autofilled_values(self, project_id: str, *, column_id: str,
+                                 items: list[tuple[str, object, int]], by: str,
+                                 by_name: str | None, audit_run: dict | None) -> dict:
+        """The auto-fill pass's second write path (autofill spec, decision 1): `items` =
+        [(item id, new value or None (clears), expected version)]; each cell is written only
+        while it is still at that version AND its last writer is `by` (the Auto-fill
+        identity: no person wrote it since) and the value differs; a live cell lock of anyone
+        -> `locked`, untouched; anything else -> `skipped`. Validated as single saves
+        (InvalidValue), unknown column KeyError, archived ValueError("archived"). Per written
+        cell one live `cell` notify; one `internal_values_autofill_updated` audit per call
+        that wrote anything. -> {"written": [ids], "skipped": [ids], "locked": [ids]}."""
+        ...
+
+    def internal_cells_meta(self, project_id: str, column_id: str) -> dict[str, dict]:
+        """{item id: {value (None = cleared), version, updatedBy, updatedAt}} of every stored
+        cell of one column, tombstones included (the auto-fill pass; not a request path)."""
+        ...
+
+    def dismiss_autofill(self, project_id: str, *, column_id: str, item_id: str,
+                         values: list[str], by: str) -> int:
+        """Remember auto-fill suggestions a person dismissed on one cell (a reference text or
+        a file ref; `internal_columns.dismiss_values`: ValueError("bad_dismiss")); already
+        dismissed ones are kept. Not a view input, no live event. -> rows added."""
+        ...
+
+    def autofill_dismissed(self, project_id: str, column_ids: list[str],
+                           item_ids: list[str] | None = None) -> dict[tuple[str, str], set]:
+        """{(column id, item id): {dismissed values}} of those columns (and items)."""
+        ...
+
+    def rfi_ids_changed_since(self, project_id: str, since: datetime) -> list[str]:
+        """Ids (byte order) of RFIs whose row, derived row or review rounds were written
+        at/after `since` (deleted ones too): the auto-fill pass's incremental input."""
         ...
 
     def get_internal_value_times(self, project_id: str, column_ids: list[str],

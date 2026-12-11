@@ -14,9 +14,9 @@ from typing import Any, NamedTuple
 
 from backend.item_kinds import ALL_KINDS
 from backend.people_directory import MAX_PERSONS_PER_VALUE, display_suffix
-from backend.store import fold_name
+from backend.store import UNSET, fold_name
 
-TYPES = ("text", "notes", "date", "choice", "yesno", "number", "person")
+TYPES = ("text", "notes", "date", "choice", "yesno", "number", "person", "files")
 AVAILABLE_TYPES = TYPES
 # A Person column is project scope only (one owner per RFI, whichever view shows it). Its
 # value is an ordered team of project directory ids, first = lead (people-directory plan,
@@ -34,6 +34,13 @@ MAX_NAME, MAX_TEXT, MAX_NOTES = 80, 500, 10_000
 MAX_OPTIONS, MAX_OPTION_LABEL, MAX_COLUMNS = 100, 80, 200
 MAX_NUMBER = 1e15
 MAX_ID_SLUG = 36
+# Files columns (autofill spec): a cell is an ordered list of file links; RFI columns only
+MAX_FILES, MAX_FILE_REF, MAX_FILE_NAME = 50, 1000, 255
+FILE_SOURCES = ("acc",)  # "share" (Azure File Share) is the next phase
+FILES_KINDS = ("rfi",)
+# auto-fill rules (`autofill`): rule -> the column type it fills
+AUTOFILL_RULES = {"detail_refs": "text", "attachments": "files"}
+AUTOFILL_CONTAINS_MAX = 40
 AUDIT_ACTIONS = ("internal_column_created", "internal_column_updated",
                  "internal_column_archived", "internal_column_restored", "internal_value_set")
 # view rows carry Notes values cut to this many characters (`_internalTrunc` names the cut
@@ -99,7 +106,8 @@ class InvalidValue(ValueError):
 class InvalidColumn(ValueError):
     """A column definition refused; `code` is invalid_name | invalid_type |
     type_not_available | invalid_scope | invalid_options | too_many_options |
-    person_project_scope."""
+    person_project_scope | files_rfi_only | autofill_bad_rule | autofill_wrong_type |
+    autofill_project_scope | autofill_rfi_only."""
 
     def __init__(self, code: str):
         super().__init__(code)
@@ -264,6 +272,8 @@ def check_new_column(body: dict) -> dict:
         raise InvalidColumn("invalid_scope")
     if type_ == "person" and scope != "project":
         raise InvalidColumn("person_project_scope")
+    if type_ == "files" and kind not in FILES_KINDS:
+        raise InvalidColumn("files_rfi_only")
     raw = body.get("options")
     if type_ == "choice":
         options = validate_options(raw if raw is not None else [], None)
@@ -348,6 +358,8 @@ def validate_value(column: dict, value: object) -> object:
     t = column.get("type")
     if t == "person":
         return person_ids(value) or None
+    if t == "files":
+        return file_list(value) or None
     if t in ("text", "notes"):
         if not isinstance(value, str):
             raise InvalidValue("bad_text")
@@ -397,6 +409,38 @@ def validate_value(column: dict, value: object) -> object:
     raise InvalidValue("bad_person")
 
 
+def file_list(value: object) -> list[dict]:
+    """A Files value normalized: `[{src, ref, name}]` in order, at most MAX_FILES, a ref listed
+    once (later repeats dropped). Shape and lengths only: a file may leave ACC later (the
+    cell keeps it). -> InvalidValue("bad_files") / ("too_many_files")."""
+    if not isinstance(value, list):
+        raise InvalidValue("bad_files")
+    out, seen = [], set()
+    for f in value:
+        if not isinstance(f, dict):
+            raise InvalidValue("bad_files")
+        src, ref, name = f.get("src"), f.get("ref"), f.get("name")
+        if src not in FILE_SOURCES or not isinstance(ref, str) or not isinstance(name, str):
+            raise InvalidValue("bad_files")
+        name = name.strip()
+        if not 1 <= len(ref) <= MAX_FILE_REF or not 1 <= len(name) <= MAX_FILE_NAME \
+                or _bad_chars(ref) or _bad_chars(name):
+            raise InvalidValue("bad_files")
+        if ref in seen:
+            continue
+        seen.add(ref)
+        out.append({"src": src, "ref": ref, "name": name})
+    if len(out) > MAX_FILES:
+        raise InvalidValue("too_many_files")
+    return out
+
+
+def file_names(value: object) -> list[str]:
+    """The names of a stored Files value, never raising (anything else: [])."""
+    return [str(f.get("name")) for f in value if isinstance(f, dict) and f.get("name")] \
+        if isinstance(value, list) else []
+
+
 def _number_text(value) -> str:
     if isinstance(value, float) and value.is_integer():
         return str(int(value))
@@ -426,6 +470,8 @@ def display_value(column: dict, value: object, people: dict | None = None, *,
             parts.append(e["label"] + (display_suffix(e.get("status") or "")
                                        if with_status else ""))
         return "; ".join(parts) or None
+    if t == "files":
+        return "; ".join(file_names(value)) or None
     if t == "choice":
         opt = _option(column, value)
         if opt is None:
@@ -471,6 +517,9 @@ def sort_key(column: dict, value: object, people: dict | None = None) -> tuple:
             if o.get("id") == value:
                 return (1, pos) if o.get("retired") else (0, pos)
         return (2, 0)
+    if t == "files":
+        names = file_names(value)
+        return (0, names[0].casefold(), len(names)) if names else (9,)
     if t == "number":
         return (0, value)
     if t == "yesno":
@@ -486,7 +535,8 @@ def sort_key(column: dict, value: object, people: dict | None = None) -> tuple:
 # (database column, API key) of an internal_columns row
 COLUMN_FIELDS = (("id", "id"), ("item_kind", "itemKind"), ("name", "name"), ("type", "type"),
                  ("scope", "scope"), ("view_id", "viewId"), ("view_created_at", "viewCreatedAt"),
-                 ("options", "options"), ("archived_at", "archivedAt"),
+                 ("options", "options"), ("autofill", "autofill"),
+                 ("archived_at", "archivedAt"),
                  ("archived_by", "archivedBy"), ("archived_by_name", "archivedByName"),
                  ("version", "version"), ("created_at", "createdAt"),
                  ("created_by", "createdBy"), ("created_by_name", "createdByName"),
@@ -539,7 +589,7 @@ def plan_column(columns: list[dict], definition: dict, *, by: str, by_name: str 
             "name": definition["name"], "type": definition["type"],
             "scope": definition["scope"], "viewId": definition.get("viewId"),
             "viewCreatedAt": view_created_at if definition["scope"] == "view" else None,
-            "options": copy.deepcopy(definition.get("options") or []),
+            "options": copy.deepcopy(definition.get("options") or []), "autofill": None,
             "archivedAt": None, "archivedBy": None, "archivedByName": None, "version": 1,
             "createdAt": now, "createdBy": by, "createdByName": by_name,
             "updatedAt": now, "updatedBy": by, "updatedByName": by_name}
@@ -689,8 +739,38 @@ def has_internal_keys(columns) -> bool:
 TYPE_CHANGES = {("text", "notes")}
 
 
+def check_autofill(column: dict, rule) -> dict | None:
+    """A column's auto-fill rule normalized (None clears it): `{"rule": "detail_refs", "v": 1}`
+    on a Text column, `{"rule": "attachments", "v": 1, "contains": "SSK"}` on a Files column
+    (`contains` 1-40 characters, matched case-insensitively in the shown file name). RFI
+    columns of project scope only (one value per row, filled for every RFI NYA took part in).
+    -> InvalidColumn(autofill_bad_rule | autofill_wrong_type | autofill_project_scope |
+    autofill_rfi_only)."""
+    if rule is None:
+        return None
+    if not isinstance(rule, dict) or rule.get("rule") not in AUTOFILL_RULES:
+        raise InvalidColumn("autofill_bad_rule")
+    name = rule["rule"]
+    if column.get("type") != AUTOFILL_RULES[name]:
+        raise InvalidColumn("autofill_wrong_type")
+    if kind_of(column) != "rfi":
+        raise InvalidColumn("autofill_rfi_only")
+    if column.get("scope") != "project":
+        raise InvalidColumn("autofill_project_scope")
+    out = {"rule": name, "v": 1}
+    if name == "attachments":
+        contains = rule.get("contains")
+        if not isinstance(contains, str) or _bad_chars(contains):
+            raise InvalidColumn("autofill_bad_rule")
+        contains = contains.strip()
+        if not 1 <= len(contains) <= AUTOFILL_CONTAINS_MAX:
+            raise InvalidColumn("autofill_bad_rule")
+        out["contains"] = contains
+    return out
+
+
 def plan_column_update(columns: list[dict], cur: dict, *, name=None, options=None,
-                       type_=None) -> dict:
+                       type_=None, autofill=UNSET) -> dict:
     """The changed fields of `cur` (name, options and/or type; validated). The name clash check
     is skipped while the column is archived (re-checked on restore). A type equal to the
     current one is no change; Text -> Notes is the only allowed change, any other
@@ -712,6 +792,13 @@ def plan_column_update(columns: list[dict], cur: dict, *, name=None, options=Non
         if cur["type"] != "choice":
             raise InvalidColumn("invalid_options")
         changes["options"] = validate_options(options, cur.get("options") or [])
+    after = {**cur, **changes}
+    if autofill is not UNSET:
+        rule = check_autofill(after, autofill)
+        if rule != cur.get("autofill"):
+            changes["autofill"] = rule
+    elif "type" in changes and cur.get("autofill") is not None:
+        check_autofill(after, cur["autofill"])  # a type change must keep the rule valid
     return changes
 
 
@@ -723,6 +810,9 @@ def column_update_audit(col_id: str, cur: dict, new: dict) -> dict:
     if new["type"] != cur["type"]:
         before["type"] = cur["type"]
         after["type"] = new["type"]
+    if new.get("autofill") != cur.get("autofill"):
+        before["autofill"] = cur.get("autofill")
+        after["autofill"] = new.get("autofill")
     return {"column": col_id, "before": before, "after": after}
 
 
@@ -894,8 +984,15 @@ def bulk_team_ids(column: dict, normalized: list[tuple[str, object]]) -> list[st
     return sorted({pid for _, v in normalized for pid in stored_person_ids(v)})
 
 
+def refillable(cleared_by, refill_cleared_by: str | None) -> bool:
+    """A cleared (null) cell a fill may write: any (`refill_cleared_by` None, today's rule), else
+    only one cleared by that identity (Auto-fill never refills a cell a person cleared)."""
+    return refill_cleared_by is None or cleared_by == refill_cleared_by
+
+
 def plan_bulk(column: dict, normalized: list[tuple[str, object]], stored: dict[str, dict],
-              locked: set[str], people: dict[str, dict], *, allow_inactive: bool):
+              locked: set[str], people: dict[str, dict], *, allow_inactive: bool,
+              refill_cleared_by: str | None = None):
     """The fill of one call, given the cells as locked (`stored`: item id -> {value, version}
     of the rows that exist) and the items under a live cell lock: -> (writes [(item id,
     normalized, stored row or None, added inactive [(person id, status)])],
@@ -908,7 +1005,8 @@ def plan_bulk(column: dict, normalized: list[tuple[str, object]], stored: dict[s
             held.append(item_id)
             continue
         row = stored.get(item_id)
-        if row is not None and row.get("value") is not None:
+        if row is not None and (row.get("value") is not None
+                                or not refillable(row.get("updatedBy"), refill_cleared_by)):
             skipped.append(item_id)
             continue
         added = check_team(column, people, value, row, allow_inactive=allow_inactive)
@@ -937,3 +1035,64 @@ def bulk_audit(column: dict, *, requested: int, written: int, skipped: int, lock
             "inactivePeople": [{"person": pid, "status": st, "cells": n}
                                for pid, (st, n) in sorted(inactive.items())],
             "run": dict(audit_run or {})}
+
+
+# ------------------------------------------------------------------ auto-fill writes (pure)
+# Shared by both stores' `update_autofilled_values`: a cell Auto-fill wrote last (and no person
+# since) follows the rule's output; a person's cell is never touched (suggestions instead).
+
+
+def autofill_normalize(column: dict, items) -> list[tuple[str, object, int]]:
+    """[(item id, value, expected version)] validated as single saves (value None clears);
+    ValueError("duplicate_item") / ("too_many_items"); InvalidValue."""
+    out = [(str(i), validate_value(column, v), int(ver)) for i, v, ver in items]
+    if len(out) > BULK_MAX:
+        raise ValueError("too_many_items")
+    if len({i for i, _, _ in out}) != len(out):
+        raise ValueError("duplicate_item")
+    return out
+
+
+def plan_autofill_updates(planned, stored: dict[str, dict], locked: set[str], *, by: str):
+    """-> (writes [(item id, value, stored version)], skipped [ids], locked [ids]): a write
+    only where the stored cell is still at the expected version and was last written by `by`
+    (the Auto-fill identity) and its value differs; anything else is skipped (a person wrote
+    it meanwhile, or the value already matches)."""
+    writes, skipped, held = [], [], []
+    for item_id, value, version in planned:
+        if item_id in locked:
+            held.append(item_id)
+            continue
+        row = stored.get(item_id)
+        if (row is None or row.get("version") != version or row.get("updatedBy") != by
+                or (row.get("value") is None and value is None)
+                or (value is not None and row.get("value") is not None
+                    and same_value(value, row["value"]))):
+            skipped.append(item_id)
+            continue
+        writes.append((item_id, value, version))
+    return writes, skipped, held
+
+
+def autofill_update_audit(column: dict, *, written, skipped, locked, audit_run) -> dict:
+    """The one `internal_values_autofill_updated` audit of a call (ids and counts only)."""
+    return {"column": column["id"], "columnName": column.get("name"),
+            "itemKind": kind_of(column), "count": len(written), "items": list(written)[:200],
+            "skipped": len(skipped), "locked": len(locked), "run": dict(audit_run or {})}
+
+
+MAX_DISMISS = 50
+
+
+def dismiss_values(values) -> list[str]:
+    """Suggestion values a person dismisses on one cell (a reference, or a file ref): distinct
+    non-empty strings of at most MAX_FILE_REF characters, at most MAX_DISMISS; else
+    ValueError("bad_dismiss")."""
+    if not isinstance(values, (list, tuple)) or len(values) > MAX_DISMISS:
+        raise ValueError("bad_dismiss")
+    out = []
+    for v in values:
+        if not isinstance(v, str) or not 1 <= len(v) <= MAX_FILE_REF:
+            raise ValueError("bad_dismiss")
+        out.append(v)
+    return list(dict.fromkeys(out))
