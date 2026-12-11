@@ -1,12 +1,12 @@
 import React, { useEffect } from "react";
-import { Loader2, Pencil } from "lucide-react";
+import { Loader2, Pencil, X } from "lucide-react";
 import { Badge } from "@/components/Badges";
 import { CONFLICT_MARK, CUT_MARK_EDIT, NOT_SAVED, cellText, changeTime, cutMark, earlierTip, heldLine } from "@/lib/internalEditing";
 import { lockOnCell } from "@/lib/cellLocks";
 import LockChip from "@/components/internal/LockChip.jsx";
 import { TeamCell } from "@/components/internal/PersonPicker.jsx";
 import { FilesCell } from "@/components/internal/FilesPicker.jsx";
-import { suggestionsOf, withSuggestions } from "@/lib/autofill";
+import { DISMISS_FAILED, suggestionsOf, withSuggestions } from "@/lib/autofill";
 import { useItemKind } from "@/hooks/useItemKind";
 import { formatDate } from "@/lib/dates";
 
@@ -71,6 +71,13 @@ export default function InternalCell(props) {
     e.stopPropagation();
     props.node?.setDataValue?.(key, withSuggestions(column, value, suggested));
   };
+  // Dismiss: stored per value, so they never come back on this cell
+  const dismissSuggested = (e) => {
+    e.stopPropagation();
+    Promise.resolve(context.onDismissSuggestions(data, column, suggested)).catch(() =>
+      context?.onToast?.(DISMISS_FAILED, "error")
+    );
+  };
 
   return (
     <div className="group/nya relative">
@@ -133,6 +140,17 @@ export default function InternalCell(props) {
           onClick={addSuggested}
         >
           +{suggested.length}
+        </button>
+      ) : null}
+      {suggested.length && !status && context?.onDismissSuggestions ? (
+        <button
+          type="button"
+          className={`${LINK} ml-1 inline-flex align-middle`}
+          title="Dismiss: don't suggest these again for this cell"
+          aria-label={`Dismiss ${suggested.length} found in ACC`}
+          onClick={dismissSuggested}
+        >
+          <X className="h-3 w-3" aria-hidden="true" />
         </button>
       ) : null}
       {status === "conflict" ? <div className="text-xs font-medium text-amber-800">{CONFLICT_MARK}</div> : null}

@@ -1668,6 +1668,7 @@ export default function MainPage({
                     lastChange={v.lastChange}
                     onEditInternal={handleEditInternal}
                     onRetryInternal={retryCell}
+                    onDismissSuggestions={v.dismissSuggestions}
                     locks={live.locks}
                     flash={v.flash}
                     edits={v.edits}
@@ -1791,6 +1792,7 @@ export default function MainPage({
               personPicker={personPicker}
               onPeople={mergePeople}
               onDiscard={(column) => v.discardInternal(openRfi.id, column.key)}
+              onDismiss={(column, items) => v.dismissSuggestions(openPlacement?.row ?? openListedRow ?? { id: openRfi.id }, column, items)}
             />
           ) : null
         }

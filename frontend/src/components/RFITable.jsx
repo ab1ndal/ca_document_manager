@@ -493,6 +493,8 @@ const RFITable = ({
   lastChange,
   onEditInternal,
   onRetryInternal,
+  // auto-fill suggestions a person dismissed on one cell: (row, column, items) -> Promise
+  onDismissSuggestions,
   onEditCut,
   backOnly = false,
   // the tally strip's filter: only these row ids (null = every row)
@@ -748,10 +750,10 @@ const RFITable = ({
     () => ({
       lookups, api, onToast, canDownload, flagDefs, canEditInternal, readOnlyInternal, lastChange, onRetryInternal,
       locks, flash, edits, canTakeOver, claimed, onAskTakeOver: askTakeOver, onEditHere: editHere, onReviewInternal,
-      internalPeople: people, personPicker, onEditorInput: editorInput, lockBarrier,
+      internalPeople: people, personPicker, onEditorInput: editorInput, lockBarrier, onDismissSuggestions,
     }),
     [lookups, api, onToast, canDownload, flagDefs, canEditInternal, readOnlyInternal, lastChange, onRetryInternal,
-      locks, flash, edits, canTakeOver, claimed, askTakeOver, editHere, onReviewInternal, people, personPicker, editorInput, lockBarrier]
+      locks, flash, edits, canTakeOver, claimed, askTakeOver, editHere, onReviewInternal, people, personPicker, editorInput, lockBarrier, onDismissSuggestions]
   );
   // Person labels changed (a merge, a people reload): redraw the Person columns only.
   useEffect(() => {

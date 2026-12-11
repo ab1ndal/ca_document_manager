@@ -11,6 +11,7 @@ import LockChip from "@/components/internal/LockChip.jsx";
 import TakeOverDialog from "@/components/internal/TakeOverDialog.jsx";
 import IdleCountdown from "@/components/internal/IdleCountdown.jsx";
 import { PersonPopover } from "@/components/internal/PersonPicker.jsx";
+import { DISMISS_FAILED, dismissValue, remainingSuggestions, suggestionLabel, withSuggestions } from "@/lib/autofill";
 
 const FETCH_TIMEOUT_MS = 8000;
 const inputClass =
@@ -86,8 +87,50 @@ function CopyMine({ column, value }) {
  * but never a dirty draft, which says so and is saved against its own base (the conflict review
  * then shows both). A field someone else edits is read-only with the reason (never disabled).
  */
+/**
+ * What the column's auto-fill rule found that this person-written field lacks (`suggest` of the
+ * values read): each with Add (a normal save of the value plus it) and Dismiss (never suggested
+ * again on this cell), plus Add all.
+ */
+function Suggestions({ column, items, busy, onAdd, onDismiss }) {
+  const [failed, setFailed] = useState(false);
+  const dismiss = async (item) => {
+    setFailed(false);
+    try {
+      await onDismiss(column, [item]);
+    } catch {
+      setFailed(true);
+    }
+  };
+  return (
+    <div className="space-y-1 rounded-md border border-sky-200 bg-sky-50 p-2 text-xs text-slate-800">
+      <ul aria-label="Found in ACC, not in this field" className="space-y-1">
+        {items.map((item) => (
+          <li key={dismissValue(item)} className="flex flex-wrap items-center gap-2">
+            <span className="min-w-0 break-words">{suggestionLabel(item)}</span>
+            <Button type="button" size="sm" variant="outline" disabled={busy} aria-label={`Add ${suggestionLabel(item)}`} onClick={() => onAdd([item])}>
+              Add
+            </Button>
+            {onDismiss ? (
+              <Button type="button" size="sm" variant="ghost" disabled={busy} aria-label={`Dismiss ${suggestionLabel(item)}`} onClick={() => dismiss(item)}>
+                Dismiss
+              </Button>
+            ) : null}
+          </li>
+        ))}
+      </ul>
+      {items.length > 1 ? (
+        <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => onAdd(items)}>
+          Add all
+        </Button>
+      ) : null}
+      {failed ? <p className="font-medium text-amber-800">{DISMISS_FAILED}</p> : null}
+    </div>
+  );
+}
+
 function FieldRow({
-  column, rfiId, row, fetched, edit, canEdit, onSave, onRetry, onDiscard,
+  column, rfiId, row, fetched, edit, canEdit, onSave, onRetry, onDiscard, onDismiss,
   lock, cellLock, canTakeOver, onTakeOver, lockEditing, people = undefined, personPicker = null,
 }) {
   const id = useId();
@@ -166,6 +209,18 @@ function FieldRow({
       release(entry);
     }
   };
+  // Add auto-fill suggestions: a normal save of the stored value plus them
+  const addSuggested = async (items) => {
+    setBusy(true);
+    try {
+      const opts = cellLock?.saveOptions?.(rfiId, column.id);
+      const args = [column, withSuggestions(column, stored, items), base?.version ?? null, stored];
+      await onSave(...(opts ? [...args, opts] : args));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const suggested = canEdit && !dirty && !lockedByOther && !edit && Array.isArray(fetched?.suggest) ? fetched.suggest : [];
   // A Person field: the picker opens in a popover; opening reserves the cell (as the grid's
   // editor does), a close without a save frees it, Done saves with the reservation.
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -306,6 +361,9 @@ function FieldRow({
         </p>
       )}
       {mine ? <IdleCountdown editing={mine} anchor={() => formRef.current} /> : null}
+      {suggested.length ? (
+        <Suggestions column={column} items={suggested} busy={busy} onAdd={addSuggested} onDismiss={onDismiss} />
+      ) : null}
       {theirsNewer && dirty ? (
         <p className="text-xs font-medium text-amber-800">{panelChangedLine(fetched?.updatedBy)}</p>
       ) : who ? (
@@ -396,15 +454,21 @@ function withLive(fields, row, lastChange, rfiId, columns) {
     if (!(version > (cur?.version ?? 0)) || isTrunc(row, c.key)) continue;
     const change = lastChange?.[`${rfiId}|${c.key}`];
     if (out === fields) out = { ...fields };
-    out[c.key] = {
+    out[c.key] = withoutHeld({
       ...(cur || { key: c.key }),
       value: row[c.key] ?? null,
       version,
       updatedBy: change?.updatedBy ?? cur?.updatedBy ?? null,
       updatedAt: change?.updatedAt ?? cur?.updatedAt ?? null,
-    };
+    }, c);
   }
   return out;
+}
+
+/** A field without the auto-fill suggestions its (new) value already holds. */
+function withoutHeld(field, column) {
+  if (!Array.isArray(field.suggest)) return field;
+  return { ...field, suggest: remainingSuggestions(column, field.value, field.suggest) };
 }
 
 /** A polite status line inside the panel (screen readers only); each announcement is said once. */
@@ -433,7 +497,7 @@ function PanelStatus({ announcement }) {
 export default function InternalFields({
   api, viewId, rfiId, columns, edits, canEdit, notInView, onSave, onRetry, onDiscard, backSince = null,
   row = null, lastChange = null, locks = null, cellLock = null, canTakeOver = false, onTakeOver, lockEditing = null,
-  announcement = null, internalPeople = undefined, onPeople = undefined, personPicker = null,
+  announcement = null, internalPeople = undefined, onPeople = undefined, personPicker = null, onDismiss = undefined,
 }) {
   const ui = useItemKind();
   const [state, setState] = useState({ loading: true, error: null, fields: {} });
@@ -537,9 +601,19 @@ export default function InternalFields({
       // keep the returned version: a second edit sends it
       setState((s) => ({
         ...s,
-        fields: { ...s.fields, [column.key]: { ...(s.fields[column.key] || {}), value, ...res } },
+        fields: { ...s.fields, [column.key]: withoutHeld({ ...(s.fields[column.key] || {}), value, ...res }, column) },
       }));
     }
+  };
+  // auto-fill suggestions dismissed on this cell: stored by the view's handler, then dropped here
+  const dismiss = async (column, items) => {
+    await onDismiss(column, items);
+    const gone = new Set(items.map(dismissValue));
+    setState((s) => {
+      const f = s.fields[column.key];
+      if (!f?.suggest) return s;
+      return { ...s, fields: { ...s.fields, [column.key]: { ...f, suggest: f.suggest.filter((x) => !gone.has(dismissValue(x))) } } };
+    });
   };
   return (
     <div className="space-y-3">
@@ -562,6 +636,7 @@ export default function InternalFields({
             onSave={save}
             onRetry={onRetry}
             onDiscard={onDiscard}
+            onDismiss={onDismiss ? dismiss : undefined}
             lock={l}
             cellLock={cellLock}
             canTakeOver={canTakeOver}

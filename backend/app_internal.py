@@ -964,8 +964,31 @@ def add_internal_routes(app: FastAPI) -> None:
             cell = _cell_json(cells.get(c["id"]) or {})
             fields.append({"key": c["key"], "name": c["name"], "type": c["type"],
                            "options": c["options"], **cell})
+        if _view_kind(saved) == "rfi" and any(c.get("autofill") for c in columns):
+            _detail_suggestions(store, ctx.pid, rfi_id, fields)
         people = _people(store, ctx.pid, [(c, f["value"]) for c, f in zip(columns, fields)])
         return json_response({"fields": fields, "internalPeople": people})
+
+    def _detail_suggestions(store, pid: str, row_id: str, fields: list[dict]) -> None:
+        """`suggest` on the fields whose person-written cell lacks values its auto-fill rule
+        finds (`autofill.suggestions`, as the table's `_suggest`). A failure leaves the
+        fields without suggestions (logged): the panel still loads."""
+        from backend import autofill
+
+        row = {"id": row_id, "rfiId": row_id.split("~", 1)[0],
+               **{f["key"]: f.get("value") for f in fields}}
+        try:
+            autofill.suggestions(
+                store, pid, [row], [f["key"] for f in fields],
+                lambda ids: {i: (v, r) for i, (v, r, _) in
+                             store.rfi_rows_versioned(pid, list(ids)).items()})
+        except Exception:  # noqa: BLE001 - suggestions are extra; the values still answer
+            logger.exception("detail values %s: auto-fill suggestions not computed", pid)
+            return
+        for f in fields:
+            got = (row.get("_suggest") or {}).get(f["key"])
+            if got:
+                f["suggest"] = got
 
     @app.put(f"{base}/views/{{view}}/internal-values", dependencies=[Depends(_capped)])
     def put_value(request: Request, view: str, body: ValueBody,

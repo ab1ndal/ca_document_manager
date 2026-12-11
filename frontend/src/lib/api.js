@@ -369,6 +369,11 @@ export function setInternalValue(api, viewId, { rfiId, columnId, value, expected
 export const carryForward = (api, viewId, itemId, opts) =>
   api.post(`${viewPath(viewId)}/internal-values/carry-forward`, { itemId }, opts);
 
+/** Auto-fill suggestions a person dismissed on one cell (references as found, files by ref):
+ * they never come back on that cell -> {dismissed}. */
+export const dismissSuggestions = (api, viewId, { rfiId, columnId, values }, opts) =>
+  api.post(`${viewPath(viewId)}/internal-values/dismiss`, { rfiId, columnId, values }, opts);
+
 /** Undo a carry-forward: clear exactly `cells` ([{column, version}] it returned) -> {cleared, skippedChanged, skippedLocked}. */
 export const undoCarryForward = (api, viewId, itemId, cells, opts) =>
   api.post(`${viewPath(viewId)}/internal-values/carry-forward/undo`, { itemId, cells }, opts);

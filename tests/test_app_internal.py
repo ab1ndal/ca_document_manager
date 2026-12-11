@@ -1678,3 +1678,31 @@ def test_autofill_suggestions_and_dismiss(env, monkeypatch):
     assert r.status_code == 200 and r.json() == {"dismissed": 1}
     got = row_of(rows(env, fields=f"title,{c['key']}"))
     assert got["_suggest"] == {c["key"]: ["2/S2.2"]}
+
+
+def test_detail_values_carry_autofill_suggestions(env, monkeypatch):
+    """The detail panel's read lists a person-written cell's suggestions (minus dismissed
+    ones) as `suggest`, as the table's `_suggest`; other fields carry none."""
+    from backend import autofill
+
+    monkeypatch.setattr(autofill, "start_background", lambda *a: None)
+    c = col(env, name="Reference detail", scope="project", viewId=None)
+    list_on(env, "inc-3", c["key"])
+    env.http.patch(f"{BASE}/internal-columns/{c['id']}", headers=PM_AUTH,
+                   json={"version": 1, "autofill": {"rule": "detail_refs"}})
+    assert put(env, "typed", column=c["id"]).status_code == 200
+    monkeypatch.setattr(autofill, "compute", lambda rule, data, view, derived: "1/S1.1; 2/S2.2")
+    url = f"{BASE}/views/inc-3/internal-values?rfiId={R1}"
+
+    def field():
+        got = env.http.get(url, headers=AUTH)
+        assert got.status_code == 200, got.text
+        return next(f for f in got.json()["fields"] if f["key"] == c["key"])
+
+    assert field()["suggest"] == ["1/S1.1", "2/S2.2"]
+    env.http.post(f"{BASE}/views/inc-3/internal-values/dismiss", headers=AUTH,
+                  json={"rfiId": R1, "columnId": c["id"], "values": ["1/S1.1"]})
+    assert field()["suggest"] == ["2/S2.2"]
+    env.http.post(f"{BASE}/views/inc-3/internal-values/dismiss", headers=AUTH,
+                  json={"rfiId": R1, "columnId": c["id"], "values": ["2/S2.2"]})
+    assert "suggest" not in field()

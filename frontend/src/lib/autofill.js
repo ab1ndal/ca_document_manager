@@ -8,6 +8,7 @@ export const RULE_HELP =
 export const DETAIL_REFS_WORDS = "Detail references from the title, question and responses";
 export const ATTACHMENTS_WORDS = "ACC attachments whose name contains";
 export const CONTAINS_MAX = 40;
+export const DISMISS_FAILED = "Suggestions not dismissed. Try again.";
 
 /** The rules a column of `type` (project scope, RFIs) can carry: [{rule, words}]. */
 export function rulesFor(column) {
@@ -65,4 +66,29 @@ export function withSuggestions(column, value, items) {
   }
   const parts = [value ? String(value).trim() : "", ...items].filter(Boolean);
   return parts.join("; ");
+}
+
+/** How a suggestion reads: a file by its name, a reference as found. */
+export const suggestionLabel = (s) => (s && typeof s === "object" ? s.name || s.ref : String(s));
+
+/** `list` without the suggestions whose dismiss value is in `values`. */
+export function dropSuggestions(list, values) {
+  const gone = new Set(values || []);
+  return (Array.isArray(list) ? list : []).filter((s) => !gone.has(dismissValue(s)));
+}
+
+// a reference for the loose comparison (backend `detail_refs.fold`): case and whitespace ignored
+const fold = (s) => String(s ?? "").replace(/\s+/g, "").toLowerCase();
+
+/** The suggestions a cell's (new) `value` still lacks: files by ref; references compared
+ * loosely against every ";" / "," / line separated part of the text (as the server's
+ * `detail_refs.present`, without its re-scan). */
+export function remainingSuggestions(column, value, list) {
+  const items = Array.isArray(list) ? list : [];
+  if (column?.type === "files") {
+    const refs = new Set((Array.isArray(value) ? value : []).map((f) => f?.ref));
+    return items.filter((f) => !refs.has(f?.ref));
+  }
+  const have = new Set(String(value ?? "").split(/[;,\n]+/).map(fold).filter(Boolean));
+  return items.filter((s) => !have.has(fold(s)));
 }
