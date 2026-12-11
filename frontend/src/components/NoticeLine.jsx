@@ -1,18 +1,44 @@
 import React, { useId, useState } from "react";
-import { AlertTriangle, ChevronDown, ChevronRight, Info } from "lucide-react";
+import { AlertTriangle, ChevronDown, ChevronRight, Info, X } from "lucide-react";
 import { useItemKind } from "@/hooks/useItemKind";
+
+// Hidden notices last the browser session (sessionStorage), never across sign-ins or days.
+const HIDDEN_PREFIX = "cadm-ui:notices-hidden:";
+function readHidden(key) {
+  try {
+    return window.sessionStorage.getItem(HIDDEN_PREFIX + key);
+  } catch {
+    return null;
+  }
+}
+function writeHidden(key, texts) {
+  try {
+    window.sessionStorage.setItem(HIDDEN_PREFIX + key, texts);
+  } catch {
+    /* best-effort: hidden for this render only */
+  }
+}
 
 /**
  * The view's notices on one quiet line: the first notice (attention first) and "Details" to
  * list them all. Informational, not an alarm: neutral colours; a sync warning only tints the icon.
  * `notices` = buildNotices(...) from lib/notices. A notice with `rfis` lists them by number under
  * it in Details; `onOpenRfi(rfi)` (optional) opens one in the detail panel.
+ * `dismissKey` (e.g. the project id): adds ✕, which hides these notices for the browser session;
+ * a notice that changes (another count, a new one) shows the line again.
  */
-export default function NoticeLine({ notices = [], defaultOpen = false, onOpenRfi }) {
+export default function NoticeLine({ notices = [], defaultOpen = false, onOpenRfi, dismissKey = null }) {
   const ui = useItemKind();
   const [open, setOpen] = useState(defaultOpen);
   const listId = useId();
+  const shownTexts = notices.map((n) => n.text).join("\n");
+  const [hiddenNow, setHiddenNow] = useState(null); // what ✕ hid on this render's notices
   if (!notices.length) return null;
+  if (dismissKey != null && (hiddenNow === `${dismissKey}\n${shownTexts}` || readHidden(dismissKey) === shownTexts)) return null;
+  const dismiss = () => {
+    writeHidden(dismissKey, shownTexts);
+    setHiddenNow(`${dismissKey}\n${shownTexts}`);
+  };
   const attention = notices.some((n) => n.attention);
   const Icon = attention ? AlertTriangle : Info;
   const more = notices.length - 1;
@@ -36,6 +62,17 @@ export default function NoticeLine({ notices = [], defaultOpen = false, onOpenRf
           {open ? <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" /> : <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />}
           {open ? "Hide details" : "Details"}
         </button>
+        {dismissKey != null ? (
+          <button
+            type="button"
+            onClick={dismiss}
+            aria-label="Hide these notices for this session"
+            title="Hide these notices for this session"
+            className="shrink-0 rounded-sm p-0.5 text-slate-500 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-sky-600"
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        ) : null}
       </div>
       {open ? (
         <ul id={listId} className="mt-1 space-y-0.5 border-t border-slate-100 pb-0.5 pl-5.5 pt-1">

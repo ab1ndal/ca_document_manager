@@ -1445,7 +1445,7 @@ export default function MainPage({
                 {catalogMissingText(catalogMissing)}
               </Banner>
             ) : null}
-            <NoticeLine notices={notices} onOpenRfi={openFound} />
+            <NoticeLine notices={notices} onOpenRfi={openFound} dismissKey={projectId} />
 
             <Card className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
               {/* Thin progress bar: later loads keep the rows visible. */}
