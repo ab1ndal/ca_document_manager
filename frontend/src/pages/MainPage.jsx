@@ -1519,6 +1519,32 @@ export default function MainPage({
                 {shownGroupCounts ? (
                   <GroupSwitch value={group} counts={shownGroupCounts} onChange={handleGroupChange} />
                 ) : null}
+                {data && (backCount || onlyNewCount || onlyNew) ? (
+                  <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Table filters">
+                    {onlyNewCount || onlyNew ? (
+                      <Button
+                        size="sm"
+                        variant={onlyNew ? "default" : "outline"}
+                        aria-pressed={onlyNew}
+                        onClick={toggleOnlyNew}
+                        title={onlyNew ? `Showing only ${ui.countMany} new or updated for you — click to show all` : `Show only ${ui.countMany} tagged New or Updated for you`}
+                      >
+                        {ONLY_NEW} <span className="tabular-nums">({onlyNewCount})</span>
+                      </Button>
+                    ) : null}
+                    {backCount ? (
+                    <Button
+                      size="sm"
+                      variant={backOnly ? "default" : "outline"}
+                      aria-pressed={backOnly}
+                      onClick={() => setBackOnly((b) => !b)}
+                      title={`Show only ${ui.countMany} back with NYA for a new round`}
+                    >
+                      {backFilterText(backCount)}
+                    </Button>
+                    ) : null}
+                  </div>
+                ) : null}
                 {activeFlags.length || onOpenHighlights ? (
                   <div className="flex flex-wrap items-center gap-2">
                     {activeFlags.length ? (
@@ -1622,32 +1648,6 @@ export default function MainPage({
                       >
                         See all {ui.countMany} NYA took part in
                       </button>
-                    </div>
-                  ) : null}
-                  {backCount || onlyNewCount || onlyNew ? (
-                    <div className="mx-4 mb-2 flex flex-wrap items-center gap-2" role="group" aria-label="Table filters">
-                      {onlyNewCount || onlyNew ? (
-                        <Button
-                          size="sm"
-                          variant={onlyNew ? "default" : "outline"}
-                          aria-pressed={onlyNew}
-                          onClick={toggleOnlyNew}
-                          title={onlyNew ? `Showing only ${ui.countMany} new or updated for you — click to show all` : `Show only ${ui.countMany} tagged New or Updated for you`}
-                        >
-                          {ONLY_NEW} <span className="tabular-nums">({onlyNewCount})</span>
-                        </Button>
-                      ) : null}
-                      {backCount ? (
-                      <Button
-                        size="sm"
-                        variant={backOnly ? "default" : "outline"}
-                        aria-pressed={backOnly}
-                        onClick={() => setBackOnly((b) => !b)}
-                        title={`Show only ${ui.countMany} back with NYA for a new round`}
-                      >
-                        {backFilterText(backCount)}
-                      </Button>
-                      ) : null}
                     </div>
                   ) : null}
                   {showTally ? (

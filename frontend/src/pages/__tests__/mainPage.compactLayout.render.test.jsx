@@ -100,4 +100,13 @@ describe("MainPage compact layout", () => {
     expect(within(title).getByRole("button", { name: /Refresh/ })).toBeTruthy();
     expect(within(screen.getByTestId("results-show-row")).queryByRole("button", { name: "Sync now" })).toBeNull();
   });
+
+  it("the Only new and updated toggle sits in the Show row", async () => {
+    await open(stubApi());
+    const row = screen.getByTestId("results-show-row");
+    const toggle = within(row).getByRole("button", { name: /^Only new and updated/ });
+    expect(toggle.textContent).toBe("Only new and updated (2)");
+    fireEvent.click(toggle);
+    expect(shown()).toBe("r1,r2");
+  });
 });
