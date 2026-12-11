@@ -21,6 +21,9 @@ describe("devAuthEnabled", () => {
     expect(devAuthEnabled(dev, "https://cadocmgr-api.azurewebsites.net")).toBe(false);
     expect(devAuthEnabled(dev, "http://localhost.evil.example")).toBe(false);
     expect(devAuthEnabled(dev, "not a url")).toBe(false);
+    expect(devAuthEnabled(dev, "")).toBe(false);
+    expect(devAuthEnabled(dev, "http://localhost@evil.com")).toBe(false);
+    expect(devAuthEnabled(dev, "http://127.0.0.1.nip.io")).toBe(false);
   });
   it("exports the token and banner", () => {
     expect(DEV_TOKEN).toBe("dev-local");

@@ -1,8 +1,13 @@
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
+import { EventType, PublicClientApplication } from '@azure/msal-browser'
+import { MsalProvider } from '@azure/msal-react'
 import './index.css'
+import App from './App.jsx'
 import ErrorBoundary from './components/ErrorBoundary.jsx'
 import './App.css'
+import { msalConfig } from './lib/authConfig'
+import { markFreshSignIn } from './lib/projectPicker'
 import { devAuthEnabled } from './lib/devAuth'
 import { installGlobalHandlers } from './lib/telemetry'
 
@@ -12,33 +17,28 @@ installGlobalHandlers(window);
 
 const root = createRoot(document.getElementById('root'));
 
-// The Entra path is loaded on demand so the local dev sign-in never imports MSAL or its config
-// (which throws without VITE_ENTRA_*). `import.meta.env.DEV` is false in production builds, so the
-// dev branch is removed from them.
+// The local dev sign-in (see lib/devAuth.js) renders without MSAL. `import.meta.env.DEV` is false in
+// production builds, so the dev branch (and DevApp) is removed from them.
 if (import.meta.env.DEV && devAuthEnabled()) {
-  import('./DevApp.jsx').then(({ default: DevApp }) => {
-    root.render(
-      <StrictMode>
+  import('./DevApp.jsx')
+    .then(({ default: DevApp }) => {
+      root.render(
+        <StrictMode>
+          <ErrorBoundary>
+            <DevApp />
+          </ErrorBoundary>
+        </StrictMode>,
+      );
+    })
+    .catch((err) => {
+      console.error('Dev app failed to load', err);
+      root.render(
         <ErrorBoundary>
-          <DevApp />
-        </ErrorBoundary>
-      </StrictMode>,
-    );
-  });
+          <p role="alert">Couldn&apos;t load the app. <button onClick={() => window.location.reload()}>Reload</button></p>
+        </ErrorBoundary>,
+      );
+    });
 } else {
-  startWithEntra();
-}
-
-async function startWithEntra() {
-  const [{ EventType, PublicClientApplication }, { MsalProvider }, { default: App }, { msalConfig }, { markFreshSignIn }] =
-    await Promise.all([
-      import('@azure/msal-browser'),
-      import('@azure/msal-react'),
-      import('./MsalApp.jsx'),
-      import('./lib/authConfig'),
-      import('./lib/projectPicker'),
-    ]);
-
   // One MSAL instance for the app's lifetime (module scope).
   const pca = new PublicClientApplication(msalConfig);
 
@@ -56,7 +56,7 @@ async function startWithEntra() {
     }
   });
 
-  await pca
+  pca
     .initialize()
     .then(() => {
       if (!pca.getActiveAccount()) {

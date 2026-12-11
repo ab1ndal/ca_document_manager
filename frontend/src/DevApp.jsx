@@ -4,6 +4,9 @@ import { createApi } from "./lib/api";
 import { DEV_BANNER, DEV_TOKEN } from "./lib/devAuth";
 import { clearAllCaches, setCacheUser } from "./lib/viewCache";
 
+// The purge waits on IndexedDB, which can hang: never keep the app blank (as CacheUserGate in App.jsx).
+const CACHE_USER_MAX_WAIT_MS = 1500;
+
 const getToken = async () => DEV_TOKEN;
 
 /** The app without Entra (see lib/devAuth.js): a fixed dev user, no MSAL, sign out reloads. */
@@ -12,7 +15,8 @@ function DevApp() {
   const [ready, setReady] = useState(false);
   useEffect(() => {
     let live = true;
-    setCacheUser(DEV_TOKEN).finally(() => { if (live) setReady(true); });
+    const cap = new Promise((resolve) => setTimeout(resolve, CACHE_USER_MAX_WAIT_MS));
+    Promise.race([setCacheUser(DEV_TOKEN), cap]).finally(() => { if (live) setReady(true); });
     return () => { live = false; };
   }, []);
   const handleLogout = async () => {
