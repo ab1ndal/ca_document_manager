@@ -36,7 +36,8 @@ per column, numbers only). Lists name RFI numbers, never ids.
 `--ssk-check` (read only): per RFI number of the log, the SSK# Files column's file names (all
 its review round rows, extension dropped) against the log's SSK# text (";" / "," / line
 separated, extension dropped; case and whitespace folded): `match`, `differ` (with what is only
-in the log / only in ACC), `onlyInLog` (no files), `onlyInAcc` (log blank).
+in the log / only in ACC), `onlyInLog` (no files), `onlyInAcc` (log blank), and log numbers
+with SSK# text that are `notFound`, `voidDraftPrivateOrDeleted` or `numberMatchesSeveralRfis`.
 
 Exit 0 ok; 1 anything listed (import: already different, unparseable, invalid, disagreeing log
 rows, round mismatches, a number matching several RFIs, locked / failed writes; ssk-check: any
@@ -218,6 +219,14 @@ def _same(column: dict, a, b) -> bool:
     return a == b
 
 
+def _shown(column: dict, value):
+    """A value as a person reads it in the report: a Choice option by its label, not its id."""
+    if column.get("type") == "choice":
+        return next((o["label"] for o in column.get("options") or [] if o["id"] == value),
+                    value)
+    return value
+
+
 def plan_column(spec: Spec, column: dict, rows: list[eb.LogRow], raws: list[str],
                 marks: list[dict], stored: dict[str, object],
                 rounds: dict[str, dict] | None = None) -> dict:
@@ -282,7 +291,8 @@ def plan_column(spec: Spec, column: dict, rows: list[eb.LogRow], raws: list[str]
             if _same(column, have, value):
                 already += 1
             else:
-                lists["alreadyDifferent"].append({"rfi": label, "stored": have, "log": value})
+                lists["alreadyDifferent"].append({"rfi": label, "stored": _shown(column, have),
+                                                  "log": _shown(column, value)})
             continue
         writes[item] = value
         numbers[item] = label
@@ -426,11 +436,13 @@ def run(store, settings, *, project: str, xlsx: str, sheet: str, specs: list[Spe
         print(json.dumps(report, indent=2, ensure_ascii=False, default=str))
         return 1 if any(listed(p["report"]) for p in plans) else 0
     print(f"database: {getattr(settings, 'pg_host', '?')} / {getattr(settings, 'pg_db', '?')}")
-    audit_cols = []
-    for (col, state), p in zip(found, plans):
+    # every missing column first: a refused creation then stops the run before any cell write
+    for (col, _state), p in zip(found, plans):
         if col["id"] is None:
             col.update(_create(store, project, col, by))
             p["report"]["columnState"] = "created"
+    audit_cols = []
+    for (col, state), p in zip(found, plans):
         result = write(store, project, col, p, by=by, file_name=path.name, sheet=sheet)
         p["report"].update(result)
         audit_cols.append({"column": col["id"], "columnName": col["name"],
@@ -505,7 +517,7 @@ def ssk_check(store, *, project: str, xlsx: str, sheet: str, header: str,
     report = {"sheet": sheet, "header": header, "column": col["name"],
               "counts": {"match": match, **{k: len(v) for k, v in out.items()}}, **out}
     print(json.dumps(report, indent=2, ensure_ascii=False, default=str))
-    return 1 if out["differ"] or out["onlyInLog"] or out["onlyInAcc"] else 0
+    return 1 if any(out.values()) else 0
 
 
 def _parser() -> argparse.ArgumentParser:

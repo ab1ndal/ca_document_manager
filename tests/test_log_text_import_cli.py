@@ -191,6 +191,9 @@ def test_mapping_dry_run_lists_per_column_then_confirm_writes_and_creates(
     a, b, c = (rfis[n]["id"] for n in ("01001", "01002", "01003"))
     store.set_internal_value(P, column_id=cols["seq"]["id"], rfi_id=b, value="1, 2",
                              expected_version=None, audit={}, by=BY, by_name=None)
+    opt = {o["label"]: o["id"] for o in cols["kind"]["options"]}
+    store.set_internal_value(P, column_id=cols["kind"]["id"], rfi_id=c, value=opt["NMA"],
+                             expected_version=None, audit={}, by=BY, by_name=None)
     log = write_full_log(tmp_path / "l.xlsx", ROWS)
     argv = ["--project", P, "--xlsx", log, "--mapping", mapping_file(tmp_path)]
     monkeypatch.setattr(eb, "_store_from_env", lambda: (store, None, SETTINGS))
@@ -201,7 +204,9 @@ def test_mapping_dry_run_lists_per_column_then_confirm_writes_and_creates(
     assert code == 1 and body["dryRun"] is True
     rep = {c["column"]: c for c in body["columns"]}
     kind = rep["INFO / NMA / ACD / RFI"]
-    assert kind["counts"]["wouldWrite"] == 2
+    assert kind["counts"]["wouldWrite"] == 1
+    # a Choice conflict names the options as people read them, never their ids
+    assert kind["alreadyDifferent"] == [{"rfi": "01003", "stored": "NMA", "log": "INFO"}]
     assert [u["rfi"] for u in kind["unparseable"]] == ["01002"] and kind["notFound"] == ["01009"]
     assert rep["CCD#"]["unparseable"][0]["reason"] == "not_a_number"
     impact = rep["Drawing / Spec Impacted"]
@@ -218,8 +223,7 @@ def test_mapping_dry_run_lists_per_column_then_confirm_writes_and_creates(
                       capsys)
     assert code == 1 and body["dryRun"] is False
     v = {k: _values(store, col) for k, col in cols.items()}
-    opt = {o["label"]: o["id"] for o in cols["kind"]["options"]}
-    assert v["kind"] == {a: opt["RFI"], c: opt["INFO"]}
+    assert v["kind"] == {a: opt["RFI"], c: opt["NMA"]}
     assert v["ccd"] == {a: 12}
     assert v["impact"] == {a: "S7.236-3; Yes", c: "see EOR note"}
     assert v["notes"] == {a: "line one\nline two"}
@@ -235,6 +239,23 @@ def test_mapping_dry_run_lists_per_column_then_confirm_writes_and_creates(
     # a re-run writes nothing new (empty cells only)
     code, body = _run(monkeypatch, store, argv + ["--create-column"], capsys)
     assert all(c["counts"]["wouldWrite"] == 0 for c in body["columns"])
+
+
+def test_a_refused_creation_writes_no_cell(store, tmp_path, monkeypatch, capsys):
+    """Every missing column is created before the first write: a refused creation (the last
+    mapping column here) leaves the other columns untouched, not written without a report."""
+    rfis, cols = setup_mapping(store)
+    log = write_full_log(tmp_path / "l.xlsx", ROWS)
+    monkeypatch.setattr(eb, "_store_from_env", lambda: (store, None, SETTINGS))
+
+    def refuse(*a, **kw):
+        raise eb.Refused("cannot create the column")
+
+    monkeypatch.setattr(lt, "_create", refuse)
+    argv = ["--project", P, "--xlsx", log, "--mapping", mapping_file(tmp_path),
+            "--create-column", "--confirm", "--by", BY]
+    assert lt.main(argv) == 2
+    assert all(_values(store, col) == {} for col in cols.values())
 
 
 def test_bad_mapping_refused(tmp_path, monkeypatch, store, capsys):
@@ -274,6 +295,20 @@ def test_ssk_check_compares_files_with_the_log(store, tmp_path, monkeypatch, cap
     assert body["onlyInAcc"] == [{"rfi": "01004", "acc": ["SSK-11"]}]
     monkeypatch.setattr(eb, "_store_from_env", lambda: (store, None, SETTINGS))
     assert lt.main(["--project", P, "--xlsx", log, "--ssk-check", "--confirm", "--by", BY]) == 2
+
+
+def test_ssk_check_fails_on_a_log_number_not_found(store, tmp_path, monkeypatch, capsys):
+    rfis, _ = setup(store)
+    files, _ = store.create_internal_column(P, ic.check_new_column(
+        {"name": "SSK#", "type": "files", "scope": "project"}), by=BY)
+    store.set_internal_value(P, column_id=files["id"], rfi_id=rfis["01001"]["id"],
+                             expected_version=None, audit={}, by=BY, by_name=None,
+                             value=[{"src": "acc", "ref": "r", "name": "SSK-01.pdf"}])
+    log = write_full_log(tmp_path / "l.xlsx", [
+        ("01001",) + (None,) * 7 + ("SSK-01",), ("01009",) + (None,) * 7 + ("SSK-05",)])
+    code, body = _run(monkeypatch, store, ["--project", P, "--xlsx", log, "--ssk-check"], capsys)
+    assert (body["counts"]["match"], body["notFound"]) == (1, ["01009"])
+    assert code == 1
 
 
 def test_the_committed_inc3_mapping_loads():
