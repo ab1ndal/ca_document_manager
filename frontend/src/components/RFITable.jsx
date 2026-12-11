@@ -958,7 +958,12 @@ const RFITable = ({
       resortAfterEdit.current = false;
       e.api.onSortChanged(); // names that arrived while the editor was open
     }
-    if (!e.colDef?.context?.internal) return;
+    const column = e.colDef?.context?.internal;
+    if (!column) return;
+    // the editor's base ends with it: a later "+N" add (no editor) must save against the row's
+    // current version, not this one. Only this cell's: Tab may have opened the next already.
+    const base = editorBaseRef.current;
+    if (base && base.id === e.data?.id && base.key === column.key) editorBaseRef.current = null;
     const handle = editorLockRef.current;
     editorLockRef.current = null;
     latest.current.cellLock?.end?.(handle ?? undefined);
