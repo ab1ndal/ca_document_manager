@@ -6,6 +6,8 @@ import React, { useState } from "react";
 import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import PersonTally from "../internal/PersonTally.jsx";
+import { uiPrefKey } from "@/lib/uiPrefs";
+import { TALLY_OPEN_PREF } from "@/lib/personTally";
 
 const ENGR = { id: "engr", key: "nya:engr", name: "Engr", type: "person", scope: "project", itemKind: "rfi" };
 const STATUS = {
@@ -63,7 +65,11 @@ function Harness({ api, columns = [ENGR, STATUS], onFilterSpy, viewId = "inc-3",
 const AZ_CHIP = "Ana Zhou (AZ): 3 awaiting, 1 overdue. Show these RFIs";
 const makeApi = (answer = ANSWER) => ({ get: vi.fn(() => Promise.resolve(answer)) });
 
-beforeEach(() => window.localStorage.clear());
+// these tests read the chips: the strip opened (closed by default: personTally.collapse test)
+beforeEach(() => {
+  window.localStorage.clear();
+  window.localStorage.setItem(uiPrefKey(null, TALLY_OPEN_PREF), "1");
+});
 afterEach(cleanup);
 
 describe("PersonTally", () => {

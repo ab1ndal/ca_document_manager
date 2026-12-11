@@ -1666,6 +1666,7 @@ export default function MainPage({
                       shown={tallyShown}
                       noun={ui.countMany}
                       canChangeOverdueBy={can(project, "edit_settings") && can(project, "manage_members")}
+                      userId={me?.oid}
                     />
                   ) : null}
                   <RFITable
