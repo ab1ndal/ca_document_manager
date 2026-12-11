@@ -47,6 +47,10 @@ def _cell(store, col, key):
     return store.internal_cells_meta(P, col["id"]).get(key)
 
 
+def _pass(store, guard=lambda: None, **kw):
+    return af.run_pass(store, P, guard=guard, **kw)
+
+
 def test_fills_empty_keeps_person_cells_and_follows_its_own(env):
     store, ref, _ssk, rows, changed = env
     rows["r1"] = [("r1", _data("Beam 6/S7.236"), None, {})]
@@ -56,7 +60,7 @@ def test_fills_empty_keeps_person_cells_and_follows_its_own(env):
                              expected_version=None, by=BY, by_name="Pat", audit={})
     _rule(store, ref, {"rule": "detail_refs"})
     gen = store.view_generation(P)
-    got = af.run_pass(store, P)
+    got = _pass(store)
     assert (got["filled"], got["updated"]) == (1, 0)
     assert _cell(store, ref, "r1")["value"] == "6/S7.236"
     assert _cell(store, ref, "r1")["updatedBy"] == af.AUTOFILL_BY
@@ -67,7 +71,7 @@ def test_fills_empty_keeps_person_cells_and_follows_its_own(env):
     rows["r1"] = [("r1", _data("Beam 6/S7.236 and 2/S2.2"), None, {})]
     rows["r2"] = [("r2", _data("Col 1/S1.1 3/S3.3"), None, {})]
     changed[:] = ["r1", "r2"]
-    got = af.run_pass(store, P)
+    got = _pass(store)
     assert (got["filled"], got["updated"]) == (0, 1)
     assert _cell(store, ref, "r1")["value"] == "6/S7.236; 2/S2.2"
     assert _cell(store, ref, "r2")["value"] == "typed"
@@ -78,29 +82,29 @@ def test_person_cleared_cell_is_never_refilled(env):
     store, ref, _ssk, rows, changed = env
     rows["r1"] = [("r1", _data("6/S7.236"), None, {})]
     _rule(store, ref, {"rule": "detail_refs"})
-    af.run_pass(store, P)
+    _pass(store)
     cell = _cell(store, ref, "r1")
     store.set_internal_value(P, column_id=ref["id"], rfi_id="r1", value=None,
                              expected_version=cell["version"], by=BY, by_name="Pat", audit={})
     changed[:] = ["r1"]
-    af.run_pass(store, P, full_columns=[ref["id"]])
+    _pass(store, full_columns=[ref["id"]])
     assert _cell(store, ref, "r1")["value"] is None
 
 
 def test_incremental_reads_only_changed_unless_rule_changed(env):
     store, ref, _ssk, rows, changed = env
     _rule(store, ref, {"rule": "detail_refs"})
-    af.run_pass(store, P)  # first pass: nothing listed yet
+    _pass(store)  # first pass: nothing listed yet
     rows["r1"] = [("r1", _data("6/S7.236"), None, {})]
-    assert af.run_pass(store, P)["filled"] == 0  # not changed since the last pass
+    assert _pass(store)["filled"] == 0  # not changed since the last pass
     changed[:] = ["r1"]
-    assert af.run_pass(store, P)["filled"] == 1
+    assert _pass(store)["filled"] == 1
     rows["r2"] = [("r2", _data("1/S1.1"), None, {})]
     changed[:] = []
     _rule(store, ref, None, version=2)
     _rule(store, ref, {"rule": "detail_refs"}, version=3)
-    assert af.run_pass(store, P)["filled"] == 0  # same rule hash as before: incremental
-    assert af.run_pass(store, P, columns=[ref["id"]], full_columns=[ref["id"]])["filled"] == 1
+    assert _pass(store)["filled"] == 0  # same rule hash as before: incremental
+    assert _pass(store, columns=[ref["id"]], full_columns=[ref["id"]])["filled"] == 1
 
 
 def test_locked_cells_are_skipped(env):
@@ -110,7 +114,7 @@ def test_locked_cells_are_skipped(env):
     store.acquire_cell_lock(P, column_id=ref["id"], item_id="r1", lease_id="l" * 16,
                             holder_key=BY, holder_name="Pat", session_id="s1", view_id="v",
                             ttl_s=20, max_hold_s=900, max_per_user=4)
-    assert af.run_pass(store, P)["locked"] == 1
+    assert _pass(store)["locked"] == 1
     assert _cell(store, ref, "r1") is None
 
 
@@ -164,3 +168,97 @@ def test_suggestions_on_person_cells_only(env):
     out = [{"id": "r1", key: "6 / s7.236"}]
     af.suggestions(store, P, out, [key], lambda ids: {i: stored[i] for i in ids})
     assert out[0]["_suggest"] == {key: ["2/S2.2"]}
+
+
+def test_guard_fences_every_write_and_the_state(env):
+    """The pass runs several transactions: a lost lock stops it before the next one."""
+    from backend.sync import Fenced
+
+    store, ref, _ssk, rows, _changed = env
+    rows["r1"] = [("r1", _data("6/S7.236"), None, {})]
+    _rule(store, ref, {"rule": "detail_refs"})
+    calls = []
+
+    def lost():
+        calls.append(1)
+        raise Fenced("sync lock lost")
+
+    with pytest.raises(Fenced):
+        _pass(store, guard=lost)
+    assert calls == [1] and _cell(store, ref, "r1") is None
+    assert store.get_config(P, af.STATE_KEY) is None  # no `since`, no rule hash saved
+    seen = []
+    _pass(store, guard=lambda: seen.append(1))
+    assert len(seen) == 2  # the fill batch, then the state
+
+
+def test_rule_save_pass_stops_when_the_lock_is_lost(env, monkeypatch):
+    from backend import sync_core
+
+    store, ref, _ssk, rows, _changed = env
+    rows["r1"] = [("r1", _data("6/S7.236"), None, {})]
+    _rule(store, ref, {"rule": "detail_refs"})
+    real = sync_core.waiting_sync_lock
+
+    def losing(*a, **kw):
+        cm = real(*a, **kw)
+        held = cm.__enter__()
+        held.lost = True  # the lock's connection dropped right after it was taken
+
+        class _Cm:
+            def __enter__(self):
+                return held
+
+            def __exit__(self, *exc):
+                return cm.__exit__(*exc)
+        return _Cm()
+
+    monkeypatch.setattr(sync_core, "waiting_sync_lock", losing)
+    af.start_background(store, P, ref["id"]).join(5)
+    assert _cell(store, ref, "r1") is None
+
+
+def test_locked_cell_is_retried_without_a_change(env):
+    store, ref, _ssk, rows, changed = env
+    rows["r1"] = [("r1", _data("6/S7.236"), None, {})]
+    rows["r2"] = [("r2", _data("1/S1.1"), None, {})]
+    _rule(store, ref, {"rule": "detail_refs"})
+    lock = dict(column_id=ref["id"], item_id="r1", lease_id="l" * 16, holder_key=BY)
+    store.acquire_cell_lock(P, **lock, holder_name="Pat", session_id="s1", view_id="v",
+                            ttl_s=20, max_hold_s=900, max_per_user=4)
+    assert _pass(store)["locked"] == 1
+    assert store.get_config(P, af.STATE_KEY)["retry"] == {ref["id"]: ["r1"]}
+    store.release_cell_lock(P, **lock)
+    changed[:] = []  # r1 did not change: only the retry key brings it back
+    assert _pass(store)["filled"] == 1
+    assert _cell(store, ref, "r1")["value"] == "6/S7.236"
+    assert "retry" not in store.get_config(P, af.STATE_KEY)
+
+
+def test_invalid_acc_files_are_left_out():
+    names = ["SSK-01.pdf", "SSK​-02.pdf"]
+    derived = {"attachmentFiles": [{"file": n, "name": None, "responseId": None}
+                                   for n in names]}
+    stats: dict = {}
+    got = af.compute({"rule": "attachments", "v": 1, "contains": "ssk"}, _data(), None,
+                     derived, stats)
+    assert [f["name"] for f in got] == ["SSK-01.pdf"] and stats == {"files_dropped": 1}
+
+
+def test_refused_column_keeps_no_rule_hash(env, monkeypatch):
+    from backend import internal_columns as ic
+
+    store, ref, _ssk, rows, _changed = env
+    rows["r1"] = [("r1", _data("6/S7.236"), None, {})]
+    _rule(store, ref, {"rule": "detail_refs"})
+
+    def refuse(*a, **kw):
+        raise ic.InvalidValue("too_long")
+
+    with monkeypatch.context() as m:
+        m.setattr(store, "set_internal_values_bulk", refuse)
+        got = _pass(store)
+    assert got["refused"] == 1
+    assert ref["id"] not in store.get_config(P, af.STATE_KEY)["rules"]
+    # the next pass reads the column whole, though r1 did not change
+    assert _pass(store)["filled"] == 1

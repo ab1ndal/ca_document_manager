@@ -40,6 +40,10 @@ STATE_KEY = "autofill_pass"
 SINCE_SLACK = timedelta(minutes=2)
 LOCK_WAIT_SECONDS = 300.0  # a rule save's pass waits this long for the sync lock
 LOCK_RETRY_SECONDS = 5.0
+# cells a pass could not write (a live cell lock, a version moved under it) are tried again by
+# the next passes even when their RFI did not change (`since` moves on); at most this many per
+# column (a column read whole needs none: it reads every row anyway)
+RETRY_MAX = 5_000
 
 
 def rule_hash(rule) -> str:
@@ -73,9 +77,20 @@ def _round_response_ids(data: dict, view) -> set[str] | None:
     return out
 
 
-def compute(rule: dict, data: dict, view, derived: dict | None):
+def _valid_file(f: dict) -> bool:
+    """An ACC file a Files cell may hold (`ic.file_list`: a name with a zero-width character, a
+    ref too long): one bad file must not make the bulk write refuse the whole column."""
+    try:
+        ic.file_list([f])
+    except ic.InvalidValue:
+        return False
+    return True
+
+
+def compute(rule: dict, data: dict, view, derived: dict | None, stats: dict | None = None):
     """The value the rule gives one table row (`view`: its `rfi_rounds.RoundView`, None for an
-    RFI listed as one row), normalized as a cell value, None when nothing is found."""
+    RFI listed as one row), normalized as a cell value, None when nothing is found. `stats`:
+    counts `files_dropped` (files a Files cell can't hold, left out)."""
     if rule.get("rule") == "detail_refs":
         refs = detail_refs.scan(data, start=view.start if view else None,
                                 end=view.end if view else None,
@@ -93,7 +108,11 @@ def compute(rule: dict, data: dict, view, derived: dict | None):
                 if (rid is None and view.round_no != 1) or (rid is not None
                                                              and str(rid) not in mine):
                     continue
-            out.append({"src": "acc", "ref": f["ref"], "name": f["name"]})
+            item = {"src": "acc", "ref": f["ref"], "name": f["name"]}
+            if _valid_file(item):
+                out.append(item)
+            elif stats is not None:
+                stats["files_dropped"] = stats.get("files_dropped", 0) + 1
         return out[:ic.MAX_FILES] or None
     return None
 
@@ -135,11 +154,11 @@ def _rows(store, project_id: str, ids: set[str]) -> list[tuple[str, dict, object
     return out
 
 
-def _plan(rule: dict, rows, cells: dict[str, dict]):
+def _plan(rule: dict, rows, cells: dict[str, dict], stats: dict | None = None):
     """-> (fills [(key, value)], updates [(key, value or None, version)])."""
     fills, updates = [], []
     for key, data, view, derived in rows:
-        value = compute(rule, data, view, derived)
+        value = compute(rule, data, view, derived, stats)
         cell = cells.get(key)
         mine = cell is not None and cell.get("updatedBy") == AUTOFILL_BY
         if cell is None or (cell.get("value") is None and mine):
@@ -150,68 +169,104 @@ def _plan(rule: dict, rows, cells: dict[str, dict]):
     return fills, updates
 
 
-def _write(store, project_id: str, col: dict, fills, updates, run: dict) -> dict:
+def _write(store, project_id: str, col: dict, fills, updates, run: dict, guard) -> dict:
+    """-> counts {filled, updated, locked} and `retry`: the keys to try again next pass."""
     counts = {"filled": 0, "updated": 0, "locked": 0}
+    retry: list[str] = []
     for i in range(0, len(fills), ic.BULK_MAX):
+        guard()  # each batch is its own transaction: fence before every one
         got = store.set_internal_values_bulk(
             project_id, column_id=col["id"], items=fills[i:i + ic.BULK_MAX], by=AUTOFILL_BY,
             by_name=AUTOFILL_NAME, audit_run=run, refill_cleared_by=AUTOFILL_BY)
         counts["filled"] += len(got["written"])
         counts["locked"] += len(got["locked"])
+        retry.extend(got["locked"])
     for i in range(0, len(updates), ic.BULK_MAX):
+        guard()
         got = store.update_autofilled_values(
             project_id, column_id=col["id"], items=updates[i:i + ic.BULK_MAX], by=AUTOFILL_BY,
             by_name=AUTOFILL_NAME, audit_run=run)
         counts["updated"] += len(got["written"])
         counts["locked"] += len(got["locked"])
-    return counts
+        # skipped = the cell moved under the pass (a person's write: the next plan leaves it)
+        retry.extend(got["locked"])
+        retry.extend(got["skipped"])
+    return {**counts, "retry": retry}
 
 
-def run_pass(store, project_id: str, *, columns: list[str] | None = None,
+def run_pass(store, project_id: str, *, guard, columns: list[str] | None = None,
              full_columns=(), run: dict | None = None, now=_now) -> dict:
-    """One fill pass (DB only; the caller holds the project's sync lock). `columns`: only those
-    (a rule save; the stored `since` is kept); None = every rule column (a sync run). A column
-    is read whole when its rule changed since the last pass, it is in `full_columns`, or no
-    pass ran yet; else only the RFIs written since the last pass. -> counts {filled, updated,
-    locked, columns}."""
+    """One fill pass (DB only; the caller holds the project's sync lock). `guard()` raises
+    when the lock is lost (`sync.Fenced`); called before every write transaction and before
+    the state is saved. `columns`: only those (a rule save; the stored `since` is kept); None =
+    every rule column (a sync run). A column is read whole when its rule changed since the last
+    pass, it is in `full_columns`, no pass ran yet, or its last write was refused; else only the
+    RFIs written since the last pass plus the column's retry keys (cells not written then).
+    -> counts {filled, updated, locked, columns} and `refused`: columns whose write a value
+    was refused for (nothing stored as done: read whole next pass)."""
     cols = [c for c in rule_columns(store, project_id)
             if columns is None or c["id"] in columns]
     state = store.get_config(project_id, STATE_KEY) or {}
     hashes = dict(state.get("rules") or {})
+    retry = {k: list(v) for k, v in (state.get("retry") or {}).items()}
     since = parse_ts(state["since"]) if state.get("since") else None
     start = now()
-    total = {"filled": 0, "updated": 0, "locked": 0, "columns": len(cols)}
+    total = {"filled": 0, "updated": 0, "locked": 0, "columns": len(cols), "refused": 0}
     if cols:
         candidates = _candidates(store, project_id)
         full = {c["id"] for c in cols if c["id"] in full_columns or since is None
                 or hashes.get(c["id"]) != rule_hash(c["autofill"])}
         changed = (candidates if since is None else
                    candidates & set(store.rfi_ids_changed_since(project_id, since - SINCE_SLACK)))
-        rows = _rows(store, project_id, candidates if full else changed)
-        changed_keys = None if full == {c["id"] for c in cols} else {
-            k for k, *_ in rows if k.split("~", 1)[0] in changed}
+        again = {c["id"]: set(retry.get(c["id"]) or ()) for c in cols if c["id"] not in full}
+        reread = changed | (candidates & {k.split("~", 1)[0] for ks in again.values()
+                                          for k in ks})
+        rows = _rows(store, project_id, candidates if full else reread)
         audit_run = {"source": "autofill", **(run or {})}
         for col in cols:
-            these = rows if col["id"] in full else [r for r in rows if r[0] in changed_keys]
+            cid = col["id"]
+            these = rows if cid in full else [
+                r for r in rows if r[0].split("~", 1)[0] in changed or r[0] in again[cid]]
+            stats: dict = {}
             fills, updates = _plan(col["autofill"], these,
-                                   store.internal_cells_meta(project_id, col["id"]))
+                                   store.internal_cells_meta(project_id, cid), stats)
+            if stats.get("files_dropped"):
+                log.warning("autofill %s column %s: %d ACC file(s) left out (not valid in a"
+                            " Files cell)", project_id, cid, stats["files_dropped"])
             try:
-                got = _write(store, project_id, col, fills, updates, audit_run)
+                got = _write(store, project_id, col, fills, updates, audit_run, guard)
+            except ic.InvalidValue as e:  # a value the column refuses: the batch wrote nothing
+                log.warning("autofill %s column %s: a value was refused (%s); read whole next"
+                            " pass", project_id, cid, e.code)
+                total["refused"] += 1
+                hashes.pop(cid, None)
+                retry.pop(cid, None)
+                continue
             except (KeyError, ValueError) as e:  # the column archived / gone meanwhile
-                log.info("autofill %s column %s skipped: %s", project_id, col["id"], e)
+                log.info("autofill %s column %s skipped: %s", project_id, cid, e)
                 continue
             for k in ("filled", "updated", "locked"):
                 total[k] += got[k]
-            hashes[col["id"]] = rule_hash(col["autofill"])
+            hashes[cid] = rule_hash(col["autofill"])
+            keys = sorted(set(got["retry"]))[:RETRY_MAX]
+            if keys:
+                retry[cid] = keys
+            else:
+                retry.pop(cid, None)
     live = {c["id"] for c in rule_columns(store, project_id)}
     # a rule save's pass keeps the sync's `since` (it read only its own column)
     new_since = start if columns is None else since
     new_state = {"rules": {k: v for k, v in hashes.items() if k in live},
                  **({"since": new_since.isoformat()} if new_since is not None else {})}
+    kept = {k: v for k, v in retry.items() if k in live}
+    if kept:
+        new_state["retry"] = kept
     if new_state != state:
+        guard()
         store.set_config(project_id, STATE_KEY, new_state)
-    log.info("autofill %s: %d column(s), %d filled, %d updated, %d locked", project_id,
-             total["columns"], total["filled"], total["updated"], total["locked"])
+    log.info("autofill %s: %d column(s), %d filled, %d updated, %d locked, %d refused",
+             project_id, total["columns"], total["filled"], total["updated"], total["locked"],
+             total["refused"])
     return total
 
 
@@ -219,6 +274,7 @@ def start_background(store, project_id: str, column_id: str) -> threading.Thread
     """A rule saved: one pass of that column, whole, on a daemon thread under the project's
     sync lock (waits up to LOCK_WAIT_SECONDS; a sync running then runs the pass at its end)."""
     from backend import sync_core
+    from backend.sync import Fenced
 
     def work():
         try:
@@ -228,8 +284,15 @@ def start_background(store, project_id: str, column_id: str) -> threading.Thread
                     log.warning("autofill %s: sync lock never free; the next sync fills %s",
                                 project_id, column_id)
                     return
-                run_pass(store, project_id, columns=[column_id], full_columns=[column_id],
-                         run={"trigger": "rule_saved"})
+                def guard() -> None:
+                    if not held.alive():
+                        raise Fenced("sync lock lost")
+
+                run_pass(store, project_id, guard=guard, columns=[column_id],
+                         full_columns=[column_id], run={"trigger": "rule_saved"})
+        except Fenced:
+            log.warning("autofill %s: sync lock lost during the pass; the next sync fills %s",
+                        project_id, column_id)
         except Exception:  # noqa: BLE001 - the next sync's pass retries
             log.exception("autofill %s: pass after the rule save failed", project_id)
 

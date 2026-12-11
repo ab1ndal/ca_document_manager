@@ -553,10 +553,14 @@ class _Run:
         self.guard()
         t = time.monotonic()
         try:
-            got = autofill.run_pass(self.store, self.pid, run={"trigger": "sync"})
+            got = autofill.run_pass(self.store, self.pid, guard=self.guard,
+                                    run={"trigger": "sync", "runId": obs.sync_run.get()})
             for key in ("filled", "updated"):
                 if got.get(key):
                     self.add(f"autofill_{key}", got[key])
+            if got.get("refused"):
+                self.warn(f"auto-filled NYA columns: {got['refused']} column(s) refused a value"
+                          " (read whole next run)")
         except Fenced:
             raise
         except Exception as e:  # noqa: BLE001 - next sync retries
