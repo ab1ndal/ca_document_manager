@@ -17,6 +17,10 @@
 - `POST cell-locks/take-over` (`edit_internal`; someone else's lock also `edit_settings`):
   `{itemId, columnId, session}` -> `Lock` + `lease` · 404 nothing to take over. Audited
   `cell_lock_taken_over` between different people only.
+- `POST presence` (`view`; spec docs/superpowers/specs/2026-12-11-live-presence-design.md):
+  `{session, item?, label?, column?, where: table|panel, leave?}` -> 204. Shape checks only
+  (never a row read); a session over its token bucket is dropped (still 204); else one
+  `presence` NOTIFY through the hub. Nothing stored, no view input, no pre-warm.
 
 Lock writes use the request store; the stream's own reads (hello snapshot, catch-up, access
 rechecks) go through the hub's store (its `live` pool on Postgres). Lock writes never move
@@ -33,11 +37,12 @@ import weakref
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Literal
 
 import anyio
 from fastapi import Depends, FastAPI, Query, Request
 from fastapi.responses import Response, StreamingResponse
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from backend import app_internal as ai
 from backend import cell_locks as cl
@@ -93,6 +98,26 @@ class LeaseBody(ai._Body):
     itemId: str = Field(min_length=1, max_length=96)
     columnId: str = Field(pattern=ai._ID)
     lease: str = Field(min_length=1, max_length=64)
+
+
+class PresenceBody(ai._Body):
+    session: str = Field(max_length=64)
+    item: str | None = None       # row key; None = in the view, no cell
+    label: str | None = None      # the sender's row label, display only
+    column: str | None = None     # column key
+    where: Literal["table", "panel"] | None = None
+    leave: bool = False
+
+    @model_validator(mode="after")
+    def _shape(self):
+        if not self.leave and self.where is None:
+            raise ValueError("where is required")
+        for key in (self.item, self.column):
+            if key is not None and not cl.valid_presence_key(key):
+                raise ValueError("bad item or column")
+        if self.label is not None and not cl.valid_label(self.label):
+            raise ValueError("bad label")
+        return self
 
 
 # ====================================================================== helpers
@@ -342,6 +367,23 @@ def add_live_routes(app: FastAPI) -> None:
     async def live_stream(st: _Live = Depends(live_subscription)):
         return StreamingResponse(_stream(st), media_type="text/event-stream",
                                  headers=_SSE_HEADERS)
+
+    @app.post(f"{base}/presence", status_code=204)
+    def presence(request: Request, view: str, body: PresenceBody,
+                 ctx: ProjectCtx = Depends(project_access("view"))):
+        _require_live(request)
+        session = _session(body.session)
+        # the view must be visible to the sender: a private view's owner never sees others
+        ai._visible_view(store_of(request), ctx, view)
+        hub = hub_of(request)
+        if hub.allow_presence(session):
+            hub.publish_presence(pid=ctx.pid, view_id=view, session=session,
+                                 user_key=ai._by(ctx), name=ctx.user.name,
+                                 item=None if body.leave else body.item,
+                                 label=None if body.leave else body.label,
+                                 column=None if body.leave else body.column,
+                                 where=body.where, leave=body.leave)
+        return Response(status_code=204)
 
     @app.get(f"{base}/cell-locks")
     def list_locks(request: Request, view: str,

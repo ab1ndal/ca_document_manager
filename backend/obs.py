@@ -40,9 +40,11 @@ snapshot_logger = logging.getLogger("backend.metrics")
 SLOW_REQUEST_MS = 8000.0
 _RID_RE = re.compile(r"^[A-Za-z0-9._-]{8,64}$")
 # polled by the availability test / sent by every browser / an editor's lock heartbeat (one
-# per 7 s): still counted, never a line unless slow or failing (status >= 400)
+# per 7 s) / a tab's live presence (up to 4 a second): still counted, never a line unless slow
+# or failing (status >= 400)
 SKIP_LOG_ROUTES = frozenset({"/api/health", "/api/client-events",
-                             "/api/projects/{pid}/views/{view}/cell-locks/renew"})
+                             "/api/projects/{pid}/views/{view}/cell-locks/renew",
+                             "/api/projects/{pid}/views/{view}/presence"})
 # Live streams (SSE) last minutes by design: kept out of the latency histograms, hour buckets
 # and slow counts; counted as `streams` (closed, total seconds) instead.
 STREAM_ROUTES = frozenset({"/api/projects/{pid}/views/{view}/live"})

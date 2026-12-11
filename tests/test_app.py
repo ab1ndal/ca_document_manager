@@ -331,6 +331,8 @@ PROTECTED = [
      {"itemId": "x", "columnId": "hot", "lease": "l"}, "edit_internal"),
     ("POST", f"{BASE}/views/INC%203/cell-locks/take-over",
      {"itemId": "x", "columnId": "hot", "session": "abcdefghijklmnop0001"}, "edit_internal"),
+    ("POST", f"{BASE}/views/INC%203/presence",
+     {"session": "abcdefghijklmnop0001", "where": "table"}, "view"),
     ("GET", f"{BASE}/log-layouts", None, "view"),
     ("PUT", f"{BASE}/log-layouts", {"layouts": []}, "edit_settings"),
     ("GET", f"{BASE}/views/INC%203/log-layouts", None, "view"),
