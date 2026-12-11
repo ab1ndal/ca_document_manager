@@ -688,9 +688,12 @@ def _summary(action: str, d: dict, names: AuditNames) -> str | None:  # noqa: C9
             old, new = d.get("before"), d.get("after")
             if isinstance(old, dict) and isinstance(new, dict) \
                     and old.get("type") != new.get("type") and new.get("type") in _COLUMN_TYPE_WORDS:
+                renamed = _s(old.get("name")) and _s(new.get("name")) \
+                    and _s(old.get("name")) != _s(new.get("name"))
                 return (f"Changed NYA column {_quoted(new.get('name') or old.get('name'))} from "
                         f"{_COLUMN_TYPE_WORDS.get(old.get('type'), 'its type')} to "
-                        f"{_COLUMN_TYPE_WORDS[new['type']]}")
+                        f"{_COLUMN_TYPE_WORDS[new['type']]}"
+                        + (f", renamed from {_quoted(old.get('name'))}" if renamed else ""))
             return _named_change("NYA column", old, new)
         verb = {"internal_column_created": "Created", "internal_column_archived": "Archived",
                 "internal_column_restored": "Restored"}.get(action, "Changed")

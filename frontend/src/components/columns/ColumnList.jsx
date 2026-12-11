@@ -5,7 +5,7 @@ import { Switch } from "@/components/ui/switch";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Badge } from "@/components/Badges";
 import { NAME_MISSING, NAME_MISSING_HINT } from "@/lib/fieldCatalog";
-import { ALWAYS_SHOWN, GONE_HINT, HIDDEN_GROUP, HIDDEN_HINT, REMOVE_COLUMN, availableByCategory, columnRows } from "@/lib/columnsPanel";
+import { ALWAYS_SHOWN, GONE_HINT, HIDDEN_GROUP, HIDDEN_HINT, REMOVE_COLUMN, availableByCategory, columnRows, removedText } from "@/lib/columnsPanel";
 import { ARCHIVED_HINT, NOT_LOADED_HINT } from "@/lib/internalColumnsPanel";
 import { addColumn, isRemovableColumn, moveColumn, nudgeColumn, removeColumn, takeOffColumn, toggleColumn } from "@/lib/viewsConfig";
 import { cn } from "@/lib/utils";
@@ -38,7 +38,7 @@ function NameMissing() {
  * Fields (only for people who may open setup). A move with the arrows keeps focus on the row
  * (the other arrow once it reaches the top or bottom) and is announced politely.
  */
-export function ColumnRows({ columns, onChange, fieldSource, viewId = null, locked, onOpenSetupFields, onEditNya = null, canEditNya = null, disabled = false, idPrefix = "col" }) {
+export function ColumnRows({ columns, onChange, fieldSource, viewId = null, locked, required = locked, onOpenSetupFields, onEditNya = null, canEditNya = null, disabled = false, idPrefix = "col" }) {
   const [dragged, setDragged] = useState(null);
   const { listed, hidden: setupHidden, gone, archived, notLoaded } = useMemo(
     () => columnRows(columns, fieldSource, locked, { viewId }),
@@ -48,12 +48,36 @@ export function ColumnRows({ columns, onChange, fieldSource, viewId = null, lock
   const arrows = useRef(new Map()); // `${key}:up|down` -> button
   const focusAfterMove = useRef(null); // `${key}:up|down`, focused once the move renders
   const [announcement, setAnnouncement] = useState("");
+  const removes = useRef(new Map()); // key -> its ✕
+  const focusAfterRemove = useRef(null); // the ✕ key to focus once the removal renders, or ADD
 
   useEffect(() => {
     if (!focusAfterMove.current) return;
     arrows.current.get(focusAfterMove.current)?.focus();
     focusAfterMove.current = null;
   }, [listed]);
+  useEffect(() => {
+    const want = focusAfterRemove.current;
+    if (!want) return;
+    focusAfterRemove.current = null;
+    const el = (want !== ADD && removes.current.get(want)) || document.getElementById(addButtonId(idPrefix));
+    el?.focus();
+  }, [columns, idPrefix]);
+
+  // Remove a column (✕): focus the next row's ✕ in the same list, else "Add column"; say so.
+  const remove = (row, rows) => {
+    const at = rows.findIndex((r) => r.key === row.key);
+    const next = rows.slice(at + 1).find((r) => r.removable);
+    focusAfterRemove.current = next ? next.key : ADD;
+    onChange(removeColumn(columns, row.key, required));
+    setAnnouncement(removedText(row.label));
+  };
+  const removeRef = (key) => (el) => {
+    if (el) removes.current.set(key, el);
+    else removes.current.delete(key);
+  };
+  const listedRows = listed.map((r) => ({ ...r, removable: !r.nya && isRemovableColumn(r.key, required) }));
+  const goneRows = hidden.map((r) => ({ ...r, removable: !!r.gone && isRemovableColumn(r.key, required) }));
 
   const nudge = (row, index, delta) => {
     const to = index + delta;
@@ -153,8 +177,8 @@ export function ColumnRows({ columns, onChange, fieldSource, viewId = null, lock
                     <ArrowDown aria-hidden="true" />
                   </Button>
                 </div>
-                {!row.nya && isRemovableColumn(row.key, locked) ? (
-                  <RemoveButton label={row.label} disabled={disabled} onClick={() => onChange(removeColumn(columns, row.key, locked))} />
+                {listedRows[index].removable ? (
+                  <RemoveButton ref={removeRef(row.key)} label={row.label} disabled={disabled} onClick={() => remove(row, listedRows)} />
                 ) : (
                   <span className="h-7 w-7 shrink-0" aria-hidden="true" />
                 )}
@@ -247,8 +271,8 @@ export function ColumnRows({ columns, onChange, fieldSource, viewId = null, lock
                 <EyeOff className="h-4 w-4 shrink-0" aria-hidden="true" />
                 <span className="truncate" title={row.label}>{row.label}</span>
                 {row.gone ? <span className="ml-auto shrink-0 text-xs text-slate-500">{GONE_HINT}</span> : null}
-                {row.gone ? (
-                  <RemoveButton label={row.label} disabled={disabled} onClick={() => onChange(removeColumn(columns, row.key, locked))} />
+                {goneRows.find((r) => r.key === row.key)?.removable ? (
+                  <RemoveButton ref={removeRef(row.key)} label={row.label} disabled={disabled} onClick={() => remove(row, goneRows)} />
                 ) : null}
               </li>
             ))}
@@ -259,10 +283,15 @@ export function ColumnRows({ columns, onChange, fieldSource, viewId = null, lock
   );
 }
 
+const ADD = "__add";
+/** The id of ColumnsEditor's "Add column" button (focus lands there after the last ✕). */
+const addButtonId = (idPrefix) => `${idPrefix}-add-button`;
+
 /** The ✕ "Remove from this view" of an ACC column row. */
-function RemoveButton({ label, disabled, onClick }) {
+const RemoveButton = React.forwardRef(function RemoveButton({ label, disabled, onClick }, ref) {
   return (
     <Button
+      ref={ref}
       type="button"
       variant="ghost"
       size="icon"
@@ -275,7 +304,7 @@ function RemoveButton({ label, disabled, onClick }) {
       <X aria-hidden="true" />
     </Button>
   );
-}
+});
 
 const DEFAULT_OPEN = { core: true, customAttributes: true };
 
@@ -338,7 +367,7 @@ export function AvailableFields({ columns, fieldSource, viewId = null, fieldsFai
  * The rows plus "Add column" (opens the available fields below the list), as the Columns panel
  * and Edit views use it.
  */
-export function ColumnsEditor({ columns, onChange, fieldSource, viewId = null, fieldsFailed, locked, onOpenSetupFields, onEditNya = null, canEditNya = null, disabled = false, idPrefix = "col" }) {
+export function ColumnsEditor({ columns, onChange, fieldSource, viewId = null, fieldsFailed, locked, required = locked, onOpenSetupFields, onEditNya = null, canEditNya = null, disabled = false, idPrefix = "col" }) {
   const [adding, setAdding] = useState(false);
   const listId = `${idPrefix}-add`;
   return (
@@ -349,6 +378,7 @@ export function ColumnsEditor({ columns, onChange, fieldSource, viewId = null, f
         fieldSource={fieldSource}
         viewId={viewId}
         locked={locked}
+        required={required}
         onOpenSetupFields={onOpenSetupFields}
         onEditNya={onEditNya}
         canEditNya={canEditNya}
@@ -361,6 +391,7 @@ export function ColumnsEditor({ columns, onChange, fieldSource, viewId = null, f
             type="button"
             variant="outline"
             size="sm"
+            id={addButtonId(idPrefix)}
             onClick={() => setAdding((a) => !a)}
             aria-expanded={adding}
             aria-controls={listId}

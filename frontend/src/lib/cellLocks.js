@@ -30,6 +30,8 @@ export const refusedToast = (name) => `${nameOf(name)} started editing first. Yo
 export const countdownText = (seconds) => `Saving in ${seconds} s. Press any key to keep editing.`;
 export const IDLE_SAVED = "Saved. Others can edit this cell now.";
 export const IDLE_CLOSED = "Closed. Others can edit this cell now.";
+/** An editor opened by a click and left without any input closes unsaved after the idle time. */
+export const IDLE_UNUSED = "Closed without changes.";
 export const takenOverToast = (name) => `${nameOf(name)} took over this cell. Your text is kept: Review.`;
 export const TAKEN_OVER_BY_YOU = "You continued in another tab. Your text here is kept: Review.";
 export const finishedLine = (name) => `${nameOf(name)} finished. Retry or Review`;

@@ -32,7 +32,7 @@ Branch `feat/grid-editing-columns`. No migration. Release: minor bump of `backen
       on an editable NYA cell starts its editor (`key: "Enter"` for choice / yesno), a cut note
       loads its whole text (`editCut`), controls / text selections / locked cells only select.
 - [x] Native `dblclick` on the table root: open the detail panel for the row under the pointer
-      (or the editor's row); an editor opened by that double-click's first click (< 800 ms) is
+      (or the editor's row); an editor opened by that double-click's own first click is
       cancelled first; a double-click inside an older editor (selecting text) or on a control
       does nothing.
 - [x] Tab / Shift+Tab while editing (not the Person picker, which keeps Tab inside it): save,
@@ -82,10 +82,14 @@ Branch `feat/grid-editing-columns`. No migration. Release: minor bump of `backen
 - The Person picker keeps Tab inside it (its own keyboard model, unchanged); Tab saves and moves
   in every other editor.
 - The detail panel still reserves a field on focus (the spec covers the table only).
-- A double-click cancels an editor its first click opened at most 800 ms before
-  (`DOUBLE_CLICK_MS`); a double-click inside an editor open longer is left to the editor.
+- A double-click cancels an editor its own first click opened (provenance: first clicks are
+  counted natively, `clickSeq`; also a shortened note whose load that click began); a double-click
+  inside an editor open before the click pair is left to the editor (selecting text).
+- Review round: Tab / Enter / any save right after the first input wait for its lock (commit
+  barrier, `useCellLock` `lockPending` / `whenLocked`); a click-opened editor without input closes
+  unsaved after 30 s.
 - A cut note's one-click full-text load no longer opens its editor when a double-click opened the
   item meanwhile (`MainPage` `handleEditCut` checks `openSeqRef`).
 - Added: the admin Activity log says "Changed NYA column "X" from Text to Notes".
-- Header width uses canvas `measureText` with the quartz header font; without a canvas (tests) an
+- Header width uses canvas `measureText` in the font a drawn header really has (read after `document.fonts.ready`; until then the app's Manrope); without a canvas (jsdom tests) an
   estimate of 0.6 em per character.
