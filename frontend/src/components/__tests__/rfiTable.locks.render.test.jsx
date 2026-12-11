@@ -120,11 +120,18 @@ describe("a cell someone else is editing", () => {
     }
   });
 
-  it("a double-click says so", async () => {
+  it("a click only selects (the chip says who); a double-click opens the item", async () => {
     const onToast = vi.fn();
-    mount({ locks: lockOn("b"), onToast });
-    fireEvent.doubleClick(await screen.findByText("R-2"));
-    await waitFor(() => expect(onToast).toHaveBeenCalledTimes(1));
+    const onOpenRfi = vi.fn();
+    const { grid } = mount({ locks: lockOn("b"), onToast, onOpenRfi });
+    const text = await screen.findByText("R-2");
+    fireEvent.click(text, { detail: 1 });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(grid().getEditingCells()).toHaveLength(0);
+    expect(onOpenRfi).not.toHaveBeenCalled();
+    fireEvent.doubleClick(text, { detail: 2 });
+    await waitFor(() => expect(onOpenRfi).toHaveBeenCalledWith(expect.objectContaining({ id: "b" }), expect.any(Array)));
+    expect(onToast).not.toHaveBeenCalled();
   });
 
   it("users who can't edit keep Enter opening the RFI", async () => {

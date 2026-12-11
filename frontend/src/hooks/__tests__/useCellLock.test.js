@@ -117,6 +117,65 @@ describe("useCellLock", () => {
     expect(hook.props.toast).not.toHaveBeenCalled();
   });
 
+  // the table (spec 2026-12-11): the cell is reserved at the first input, not on open
+  describe('lockOn: "input"', () => {
+    it("opening reserves nothing and shows nothing; the first input reserves once", async () => {
+      const api = makeApi();
+      const hook = setup(api);
+      const ed = editor();
+      let handle;
+      act(() => {
+        handle = hook.result.current.begin({
+          row: ROW, column: HOT, readEditorValue: ed.readEditorValue, cancelEditor: ed.cancelEditor,
+          commitEditor: ed.commitEditor, editorEl: ed.el, lockOn: "input",
+        });
+      });
+      await flush();
+      expect(api.acquires()).toHaveLength(0);
+      expect(hook.result.current.editing).toBeNull();
+      await advance(31000); // no idle save either: nothing is held
+      expect(ed.commitEditor).not.toHaveBeenCalled();
+      act(() => hook.result.current.input(handle));
+      await flush();
+      expect(api.acquires()).toHaveLength(1);
+      expect(hook.result.current.editing).toMatchObject({ itemId: "r1", mode: "held" });
+      act(() => hook.result.current.input(handle));
+      await flush();
+      expect(api.acquires()).toHaveLength(1);
+    });
+
+    it("closed before any input: nothing to free", async () => {
+      const api = makeApi();
+      const hook = setup(api);
+      await begin(hook, editor(), { lockOn: "input" });
+      act(() => {
+        void hook.result.current.end();
+      });
+      await flush();
+      expect(api.acquires()).toHaveLength(0);
+      expect(api.releases()).toHaveLength(0);
+    });
+
+    it("refused at the first input: the editor closes, the input is dropped, the toast says who", async () => {
+      const api = makeApi({ acquire: () => { throw new LockedError({ error: "locked", name: "Maria Lopez" }); } });
+      const hook = setup(api);
+      const ed = editor("typed");
+      let handle;
+      act(() => {
+        handle = hook.result.current.begin({
+          row: ROW, column: HOT, readEditorValue: ed.readEditorValue, cancelEditor: ed.cancelEditor,
+          commitEditor: ed.commitEditor, editorEl: ed.el, lockOn: "input",
+        });
+      });
+      act(() => hook.result.current.input(handle));
+      await flush();
+      expect(ed.cancelEditor).toHaveBeenCalled();
+      expect(hook.props.onHeld).not.toHaveBeenCalled();
+      expect(hook.props.toast).toHaveBeenCalledWith(lockedToast("Maria Lopez"), "info", undefined);
+      expect(hook.result.current.editing).toBeNull();
+    });
+  });
+
   it("refused: closes the editor, keeps the typed text and names the holder", async () => {
     const api = makeApi({ acquire: () => { throw new LockedError({ error: "locked", name: "Maria Lopez", ttlMs: 15000, otherTab: false }); } });
     const hook = setup(api);

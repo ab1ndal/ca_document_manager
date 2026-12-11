@@ -365,7 +365,10 @@ export function PersonCellEditor(props) {
         onOpenSetup={pp.onOpenSetup}
         initialQuery={initialQuery}
         trapFocus
-        onChange={(team, extra) => onValueChange?.({ team: teamValue(team), allowInactive: !!extra.allowInactive })}
+        onChange={(team, extra) => {
+          context?.onEditorInput?.(); // a person added / removed: the cell is reserved now
+          onValueChange?.({ team: teamValue(team), allowInactive: !!extra.allowInactive });
+        }}
         onDone={() => stop(false)}
         onCancel={() => stop(true)}
       />

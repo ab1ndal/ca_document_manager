@@ -51,8 +51,8 @@ button {
   word-break: normal;
 }
 
-/* RFI table zones by column: the team's NYA columns are tinted (header and cells) and a click
-   there selects the cell instead of opening the RFI, so they never show the "open" pointer. */
+/* RFI table zones by column: the team's NYA columns are tinted (header and cells); one click on
+   an editable cell edits it (the cell cursor), a double-click anywhere opens the RFI. */
 .ag-header-cell.nya-header {
   background-color: #eef6fd;
 }

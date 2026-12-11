@@ -162,11 +162,15 @@ const answerOf = (e) => lockAnswerKind(Number.isFinite(e?.status) ? e.status : 0
  * useCellLock({api, viewId, session, renewSession, liveStatus, locks, onHeld, onLost, onAnnounce,
  * onEditHere, toast, kind})
  *
- * - `begin({row, column, readEditorValue, cancelEditor, commitEditor, editorEl, original?})`:
+ * - `begin({row, column, readEditorValue, cancelEditor, commitEditor, editorEl, original?, lockOn?})`:
  *   the editor is open; reserve its cell (4 s timeout, nothing waits). A second begin ends the
  *   first. `editorEl` = the editor's element (or a function returning it); input inside it
- *   (keys, selection, scroll, pointer) counts as activity.
+ *   (keys, selection, scroll, pointer) counts as activity. `lockOn: "input"` (the table): no
+ *   reservation yet, nothing shown to others; `input(handle)` reserves at the first input, and
+ *   a refusal then closes the editor without keeping the input (the cell says who edits).
  *   Returns the editor's handle.
+ * - `input(handle)`: the first input in an editor begun with `lockOn: "input"` (later calls do
+ *   nothing).
  * - `end(handle?)`: the editor closed. Frees the cell unless a save with the reservation is
  *   underway (`saveOptions`): its `onSettled` frees it when the save failed (the server frees
  *   it with a save that went through). Checks one microtask later, so the grid's order of
@@ -280,6 +284,21 @@ export function useCellLock({
       }
       if (changed) latest.current.onHeld?.(cur.row, cur.column, value, reason, by ?? null, !!byYou);
       return changed;
+    },
+    [finish]
+  );
+
+  // Close the editor without saving and without keeping what was typed (a refused first input).
+  const closeDiscarding = useCallback(
+    (cur) => {
+      cur.lease = null;
+      finish(cur, { free: false });
+      try {
+        cur.cancelEditor?.();
+      } catch {
+        // ignored
+      }
+      return false;
     },
     [finish]
   );
@@ -434,7 +453,8 @@ export function useCellLock({
             lost(cur, name, otherTab);
             break;
           }
-          const changed = closeHolding(cur, "locked", name, false);
+          // a reservation asked at the first input: the input is discarded, the editor closes
+          const changed = cur.onInput ? closeDiscarding(cur) : closeHolding(cur, "locked", name, false);
           if (otherTab) {
             const row = cur.row;
             const column = cur.column;
@@ -484,7 +504,7 @@ export function useCellLock({
       }
       return kindOf;
     },
-    [closeHolding, lost, release, reserved, say, show, stopTimers, unreserved]
+    [closeDiscarding, closeHolding, lost, release, reserved, say, show, stopTimers, unreserved]
   );
 
   const beat = useCallback(
@@ -539,7 +559,7 @@ export function useCellLock({
   }, [startTimers]);
 
   const begin = useCallback(
-    ({ row, column, readEditorValue, cancelEditor, commitEditor, editorEl, original } = {}) => {
+    ({ row, column, readEditorValue, cancelEditor, commitEditor, editorEl, original, lockOn } = {}) => {
       const prev = currentRef.current;
       if (prev && !prev.ended) finish(prev);
       if (!row?.id || !column) return null;
@@ -565,18 +585,35 @@ export function useCellLock({
         announced: new Set(),
         saving: false,
         ended: false,
+        // the table reserves at the first input, not when the editor opens
+        onInput: lockOn === "input",
+        waiting: lockOn === "input",
       };
       currentRef.current = cur;
       if (offRef.current || !cur.viewId) {
         cur.mode = "unlocked"; // live updates are off: no reservation, nothing said
+        cur.waiting = false;
         show(cur);
         return cur;
       }
+      if (cur.waiting) return cur; // nothing reserved or shown until the first input
       show(cur);
       void acquire(cur);
       return cur;
     },
     [acquire, finish, show]
+  );
+
+  const input = useCallback(
+    (handle) => {
+      const cur = currentRef.current;
+      if (!cur || cur.ended || !cur.waiting || (handle && handle !== cur)) return;
+      cur.waiting = false;
+      cur.lastInputAt = Date.now();
+      show(cur);
+      void acquire(cur);
+    },
+    [acquire, show]
   );
 
   const end = useCallback(
@@ -648,7 +685,7 @@ export function useCellLock({
       const cur = currentRef.current;
       if (!e?.persisted || !cur || cur.ended) return;
       cur.lastInputAt = Date.now();
-      if (offRef.current) return;
+      if (offRef.current || cur.waiting) return; // no input yet: nothing to reserve again
       cur.mode = "acquiring";
       show(cur);
       void acquire(cur);
@@ -670,5 +707,5 @@ export function useCellLock({
     [finish]
   );
 
-  return { begin, end, saveOptions, handleUnlock, retryAllowed, editing };
+  return { begin, input, end, saveOptions, handleUnlock, retryAllowed, editing };
 }
