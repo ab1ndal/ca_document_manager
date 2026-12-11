@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AllCommunityModule, ModuleRegistry, themeQuartz } from 'ag-grid-community';
 import { AgGridReact } from 'ag-grid-react';
-import { DEFAULT_COL_DEF, MIN_COL_WIDTH } from '@/lib/gridDefaults';
+import { DEFAULT_COL_DEF, HEADER_MARK_PX, MIN_COL_WIDTH, headerTextMeasure, withHeaderRoom } from '@/lib/gridDefaults';
 import { Button } from "@/components/ui/button";
 import { Badge, NewStateBadge, NyaBadge } from "@/components/Badges";
 import { formatDate, formatDateTime } from "@/lib/dates";
@@ -421,10 +421,20 @@ export function UnnamedHeader({ displayName }) {
   );
 }
 
-/** Column sizing and rendering by field key/type: narrow fixed columns for short values. */
+/**
+ * Column sizing and rendering by field key/type: narrow fixed columns for short values; every
+ * column at least as wide as its header's longest word (`measure`, the header font), so a
+ * header wraps between words and never splits one.
+ */
 // exported for its tests (column sizes, header wrapping)
 // eslint-disable-next-line react-refresh/only-export-components
-export function fieldColumn(field, lookups, canEditInternal, kind = DEFAULT_KIND, getPeople = undefined) {
+export function fieldColumn(field, lookups, canEditInternal, kind = DEFAULT_KIND, getPeople = undefined, measure = headerTextMeasure()) {
+  const nya = field.internal && !field.notLoaded;
+  const marks = nya ? HEADER_MARK_PX.nya : field.unnamed ? HEADER_MARK_PX.unnamed : 0;
+  return withHeaderRoom(baseColumn(field, lookups, canEditInternal, kind, getPeople), measure, marks);
+}
+
+function baseColumn(field, lookups, canEditInternal, kind, getPeople) {
   const ui = kindUi(kind);
   if (field.internal && !field.notLoaded) return internalColumn(field, canEditInternal, getPeople);
   const key = field.key;
@@ -599,7 +609,7 @@ const RFITable = ({
       const col = fieldCols[numberAt];
       fieldCols[numberAt] = {
         ...col,
-        width: 140,
+        width: Math.max(140, col.minWidth),
         cellRendererParams: { ...col.cellRendererParams, marks: true, flagDefs },
         // a colDef cellStyle replaces the default one: keep its padding and wrapping
         cellStyle: (p) => ({ ...DEFAULT_COL_DEF.cellStyle, ...topFlagBorder(p) }),
