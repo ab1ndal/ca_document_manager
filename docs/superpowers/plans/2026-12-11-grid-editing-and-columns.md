@@ -91,5 +91,5 @@ Branch `feat/grid-editing-columns`. No migration. Release: minor bump of `backen
 - A cut note's one-click full-text load no longer opens its editor when a double-click opened the
   item meanwhile (`MainPage` `handleEditCut` checks `openSeqRef`).
 - Added: the admin Activity log says "Changed NYA column "X" from Text to Notes".
-- Header width uses canvas `measureText` with the quartz header font; without a canvas (tests) an
+- Header width uses canvas `measureText` in the font a drawn header really has (read after `document.fonts.ready`; until then the app's Manrope); without a canvas (jsdom tests) an
   estimate of 0.6 em per character.

@@ -109,6 +109,23 @@ describe("RFITable on a mounted grid", () => {
     }
   });
 
+  it("column widths are measured in the font the headers really render in", async () => {
+    const style = document.createElement("style");
+    style.textContent = ".ag-header-cell-text { font: 600 15px Manrope, sans-serif; }";
+    document.head.appendChild(style);
+    onTestFinished(() => style.remove());
+    const fonts = [];
+    vi.stubGlobal("OffscreenCanvas", class {
+      getContext() {
+        return { set font(f) { fonts.push(f); }, measureText: (t) => ({ width: t.length * 9 }) };
+      }
+    });
+    onTestFinished(() => vi.unstubAllGlobals());
+    mount({ fields: [FIELDS[0], { key: "x", label: "Responsibility matrix", type: "string", enabled: true, order: 1 }], data: [ROWS[0]] });
+    await screen.findByText("001");
+    await waitFor(() => expect(fonts.some((f) => f.includes("600") && f.includes("15px") && f.includes("Manrope"))).toBe(true));
+  });
+
   it("one click on a Choice cell opens its option list at once", async () => {
     // jsdom has no layout (offsetParent is always null): the list is placed against the body
     const offsetParent = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetParent");

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AllCommunityModule, ModuleRegistry, themeQuartz } from 'ag-grid-community';
 import { AgGridReact } from 'ag-grid-react';
-import { DEFAULT_COL_DEF, HEADER_MARK_PX, MIN_COL_WIDTH, headerTextMeasure, withHeaderRoom } from '@/lib/gridDefaults';
+import { DEFAULT_COL_DEF, HEADER_MARK_PX, MIN_COL_WIDTH, headerFontOf, headerTextMeasure, withHeaderRoom } from '@/lib/gridDefaults';
 import { Button } from "@/components/ui/button";
 import { Badge, NewStateBadge, NyaBadge } from "@/components/Badges";
 import { formatDate, formatDateTime } from "@/lib/dates";
@@ -593,8 +593,26 @@ const RFITable = ({
   }, [peopleReader, people]);
   const getPeople = peopleReader.get;
 
+  // Column widths are measured in the font the headers really render in: read from a drawn
+  // header once the web fonts are in (until then the app's font stands in).
+  const [headerFont, setHeaderFont] = useState(null);
+  useEffect(() => {
+    if (!gridApi) return undefined;
+    let live = true;
+    Promise.resolve(document.fonts?.ready).then(() => {
+      const el = live ? rootRef.current?.querySelector(".ag-header-cell-text, .grid-header-text") : null;
+      const font = el ? headerFontOf(el) : "";
+      // a usable canvas font names a size and a family
+      if (live && /\d+(\.\d+)?px\s+\S/.test(font)) setHeaderFont(font);
+    });
+    return () => {
+      live = false;
+    };
+  }, [gridApi]);
+  const measure = useMemo(() => headerTextMeasure(headerFont ?? undefined), [headerFont]);
+
   const colDefs = useMemo(() => {
-    const fieldCols = enabledFields.map((f) => fieldColumn(f, lookups, canEditInternal, ui.kind, getPeople));
+    const fieldCols = enabledFields.map((f) => fieldColumn(f, lookups, canEditInternal, ui.kind, getPeople, measure));
     const topFlagBorder = (p) => {
       const top = topFlagDef(p.data, flagDefs);
       return top ? { borderLeft: "4px solid " + paletteEntry(top.color).marker } : null;
@@ -652,7 +670,7 @@ const RFITable = ({
     }
     cols.push(...fieldCols);
     return cols;
-  }, [enabledFields, lookups, showFlags, flagDefs, canEditInternal, ui.kind, ui.numberKey, getPeople]);
+  }, [enabledFields, lookups, showFlags, flagDefs, canEditInternal, ui.kind, ui.numberKey, getPeople, measure]);
 
   // Open the editor of this RFI's cell, found by id (sort / filter may have moved its row).
   // These read the grid from a ref set as it becomes ready: a key handled (or a take over
