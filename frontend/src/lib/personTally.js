@@ -125,6 +125,12 @@ export const OVERDUE_FILTER_KEY = "overdue";
 /** Days late per row id of the strip's overdue summary. */
 export const daysLateFor = (data) => data?.person?.overdue?.daysLate ?? {};
 
+/** The days late of just these row ids (a chip's overdue RFIs). */
+export function daysLateSubset(data, ids) {
+  const all = daysLateFor(data);
+  return Object.fromEntries((ids || []).filter((id) => id in all).map((id) => [id, all[id]]));
+}
+
 /** The visible filter pill: "Filtered: AG (12)". */
 export function filterPillText(filter) {
   return `Filtered: ${filter.short} (${filter.ids.length})`;

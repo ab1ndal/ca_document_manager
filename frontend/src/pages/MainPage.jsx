@@ -1642,6 +1642,7 @@ export default function MainPage({
                       onFilter={setTallyFilter}
                       shown={tallyShown}
                       noun={ui.countMany}
+                      canChangeOverdueBy={can(project, "edit_settings") && can(project, "manage_members")}
                     />
                   ) : null}
                   <RFITable
