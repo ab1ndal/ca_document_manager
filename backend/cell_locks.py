@@ -71,6 +71,12 @@ ENRICH_WINDOW_SECONDS = 0.05
 PRESENCE_TTL_SECONDS = 30           # an entry not refreshed for this long is gone
 PRESENCE_BATCH_SECONDS = 0.1        # fan-out per view at most every 100 ms (latest per session)
 PRESENCE_RATE_PER_SECOND = 8        # per-session token bucket (burst = rate); over: dropped
+# per-user token bucket over all their sessions, per process (a client rotating session ids
+# gets no more); burst = rate
+PRESENCE_USER_RATE_PER_SECOND = 16
+# entries one person holds in one view (every process); a new one drops their oldest
+PRESENCE_MAX_PER_USER_VIEW = LIVE_MAX_SESSIONS_PER_USER
+PRESENCE_LEAVE_PUBLISH_TIMEOUT = 0.5  # a closed stream's leave: dropped when no connection
 PRESENCE_SWEEP_SECONDS = 5          # age-out pass while anything is held
 PRESENCE_NAME_MAX = 60              # chip names; keeps the worst case under the payload cap
 PRESENCE_LABEL_MAX = 40

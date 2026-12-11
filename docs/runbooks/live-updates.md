@@ -37,8 +37,14 @@ Git Bash: prefix `az` calls that take resource ids with `MSYS_NO_PATHCONV=1`.
   `POST /api/projects/<pid>/views/<view>/presence` (`view` access; body `{session, item, label,
   column, where: table|panel, leave?}`; 204): at most one send per 250 ms, a heartbeat every
   10 s while visible, a `leave` on `pagehide`. The route checks access and shape only (never a
-  row read), drops a session over 8 sends a second (still 204, counted) and sends one
-  `pg_notify` of kind `presence` on a **request** connection (never the `live` pool). Every
+  row read; the view's visibility is re-read at most every 30 s per person and view), drops a
+  position over 8 a second per session or 16 a second per person (all their sessions; per
+  instance; still 204, counted) before any view read, never rate-limits a `leave` (one for a
+  session with no entry sends nothing), leaves out a label it would not show (the position
+  stays), and sends one `pg_notify` of kind `presence` on a **request** connection (never the
+  `live` pool; a closed stream's leave waits at most 0.5 s for a connection, else the entry
+  ages out). Each instance keeps at most 8 entries of one person in one view (a new one drops
+  their oldest). Only a `leave` is compared by time (instance clocks may differ). Every
   instance's `LiveHub` keeps the presence of every project and view it hears, in memory only
   (nothing stored, no audit, never a view input, never a pre-warm), drops an entry after 30 s
   without a heartbeat, and sends the view's streams a `presence` event batched per 100 ms
@@ -123,7 +129,7 @@ stream above (another session) gets `event: presence` with
 | `subscribers`, `perProject` | open streams on this instance, in total and per project id |
 | `events1h`, `resyncs1h`, `overflow1h`, `enrichFailures1h` | last hour on this instance: notifies handled, `resync` events sent, tab queues that overflowed, failed value reads (each becomes a `resync{gap}`) |
 | `presenceEntries` | presence entries held in this instance's memory (every project; each instance holds them all) |
-| `presenceIn1h`, `presenceOut1h`, `presenceDropped1h` | last hour on this instance: presence notifies heard, presence events sent to its streams, sends dropped by the per-session rate limit |
+| `presenceIn1h`, `presenceOut1h`, `presenceDropped1h` | last hour on this instance: presence notifies heard, presence events sent to its streams, sends dropped by the per-session / per-person rate limits |
 | `locksActive` | live lock rows in the database (every project, every instance) |
 | `notifyQueueUsage` | `pg_notification_queue_usage()` (0..1; anything above ~0.01 means a listener is stuck) |
 
@@ -141,7 +147,7 @@ lost / reconnected, enrich or catch-up failures, closed streams' released locks)
 | locks never clear | the stream-close sweep, the stream or the `pagehide` release | `locksActive`; `live: released ... cell lock(s) of a closed stream` lines; a lease runs out after 20 s in any case, so a lock that stays longer is being renewed by an open tab |
 | "X is editing" shows for minutes | an engineer is really editing (max hold 15 min) or a tab is left open on an editor | an Admin / PM can take over |
 | nobody's presence shows | the stream is down for that tab, or the sends fail (Network tab: `presence` not 204) | `subscribers`, `presenceIn1h` |
-| `presenceDropped1h` high | a tab sends faster than 8 a second (a client bug; the throttle is 250 ms) | the frontend throttle |
+| `presenceDropped1h` high | a tab sends faster than 8 a second, or one person's tabs together faster than 16 (a client bug; the throttle is 250 ms) | the frontend throttle |
 | values reach other tabs only after a reload | the stream is down for those tabs (`subscribers`), or `LIVE_UPDATES=0` | `enabled`, `listener`, the browser status line ("Live updates are off for now") |
 
 ## 6. Scale-out

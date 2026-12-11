@@ -875,6 +875,50 @@ def test_presence_kept_without_local_stream_and_snapshotted(make_hub):
     _run(body())
 
 
+def test_presence_positions_never_dropped_by_another_clock(make_hub, clock):
+    """`a` comes from the clock of the process that served the post: a later position stamped
+    by a slower clock still replaces the held one; only leaves are compared by time."""
+    hub = make_hub(presence_batch_s=0)
+    _here(hub, item="r1")
+    clock.advance(seconds=-2)  # the next post served by a process 2 s behind
+    _here(hub, item="r2")
+    [(payload, _)] = hub._presence[(P, "inc-3")].values()
+    assert payload["i"] == "r2"
+
+
+def test_presence_leave_only_by_its_holder(make_hub):
+    hub = make_hub(presence_batch_s=0)
+    _here(hub)
+    _here(hub, key=LK_B, leave=True)  # someone else naming that session
+    assert hub.stats().presence_entries == 1
+    assert hub.holds_presence(P, "inc-3", S_A, LK_A) is True
+    assert hub.holds_presence(P, "inc-3", S_A, LK_B) is False
+    _here(hub, leave=True)
+    assert hub.stats().presence_entries == 0
+
+
+def test_presence_snapshot_queued_under_the_hub_lock(make_hub):
+    """The snapshot is queued before the lock is let go, so a batch flushed meanwhile (a leave)
+    always lands after it (the client replaces its state with a snapshot: no ghost)."""
+    hub = make_hub(presence_batch_s=0)
+    _here(hub)
+    seen: list = []
+    real = hub._deliver
+
+    def deliver(sub, ev):
+        if ev.name == "presence":
+            seen.append(hub._lock.locked())
+        real(sub, ev)
+
+    hub._deliver = deliver
+
+    async def body():
+        hub.subscribe(_sub(session=S_B, key=LK_B, columns=()))
+
+    _run(body())
+    assert seen == [True]
+
+
 def test_presence_age_out_sends_leave(make_hub):
     mono = _Mono()
     hub = make_hub(presence_batch_s=0, mono=mono)
@@ -975,16 +1019,54 @@ def test_presence_listener_down_clears(make_hub):
 def test_presence_rate_limit_per_session(make_hub):
     mono = _Mono()
     hub = make_hub(mono=mono)
-    allowed = [hub.allow_presence(S_A) for _ in range(cl.PRESENCE_RATE_PER_SECOND + 3)]
+    allowed = [hub.allow_presence(S_A, LK_A) for _ in range(cl.PRESENCE_RATE_PER_SECOND + 3)]
     assert allowed.count(True) == cl.PRESENCE_RATE_PER_SECOND
-    assert hub.allow_presence(S_B) is True  # its own bucket
+    assert hub.allow_presence(S_A2, LK_A) is True  # its own session bucket, same user
     mono.t += 0.25
-    assert [hub.allow_presence(S_A) for _ in range(3)] == [True, True, False]
+    assert [hub.allow_presence(S_A, LK_A) for _ in range(3)] == [True, True, False]
     stats = hub.stats()
     assert stats.presence_dropped_1h == 4
     mono.t += 61
     hub.presence_sweep()
     assert hub._buckets == {}
+
+
+def test_presence_rate_limit_per_user_across_rotating_sessions(make_hub):
+    """A client inventing a new session id per update gets no more than the user bucket."""
+    mono = _Mono()
+    hub = make_hub(mono=mono)
+    n = cl.PRESENCE_USER_RATE_PER_SECOND + 5
+    allowed = [hub.allow_presence(f"rotating-session-{i:06d}", LK_A) for i in range(n)]
+    assert allowed.count(True) == cl.PRESENCE_USER_RATE_PER_SECOND
+    assert hub.allow_presence("rotating-session-other", LK_B) is True  # another person
+    assert hub.stats().presence_dropped_1h == 5
+
+
+def test_presence_entries_capped_per_user_and_view(make_hub):
+    """Every process keeps at most PRESENCE_MAX_PER_USER_VIEW entries of one person in a view;
+    a new one drops their oldest (watchers get its leave), others' entries stay."""
+    mono = _Mono()
+    hub = make_hub(presence_batch_s=0, mono=mono)
+    cap = cl.PRESENCE_MAX_PER_USER_VIEW
+
+    async def body():
+        bo = _sub(session=S_B, key=LK_B, columns=())
+        hub.subscribe(bo)
+        _here(hub, session=S_C, key=LK_C, name="Cy")
+        sessions = [f"flood-session-{i:06d}" for i in range(cap + 2)]
+        for s in sessions:
+            mono.t += 1
+            _here(hub, session=s)
+        assert hub.stats().presence_entries == cap + 1  # Ann's cap + Cy
+        events = await _drain(bo, wait=0.3)
+        leaves = {e["key"] for f in _presence_frames(events) for e in f["entries"]
+                  if e.get("leave")}
+        assert leaves == {cl.session_hash(s) for s in sessions[:2]}
+        held = hub._presence[(P, "inc-3")]
+        assert cl.session_hash(S_C) in held
+        assert {cl.session_hash(s) for s in sessions[2:]} <= set(held)
+
+    _run(body())
 
 
 def test_presence_stats_in_out(make_hub):

@@ -551,7 +551,9 @@ def _start_live(app: FastAPI, settings: Settings, live_pool, box, now):
         hub = live.LiveHub(
             PostgresStore(live_pool, box=box, checkout_timeout=LIVE_CHECKOUT_TIMEOUT),
             listening=False, listener_ok_at=lambda: held["listener"].last_ok_at,
-            publish=_pg_publisher(app.state.pools["request"]))
+            publish=_pg_publisher(app.state.pools["request"]),
+            publish_leave=_pg_publisher(app.state.pools["request"],
+                                        timeout=live.cl.PRESENCE_LEAVE_PUBLISH_TIMEOUT))
         listener = live.PgListener(settings, hub.on_notify, hub.on_reconnect,
                                    pass_seconds=LIVE_LISTENER_PASS_SECONDS,
                                    on_down=hub.on_listener_down)
@@ -571,11 +573,11 @@ def _start_live(app: FastAPI, settings: Settings, live_pool, box, now):
     return hub, listener
 
 
-def _pg_publisher(pool) -> Callable[[str], None]:
+def _pg_publisher(pool, timeout: float = REQUEST_CHECKOUT_TIMEOUT) -> Callable[[str], None]:
     """The hub's NOTIFY sender (presence): `pg_notify` on a request-pool connection, delivered
     at its commit. Never the `live` pool: its 2 connections serve the stream reads."""
     def publish(text: str) -> None:
-        with pool.connection(timeout=REQUEST_CHECKOUT_TIMEOUT) as conn:
+        with pool.connection(timeout=timeout) as conn:
             conn.execute("SELECT pg_notify(%s, %s)", (live.cl.CHANNEL, text))
     return publish
 

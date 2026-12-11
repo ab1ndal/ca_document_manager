@@ -213,12 +213,15 @@ class LiveHub:
                  listening: bool = True,
                  listener_ok_at: Callable[[], datetime | None] | None = None,
                  publish: Callable[[str], None] | None = None,
+                 publish_leave: Callable[[str], None] | None = None,
                  presence_batch_s: float = cl.PRESENCE_BATCH_SECONDS,
                  mono: Callable[[], float] = time.monotonic):
         self.store = store
         # sends a NOTIFY payload to every process (Postgres: pg_notify on a request
         # connection); None = this process only (in-memory store, tests)
         self._publish = publish or self.on_notify
+        # the worker's leave sender (a short pool checkout); None = `publish`
+        self._publish_leave = publish_leave
         self._presence_batch = presence_batch_s
         self._mono = mono
         # whether the events of every other process reach this one (a `PgListener` is
@@ -248,7 +251,8 @@ class LiveHub:
         self._presence: dict[tuple[str, str], dict[str, tuple[dict, float]]] = {}
         self._presence_pending: dict[tuple[str, str], set[str]] = {}
         self._presence_sweeping = False
-        self._buckets: dict[str, list[float]] = {}  # session hash -> [tokens, monotonic]
+        # "s:<session hash>" / "u:<holder hash>" -> [tokens, monotonic]
+        self._buckets: dict[str, list[float]] = {}
         self._presence_in = _HourCounter()
         self._presence_out = _HourCounter()
         self._presence_dropped = _HourCounter()
@@ -304,13 +308,15 @@ class LiveHub:
             self._subs.setdefault(sub.pid, set()).add(sub)
             self._count += 1
             here = self._presence.get((sub.pid, sub.view_id), {})
+            # in the order heard, as the batches (the latest person tags a shared cell)
             snapshot = [cl.presence_json(payload, sub.user_hash)
-                        for sh, (payload, _) in sorted(here.items())
+                        for sh, (payload, _) in sorted(here.items(), key=lambda kv: kv[1][1])
                         if sh != sub.session_hash]
-        if snapshot:
-            with self._lock:
+            if snapshot:
+                # queued under the lock: a batch flushed meanwhile (a leave) lands after it,
+                # never before (the client replaces its state with a snapshot)
                 self._presence_out.add()
-            self._deliver(sub, _event("presence", {"entries": snapshot, "snapshot": True}))
+                self._deliver(sub, _event("presence", {"entries": snapshot, "snapshot": True}))
         if replaced:
             bye = _event("bye", {"reason": "replaced"}, retry=cl.BYE_RETRY_MS, type_=BYE)
             for old in replaced:
@@ -374,20 +380,33 @@ class LiveHub:
             holder_hash=cl.holder_hash(user_key), name=name, item=item, label=label,
             column=column, where=where, leave=leave, at_ms=self._now_ms()))
 
-    def allow_presence(self, session: str) -> bool:
-        """The per-session token bucket (`PRESENCE_RATE_PER_SECOND`, burst the same): False =
-        drop this update (counted)."""
-        rate = float(cl.PRESENCE_RATE_PER_SECOND)
-        now = self._mono()
-        key = cl.session_hash(session)
+    def holds_presence(self, pid: str, view_id: str, session: str, user_key: str) -> bool:
+        """Whether this user's session has an entry in the view (every process holds them all):
+        its leave needs no token and no view read; without one a leave changes nothing."""
         with self._lock:
-            tokens, last = self._buckets.get(key, (rate, now))
-            tokens = min(rate, tokens + (now - last) * rate)
-            if tokens < 1:
-                self._buckets[key] = [tokens, now]
+            held = self._presence.get((pid, view_id), {}).get(cl.session_hash(session))
+            return held is not None and held[0].get("h") == cl.holder_hash(user_key)
+
+    def allow_presence(self, session: str, user_key: str) -> bool:
+        """Two token buckets, both must have a token: the session's
+        (`PRESENCE_RATE_PER_SECOND`) and the user's over all their sessions
+        (`PRESENCE_USER_RATE_PER_SECOND`, so rotating session ids gains nothing); burst = rate,
+        per process. False = drop this update (counted)."""
+        now = self._mono()
+        keys = (("s", cl.session_hash(session), float(cl.PRESENCE_RATE_PER_SECOND)),
+                ("u", cl.holder_hash(user_key), float(cl.PRESENCE_USER_RATE_PER_SECOND)))
+        with self._lock:
+            filled = []
+            for kind, h, rate in keys:
+                tokens, last = self._buckets.get(f"{kind}:{h}", (rate, now))
+                filled.append((f"{kind}:{h}", min(rate, tokens + (now - last) * rate)))
+            if any(tokens < 1 for _, tokens in filled):
+                for key, tokens in filled:
+                    self._buckets[key] = [tokens, now]
                 self._presence_dropped.add()
                 return False
-            self._buckets[key] = [tokens - 1, now]
+            for key, tokens in filled:
+                self._buckets[key] = [tokens - 1, now]
             self._schedule_presence_sweep()
             return True
 
@@ -404,17 +423,29 @@ class LiveHub:
             self._presence_in.add()
             entries = self._presence.get(key)
             current = entries.get(sh) if entries else None
-            if current is not None and current[0]["a"] > payload["a"]:
-                return  # older than what is held (a late leave of a closed stream)
             if payload.get("g") == 1:
-                if current is None:
+                # a leave older than what is held (a late leave of a closed stream), or not the
+                # holder's own: ignored. Positions are never compared by time: `a` comes from
+                # the clock of whichever process served the post (they may differ)
+                if (current is None or current[0]["a"] > payload["a"]
+                        or current[0].get("h") != payload.get("h")):
                     return
                 del entries[sh]
                 if not entries:
                     del self._presence[key]
             else:
-                self._presence.setdefault(key, {})[sh] = (payload, self._mono())
+                entries = self._presence.setdefault(key, {})
+                evicted = None
+                if current is None:
+                    mine = [(at, other) for other, (p, at) in entries.items()
+                            if p.get("h") == payload.get("h")]
+                    if len(mine) >= cl.PRESENCE_MAX_PER_USER_VIEW:
+                        evicted = min(mine)[1]  # their oldest entry makes room
+                        del entries[evicted]
+                entries[sh] = (payload, self._mono())
                 self._schedule_presence_sweep()
+                if evicted is not None:
+                    self._mark_presence(key, evicted)
             start = self._mark_presence(key, sh)
         if start:
             self._later(self._presence_batch, self._presence_flush, key)
@@ -489,10 +520,12 @@ class LiveHub:
             held = self._presence.get((pid, view_id), {}).get(sh)
             if held is None or held[0]["a"] > closed_ms:
                 return
-        self.publish(cl.presence_notify(
+        text = cl.presence_notify(
             project_id=pid, view_id=view_id, session_hash=sh, holder_hash=user_hash,
             name=None, item=None, label=None, column=None, where=None, leave=True,
-            at_ms=closed_ms))
+            at_ms=closed_ms)
+        # the hub's only worker: never waits long for a busy pool (the entry ages out anyway)
+        (self._publish_leave or self.publish)(text)
 
     # ------------------------------------------------------------ notify
 

@@ -2,7 +2,7 @@
 // the presence map kept from the view's stream, person colours, the body a tab sends, the
 // outline CSS of the table and the "Here now" bar. Pure, no I/O. People are named by display
 // name only ("A teammate" without one); rows by their label; never ids or session keys.
-import { TEAMMATE } from "@/lib/cellLocks";
+import { TEAMMATE, lockFor } from "@/lib/cellLocks";
 
 /** At most one send per this many ms (the trailing send keeps the latest position). */
 export const PRESENCE_THROTTLE_MS = 250;
@@ -65,9 +65,9 @@ export function presenceReducer(state, action) {
 const cleanKey = (k) => (typeof k === "string" && KEY_RE.test(k) ? k : null);
 function cleanLabel(text) {
   if (typeof text !== "string") return null;
-  // printable only (the server refuses control characters), at most 40
-  // eslint-disable-next-line no-control-regex
-  const t = text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ").slice(0, LABEL_MAX);
+  // printable only, as the server's str.isprintable (other spaces, format and control
+  // characters -> a space); at most 40 code points, never half a surrogate pair
+  const t = Array.from(text.replace(/[\p{C}\p{Z}]/gu, " ")).slice(0, LABEL_MAX).join("");
   return t.trim() ? t : null;
 }
 
@@ -110,7 +110,7 @@ const firstName = (name) => {
  * "+N" for the others there; no tag when someone else holds the cell's lock (its chip names
  * the editor). `scope` = a selector prefix (the table's root), so no other grid is touched.
  */
-export function presenceCss(state, { numberKey, locks, scope = "" } = {}) {
+export function presenceCss(state, { numberKey, locks, scope = "", now = Date.now() } = {}) {
   const rules = [];
   for (const [k, list] of cellPresence(state, numberKey)) {
     const cut = k.indexOf("|");
@@ -120,7 +120,7 @@ export function presenceCss(state, { numberKey, locks, scope = "" } = {}) {
     const color = personColor(top.person).outline;
     const sel = `${scope ? `${scope} ` : ""}.ag-row[row-id="${cssStr(item)}"] .ag-cell[col-id="${cssStr(col)}"]`;
     rules.push(`${sel} { outline: 2px solid ${color}; outline-offset: -2px; }`);
-    const lock = locks?.[k];
+    const lock = lockFor(locks, item, col, now);
     if (lock && !lock.you) continue;
     const text = `${firstName(top.name)}${list.length > 1 ? ` +${list.length - 1}` : ""}`;
     rules.push(

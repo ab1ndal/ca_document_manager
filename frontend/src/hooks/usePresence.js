@@ -70,10 +70,14 @@ export function usePresence({
       }, wait);
   }, [sendNow]);
 
-  // a new view starts in no cell; the old one is left at once (not after the stream's grace)
+  // a new view starts in no cell (a new session keeps the position: it is the same tab)
+  useEffect(() => {
+    pos.current = { table: null, panel: null };
+  }, [viewId]);
+
+  // the old view / session is left at once (not after the stream's grace)
   useEffect(() => {
     const st = t.current;
-    pos.current = { table: null, panel: null };
     return () => {
       clearTimeout(st.timer);
       st.timer = null;

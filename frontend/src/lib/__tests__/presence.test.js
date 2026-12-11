@@ -79,6 +79,10 @@ describe("presenceBody", () => {
     expect(presenceBody({ session: "s", item: "r".repeat(97), label: "", where: "table" }))
       .toEqual({ session: "s", item: null, label: null, column: null, where: "table" });
     expect(presenceBody({ session: "s", item: "r1", label: "a\nb", where: "table" }).label).toBe("a b");
+    // other spaces, format characters -> a space; cut by code points, never half a pair
+    expect(presenceBody({ session: "s", item: "r1", label: "a\u00a0b\u200bc", where: "table" }).label).toBe("a b c");
+    const emoji = "\u{1F600}".repeat(41);
+    expect(presenceBody({ session: "s", item: "r1", label: emoji, where: "table" }).label).toBe("\u{1F600}".repeat(40));
   });
   it("a leave carries only the session", () => {
     expect(presenceBody({ session: "s", leave: true })).toEqual({ session: "s", leave: true });
@@ -118,10 +122,12 @@ describe("cellPresence / presenceCss", () => {
   });
 
   it("no name tag on a cell someone else holds a lock on (the outline stays)", () => {
-    const locks = { "r1|nya:engr": { name: "Ana Ruiz", you: false } };
-    const css = presenceCss(state(entry()), { numberKey: "n", locks });
+    const locks = { "r1|nya:engr": { name: "Ana Ruiz", you: false, expiresAt: 2000 } };
+    const css = presenceCss(state(entry()), { numberKey: "n", locks, now: 1000 });
     expect(css).toMatch(/outline: 2px solid/);
     expect(css).not.toContain("content:");
+    // a lock whose lease ran out (its unlock missed) no longer hides the tag
+    expect(presenceCss(state(entry()), { numberKey: "n", locks, now: 3000 })).toContain("content:");
   });
 
   it("scoped to the table's root", () => {

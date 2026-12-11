@@ -604,9 +604,10 @@ const RFITable = ({
     grid.flashCells(shown ? { rowNodes: [node], columns: [shown] } : { rowNodes: [node] });
   };
   const handleCellFocused = (e) => {
-    if (!onPresence || e.rowPinned || e.rowIndex == null || !e.column) return;
-    const node = e.api.getDisplayedRowAtIndex(e.rowIndex);
-    if (!node?.data) return;
+    if (!onPresence || e.rowPinned) return;
+    const node = e.rowIndex == null || !e.column ? null : e.api.getDisplayedRowAtIndex(e.rowIndex);
+    // no cell (focus cleared, the row gone on a reload): in the view, no cell
+    if (!node?.data) return onPresence(null);
     const column = typeof e.column === "string" ? e.column : e.column.getColId?.();
     onPresence({ item: String(node.data.id), label: numberLabel(node.data, ui), column: column || null });
   };
@@ -1166,6 +1167,7 @@ const RFITable = ({
           onGridReady={handleGridReady}
           onCellClicked={handleCellClicked}
           onCellFocused={handleCellFocused}
+          onCellFocusCleared={() => onPresence?.(null)}
           onCellKeyDown={handleCellKeyDown}
           suppressClickEdit={true}
           context={gridContext}

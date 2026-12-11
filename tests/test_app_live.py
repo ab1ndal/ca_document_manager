@@ -1136,11 +1136,14 @@ def test_presence_refusals(env):
         _refused(post_presence(c, headers=OUTSIDER_AUTH, session=S4), 403, "forbidden")
         assert post_presence(c, headers={}).status_code == 401
         for bad in ({"item": "has space"}, {"item": "x" * 97}, {"column": "a/b"},
-                    {"label": "x" * 41}, {"label": "two\nlines"}, {"label": ""},
                     {"where": "sidebar"}, {"where": None}, {"session": "x" * 65}):
             r = post_presence(c, **bad)
             assert 400 <= r.status_code < 500, (bad, r.status_code)
         assert env.app.state.live.stats().presence_in_1h == 0
+        # a label is display only: one the server would not show is left out, never refused
+        for i, label in enumerate(("x" * 41, "two\nlines", "", "a\u00a0b")):
+            assert post_presence(c, session=f"label-session-{i:06d}",
+                                 label=label).status_code == 204
     env.app.state.settings = dataclasses.replace(SETTINGS, live_updates=False)
     _refused(post_presence(env.http), 503, "live_off")
 
@@ -1156,6 +1159,31 @@ def test_presence_rate_limited_per_session_still_204(env, monkeypatch):
         assert stats.presence_dropped_1h == 3
         assert post_presence(c, session=S2).status_code == 204  # its own bucket
         assert hub.stats().presence_in_1h == cl.PRESENCE_RATE_PER_SECOND + 1
+
+
+def test_presence_view_read_cached_and_skipped_over_the_limit(env, monkeypatch):
+    """The buckets run before the view read and a passed check is remembered a while: a burst
+    of positions costs one view read; a leave needs none and no token."""
+    with TestClient(env.app) as c:
+        hub = env.app.state.live
+        monkeypatch.setattr(hub, "_mono", lambda: 5000.0)  # no refill during the burst
+        reads: list = []
+        real = ai._visible_view
+        monkeypatch.setattr(ai, "_visible_view",
+                            lambda *a, **k: (reads.append(1), real(*a, **k))[1])
+        for _ in range(cl.PRESENCE_RATE_PER_SECOND + 3):
+            assert post_presence(c).status_code == 204
+        assert len(reads) == 1
+        assert hub.stats().presence_entries == 1
+        # over the limit, the leave still goes out (else the person lingers)
+        assert post_presence(c, leave=True, where=None, item=None, column=None,
+                             label=None).status_code == 204
+        assert hub.stats().presence_entries == 0
+        assert len(reads) == 1
+        # a leave of a session with no entry publishes nothing
+        before = hub.stats().presence_in_1h
+        assert post_presence(c, session=S2, leave=True, where=None).status_code == 204
+        assert hub.stats().presence_in_1h == before
 
 
 def test_presence_never_prewarms_or_moves_generation(env, monkeypatch):
@@ -1194,11 +1222,16 @@ def test_postgres_hub_publishes_through_the_request_pool(monkeypatch, clock):
     monkeypatch.setattr(app_mod.live, "PgListener", _NoListener)
     sent: list = []
     monkeypatch.setattr(app_mod, "_pg_publisher",
-                        lambda pool: (lambda text: sent.append((pool, text))))
+                        lambda pool, timeout=app_mod.REQUEST_CHECKOUT_TIMEOUT:
+                        (lambda text: sent.append((pool, timeout, text))))
     app = create_app(settings=SETTINGS, validator=FakeValidator(), sync_every=0)
     with TestClient(app):
-        app.state.live.publish("x")
-        assert sent == [(app.state.pools["request"], "x")]
+        hub = app.state.live
+        hub.publish("x")
+        hub._publish_leave("leave")  # a closed stream's leave: short checkout, same pool
+        request = app.state.pools["request"]
+        assert sent == [(request, app_mod.REQUEST_CHECKOUT_TIMEOUT, "x"),
+                        (request, cl.PRESENCE_LEAVE_PUBLISH_TIMEOUT, "leave")]
     assert len(pools) == 4
 
 

@@ -1025,9 +1025,10 @@ export default function MainPage({
   const panelRow = openPlacement?.row ?? openListedRow ?? openRfi?.row;
   const panelLabel = openRfi ? numberLabel(panelRow, ui) : null;
   const { setPanel } = presence;
+  // on a view change too: the new view starts with no position, the panel may still be open
   useEffect(() => {
     setPanel(openRfi?.id ? { item: String(openRfi.id), label: panelLabel, column: null } : null);
-  }, [setPanel, openRfi?.id, panelLabel]);
+  }, [setPanel, openRfi?.id, panelLabel, v.view]);
   // the table's one polite status line: countdown, idle save
   const [announcement, setAnnouncement] = useState(null);
   const onAnnounce = useCallback((text) => setAnnouncement({ text, at: Date.now() }), []);

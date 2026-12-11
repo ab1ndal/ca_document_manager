@@ -129,6 +129,19 @@ describe("usePresence", () => {
     expect(h.bodies().at(-1)).toMatchObject({ item: null, where: "table" });
   });
 
+  it("a new session (same tab, same view) leaves the old one and keeps the position", () => {
+    const h = setup();
+    act(() => h.result.current.setPanel({ item: "r7", label: "06090" }));
+    act(() => vi.advanceTimersByTime(1000));
+    h.send.mockClear();
+    const NEXT = "t".repeat(32);
+    h.set({ session: NEXT, status: "connecting" });
+    expect(h.bodies()).toEqual([{ session: SESSION, leave: true }]);
+    h.set({ status: "live", helloSeq: 2 });
+    act(() => vi.advanceTimersByTime(PRESENCE_THROTTLE_MS));
+    expect(h.bodies().at(-1)).toEqual({ session: NEXT, item: "r7", label: "06090", column: null, where: "panel" });
+  });
+
   it("a failed send never throws", async () => {
     const failing = vi.fn(() => Promise.reject(new Error("503")));
     const h = setup({ send: failing });
