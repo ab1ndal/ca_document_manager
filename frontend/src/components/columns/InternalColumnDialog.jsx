@@ -9,7 +9,7 @@ import ProblemNote from "@/components/columns/ProblemNote";
 import { useReturnFocus } from "@/hooks/useReturnFocus";
 import { LIMITS, TYPE_WORDS } from "@/lib/internalColumns";
 import {
-  PERSON_COMING, PERSON_SCOPE, PROJECT_HELP, SCOPE_FIXED, accNameWarning, nameError, optionsDraft, optionsError, optionsPayload, scopeHelp,
+  PERSON_COMING, PERSON_SCOPE, PROJECT_HELP, SCOPE_FIXED, TO_NOTES, TO_NOTES_HINT, accNameWarning, nameError, optionsDraft, optionsError, optionsPayload, scopeHelp,
 } from "@/lib/internalColumnsPanel";
 import { cn } from "@/lib/utils";
 
@@ -24,9 +24,9 @@ const TYPE_HINTS = {
 };
 
 /*
- * "New NYA column" (mode "create") and "Edit <name>" (mode "edit": name and, for Choice, the
- * options; type and scope are shown, fixed). Submitting calls `onSubmit(payload)`:
- *   create -> {name, type, scope, options?}; edit -> {name?, options?} (only what changed)
+ * "New NYA column" (mode "create") and "Edit <name>" (mode "edit": name, for Choice the
+ * options, for Text "Change to Notes"; scope is shown, fixed). Submitting calls `onSubmit(payload)`:
+ *   create -> {name, type, scope, options?}; edit -> {name?, options?, type?: "notes"} (only what changed)
  * which resolves to null (done: the dialog closes) or {text, stale} (kept open with the typed
  * values; `stale` offers "Reload view", which calls `onReload`).
  *
@@ -49,7 +49,7 @@ export default function InternalColumnDialog({ open, onOpenChange, ...props }) {
 
 function ColumnForm({ mode = "create", column = null, initialType = "text", view, rights, fieldSource, onSubmit, onReload, onArchive, onConvert, onCancel, returnFocus }) {
   const ids = {
-    name: useId(), nameMsg: useId(), type: useId(), scope: useId(), options: useId(), optMsg: useId(), fixed: useId(),
+    name: useId(), nameMsg: useId(), type: useId(), scope: useId(), options: useId(), optMsg: useId(), fixed: useId(), notes: useId(),
   };
   const editing = mode === "edit";
   const [name, setName] = useState(editing ? column?.name ?? "" : "");
@@ -57,6 +57,7 @@ function ColumnForm({ mode = "create", column = null, initialType = "text", view
   const defaultScope = rights?.view?.allowed ? "view" : "project";
   const [scope, setScope] = useState(editing ? column?.scope : defaultScope);
   const [options, setOptions] = useState(() => (editing ? optionsDraft(column) : []));
+  const [toNotes, setToNotes] = useState(false);
   const [touched, setTouched] = useState(false);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState(null); // {text, stale}
@@ -76,6 +77,7 @@ function ColumnForm({ mode = "create", column = null, initialType = "text", view
     if (editing) {
       payload = {};
       if (name.trim() !== column.name) payload.name = name.trim();
+      if (toNotes && column.type === "text") payload.type = "notes";
       if (type === "choice") {
         const next = optionsPayload(options);
         if (JSON.stringify(next) !== JSON.stringify(column.options || [])) payload.options = next;
@@ -113,7 +115,7 @@ function ColumnForm({ mode = "create", column = null, initialType = "text", view
           <DialogTitle className="text-base">{title}</DialogTitle>
           <DialogDescription className="text-pretty text-slate-600">
             {editing
-              ? "Rename the column or change its options. Values already entered are kept."
+              ? `Rename the column${column?.type === "choice" ? " or change its options" : column?.type === "text" ? " or change it to Notes" : ""}. Values already entered are kept.`
               : `A column your team fills in. It lives in this app only, never in ACC, and goes on ${view?.name ?? "this view"}.`}
           </DialogDescription>
         </DialogHeader>
@@ -153,7 +155,26 @@ function ColumnForm({ mode = "create", column = null, initialType = "text", view
               <dd className="text-slate-800">{column?.scope === "project" ? "Shared by every view that shows it" : `Belong to ${view?.name ?? "this view"} only`}</dd>
               <dd className="col-span-2 pt-1 text-xs text-slate-500">{SCOPE_FIXED}</dd>
             </dl>
-          ) : (
+          ) : null}
+          {editing && column?.type === "text" ? (
+            <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-slate-200 px-3.5 py-2.5 text-sm">
+              <input
+                type="checkbox"
+                checked={toNotes}
+                onChange={(e) => {
+                  setToNotes(e.target.checked);
+                  setProblem(null);
+                }}
+                aria-describedby={ids.notes}
+                className="mt-0.5 h-4 w-4 accent-sky-700"
+              />
+              <span className="flex min-w-0 flex-col gap-0.5">
+                <span className="font-medium text-slate-800">{TO_NOTES}</span>
+                <span id={ids.notes} className="text-xs text-pretty text-slate-600">{TO_NOTES_HINT}</span>
+              </span>
+            </label>
+          ) : null}
+          {editing ? null : (
             <>
               <fieldset className="space-y-2">
                 <legend className="mb-2 text-xs font-semibold text-slate-600">Type</legend>

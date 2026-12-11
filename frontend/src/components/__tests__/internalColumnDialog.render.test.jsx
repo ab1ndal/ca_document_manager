@@ -70,7 +70,7 @@ describe("InternalColumnDialog (create)", () => {
     open();
     expect(screen.getByText("Values belong to INC 3 only; other views keep their own.")).toBeTruthy();
     expect(screen.getByText("One value per RFI, shared by every view that shows it (e.g. Engr).")).toBeTruthy();
-    expect(screen.getByText("Type and scope can't be changed later.")).toBeTruthy();
+    expect(screen.getByText("Scope can't be changed later; the type can't either, except Text to Notes.")).toBeTruthy();
   });
 
   it("scope radios are disabled per permission and view visibility, with the reason", () => {
@@ -151,7 +151,7 @@ describe("InternalColumnDialog (edit)", () => {
     expect(screen.getByDisplayValue("Drafting")).toBeTruthy();
     expect(screen.getByText("Retired")).toBeTruthy();
     expect(screen.queryByRole("radio")).toBeNull();
-    expect(screen.getByText("Type and scope can't be changed later.")).toBeTruthy();
+    expect(screen.getByText("Scope can't be changed later; the type can't either, except Text to Notes.")).toBeTruthy();
   });
 
   it("sends only what changed: retire and rename keep the option ids", async () => {
@@ -164,6 +164,21 @@ describe("InternalColumnDialog (edit)", () => {
     expect(p.onSubmit).toHaveBeenCalledWith({
       options: [{ id: "o1", label: "Drafting", retired: true }, { id: "o2", label: "Older step", retired: true }],
     });
+  });
+
+  it("a Text column offers Change to Notes, sent as type notes; other types don't", async () => {
+    const draft = { id: "draft", key: "nya:draft", name: "NYA Draft Response", type: "text", scope: "project", version: 2, options: [] };
+    const p = open({ mode: "edit", column: draft });
+    const box = screen.getByRole("checkbox", { name: /Change to Notes/ });
+    expect(document.body.textContent).toContain("The table shows the first 200 characters; the detail panel and export show all of it.");
+    fireEvent.click(box);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    });
+    expect(p.onSubmit).toHaveBeenCalledWith({ type: "notes" });
+    cleanup();
+    open({ mode: "edit", column: status });
+    expect(screen.queryByRole("checkbox", { name: /Change to Notes/ })).toBeNull();
   });
 
   it("saved options can't be removed, only retired; Archive column is offered", () => {

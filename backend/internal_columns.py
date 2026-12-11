@@ -684,12 +684,24 @@ def has_internal_keys(columns) -> bool:
                for k in ((c.get("key") if isinstance(c, dict) else c) for c in columns or []))
 
 
-def plan_column_update(columns: list[dict], cur: dict, *, name=None, options=None) -> dict:
-    """The changed fields of `cur` (name and/or options; validated). The name clash check is
-    skipped while the column is archived (re-checked on restore)."""
+# The only type change a column allows: every Text value is a valid Notes value, so no stored
+# value is rewritten. Any other change would need values converted (out of scope).
+TYPE_CHANGES = {("text", "notes")}
+
+
+def plan_column_update(columns: list[dict], cur: dict, *, name=None, options=None,
+                       type_=None) -> dict:
+    """The changed fields of `cur` (name, options and/or type; validated). The name clash check
+    is skipped while the column is archived (re-checked on restore). A type equal to the
+    current one is no change; Text -> Notes is the only allowed change, any other
+    InvalidColumn("type_change_not_allowed")."""
     from backend.errors import DuplicateName
 
     changes: dict = {}
+    if type_ is not None and type_ != cur["type"]:
+        if (cur["type"], type_) not in TYPE_CHANGES:
+            raise InvalidColumn("type_change_not_allowed")
+        changes["type"] = type_
     if name is not None:
         name = check_name(name)
         if _live(cur) and name_conflict(name, cur["scope"], cur.get("viewId"), columns,
@@ -701,6 +713,17 @@ def plan_column_update(columns: list[dict], cur: dict, *, name=None, options=Non
             raise InvalidColumn("invalid_options")
         changes["options"] = validate_options(options, cur.get("options") or [])
     return changes
+
+
+def column_update_audit(col_id: str, cur: dict, new: dict) -> dict:
+    """The `internal_column_updated` audit detail (shared by both stores): name and options
+    before / after, plus the type when it changed."""
+    before = {"name": cur["name"], "options": cur["options"]}
+    after = {"name": new["name"], "options": new["options"]}
+    if new["type"] != cur["type"]:
+        before["type"] = cur["type"]
+        after["type"] = new["type"]
+    return {"column": col_id, "before": before, "after": after}
 
 
 def check_restore(columns: list[dict], cur: dict, views: list[dict]) -> None:

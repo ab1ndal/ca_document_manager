@@ -202,6 +202,29 @@ def test_patch_options_retire_and_rename_keep_values(env):
                           json={"version": 2, "name": "Mine"}).status_code == 403
 
 
+def test_patch_text_to_notes_only(env):
+    c = col(env, name="NYA Draft Response")
+    list_on(env, "inc-3", c["key"])
+    assert put(env, "first reply", column=c["id"]).status_code == 200
+    r = env.http.patch(f"{BASE}/internal-columns/{c['id']}", headers=PM_AUTH,
+                       json={"version": 1, "type": "notes"})
+    assert r.status_code == 200, r.text
+    assert r.json()["type"] == "notes" and r.json()["version"] == 2
+    assert row_of(rows(env, fields=f"title,{c['key']}"))[c["key"]] == "first reply"
+    r = env.http.patch(f"{BASE}/internal-columns/{c['id']}", headers=PM_AUTH,
+                       json={"version": 1, "type": "notes"})
+    assert r.status_code == 409 and r.json()["error"] == "stale_internal_column"
+    r = env.http.patch(f"{BASE}/internal-columns/{c['id']}", headers=PM_AUTH,
+                       json={"version": 2, "type": "text"})
+    assert r.status_code == 400 and r.json()["error"] == "type_change_not_allowed"
+    ch = col(env, name="Kind", type="choice", options=[{"label": "NMA"}])
+    r = env.http.patch(f"{BASE}/internal-columns/{ch['id']}", headers=PM_AUTH,
+                       json={"version": 1, "type": "notes"})
+    assert r.status_code == 400 and r.json()["error"] == "type_change_not_allowed"
+    audit = [a for a in env.store.list_audit(P, 50) if a["action"] == "internal_column_updated"]
+    assert audit[0]["detail"]["after"]["type"] == "notes"
+
+
 # ====================================================================== values
 
 def test_staff_can_set_value_unassigned_principal_cannot(env):

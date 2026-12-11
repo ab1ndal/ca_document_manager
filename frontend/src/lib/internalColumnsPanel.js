@@ -12,7 +12,11 @@ export const PRIVATE_ONLY_TEXT = "Only shared views can have their own NYA colum
 export const NOT_SHARED_REASON = "Only shared views can have their own NYA columns";
 export const NO_SETTINGS_REASON = "Needs project settings rights";
 export const NO_EDIT_REASON = "Needs the right to edit this view";
-export const SCOPE_FIXED = "Type and scope can't be changed later.";
+export const SCOPE_FIXED = "Scope can't be changed later; the type can't either, except Text to Notes.";
+/** The edit dialog's one type change (Text columns only). */
+export const TO_NOTES = "Change to Notes";
+export const TO_NOTES_HINT =
+  "Allows longer, multi-line text. The table shows the first 200 characters; the detail panel and export show all of it.";
 export const PROJECT_HELP = "One value per RFI, shared by every view that shows it (e.g. Engr).";
 export const PERSON_COMING = "Need to assign people? Use the Person type; a Text column's values can be converted to it.";
 /** Why a Person column is always project-wide (shown on the locked "This view" choice). */
@@ -72,6 +76,7 @@ const CODES = {
   too_many_options: "A column can have up to 100 options.",
   type_not_available: "This type isn't available yet.",
   invalid_type: "Pick a type.",
+  type_change_not_allowed: "Only a Text column can change type, and only to Notes.",
   invalid_scope: "Pick where the values belong.",
   stale_internal_column: COLUMN_CHANGED,
   view_missing: "The view this column belonged to is gone, so it can't be restored.",

@@ -46,7 +46,7 @@ describe("dialog words", () => {
   it("scope help and the permanence line", () => {
     expect(scopeHelp("INC 3")).toBe("Values belong to INC 3 only; other views keep their own.");
     expect(PROJECT_HELP).toBe("One value per RFI, shared by every view that shows it (e.g. Engr).");
-    expect(SCOPE_FIXED).toBe("Type and scope can't be changed later.");
+    expect(SCOPE_FIXED).toBe("Scope can't be changed later; the type can't either, except Text to Notes.");
     expect(PERSON_COMING).toBe("Need to assign people? Use the Person type; a Text column's values can be converted to it.");
     expect(NONE_OPTION).toBe("— None —");
   });
@@ -63,6 +63,7 @@ describe("dialog words", () => {
   it("create refusals in words, naming the clash", () => {
     expect(columnErrorText(err(409, { error: "duplicate_name", name: "Notes" }), { scope: "view", viewName: "INC 3" })).toBe("INC 3 already has a column named Notes.");
     expect(columnErrorText(err(409, { error: "duplicate_name", name: "Notes" }), { scope: "project", viewName: "INC 3" })).toBe("This project already has a column named Notes.");
+    expect(columnErrorText(err(400, { error: "type_change_not_allowed" }))).toBe("Only a Text column can change type, and only to Notes.");
     expect(columnErrorText(err(409, { error: "stale_view" }), {})).toBe(STALE_TEXT);
     expect(STALE_TEXT).toBe("This view changed since you opened the panel. Reload it to add the column.");
     expect(columnErrorText(err(409, { error: "too_many_columns" }), {})).toMatch(/200 NYA columns/);

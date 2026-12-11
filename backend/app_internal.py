@@ -137,6 +137,8 @@ class PatchColumnBody(_Body):
     version: StrictInt = Field(ge=1)
     name: str | None = Field(None, max_length=200)
     options: list | None = Field(None, max_length=200)
+    # only Text -> Notes (else 400 type_change_not_allowed)
+    type: str | None = Field(None, max_length=20)
 
 
 class VersionBody(_Body):
@@ -732,7 +734,7 @@ def add_internal_routes(app: FastAPI) -> None:
         try:
             out = store.update_internal_column(
                 ctx.pid, col_id, expected_version=body.version, by=_by(ctx),
-                by_name=ctx.user.name, name=body.name, options=body.options)
+                by_name=ctx.user.name, name=body.name, options=body.options, type_=body.type)
         except (ic.InvalidColumn, DuplicateName, StaleInternalColumn, KeyError,
                 ValueError) as e:
             return _write_errors(e, ctx)

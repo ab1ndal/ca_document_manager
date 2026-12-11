@@ -3527,19 +3527,18 @@ class PostgresStore:
         return views, cols, cur
 
     def update_internal_column(self, project_id, col_id, *, expected_version, by,
-                               by_name=None, name=None, options=None) -> dict:
+                               by_name=None, name=None, options=None, type_=None) -> dict:
         with self._tx() as conn:
             views, cols, cur = self._icol_for_write(conn, project_id, col_id,
                                                     expected_version)
-            changes = ic.plan_column_update(cols, cur, name=name, options=options)
+            changes = ic.plan_column_update(cols, cur, name=name, options=options,
+                                            type_=type_)
             new = {**cur, **changes, "version": cur["version"] + 1, "updatedAt": self.now(),
                    "updatedBy": by, "updatedByName": by_name}
             conn.execute(_UPSERT_ICOL, _icol_params(project_id, new))
             _notify(conn, cl.columns_notify(project_id, cur["scope"], cur.get("viewId")))
-            self._audit(conn, project_id, by, "internal_column_updated", {
-                "column": col_id,
-                "before": {"name": cur["name"], "options": cur["options"]},
-                "after": {"name": new["name"], "options": new["options"]}})
+            self._audit(conn, project_id, by, "internal_column_updated",
+                        ic.column_update_audit(col_id, cur, new))
         return ic.column_out(new, views)
 
     def set_internal_column_archived(self, project_id, col_id, archived, *, expected_version,

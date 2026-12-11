@@ -570,6 +570,11 @@ def _side_view(d: dict) -> str:
     return _quoted(shared[0].get("name"))
 
 
+# NYA column types in the words the app shows (frontend `TYPE_WORDS`)
+_COLUMN_TYPE_WORDS = {"text": "Text", "notes": "Notes", "date": "Date", "choice": "Choice",
+                      "yesno": "Yes/No", "number": "Number", "person": "Person"}
+
+
 def _named_change(thing: str, before, after, fallback: str | None = None) -> str:
     """Renamed / Hid / Showed / Changed <thing> from the {name, hidden} before/after copies."""
     b = before if isinstance(before, dict) else {}
@@ -680,7 +685,13 @@ def _summary(action: str, d: dict, names: AuditNames) -> str | None:  # noqa: C9
         return f"Converted {sources} {_quoted(d.get('name'))} into a Person column{count}"
     if action.startswith("internal_column"):
         if action == "internal_column_updated":
-            return _named_change("NYA column", d.get("before"), d.get("after"))
+            old, new = d.get("before"), d.get("after")
+            if isinstance(old, dict) and isinstance(new, dict) \
+                    and old.get("type") != new.get("type") and new.get("type") in _COLUMN_TYPE_WORDS:
+                return (f"Changed NYA column {_quoted(new.get('name') or old.get('name'))} from "
+                        f"{_COLUMN_TYPE_WORDS.get(old.get('type'), 'its type')} to "
+                        f"{_COLUMN_TYPE_WORDS[new['type']]}")
+            return _named_change("NYA column", old, new)
         verb = {"internal_column_created": "Created", "internal_column_archived": "Archived",
                 "internal_column_restored": "Restored"}.get(action, "Changed")
         return f"{verb} NYA column {_quoted(d.get('name'))}"
