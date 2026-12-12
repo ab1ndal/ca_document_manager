@@ -1455,7 +1455,7 @@ export default function MainPage({
 
               <CardHeader className="flex flex-col gap-2 space-y-0 px-4 pb-2 pt-3">
                 <div data-testid="results-title-row" className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 sm:shrink-0">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 xl:shrink-0">
                     <h2 ref={resultsHeadingRef} tabIndex={-1} className="text-xl font-semibold leading-none tracking-tight rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600">{shownView}</h2>
                     {data ? (
                       <span className="text-sm text-slate-600">
@@ -1476,7 +1476,7 @@ export default function MainPage({
                     ) : null}
                   </div>
 
-                  <div className="flex min-w-0 flex-wrap items-center gap-2 sm:flex-nowrap sm:justify-end">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2 xl:flex-nowrap xl:justify-end">
                     <div className="flex min-w-0 items-center gap-x-3">
                       <LiveStatus status={live.status} />
                       <SyncStatus
@@ -1599,7 +1599,7 @@ export default function MainPage({
                     ) : null}
                   </div>
                 ) : null}
-                <div ref={setTableTools} className="flex min-w-0 flex-1 items-center gap-3 text-xs text-slate-600" />
+                <div ref={setTableTools} className="flex min-w-0 flex-1 items-center gap-3 whitespace-nowrap text-xs text-slate-600" />
                 </div>
                 </div>
               </CardHeader>
