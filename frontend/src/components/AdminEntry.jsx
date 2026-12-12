@@ -13,8 +13,8 @@ export default function AdminEntry({ onOpen, isAdmin, variant = "ghost" }) {
   return (
     <Button variant={variant} size="sm" onClick={onOpen} className="text-slate-600" title={label}>
       <Icon aria-hidden="true" />
-      <span className="hidden lg:inline">{label}</span>
-      <span className="sr-only lg:hidden">{label}</span>
+      <span className="hidden min-[1700px]:inline">{label}</span>
+      <span className="sr-only min-[1700px]:hidden">{label}</span>
     </Button>
   );
 }

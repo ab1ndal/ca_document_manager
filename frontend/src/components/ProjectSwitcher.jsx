@@ -76,29 +76,29 @@ export default function ProjectSwitcher({ projects, projectId, onChange, onShowA
       {actions.includes("all") ? (
         <Button variant="ghost" size="sm" onClick={onShowAll} className="text-slate-600" title="All projects">
           <LayoutList aria-hidden="true" />
-          <span className="hidden lg:inline">All projects</span>
-          <span className="sr-only lg:hidden">All projects</span>
+          <span className="hidden min-[1700px]:inline">All projects</span>
+          <span className="sr-only min-[1700px]:hidden">All projects</span>
         </Button>
       ) : null}
       {onOpenDashboard && can(current, "view") ? (
         <Button variant="ghost" size="sm" onClick={onOpenDashboard} className="text-slate-600" title="Response dashboard">
           <BarChart3 aria-hidden="true" />
-          <span className="hidden lg:inline">Dashboard</span>
-          <span className="sr-only lg:hidden">Dashboard</span>
+          <span className="hidden min-[1700px]:inline">Dashboard</span>
+          <span className="sr-only min-[1700px]:hidden">Dashboard</span>
         </Button>
       ) : null}
       {showSetup ? (
         <Button variant="ghost" size="sm" onClick={onOpenSetup} className="text-slate-600" title="Project setup">
           <Settings2 aria-hidden="true" />
-          <span className="hidden lg:inline">Project setup</span>
-          <span className="sr-only lg:hidden">Project setup</span>
+          <span className="hidden min-[1700px]:inline">Project setup</span>
+          <span className="sr-only min-[1700px]:hidden">Project setup</span>
         </Button>
       ) : null}
       {showNew ? (
         <Button variant="ghost" size="sm" onClick={onNewProject} className="text-slate-600" title="New project">
           <Plus aria-hidden="true" />
-          <span className="hidden lg:inline">New project</span>
-          <span className="sr-only lg:hidden">New project</span>
+          <span className="hidden min-[1700px]:inline">New project</span>
+          <span className="sr-only min-[1700px]:hidden">New project</span>
         </Button>
       ) : null}
       <AdminEntry onOpen={onOpenAdmin} isAdmin={isAdmin} />
