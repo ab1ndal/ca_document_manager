@@ -98,6 +98,16 @@ export function oldTextShown(entries) {
 const isConverted = (column) =>
   column?.type === "person" && Array.isArray(column.convertedFrom) && column.convertedFrom.length > 0;
 
+const EXT = /\.[A-Za-z0-9]{1,5}$/;
+
+/** A Files value as the log writes it: file names, extension dropped, joined "; " (null: none). */
+export function filesLogText(value) {
+  const names = (Array.isArray(value) ? value : [])
+    .map((f) => String(f?.name ?? "").trim().replace(EXT, ""))
+    .filter(Boolean);
+  return names.length ? names.join("; ") : null;
+}
+
 function serverCell(header, log) {
   const v = log[header];
   if (empty(v)) return null;
@@ -128,6 +138,13 @@ export function buildInc3LogRows(rows, { layout = null, columns = null, people =
     const values = headers.map((header) => {
       const server = serverCell(header, log);
       if (!layout) return server;
+      if ((layout.columnWins || []).includes(header)) {
+        // the view's own column (SSK#: Files) always wins, also blank; unmapped: the server's
+        const winKey = layout.mapping?.[header]?.key;
+        if (!winKey || !byKey.get(winKey)) return server;
+        suggested.delete(header);
+        return filesLogText(r[winKey]);
+      }
       const isTeam = (layout.team || []).includes(header) || (layout.overridable || []).includes(header);
       if (!isTeam) return server;
       const key = layout.mapping?.[header]?.key;

@@ -497,6 +497,8 @@ const RFITable = ({
   lastChange,
   onEditInternal,
   onRetryInternal,
+  // auto-fill suggestions a person dismissed on one cell: (row, column, items) -> Promise
+  onDismissSuggestions,
   onEditCut,
   backOnly = false,
   // the tally strip's filter: only these row ids (null = every row)
@@ -797,10 +799,10 @@ const RFITable = ({
     () => ({
       lookups, api, onToast, canDownload, flagDefs, canEditInternal, readOnlyInternal, lastChange, onRetryInternal,
       locks, flash, edits, canTakeOver, claimed, onAskTakeOver: askTakeOver, onEditHere: editHere, onReviewInternal,
-      internalPeople: people, personPicker, onEditorInput: editorInput, lockBarrier,
+      internalPeople: people, personPicker, onEditorInput: editorInput, lockBarrier, onDismissSuggestions,
     }),
     [lookups, api, onToast, canDownload, flagDefs, canEditInternal, readOnlyInternal, lastChange, onRetryInternal,
-      locks, flash, edits, canTakeOver, claimed, askTakeOver, editHere, onReviewInternal, people, personPicker, editorInput, lockBarrier]
+      locks, flash, edits, canTakeOver, claimed, askTakeOver, editHere, onReviewInternal, people, personPicker, editorInput, lockBarrier, onDismissSuggestions]
   );
   // Person labels changed (a merge, a people reload): redraw the Person columns only.
   useEffect(() => {
@@ -831,6 +833,23 @@ const RFITable = ({
     ]);
     refreshCellKeys(gridApi, [...keys]);
   }, [gridApi, lastChange, locks, flash, edits]);
+  // Auto-fill suggestions ("+N") ride on the row (`_suggest`), not in the cell's value, and the
+  // grid redraws a cell of an updated row only when its value changed: a dismiss (or a reload)
+  // that changes only them would leave the "+N" drawn. Redraw the cells whose suggestions changed.
+  const suggestSeen = useRef(new Map());
+  useEffect(() => {
+    if (!gridApi || gridApi.isDestroyed()) return;
+    const prev = suggestSeen.current;
+    const next = new Map();
+    const keys = [];
+    for (const r of data || []) {
+      const id = String(r?.id);
+      if (r?._suggest) next.set(id, r._suggest);
+      if (prev.get(id) !== r?._suggest) for (const k of changedKeys(prev.get(id), r?._suggest)) keys.push(`${id}|${k}`);
+    }
+    suggestSeen.current = next;
+    refreshCellKeys(gridApi, keys);
+  }, [gridApi, data]);
   // The updated mark: redraw each marked cell when it starts to fade, then let it go.
   useEffect(() => {
     if (!gridApi || gridApi.isDestroyed() || !flash) return undefined;
@@ -961,7 +980,12 @@ const RFITable = ({
       resortAfterEdit.current = false;
       e.api.onSortChanged(); // names that arrived while the editor was open
     }
-    if (!e.colDef?.context?.internal) return;
+    const column = e.colDef?.context?.internal;
+    if (!column) return;
+    // the editor's base ends with it: a later "+N" add (no editor) must save against the row's
+    // current version, not this one. Only this cell's: Tab may have opened the next already.
+    const base = editorBaseRef.current;
+    if (base && base.id === e.data?.id && base.key === column.key) editorBaseRef.current = null;
     const handle = editorLockRef.current;
     editorLockRef.current = null;
     latest.current.cellLock?.end?.(handle ?? undefined);

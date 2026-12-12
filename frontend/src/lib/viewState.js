@@ -1,4 +1,5 @@
 import { mergePeopleMaps } from "./people.js";
+import { dropSuggestions, remainingSuggestions } from "./autofill.js";
 
 const BUCKETS = ["items", "review", "rejected"];
 
@@ -77,6 +78,13 @@ function patchInternal(data, rfiId, key, value, version, { clearEarlier = false 
         row._internalTrunc = r._internalTrunc.filter((k) => k !== key);
       }
       if (clearEarlier && Array.isArray(r._earlierRound)) row._earlierRound = r._earlierRound.filter((k) => k !== key);
+      // auto-fill suggestions the new value now holds are gone (an added "+N" too); a cleared
+      // cell has none (the server offers them on a person's value only; null names no type)
+      if (r._suggest?.[key]) {
+        const type = Array.isArray(value) ? "files" : "text";
+        const left = value == null ? [] : remainingSuggestions({ type }, value, r._suggest[key]);
+        row._suggest = withSuggest(r._suggest, key, left);
+      }
       return row;
     });
   }
@@ -107,6 +115,14 @@ function withCounts(data) {
       updated: all.filter((r) => r.newState === "updated").length,
     },
   };
+}
+
+// `_suggest` with `key`'s list replaced (dropped when empty)
+function withSuggest(suggest, key, list) {
+  const next = { ...(suggest || {}) };
+  if (list.length) next[key] = list;
+  else delete next[key];
+  return next;
 }
 
 function mapRows(data, fn) {
@@ -393,6 +409,17 @@ export function viewReducer(state, action) {
       // labels read elsewhere (a detail read, the project's people list after a people change)
       if (action.view != null && action.view !== state.view) return state;
       return state.data ? { ...state, data: withPeople(state.data, action.people) } : state;
+    case "suggest/dismissed":
+      // auto-fill suggestions a person dismissed on one cell (stored by the server)
+      if (!state.data) return state;
+      return {
+        ...state,
+        data: mapRows(state.data, (r) =>
+          r.id === action.rfiId && r._suggest?.[action.key]
+            ? { ...r, _suggest: withSuggest(r._suggest, action.key, dropSuggestions(r._suggest[action.key], action.values)) }
+            : r
+        ),
+      };
     case "internal/discard":
       return { ...state, edits: withoutKey(state.edits, editKey(action.rfiId, action.key)) };
     case "internal/held": {

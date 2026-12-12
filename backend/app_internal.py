@@ -68,6 +68,7 @@ from backend import log_layouts as LL
 from backend import people_tally
 from backend import person_convert as pconv
 from backend.access import allowed
+from backend.attachments import display_files
 from backend.api_deps import ProjectCtx, check_kind, json_response, project_access
 from backend.app_conditions import _can_edit, _stale_view, _view_json, stored_view
 from backend.conditions.fields import PT
@@ -139,6 +140,9 @@ class PatchColumnBody(_Body):
     options: list | None = Field(None, max_length=200)
     # only Text -> Notes (else 400 type_change_not_allowed)
     type: str | None = Field(None, max_length=20)
+    # the column's auto-fill rule (`internal_columns.check_autofill`); null clears it, absent
+    # leaves it as it is
+    autofill: dict | None = None
 
 
 class VersionBody(_Body):
@@ -156,6 +160,12 @@ class ValueBody(_Body):
     session: str | None = Field(None, max_length=64)
     # Person columns: adding someone inactive / left NYA (needs manage_members; audited)
     allowInactive: bool = False
+
+
+class DismissBody(_Body):
+    rfiId: str = Field(min_length=1, max_length=96)
+    columnId: str = Field(pattern=_ID)
+    values: list[str] = Field(min_length=1, max_length=50)
 
 
 class CarryBody(_Body):
@@ -219,7 +229,8 @@ def _by(ctx: ProjectCtx) -> str:
 def column_json(column: dict) -> dict:
     """A column as the API answers it: people by display name only."""
     out = {k: column.get(k) for k in ("id", "key", "itemKind", "name", "type", "scope",
-                                      "viewId", "options", "archivedAt", "version",
+                                      "viewId", "options", "autofill", "archivedAt",
+                                      "version",
                                       "createdAt", "updatedAt", "orphaned")}
     out["createdBy"] = who(column.get("createdByName"))
     out["updatedBy"] = who(column.get("updatedByName"))
@@ -332,6 +343,27 @@ def _with_revision_row(store, pid: str, cells: list[dict]) -> list[dict]:
 def _empty_value(value) -> bool:
     """An NYA cell with nothing in it (never written, cleared, or an empty text / team)."""
     return value is None or value == "" or value == [] or value == {}
+
+
+def _files_of_rfi(store, pid: str, column: dict, item_id: str, value, kept) -> list | None:
+    """A Files value to write on row `item_id`: the refs it adds (not in the stored cell
+    `kept`) must be among the row's RFI's stored ACC files (`display_files`, the listing the
+    Files picker writes through), named as stored there; refs already in the cell stay even
+    when ACC no longer lists them (a file may leave ACC later). Not a Files column or nothing
+    added: `value` as is. -> None when an added ref is not one of the RFI's files (a ref of
+    another RFI, or made up)."""
+    if column.get("type") != "files" or not value:
+        return value
+    had = {f.get("ref") for f in kept or [] if isinstance(f, dict)}
+    added = [f for f in value if f["ref"] not in had]
+    if not added:
+        return value
+    rid, _ = rfi_rounds.parse_row_key(item_id)
+    known = {f["ref"]: f["name"]
+             for f in display_files(store.get_rfi_derived(pid, [rid]).get(rid)) or []}
+    if any(f["ref"] not in known for f in added):
+        return None
+    return [{**f, "name": known[f["ref"]]} if f["ref"] not in had else f for f in value]
 
 
 def _carry_source(store, ctx: ProjectCtx, saved: dict, item_id: str) -> str:
@@ -731,14 +763,22 @@ def add_internal_routes(app: FastAPI) -> None:
         store = store_of(request)
         column = _column(store, ctx.pid, col_id)
         _check_definition_rights(store, ctx, column)
+        rule = body.autofill if "autofill" in body.model_fields_set else ic.UNSET
         try:
             out = store.update_internal_column(
                 ctx.pid, col_id, expected_version=body.version, by=_by(ctx),
-                by_name=ctx.user.name, name=body.name, options=body.options, type_=body.type)
+                by_name=ctx.user.name, name=body.name, options=body.options, type_=body.type,
+                autofill=rule)
         except (ic.InvalidColumn, DuplicateName, StaleInternalColumn, KeyError,
                 ValueError) as e:
             return _write_errors(e, ctx)
         forget_internal_stamp(ctx.pid)
+        if out.get("autofill") and out.get("autofill") != column.get("autofill"):
+            from backend import autofill
+            # the sync store: the whole-column pass reads every candidate RFI at once, which
+            # the request pool's statement timeout cancels on a big project
+            autofill.start_background(request.app.state.sync_store, ctx.pid,
+                                      col_id)  # fill at once, not next sync
         return json_response(column_json(out))
 
     def _archive(request: Request, col_id: str, body: VersionBody, ctx: ProjectCtx,
@@ -949,8 +989,31 @@ def add_internal_routes(app: FastAPI) -> None:
             cell = _cell_json(cells.get(c["id"]) or {})
             fields.append({"key": c["key"], "name": c["name"], "type": c["type"],
                            "options": c["options"], **cell})
+        if _view_kind(saved) == "rfi" and any(c.get("autofill") for c in columns):
+            _detail_suggestions(store, ctx.pid, rfi_id, fields)
         people = _people(store, ctx.pid, [(c, f["value"]) for c, f in zip(columns, fields)])
         return json_response({"fields": fields, "internalPeople": people})
+
+    def _detail_suggestions(store, pid: str, row_id: str, fields: list[dict]) -> None:
+        """`suggest` on the fields whose person-written cell lacks values its auto-fill rule
+        finds (`autofill.suggestions`, as the table's `_suggest`). A failure leaves the
+        fields without suggestions (logged): the panel still loads."""
+        from backend import autofill
+
+        row = {"id": row_id, "rfiId": row_id.split("~", 1)[0],
+               **{f["key"]: f.get("value") for f in fields}}
+        try:
+            autofill.suggestions(
+                store, pid, [row], [f["key"] for f in fields],
+                lambda ids: {i: (v, r) for i, (v, r, _) in
+                             store.rfi_rows_versioned(pid, list(ids)).items()})
+        except Exception:  # noqa: BLE001 - suggestions are extra; the values still answer
+            logger.exception("detail values %s: auto-fill suggestions not computed", pid)
+            return
+        for f in fields:
+            got = (row.get("_suggest") or {}).get(f["key"])
+            if got:
+                f["suggest"] = got
 
     @app.put(f"{base}/views/{{view}}/internal-values", dependencies=[Depends(_capped)])
     def put_value(request: Request, view: str, body: ValueBody,
@@ -959,20 +1022,28 @@ def add_internal_routes(app: FastAPI) -> None:
         session = _session_of(body.session)
         saved = _visible_view(store, ctx, view)
         column, number = _check_cell_target(store, ctx, saved, body.columnId, body.rfiId)
+        value = body.value
         try:
-            ic.validate_value(column, body.value)
+            normalized = ic.validate_value(column, value)
         except ic.InvalidValue as e:
             stored = store.get_internal_cell(ctx.pid, [column["id"]], body.rfiId)
             kept = (stored.get(column["id"]) or {}).get("value")
-            if kept is None or not ic.same_value(body.value, kept):  # a retired choice kept
+            if kept is None or not ic.same_value(value, kept):  # a retired choice kept
                 return _err(e.code, 400)
+        else:
+            if column.get("type") == "files" and normalized:
+                stored = store.get_internal_cell(ctx.pid, [column["id"]], body.rfiId)
+                value = _files_of_rfi(store, ctx.pid, column, body.rfiId, normalized,
+                                      (stored.get(column["id"]) or {}).get("value"))
+                if value is None:
+                    return _err("unknown_file", 400)
         audit = _audit_target(saved, column, _view_kind(saved), body.rfiId, number)
         # Person: adding someone inactive / left NYA needs manage_members AND the flag (the
         # store judges only the people added to the stored team, under the people locks)
         allow_inactive = body.allowInactive and allowed(ctx.access, "manage_members")
         try:
             cell = store.set_internal_value(
-                ctx.pid, column_id=column["id"], rfi_id=body.rfiId, value=body.value,
+                ctx.pid, column_id=column["id"], rfi_id=body.rfiId, value=value,
                 expected_version=body.expectedVersion, by=_by(ctx), by_name=ctx.user.name,
                 audit=audit, lease_id=body.lease, session_id=session,
                 ignore_locks=not live_on(request), allow_inactive=allow_inactive)
@@ -999,6 +1070,23 @@ def add_internal_routes(app: FastAPI) -> None:
         out = _cell_json(cell)
         return json_response({**out, "internalPeople": _people(store, ctx.pid,
                                                                 [(column, out["value"])])})
+
+    @app.post(f"{base}/views/{{view}}/internal-values/dismiss")
+    def dismiss_suggestions(request: Request, view: str, body: DismissBody,
+                            ctx: ProjectCtx = Depends(project_access("edit_internal"))):
+        """Auto-fill suggestions a person dismissed on one cell (references as found, files by
+        ref): they never come back on that cell. Not a value write: no version, no event."""
+        store = store_of(request)
+        saved = _visible_view(store, ctx, view)
+        column, _ = _check_cell_target(store, ctx, saved, body.columnId, body.rfiId)
+        if not column.get("autofill"):
+            return _err("no_autofill_rule", 400)
+        try:
+            n = store.dismiss_autofill(ctx.pid, column_id=column["id"], item_id=body.rfiId,
+                                       values=body.values, by=_by(ctx))
+        except ValueError as e:
+            return _err(str(e), 400)
+        return json_response({"dismissed": n})
 
     # ------------------------------------------------------------ carry-forward
 
@@ -1053,10 +1141,15 @@ def add_internal_routes(app: FastAPI) -> None:
                 filled += 1
                 continue
             try:  # as the PUT route: a value that no longer fits (a retired choice) is skipped
-                ic.validate_value(column, value)
+                normalized = ic.validate_value(column, value)
             except ic.InvalidValue:
                 invalid += 1
                 continue
+            if column.get("type") == "files":  # every file is added: the RFI must list it
+                value = _files_of_rfi(store, ctx.pid, column, body.itemId, normalized, None)
+                if value is None:
+                    invalid += 1
+                    continue
             audit = {**_audit_target(saved, column, kind, body.itemId, number),
                      "copiedFrom": source}
             try:
@@ -1302,7 +1395,7 @@ def add_internal_routes(app: FastAPI) -> None:
         layouts = LL.view_layouts(store.get_config(ctx.pid, LL.CONFIG_KEY), kind)
         if not layouts:
             return json_response({"layouts": []})
-        listed = [{"key": c["key"], "name": c["name"]}
+        listed = [{"key": c["key"], "name": c["name"], "type": c["type"]}
                   for c in _listable_on(store, ctx.pid, saved)]
         days = (store.get_config(ctx.pid, LL.REVIEW_DAYS_KEY)
                 if any(lay.review_days_default is not None for lay in layouts) else None)
@@ -1323,6 +1416,7 @@ def add_internal_routes(app: FastAPI) -> None:
                         "headers": list(lay.headers),
                         "team": [h for h in lay.headers if h in lay.team],
                         "overridable": [h for h in lay.headers if h in lay.overridable],
+                        "columnWins": [h for h in lay.headers if h in lay.column_wins],
                         "mapping": match["mapping"], "notInLayout": match["notInLayout"],
                         "presetColumns": preset,
                         # only a layout with a "Due (+N days)" column (the RFI answer as before)

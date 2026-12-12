@@ -8,8 +8,9 @@ import OptionsEditor from "@/components/columns/OptionsEditor";
 import ProblemNote from "@/components/columns/ProblemNote";
 import { useReturnFocus } from "@/hooks/useReturnFocus";
 import { LIMITS, TYPE_WORDS } from "@/lib/internalColumns";
+import { CONTAINS_MAX, RULE_HELP, ruleBody, ruleValid, rulesFor } from "@/lib/autofill";
 import {
-  PERSON_COMING, PERSON_SCOPE, PROJECT_HELP, SCOPE_FIXED, TO_NOTES, TO_NOTES_HINT, accNameWarning, nameError, optionsDraft, optionsError, optionsPayload, scopeHelp,
+  PERSON_COMING, PERSON_SCOPE, PROJECT_HELP, SCOPE_FIXED, TO_NOTES, TO_NOTES_HINT, TO_NOTES_RULE_HINT, accNameWarning, nameError, optionsDraft, optionsError, optionsPayload, scopeHelp,
 } from "@/lib/internalColumnsPanel";
 import { cn } from "@/lib/utils";
 
@@ -21,6 +22,7 @@ const TYPE_HINTS = {
   yesno: "Yes, No or blank",
   number: "Any number",
   person: "People from this project's list, lead first",
+  files: "Files from the RFI's ACC attachments, as download links (RFIs only)",
 };
 
 /*
@@ -58,6 +60,11 @@ function ColumnForm({ mode = "create", column = null, initialType = "text", view
   const [scope, setScope] = useState(editing ? column?.scope : defaultScope);
   const [options, setOptions] = useState(() => (editing ? optionsDraft(column) : []));
   const [toNotes, setToNotes] = useState(false);
+  // "Fill automatically" (project-scope RFI Text / Files columns): the column's auto-fill rule
+  const rules = editing ? rulesFor(column) : [];
+  const [ruleOn, setRuleOn] = useState(!!column?.autofill);
+  const [contains, setContains] = useState(column?.autofill?.contains ?? "SSK");
+  const rule = ruleOn && rules.length ? ruleBody(rules[0].rule, contains) : null;
   const [touched, setTouched] = useState(false);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState(null); // {text, stale}
@@ -67,7 +74,7 @@ function ColumnForm({ mode = "create", column = null, initialType = "text", view
   const warning = nameProblem ? null : accNameWarning(name, fieldSource);
   // a Person column is always project-wide (needs edit_settings); the view choice says why
   const shownScope = !editing && type === "person" ? "project" : scope;
-  const blocked = !!nameProblem || !!optProblem || (!editing && !(shownScope === "view" ? rights?.view?.allowed : rights?.project?.allowed));
+  const blocked = !!nameProblem || !!optProblem || !ruleValid(rule) || (!editing && !(shownScope === "view" ? rights?.view?.allowed : rights?.project?.allowed));
 
   const submit = async (e) => {
     e.preventDefault();
@@ -78,6 +85,9 @@ function ColumnForm({ mode = "create", column = null, initialType = "text", view
       payload = {};
       if (name.trim() !== column.name) payload.name = name.trim();
       if (toNotes && column.type === "text") payload.type = "notes";
+      if (rules.length && JSON.stringify(rule) !== JSON.stringify(column.autofill ? ruleBody(column.autofill.rule, column.autofill.contains) : null)) {
+        payload.autofill = rule;
+      }
       if (type === "choice") {
         const next = optionsPayload(options);
         if (JSON.stringify(next) !== JSON.stringify(column.options || [])) payload.options = next;
@@ -157,10 +167,11 @@ function ColumnForm({ mode = "create", column = null, initialType = "text", view
             </dl>
           ) : null}
           {editing && column?.type === "text" ? (
-            <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-slate-200 px-3.5 py-2.5 text-sm">
+            <label className={cn("flex items-start gap-2.5 rounded-lg border border-slate-200 px-3.5 py-2.5 text-sm", rule ? "cursor-not-allowed" : "cursor-pointer")}>
               <input
                 type="checkbox"
                 checked={toNotes}
+                disabled={!!rule}
                 onChange={(e) => {
                   setToNotes(e.target.checked);
                   setProblem(null);
@@ -170,9 +181,37 @@ function ColumnForm({ mode = "create", column = null, initialType = "text", view
               />
               <span className="flex min-w-0 flex-col gap-0.5">
                 <span className="font-medium text-slate-800">{TO_NOTES}</span>
-                <span id={ids.notes} className="text-xs text-pretty text-slate-600">{TO_NOTES_HINT}</span>
+                <span id={ids.notes} className="text-xs text-pretty text-slate-600">{rule ? TO_NOTES_RULE_HINT : TO_NOTES_HINT}</span>
               </span>
             </label>
+          ) : null}
+          {rules.length ? (
+            <fieldset className="space-y-2 rounded-lg border border-slate-200 px-3.5 py-2.5 text-sm">
+              <legend className="px-1 text-xs font-semibold text-slate-600">Fill automatically</legend>
+              <label className="flex cursor-pointer items-start gap-2.5">
+                <input
+                  type="checkbox"
+                  checked={ruleOn}
+                  disabled={toNotes}
+                  onChange={(e) => {
+                    setRuleOn(e.target.checked);
+                    setProblem(null);
+                  }}
+                  className="mt-0.5 h-4 w-4 accent-sky-700"
+                />
+                <span className="font-medium text-slate-800">{rules[0].words}</span>
+              </label>
+              {ruleOn && rules[0].rule === "attachments" ? (
+                <Input
+                  aria-label="Name contains"
+                  value={contains}
+                  maxLength={CONTAINS_MAX}
+                  onChange={(e) => setContains(e.target.value)}
+                  aria-invalid={!ruleValid(rule)}
+                />
+              ) : null}
+              <p className="text-xs text-pretty text-slate-600">{RULE_HELP}</p>
+            </fieldset>
           ) : null}
           {editing ? null : (
             <>

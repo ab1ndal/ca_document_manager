@@ -141,3 +141,27 @@ describe("leaveText", () => {
     expect(leaveText(2)).toBe("2 changes to NYA columns weren't saved. Switching to another list discards them.");
   });
 });
+
+describe("SSK# from the view's Files column (autofill)", () => {
+  const SSKC = { id: "ssk", key: "nya:ssk", name: "SSK#", type: "files" };
+  const WIN = { ...LAYOUT, columnWins: ["SSK#"], mapping: { ...LAYOUT.mapping, "SSK#": { key: "nya:ssk" } } };
+  const files = [
+    { src: "acc", ref: "a", name: "SSK-01.pdf" },
+    { src: "acc", ref: "b", name: "SSK-02 rev.pdf" },
+  ];
+
+  it("writes the column's file names without extension", () => {
+    const [r] = buildInc3LogRows([{ inc3Log: log({ "SSK#": "SSK-09" }), "nya:ssk": files }], { layout: WIN, columns: [...COLUMNS, SSKC] });
+    expect(at(r, "SSK#")).toBe("SSK-01; SSK-02 rev");
+  });
+
+  it("an empty column cell wins over the attachment names", () => {
+    const [r] = buildInc3LogRows([{ inc3Log: log({ "SSK#": "SSK-09" }) }], { layout: WIN, columns: [...COLUMNS, SSKC] });
+    expect(at(r, "SSK#")).toBeNull();
+  });
+
+  it("without the column the server's attachment names stay", () => {
+    const [r] = buildInc3LogRows([{ inc3Log: log({ "SSK#": "SSK-09" }) }], { layout: { ...LAYOUT, columnWins: ["SSK#"] }, columns: COLUMNS });
+    expect(at(r, "SSK#")).toBe("SSK-09");
+  });
+});

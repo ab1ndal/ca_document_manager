@@ -359,4 +359,22 @@ describe("the table's status line", () => {
     // against version 1: the server answers a conflict instead of overwriting the teammate
     expect(onEditInternal.mock.calls[0][3]).toMatchObject({ baseVersion: 1, baseValue: "R-1" });
   });
+
+  it("a closed editor's base is dropped: a later \"+N\" add saves against the row's version", { timeout: 15000 }, async () => {
+    const cellLock = { begin: vi.fn(), end: vi.fn(), saveOptions: vi.fn(() => null) };
+    const onEditInternal = vi.fn();
+    const rows = ROWS.map((r) => (r.id === "a" ? { ...r, _internal: { "nya:ref": 1 } } : r));
+    const { grid, rerender } = mount({ cellLock, onEditInternal, data: rows });
+    await screen.findByText("R-1");
+    act(() => grid().startEditingCell({ rowIndex: 0, colKey: "nya:ref" }));
+    await waitFor(() => expect(document.querySelector(".ag-cell-inline-editing input")).toBeTruthy(), SLOW);
+    act(() => grid().stopEditing(true)); // Esc: nothing saved
+    await waitFor(() => expect(cellLock.end).toHaveBeenCalled(), SLOW);
+    // a teammate's value (version 2) arrives, then the "+N" button sets the cell (no editor)
+    rerender({ data: rows.map((r) => (r.id === "a" ? { ...r, "nya:ref": "R-new", _internal: { "nya:ref": 2 } } : r)) });
+    await screen.findByText("R-new");
+    act(() => grid().getRowNode("a").setDataValue("nya:ref", "R-new; 1/S1.1"));
+    await waitFor(() => expect(onEditInternal).toHaveBeenCalledTimes(1), SLOW);
+    expect(onEditInternal.mock.calls[0][3]?.baseVersion).toBeUndefined();
+  });
 });

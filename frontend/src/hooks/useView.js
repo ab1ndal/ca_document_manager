@@ -9,9 +9,11 @@ import {
   isAbortError,
   setInternalValue,
   internalValuesFor,
+  dismissSuggestions as dismissSuggestionsApi,
   viewPath,
 } from "@/lib/api";
 import { sameInternalValue, validateInternal } from "@/lib/internalColumns";
+import { dismissValue } from "@/lib/autofill";
 import { classifySaveError } from "@/lib/internalEditing";
 import { rowsRequestUrl } from "@/lib/views";
 import { DEFAULT_GROUP } from "@/lib/viewGroups";
@@ -590,6 +592,20 @@ export function useView(api, { projectId, onToast, kind = DEFAULT_KIND } = {}) {
     },
     [api]
   );
+  /**
+   * Dismiss auto-fill suggestions (`row._suggest[key]` items) of one cell: stored by the
+   * server, then dropped from the row. Throws the server's error (the caller says it).
+   */
+  const dismissSuggestions = useCallback(
+    async (row, column, items) => {
+      const view = stateRef.current.view;
+      const values = (items || []).map(dismissValue);
+      if (!view || !row?.id || !column?.key || !values.length) return;
+      await dismissSuggestionsApi(api, view, { rfiId: row.id, columnId: column.id ?? column.key.slice(4), values });
+      dispatch({ type: "suggest/dismissed", rfiId: row.id, key: column.key, values });
+    },
+    [api]
+  );
   const expireFlash = useCallback((k) => dispatch({ type: "flash/expire", k }), []);
   const discardInternal = useCallback((rfiId, key) => dispatch({ type: "internal/discard", rfiId, key }), []);
   /** Person labels read elsewhere (a detail read, the people list): merged into the open view's map. */
@@ -704,6 +720,7 @@ export function useView(api, { projectId, onToast, kind = DEFAULT_KIND } = {}) {
     decide,
     setInternal,
     retryInternal,
+    dismissSuggestions,
     waitForSaves,
     discardInternal,
     holdInternal,

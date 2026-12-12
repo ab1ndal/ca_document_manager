@@ -697,8 +697,13 @@ def _icol_row(r) -> dict:
 
 
 def _icol_params(project_id: str, row: dict) -> dict:
-    return {"pid": project_id, **{c: (Jsonb(row[api]) if c == "options" else row[api])
-                                  for c, api in ic.COLUMN_FIELDS}}
+    def param(c, api):
+        if c == "options":
+            return Jsonb(row[api])
+        if c == "autofill":  # nullable jsonb (migration 32)
+            return None if row.get(api) is None else Jsonb(row[api])
+        return row[api]
+    return {"pid": project_id, **{c: param(c, api) for c, api in ic.COLUMN_FIELDS}}
 
 
 # ------------------------------------------------------------------ submittals (migration 22)
@@ -3527,12 +3532,13 @@ class PostgresStore:
         return views, cols, cur
 
     def update_internal_column(self, project_id, col_id, *, expected_version, by,
-                               by_name=None, name=None, options=None, type_=None) -> dict:
+                               by_name=None, name=None, options=None, type_=None,
+                               autofill=ic.UNSET) -> dict:
         with self._tx() as conn:
             views, cols, cur = self._icol_for_write(conn, project_id, col_id,
                                                     expected_version)
             changes = ic.plan_column_update(cols, cur, name=name, options=options,
-                                            type_=type_)
+                                            type_=type_, autofill=autofill)
             new = {**cur, **changes, "version": cur["version"] + 1, "updatedAt": self.now(),
                    "updatedBy": by, "updatedByName": by_name}
             conn.execute(_UPSERT_ICOL, _icol_params(project_id, new))
@@ -3728,7 +3734,8 @@ class PostgresStore:
         return ic.cell_out(new)
 
     def set_internal_values_bulk(self, project_id, *, column_id, items, by, by_name,
-                                 audit_run, allow_inactive=False) -> dict:
+                                 audit_run, allow_inactive=False,
+                                 refill_cleared_by=None) -> dict:
         with self._tx() as conn:
             r = conn.execute(f"SELECT {_ICOL_SQL_COLS} FROM internal_columns"
                              " WHERE project_id = %s AND id = %s FOR SHARE",
@@ -3753,12 +3760,14 @@ class PostgresStore:
                 "SELECT item_id, expires_at > now() FROM cell_locks WHERE project_id = %(p)s"
                 " AND column_id = %(c)s AND item_id = ANY(%(ids)s) ORDER BY item_id"
                 " FOR UPDATE", q).fetchall() if x[1]}
-            stored = {x[0]: {"value": x[1], "version": x[2]} for x in conn.execute(
-                "SELECT item_id, value, version FROM internal_values WHERE project_id = %(p)s"
-                " AND column_id = %(c)s AND item_id = ANY(%(ids)s) ORDER BY item_id"
-                " FOR UPDATE", q).fetchall()}
+            stored = {x[0]: {"value": x[1], "version": x[2], "updatedBy": x[3]}
+                      for x in conn.execute(
+                "SELECT item_id, value, version, updated_by FROM internal_values"
+                " WHERE project_id = %(p)s AND column_id = %(c)s AND item_id = ANY(%(ids)s)"
+                " ORDER BY item_id FOR UPDATE", q).fetchall()}
             writes, skipped, held = ic.plan_bulk(
-                col, normalized, stored, locked, people, allow_inactive=allow_inactive)
+                col, normalized, stored, locked, people, allow_inactive=allow_inactive,
+                refill_cleared_by=refill_cleared_by)
             now = self.now()
             base = {"p": project_id, "c": column_id, "now": now, "by": by, "name": by_name}
             # id order for every write, so concurrent bulk calls never wait in a cycle
@@ -3778,12 +3787,14 @@ class PostgresStore:
                 # a first writer won meanwhile: its row is judged as any stored one
                 lost = [(i, v) for i, v in new_rows if i not in written]
                 if lost:
-                    again = {x[0]: x[1] for x in conn.execute(
-                        "SELECT item_id, value FROM internal_values WHERE project_id = %(p)s"
-                        " AND column_id = %(c)s AND item_id = ANY(%(ids)s) ORDER BY item_id"
-                        " FOR UPDATE", {**q, "ids": sorted(i for i, _ in lost)}).fetchall()}
+                    again = {x[0]: (x[1], x[2]) for x in conn.execute(
+                        "SELECT item_id, value, updated_by FROM internal_values"
+                        " WHERE project_id = %(p)s AND column_id = %(c)s"
+                        " AND item_id = ANY(%(ids)s) ORDER BY item_id FOR UPDATE",
+                        {**q, "ids": sorted(i for i, _ in lost)}).fetchall()}
                     for i, v in lost:  # id order (new_rows is)
-                        if again.get(i) is None:
+                        got_v, got_by = again.get(i, (None, None))
+                        if got_v is None and ic.refillable(got_by, refill_cleared_by):
                             cleared.append((i, v))
                         else:
                             skipped.append(i)
@@ -3795,8 +3806,10 @@ class PostgresStore:
                     " updated_by_name = %(name)s"
                     " FROM unnest(%(i)s::text[], %(v)s::text[]) AS u(i, v)"
                     " WHERE t.project_id = %(p)s AND t.column_id = %(c)s AND t.item_id = u.i"
-                    " AND t.value IS NULL RETURNING t.item_id",
-                    {**base, "i": [i for i, _ in cleared],
+                    " AND t.value IS NULL"
+                    " AND (%(only)s::text IS NULL OR t.updated_by = %(only)s::text)"
+                    " RETURNING t.item_id",
+                    {**base, "only": refill_cleared_by, "i": [i for i, _ in cleared],
                      "v": [orjson.dumps(v).decode() for _, v in cleared]}).fetchall()
                 done = {x[0] for x in got}
                 skipped.extend(i for i, _ in cleared if i not in done)
@@ -3813,6 +3826,109 @@ class PostgresStore:
                     inactive=ic.bulk_inactive(writes, written), audit_run=audit_run))
                 _notify(conn, cl.columns_notify(project_id, col["scope"], col.get("viewId")))
         return out
+
+    def update_autofilled_values(self, project_id, *, column_id, items, by, by_name,
+                                 audit_run) -> dict:
+        with self._tx() as conn:
+            r = conn.execute(f"SELECT {_ICOL_SQL_COLS} FROM internal_columns"
+                             " WHERE project_id = %s AND id = %s FOR SHARE",
+                             (project_id, column_id)).fetchone()
+            if r is None:
+                raise KeyError(column_id)
+            col = _icol_row(r)
+            if col["archivedAt"] is not None:
+                raise ValueError("archived")
+            planned = ic.autofill_normalize(col, items)
+            if not planned:
+                return {"written": [], "skipped": [], "locked": []}
+            ids = sorted(i for i, _, _ in planned)
+            q = {"p": project_id, "c": column_id, "ids": ids}
+            # lock order as the bulk fill: the cells' lock rows, then the values (id order)
+            locked = {x[0] for x in conn.execute(
+                "SELECT item_id, expires_at > now() FROM cell_locks WHERE project_id = %(p)s"
+                " AND column_id = %(c)s AND item_id = ANY(%(ids)s) ORDER BY item_id"
+                " FOR UPDATE", q).fetchall() if x[1]}
+            stored = {x[0]: {"value": x[1], "version": x[2], "updatedBy": x[3]}
+                      for x in conn.execute(
+                "SELECT item_id, value, version, updated_by FROM internal_values"
+                " WHERE project_id = %(p)s AND column_id = %(c)s AND item_id = ANY(%(ids)s)"
+                " ORDER BY item_id FOR UPDATE", q).fetchall()}
+            writes, skipped, held = ic.plan_autofill_updates(planned, stored, locked, by=by)
+            now = self.now()
+            written = []
+            for item_id, value, version in sorted(writes, key=lambda w: w[0]):
+                n = conn.execute(
+                    "UPDATE internal_values SET value = %(v)s, version = version + 1,"
+                    " updated_at = %(now)s, updated_by = %(by)s, updated_by_name = %(name)s"
+                    " WHERE project_id = %(p)s AND column_id = %(c)s AND item_id = %(i)s"
+                    " AND version = %(exp)s AND updated_by = %(by)s",
+                    {"p": project_id, "c": column_id, "i": item_id, "now": now, "by": by,
+                     "name": by_name, "exp": version,
+                     "v": None if value is None else Jsonb(value)}).rowcount
+                if n == 1:
+                    written.append((item_id, version + 1))
+                else:  # the row moved under the guarded UPDATE: not written
+                    skipped.append(item_id)
+            if len(written) > ic.AUTOFILL_CELL_EVENTS_MAX:
+                _notify(conn, cl.columns_notify(project_id, col["scope"], col.get("viewId")))
+            else:
+                for item_id, version in written:
+                    _notify(conn, cl.cell_notify(project_id, column_id, item_id, version))
+            written = [i for i, _ in written]
+            if written:
+                self._audit(conn, project_id, by, "internal_values_autofill_updated",
+                            ic.autofill_update_audit(col, written=written, skipped=skipped,
+                                                     locked=held, audit_run=audit_run))
+        return {"written": written, "skipped": skipped, "locked": held}
+
+    def internal_cells_meta(self, project_id, column_id, item_ids=None) -> dict[str, dict]:
+        sql = ("SELECT item_id, value, version, updated_by, updated_at FROM internal_values"
+               " WHERE project_id = %(p)s AND column_id = %(c)s")
+        if item_ids is not None:
+            sql += " AND item_id = ANY(%(i)s)"
+        with self._tx() as conn:
+            rows = conn.execute(sql, {"p": project_id, "c": column_id,
+                                      "i": list(item_ids or [])}).fetchall()
+        return {r[0]: {"value": r[1], "version": r[2], "updatedBy": r[3], "updatedAt": r[4]}
+                for r in rows}
+
+    def dismiss_autofill(self, project_id, *, column_id, item_id, values, by) -> int:
+        values = ic.dismiss_values(values)
+        if not values:
+            return 0
+        with self._tx() as conn:
+            got = conn.execute(
+                "INSERT INTO internal_autofill_dismissed (project_id, column_id, item_id, value,"
+                " dismissed_at, dismissed_by) SELECT %(p)s, %(c)s, %(i)s, u.v, %(now)s, %(by)s"
+                " FROM unnest(%(vs)s::text[]) AS u(v) ON CONFLICT DO NOTHING",
+                {"p": project_id, "c": column_id, "i": item_id, "now": self.now(), "by": by,
+                 "vs": values}).rowcount
+        return got
+
+    def autofill_dismissed(self, project_id, column_ids, item_ids=None):
+        sql = ("SELECT column_id, item_id, value FROM internal_autofill_dismissed"
+               " WHERE project_id = %(p)s AND column_id = ANY(%(c)s)")
+        if item_ids is not None:
+            sql += " AND item_id = ANY(%(i)s)"
+        with self._tx() as conn:
+            rows = conn.execute(sql, {"p": project_id, "c": list(column_ids),
+                                      "i": list(item_ids or [])}).fetchall()
+        out: dict[tuple[str, str], set[str]] = {}
+        for c, i, v in rows:
+            out.setdefault((c, i), set()).add(v)
+        return out
+
+    def rfi_ids_changed_since(self, project_id, since) -> list[str]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT id COLLATE \"C\" AS rid FROM rfis WHERE project_id = %(p)s"
+                " AND row_updated_at >= %(s)s"
+                " UNION SELECT rfi_id FROM rfi_derived WHERE project_id = %(p)s"
+                " AND row_updated_at >= %(s)s"
+                " UNION SELECT rfi_id FROM rfi_rounds WHERE project_id = %(p)s"
+                " AND updated_at >= %(s)s ORDER BY rid",
+                {"p": project_id, "s": since}).fetchall()
+        return [r[0] for r in rows]
 
     # ------------------------------------------------------------ cell locks + live (24)
 

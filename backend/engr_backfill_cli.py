@@ -143,9 +143,12 @@ def _text(value) -> str:
     return str(value).strip()
 
 
-def read_log(path: Path, sheet: str = "RFIs") -> list[LogRow]:
+def read_log(path: Path, sheet: str = "RFIs",
+             value_headers: tuple[str, ...] = ENGR_HEADERS) -> list[LogRow]:
     """Every data row with an RFI number (blank numbers skipped), sheet order. ValueError: no
-    such sheet, or no row within HEADER_SCAN_ROWS holding both headers (names those seen)."""
+    such sheet, or no row within HEADER_SCAN_ROWS holding both headers (names those seen).
+    `value_headers` (folded) name the value column read into `LogRow.engr` (default the Engr
+    column; `log_text_import_cli` reads another one)."""
     import openpyxl
 
     try:
@@ -164,7 +167,7 @@ def read_log(path: Path, sheet: str = "RFIs") -> list[LogRow]:
                 break
             folded = [_fold_header(c) for c in row]
             n = next((j for j, f in enumerate(folded) if f in NUMBER_HEADERS), None)
-            e = next((j for j, f in enumerate(folded) if f in ENGR_HEADERS), None)
+            e = next((j for j, f in enumerate(folded) if f in value_headers), None)
             if n is not None and e is not None:
                 num_col, engr_col, at = n, e, i + 1
                 recd_col = next((j for h in RECD_HEADERS for j, f in enumerate(folded)
@@ -173,7 +176,8 @@ def read_log(path: Path, sheet: str = "RFIs") -> list[LogRow]:
             seen.extend(str(c).strip() for c in row if c is not None and str(c).strip())
         if num_col is None:
             shown = ", ".join(repr(s) for s in seen[:40])
-            raise ValueError(f"no header row with an RFI number and an Engr column in the "
+            what = "an Engr" if value_headers == ENGR_HEADERS else repr(value_headers[0])
+            raise ValueError(f"no header row with an RFI number and {what} column in the "
                              f"first {HEADER_SCAN_ROWS} rows of sheet {sheet!r} "
                              f"(cells seen: {shown})")
         out: list[LogRow] = []
