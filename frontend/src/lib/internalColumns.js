@@ -16,7 +16,7 @@ const ID_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 
 /** The types a column can be created with, in words (Person is phase 2: not offered). */
-export const TYPE_WORDS = { text: "Text", notes: "Notes", date: "Date", choice: "Choice", yesno: "Yes/No", number: "Number", person: "Person" };
+export const TYPE_WORDS = { text: "Text", notes: "Notes", date: "Date", choice: "Choice", yesno: "Yes/No", number: "Number", person: "Person", files: "Files" };
 
 /** A choice cell whose column definition isn't loaded: never show the stored option id. */
 export const NOT_LOADED = "Not loaded";
@@ -75,6 +75,10 @@ export function displayInternal(column, value, people = undefined) {
   if (t === "person") {
     const ids = teamIds(value);
     return ids.length ? ids.map((id) => personDisplay(id, people)).join("; ") : null;
+  }
+  if (t === "files") {
+    const names = (Array.isArray(value) ? value : []).map((f) => f?.name).filter(Boolean);
+    return names.length ? names.join("; ") : null;
   }
   if (t === "choice") {
     if (!Array.isArray(column.options)) return NOT_LOADED;
@@ -164,6 +168,20 @@ export function validateInternal(column, raw) {
     if (!v) return { ok: true, value: null };
     if (v.length > LIMITS[t]) return fail("too_long", t);
     return { ok: true, value: v };
+  }
+  if (t === "files") {
+    // the server's `file_list`: [{src, ref, name}], a ref once, at most 50
+    if (!Array.isArray(raw)) return fail("bad_files", t);
+    const seen = new Set();
+    const out = [];
+    for (const f of raw) {
+      if (!f || f.src !== "acc" || typeof f.ref !== "string" || !f.ref || typeof f.name !== "string" || !f.name.trim()) return fail("bad_files", t);
+      if (seen.has(f.ref)) continue;
+      seen.add(f.ref);
+      out.push({ src: "acc", ref: f.ref, name: f.name.trim() });
+    }
+    if (out.length > 50) return fail("too_many_files", t);
+    return { ok: true, value: out.length ? out : null };
   }
   if (t === "date") {
     if (raw === "") return { ok: true, value: null };

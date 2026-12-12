@@ -17,6 +17,8 @@ export const SCOPE_FIXED = "Scope can't be changed later; the type can't either,
 export const TO_NOTES = "Change to Notes";
 export const TO_NOTES_HINT =
   "Allows longer, multi-line text. The table shows the first 200 characters; the detail panel and export show all of it.";
+/** Why "Change to Notes" is off: a Notes column can't be filled automatically. */
+export const TO_NOTES_RULE_HINT = "Turn off Fill automatically first: a Notes column can't be filled automatically.";
 export const PROJECT_HELP = "One value per RFI, shared by every view that shows it (e.g. Engr).";
 export const PERSON_COMING = "Need to assign people? Use the Person type; a Text column's values can be converted to it.";
 /** Why a Person column is always project-wide (shown on the locked "This view" choice). */

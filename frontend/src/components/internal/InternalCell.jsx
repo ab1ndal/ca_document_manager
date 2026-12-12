@@ -1,10 +1,12 @@
 import React, { useEffect } from "react";
-import { Loader2, Pencil } from "lucide-react";
+import { Loader2, Pencil, X } from "lucide-react";
 import { Badge } from "@/components/Badges";
 import { CONFLICT_MARK, CUT_MARK_EDIT, NOT_SAVED, cellText, changeTime, cutMark, earlierTip, heldLine } from "@/lib/internalEditing";
 import { lockOnCell } from "@/lib/cellLocks";
 import LockChip from "@/components/internal/LockChip.jsx";
 import { TeamCell } from "@/components/internal/PersonPicker.jsx";
+import { FilesCell } from "@/components/internal/FilesPicker.jsx";
+import { DISMISS_FAILED, suggestionsOf, withSuggestions } from "@/lib/autofill";
 import { useItemKind } from "@/hooks/useItemKind";
 import { formatDate } from "@/lib/dates";
 
@@ -63,9 +65,25 @@ export default function InternalCell(props) {
   const changed = last?.updatedBy ? `Changed by ${last.updatedBy}${last.updatedAt ? `, ${changeTime(last.updatedAt)}` : ""}` : "";
   const title = [clamp && text !== "—" ? text : "", cut ? (editable ? CUT_MARK_EDIT : cutMark(ui.kind)) : "", changed].filter(Boolean).join("\n") || undefined;
 
+  // auto-fill finds a cell a person wrote lacks (`_suggest`): "+N", adding them is a normal save
+  const suggested = editable ? suggestionsOf(data, key) : [];
+  const addSuggested = (e) => {
+    e.stopPropagation();
+    props.node?.setDataValue?.(key, withSuggestions(column, value, suggested));
+  };
+  // Dismiss: stored per value, so they never come back on this cell
+  const dismissSuggested = (e) => {
+    e.stopPropagation();
+    Promise.resolve(context.onDismissSuggestions(data, column, suggested)).catch(() =>
+      context?.onToast?.(DISMISS_FAILED, "error")
+    );
+  };
+
   return (
     <div className="group/nya relative">
-      {column?.type === "person" ? (
+      {column?.type === "files" ? (
+        <FilesCell value={value} data={data} context={context} />
+      ) : column?.type === "person" ? (
         // initials chips (aria-hidden) with the whole team in sr-only text, never ids
         <div className="flex min-w-0 items-center" title={changed || undefined}>
           <TeamCell value={value} map={context?.internalPeople} />
@@ -112,6 +130,28 @@ export default function InternalCell(props) {
             </button>
           ) : null}
         </div>
+      ) : null}
+      {suggested.length && !status ? (
+        <button
+          type="button"
+          className={`${LINK} text-xs`}
+          title={`Found in ACC, not in this cell: ${suggested.map((x) => (typeof x === "object" ? x.name : x)).join("; ")}. Click to add.`}
+          aria-label={`Add ${suggested.length} found in ACC`}
+          onClick={addSuggested}
+        >
+          +{suggested.length}
+        </button>
+      ) : null}
+      {suggested.length && !status && context?.onDismissSuggestions ? (
+        <button
+          type="button"
+          className={`${LINK} ml-1 inline-flex align-middle`}
+          title="Dismiss: don't suggest these again for this cell"
+          aria-label={`Dismiss ${suggested.length} found in ACC`}
+          onClick={dismissSuggested}
+        >
+          <X className="h-3 w-3" aria-hidden="true" />
+        </button>
       ) : null}
       {status === "conflict" ? <div className="text-xs font-medium text-amber-800">{CONFLICT_MARK}</div> : null}
       {lock && context?.canEditInternal ? (

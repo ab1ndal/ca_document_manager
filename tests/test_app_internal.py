@@ -1633,3 +1633,122 @@ def test_internal_value_audit_names_revision(clock):
     [audit] = _audits(env, "internal_value_set")
     assert audit["detail"]["rfi"] == key
     assert audit["detail"]["itemNumber"] == "03 30 00-12 rev 2"
+
+
+def test_patch_autofill_rule(env, monkeypatch):
+    from backend import autofill
+
+    started = []
+    monkeypatch.setattr(autofill, "start_background", lambda *a: started.append(a))
+    c = col(env, name="Reference detail", scope="project", viewId=None)
+    url = f"{BASE}/internal-columns/{c['id']}"
+    r = env.http.patch(url, headers=PM_AUTH, json={"version": 1,
+                                                   "autofill": {"rule": "detail_refs"}})
+    assert r.status_code == 200, r.text
+    assert r.json()["autofill"] == {"rule": "detail_refs", "v": 1}
+    assert len(started) == 1 and started[0][2] == c["id"]  # the pass runs at once
+    assert started[0][0] is env.store  # in-memory: one store serves requests and syncs
+    r = env.http.patch(url, headers=PM_AUTH, json={"version": 2, "name": "Ref detail"})
+    assert len(started) == 1
+    assert r.json()["autofill"] == {"rule": "detail_refs", "v": 1}  # absent = unchanged
+    r = env.http.patch(url, headers=PM_AUTH, json={"version": 3,
+                                                   "autofill": {"rule": "attachments"}})
+    assert r.status_code == 400 and r.json()["error"] == "autofill_wrong_type"
+    r = env.http.patch(url, headers=PM_AUTH, json={"version": 3, "autofill": None})
+    assert r.status_code == 200 and r.json()["autofill"] is None
+
+
+def test_patch_autofill_rule_runs_on_the_sync_store(env, monkeypatch):
+    """The whole-column pass reads every candidate RFI in one query: on Postgres the request
+    pool's statement timeout cancels it, so the route hands it the sync store."""
+    from backend import autofill
+
+    started = []
+    monkeypatch.setattr(autofill, "start_background", lambda *a: started.append(a))
+    sync_store = object()
+    env.app.state.sync_store = sync_store
+    c = col(env, name="Reference detail", scope="project", viewId=None)
+    r = env.http.patch(f"{BASE}/internal-columns/{c['id']}", headers=PM_AUTH,
+                       json={"version": 1, "autofill": {"rule": "detail_refs"}})
+    assert r.status_code == 200, r.text
+    assert [a[0] for a in started] == [sync_store]
+
+
+def test_autofill_suggestions_and_dismiss(env, monkeypatch):
+    from backend import autofill
+
+    monkeypatch.setattr(autofill, "start_background", lambda *a: None)
+    c = col(env, name="Reference detail", scope="project", viewId=None)
+    list_on(env, "inc-3", c["key"])
+    url = f"{BASE}/views/inc-3/internal-values/dismiss"
+    body = {"rfiId": R1, "columnId": c["id"], "values": ["1/S1.1"]}
+    r = env.http.post(url, headers=AUTH, json=body)
+    assert r.status_code == 400 and r.json()["error"] == "no_autofill_rule"
+    env.http.patch(f"{BASE}/internal-columns/{c['id']}", headers=PM_AUTH,
+                   json={"version": 1, "autofill": {"rule": "detail_refs"}})
+    title = row_of(rows(env, fields=f"title,{c['key']}"))["title"]
+    assert put(env, "typed", column=c["id"]).status_code == 200
+    monkeypatch.setattr(autofill, "compute", lambda rule, data, view, derived: "1/S1.1; 2/S2.2")
+    got = row_of(rows(env, fields=f"title,{c['key']}"))
+    assert got["_suggest"] == {c["key"]: ["1/S1.1", "2/S2.2"]}, title
+    r = env.http.post(url, headers=AUTH, json=body)
+    assert r.status_code == 200 and r.json() == {"dismissed": 1}
+    got = row_of(rows(env, fields=f"title,{c['key']}"))
+    assert got["_suggest"] == {c["key"]: ["2/S2.2"]}
+
+
+def test_detail_values_carry_autofill_suggestions(env, monkeypatch):
+    """The detail panel's read lists a person-written cell's suggestions (minus dismissed
+    ones) as `suggest`, as the table's `_suggest`; other fields carry none."""
+    from backend import autofill
+
+    monkeypatch.setattr(autofill, "start_background", lambda *a: None)
+    c = col(env, name="Reference detail", scope="project", viewId=None)
+    list_on(env, "inc-3", c["key"])
+    env.http.patch(f"{BASE}/internal-columns/{c['id']}", headers=PM_AUTH,
+                   json={"version": 1, "autofill": {"rule": "detail_refs"}})
+    assert put(env, "typed", column=c["id"]).status_code == 200
+    monkeypatch.setattr(autofill, "compute", lambda rule, data, view, derived: "1/S1.1; 2/S2.2")
+    url = f"{BASE}/views/inc-3/internal-values?rfiId={R1}"
+
+    def field():
+        got = env.http.get(url, headers=AUTH)
+        assert got.status_code == 200, got.text
+        return next(f for f in got.json()["fields"] if f["key"] == c["key"])
+
+    assert field()["suggest"] == ["1/S1.1", "2/S2.2"]
+    env.http.post(f"{BASE}/views/inc-3/internal-values/dismiss", headers=AUTH,
+                  json={"rfiId": R1, "columnId": c["id"], "values": ["1/S1.1"]})
+    assert field()["suggest"] == ["2/S2.2"]
+    env.http.post(f"{BASE}/views/inc-3/internal-values/dismiss", headers=AUTH,
+                  json={"rfiId": R1, "columnId": c["id"], "values": ["2/S2.2"]})
+    assert "suggest" not in field()
+
+
+def test_files_put_takes_only_the_rfis_stored_files(env):
+    """A Files write may add only refs among the row's RFI's stored ACC files (named as
+    stored); a ref of another RFI or a made-up one -> 400 unknown_file. Refs already in the
+    cell stay even once ACC no longer lists them."""
+    from backend.attachments import file_refs
+
+    c = col(env, name="SSK#", type="files", scope="project")
+    list_on(env, "inc-3", c["key"])
+    env.store.set_attachment_names(P, {R1: ["SSK-01.pdf", "SSK-02.pdf"],
+                                       R3: ["Other.pdf"]})
+    mine, theirs = file_refs(["SSK-01.pdf", "SSK-02.pdf"]), file_refs(["Other.pdf"])
+
+    def f(ref, name="typed name"):
+        return {"src": "acc", "ref": ref, "name": name}
+
+    r = put(env, [f(theirs[0])], column=c["id"])
+    assert r.status_code == 400 and r.json()["error"] == "unknown_file"
+    r = put(env, [f("bWFkZSB1cA")], column=c["id"])
+    assert r.status_code == 400 and r.json()["error"] == "unknown_file"
+    r = put(env, [f(mine[0])], column=c["id"])
+    assert r.status_code == 200, r.text
+    assert r.json()["value"] == [f(mine[0], "SSK-01.pdf")]  # the stored name, not the sent one
+    env.store.set_attachment_names(P, {R1: ["SSK-02.pdf"]})  # SSK-01 left ACC
+    r = put(env, [f(mine[0], "SSK-01.pdf"), f(file_refs(["SSK-02.pdf"])[0])],
+            column=c["id"], expected=1)
+    assert r.status_code == 200, r.text
+    assert [x["name"] for x in r.json()["value"]] == ["SSK-01.pdf", "SSK-02.pdf"]

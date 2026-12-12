@@ -535,7 +535,7 @@ _PROJECT_WRITE = re.compile(r"^/api/projects/([^/]+)/(.+)$")
 _NO_PREWARM = re.compile(r"^(views/refresh|sync|views/[^/]+/seen(/undo)?|conditions/try"
                          r"|conditions/tags/parse|audit/export"
                          # NYA columns and values, the log layout setting: no view input
-                         r"|views/[^/]+/internal-values"
+                         r"|views/[^/]+/internal-values(/dismiss)?"
                          # the tally strip (a read; listed so a POST alias never pre-warms)
                          r"|views/[^/]+/column-tally"
                          r"|internal-columns/(?!convert-to-person$)[^/]+(/archive|/restore)?"

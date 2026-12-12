@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from backend.item_kinds import ALL_KINDS
 from backend.store import fold_name
@@ -40,6 +40,10 @@ class LogLayout:
     extra: tuple[dict, ...]       # preset-only columns not in the layout ({name, type, options})
     item_kind: str = "rfi"        # the document kind whose views offer it
     review_days_default: int | None = None  # its "Due (+N days)" column's N (None: no such column)
+    # header -> {type}: mapped only to an NYA column of that type, which then always wins, also
+    # when blank (a person's choice); never a preset column (the project's column, with its
+    # auto-fill rule). Unmapped: the server's value as before.
+    column_wins: dict = field(default_factory=dict)
 
 
 def _choice(*labels: str) -> dict:
@@ -75,6 +79,8 @@ INC3_LOG = LogLayout(
             "DPOR Reviewed. Ready to be uploaded.", "Reviewed with draft response, pending SN",
             "Response Submitted")},
     ),
+    # the sketches: the view's SSK# Files column (auto-filled from ACC attachments) wins
+    column_wins={"SSK#": {"type": "files"}},
 )
 
 # UCSF's INC 3 log, sheet "Submittals" (header row 7). The NYA columns are the team's own, matched
@@ -158,9 +164,17 @@ def review_days(config_value, layout_id: str) -> int:
     return value if valid_review_days(value) else default
 
 
+# The app's name of a log header's column where they differ: "Detail Ref" is only the Excel
+# header; the app's column is the project-wide "Reference detail" (autofill spec, decision 3).
+PRESET_NAMES = {"Detail Ref": "Reference detail"}
+
+
 def _preset_name(header: str) -> str:
-    """The NYA column name for a header: the "(Y/N)" suffix is left out (the match rule
-    accepts the name without it; the full header is longer than a column name may be)."""
+    """The NYA column name for a header (`PRESET_NAMES`, else the header): the "(Y/N)" suffix
+    is left out (the match rule accepts the name without it; the full header is longer than a
+    column name may be)."""
+    if header in PRESET_NAMES:
+        return PRESET_NAMES[header]
     if header.endswith(YN_SUFFIX):
         return header[: -len(YN_SUFFIX)].rstrip()
     return header
@@ -184,7 +198,8 @@ def preset_columns(layout: LogLayout) -> list[dict]:
 # Other names a team column may carry for a header (folded like any name). "Engineer assigned"
 # is the project-wide Person column that replaces the log's "Engr"; a view with both columns is
 # ambiguous (named in the export's warning), never a silent pick.
-HEADER_ALIASES: dict[str, tuple[str, ...]] = {"Engr": ("Engineer assigned",)}
+HEADER_ALIASES: dict[str, tuple[str, ...]] = {"Engr": ("Engineer assigned",),
+                                              "Detail Ref": ("Reference detail",)}
 
 
 def _matches(header: str, name: str) -> bool:
@@ -212,13 +227,17 @@ def alias_covered(layout: LogLayout, columns: list[dict]) -> set[str]:
 
 def match_log_columns(layout: LogLayout, columns: list[dict]) -> dict:
     """{"mapping": {header: {"key": "nya:<id>"} | {"ambiguous": [names]}}, "notInLayout":
-    [names]} over the view's listable, non-archived NYA columns ({key, name}); only team and
-    team-or-server headers are mapped; a header with no match is absent."""
-    mapped = [h for h in layout.headers if h in layout.team or h in layout.overridable]
+    [names]} over the view's listable, non-archived NYA columns ({key, name, type?}); team,
+    team-or-server and column-wins headers are mapped (a column-wins header only to a column
+    of its type); a header with no match is absent."""
+    mapped = [h for h in layout.headers if h in layout.team or h in layout.overridable
+              or h in layout.column_wins]
     mapping: dict = {}
     used: set[str] = set()
     for header in mapped:
-        hits = [c for c in columns if _matches(header, c["name"])]
+        want = (layout.column_wins.get(header) or {}).get("type")
+        hits = [c for c in columns if _matches(header, c["name"])
+                and (want is None or c.get("type") == want)]
         used.update(c["key"] for c in hits)
         if len(hits) == 1:
             mapping[header] = {"key": hits[0]["key"]}

@@ -250,6 +250,8 @@ AUDIT_LABELS: dict[str, str] = {
     "engr_backfill": "NYA Person column filled from the Excel log",
     "rfi_rounds_backfilled": "Reopened RFIs split into review rounds",
     "internal_values_bulk_set": "NYA values filled in bulk",
+    "internal_values_autofill_updated": "NYA values updated by Auto-fill",
+    "log_text_import": "NYA columns filled from the Excel log",
     "inactive_person_assigned": "Inactive person assigned",
     "cell_lock_taken_over": "NYA cell edit taken over",
     # Members and access
@@ -362,7 +364,8 @@ AUDIT_GROUPS: dict[str, tuple[str, ...]] = {
         "field_updated", "option_updated", "fields_imported", "internal_column_created",
         "internal_column_updated",
         "internal_column_archived", "internal_column_restored", "internal_column_converted",
-        "internal_value_set", "internal_values_bulk_set", "engr_backfill", "rfi_rounds_backfilled",
+        "internal_value_set", "internal_values_bulk_set", "internal_values_autofill_updated",
+        "engr_backfill", "log_text_import", "rfi_rounds_backfilled",
         "inactive_person_assigned",
         "cell_lock_taken_over"),
     "Members and access": (
@@ -707,7 +710,16 @@ def _summary(action: str, d: dict, names: AuditNames) -> str | None:  # noqa: C9
         n = d.get("count")
         count = f" ({n} cells)" if isinstance(n, int) else ""
         return f"Filled empty cells of NYA column {_quoted(d.get('columnName'))}{count}"
-    if action == "engr_backfill":
+    if action == "internal_values_autofill_updated":
+        n = d.get("count")
+        count = f" ({n} cells)" if isinstance(n, int) else ""
+        return f"Auto-fill updated NYA column {_quoted(d.get('columnName'))}{count}"
+    if action == "log_text_import" and isinstance(d.get("columns"), list):
+        cols = [c for c in d["columns"] if isinstance(c, dict)]
+        n = sum(c.get("written") for c in cols if isinstance(c.get("written"), int))
+        names_ = ", ".join(_quoted(c.get("columnName")) for c in cols)
+        return f"Filled NYA columns {names_} from the Excel log ({n} cells)"
+    if action in ("engr_backfill", "log_text_import"):
         n = d.get("written")
         count = f" ({n} cells)" if isinstance(n, int) else ""
         return f"Filled NYA column {_quoted(d.get('columnName'))} from the Excel log{count}"

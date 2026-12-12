@@ -720,6 +720,9 @@ def test_overlay_person_labels_one_query_per_request(store):
     _team(store, "also", ids[1], [az])
     _team(store, "engr", ids[2], [az, es])
     spy = Counting(store)
+    # the auto-fill rule columns are read once per store and columns stamp (then cached)
+    ViewService(spy, P).get_view_rows("inc-3", ALICE, fields="title,nya:engr", group="all")
+    spy.calls.clear()
     res = ViewService(spy, P).get_view_rows("inc-3", ALICE, fields="title,nya:engr,nya:also",
                                             group="all")
     assert spy.calls["directory_labels"] == 1

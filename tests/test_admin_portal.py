@@ -308,6 +308,12 @@ def test_audit_summary_unresolved_ids_are_worded():
     assert "gone" not in text
 
 
+def test_audit_summary_log_import_names_its_columns():
+    text = ap.audit_summary(_e("log_text_import", SAMPLES["log_text_import"]), NAMES)
+    assert text == ('Filled NYA columns "Reference detail", "Sequence" from the Excel log'
+                    " (7 cells)")
+
+
 def test_audit_summary_column_type_change():
     detail = {"column": "c-uuid", "before": {"name": "Draft", "options": [], "type": "text"},
               "after": {"name": "Draft", "options": [], "type": "notes"}}
@@ -388,6 +394,9 @@ SAMPLES = {
                                  "run": {"source": "engr_backfill"}},
     "engr_backfill": {"column": SENTINEL, "columnName": "Engineer assigned", "file": "log.xlsx",
                       "written": 12, "locked": ["01002"]},
+    "log_text_import": {"file": "log.xlsx", "sheet": "RFIs", "rowsRead": 9, "columns": [
+        {"column": SENTINEL, "columnName": "Reference detail", "written": 5},
+        {"column": SENTINEL, "columnName": "Sequence", "written": 2}]},
     "internal_column_converted": {"from": [{"column": SENTINEL, "view": "v-uuid",
                                             "name": "Engr", "viewName": "INC 2"},
                                            {"column": SENTINEL, "view": "v-uuid",

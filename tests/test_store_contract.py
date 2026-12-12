@@ -4023,7 +4023,7 @@ def test_migration_11_attachment_files_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[10] == (11, db._MIGRATION_ATTACHMENT_FILES)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28, 30]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28, 30, 32]
     sql = db._MIGRATION_ATTACHMENT_FILES
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "NOT NULL"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -4051,7 +4051,7 @@ def test_migration_14_history_inaccessible_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[13] == (14, db._MIGRATION_HISTORY_INACCESSIBLE)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28, 30]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28, 30, 32]
     sql = db._MIGRATION_HISTORY_INACCESSIBLE
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -4064,7 +4064,7 @@ def test_migration_16_history_attempts_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[15] == (16, db._MIGRATION_HISTORY_ATTEMPTS)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28, 30]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28, 30, 32]
     sql = db._MIGRATION_HISTORY_ATTEMPTS
     # older code still running during a deploy keeps writing rfi_derived.history_attempted_at
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER"):
@@ -4083,7 +4083,7 @@ def test_migration_17_audit_append_only_shape():
 
     sql = db._MIGRATION_AUDIT_APPEND_ONLY
     assert db.MIGRATIONS[16] == (17, sql)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28, 30]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28, 30, 32]
     assert problems(sql) == []
     for part in ("BEFORE UPDATE OR DELETE ON audit_log", "FOR EACH ROW",
                  "BEFORE TRUNCATE ON audit_log", "FOR EACH STATEMENT",
@@ -4107,7 +4107,7 @@ def test_migration_12_closed_rfis_is_additive():
     from backend import db
 
     assert db.MIGRATIONS[11] == (12, db._MIGRATION_CLOSED_RFIS)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28, 30]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28, 30, 32]
     sql = db._MIGRATION_CLOSED_RFIS
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"{word}", sql, re.I) is None, word
@@ -6574,7 +6574,7 @@ def test_migrations_list_includes_sync_runs():
     from backend import db
     from tests.test_migrations_lint import problems
     assert db.MIGRATIONS[18] == (19, db._MIGRATION_SYNC_RUNS)
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28, 30]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28, 30, 32]
     assert problems(db._MIGRATION_SYNC_RUNS) == []
     from backend.pg_store import _VIEW_GENERATION_SQL
     assert "sync_runs" not in _VIEW_GENERATION_SQL
@@ -6840,7 +6840,7 @@ def test_migration_20_audit_search_shape():
 
     sql = db._MIGRATION_AUDIT_SEARCH
     assert dict(db.MIGRATIONS)[20] == sql
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28, 30]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28, 30, 32]
     assert problems(sql) == []
     for name in AUDIT_SEARCH_INDEXES:
         assert f"CREATE INDEX {name} ON audit_log" in sql
@@ -6876,7 +6876,7 @@ def test_migration_20_lock_timeout_fails_fast_and_retries():
             assert holder.execute(
                 "SELECT max(version) FROM schema_migrations").fetchone()[0] == 19
             holder.rollback()
-        assert db.migrate(pool) == [20, 22, 23, 24, 25, 26, 27, 28, 30]
+        assert db.migrate(pool) == [20, 22, 23, 24, 25, 26, 27, 28, 30, 32]
         with pool.connection() as conn:
             assert _audit_indexes(conn) == set(AUDIT_SEARCH_INDEXES)
 
@@ -7061,7 +7061,7 @@ def test_migration_22_shape():
     sql = dict(db.MIGRATIONS)[22]
     assert sql is db._MIGRATION_SUBMITTALS
     assert sql.startswith("SET LOCAL lock_timeout")
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28, 30]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28, 30, 32]
     assert problems(sql) == []
     assert "REFERENCES" not in sql  # no foreign keys on the new tables
     for t in ("submittals", "submittal_derived", "submittal_crawl", "submittal_lookups",
@@ -9074,7 +9074,7 @@ def test_migration_25_is_additive():
 
     sql = db._MIGRATION_PEOPLE_DIRECTORY
     assert dict(db.MIGRATIONS)[25] is sql
-    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28, 30]
+    assert [v for v, _ in db.MIGRATIONS] == [*range(1, 21), 22, 23, 24, 25, 26, 27, 28, 30, 32]
     assert problems(sql) == []
     for word in ("DROP", "RENAME", "TRUNCATE", "DELETE FROM", "ALTER TYPE", "ALTER COLUMN"):
         assert re.search(rf"\b{word}\b", sql, re.I) is None, word
@@ -9087,7 +9087,8 @@ def test_migration_25_is_additive():
     assert "ADD COLUMN firm_person_id text REFERENCES firm_people (id)" in sql
     tables = ("firm_people", "firm_initials", "firm_directory_sync", "directory_people",
               "directory_initials")
-    assert db.DATA_TABLES[-7:-2] == tables  # 26 appended submittal_revisions, 30 rfi_rounds
+    # 26 appended submittal_revisions, 30 rfi_rounds, 32 internal_autofill_dismissed
+    assert db.DATA_TABLES[-8:-3] == tables
     assert "directory_people" in PROJECT_DATA_TABLES
     assert "directory_initials" in PROJECT_DATA_TABLES
     assert "firm_people" not in PROJECT_DATA_TABLES  # firm tables have no project_id
@@ -12364,6 +12365,172 @@ def test_bulk_fill_takes_over_expired_lock_rows(store, clock):
                          " WHERE project_id = %s AND item_id = 'r1'", (P,))
     out = _bulk(store, hot, [("r1", "A"), ("r2", "B")])
     assert (out["written"], out["locked"]) == (["r1"], ["r2"])
+
+
+# ---------------------------------------------------------------- auto-fill (migration 32)
+
+AF_BY, AF_NAME = "autofill", "Auto-fill"
+SSK = {"rule": "attachments", "v": 1, "contains": "SSK"}
+
+
+def _af_setup(store):
+    _ic_setup(store)
+    ref = _ic_col(store, "Reference detail", scope="project")
+    files = _ic_col(store, "SSK#", type_="files", scope="project")
+    return ref, files
+
+
+def test_migration_32_autofill_is_additive():
+    from backend import db
+
+    assert db.MIGRATIONS[-1] == (32, db._MIGRATION_AUTOFILL)
+    sql = db._MIGRATION_AUTOFILL
+    assert "ADD COLUMN autofill jsonb" in sql and "'files'" in sql
+    assert "internal_autofill_dismissed" in db.DATA_TABLES
+
+
+def test_autofill_rule_set_and_cleared(store, clock):
+    from backend import internal_columns as ic
+
+    ref, files = _af_setup(store)
+    out = store.update_internal_column(P, ref["id"], expected_version=1, by=IC_BY,
+                                       autofill={"rule": "detail_refs"})
+    assert out["autofill"] == {"rule": "detail_refs", "v": 1} and out["version"] == 2
+    [a] = _ic_audits(store, "internal_column_updated")
+    assert a["detail"]["before"]["autofill"] is None
+    assert a["detail"]["after"]["autofill"] == {"rule": "detail_refs", "v": 1}
+    # a name change keeps the rule
+    out = store.update_internal_column(P, ref["id"], expected_version=2, by=IC_BY,
+                                       name="Reference details")
+    assert out["autofill"] == {"rule": "detail_refs", "v": 1}
+    listed = {c["id"]: c for c in store.list_internal_columns(P)}
+    assert listed[ref["id"]]["autofill"] == {"rule": "detail_refs", "v": 1}
+    with pytest.raises(ic.InvalidColumn) as e:  # Text -> Notes would break the rule
+        store.update_internal_column(P, ref["id"], expected_version=3, by=IC_BY,
+                                     type_="notes")
+    assert e.value.code == "autofill_wrong_type"
+    with pytest.raises(ic.InvalidColumn) as e:
+        store.update_internal_column(P, files["id"], expected_version=1, by=IC_BY,
+                                     autofill={"rule": "detail_refs"})
+    assert e.value.code == "autofill_wrong_type"
+    out = store.update_internal_column(P, files["id"], expected_version=1, by=IC_BY,
+                                       autofill=SSK)
+    assert out["autofill"] == SSK
+    out = store.update_internal_column(P, ref["id"], expected_version=3, by=IC_BY,
+                                       autofill=None)
+    assert out["autofill"] is None
+    hot = _ic_col(store, "Hot")  # view scope: no rule
+    with pytest.raises(ic.InvalidColumn) as e:
+        store.update_internal_column(P, hot["id"], expected_version=1, by=IC_BY,
+                                     autofill={"rule": "detail_refs"})
+    assert e.value.code == "autofill_project_scope"
+
+
+def test_files_values_round_trip(store, clock):
+    from backend.internal_columns import InvalidValue
+
+    _ref, files = _af_setup(store)
+    v = [{"src": "acc", "ref": "WyJhLnBkZiIsMF0", "name": "SSK-01.pdf"}]
+    cell = _ic_set(store, files, "r1", v)
+    assert cell["value"] == v and cell["version"] == 1
+    assert _vals(store, files) == {"r1": (v, 1)}
+    with pytest.raises(InvalidValue):
+        _ic_set(store, files, "r2", [{"src": "web", "ref": "x", "name": "y"}])
+    assert _ic_set(store, files, "r1", [], expected=1)["value"] is None
+
+
+def test_bulk_fill_never_refills_a_cell_someone_else_cleared(store, clock):
+    ref, _files = _af_setup(store)
+    _ic_set(store, ref, "r1", "6/S7.236")
+    _ic_set(store, ref, "r1", "", expected=1)  # a person cleared it
+    store.set_internal_values_bulk(P, column_id=ref["id"], items=[("r2", "1/S1.1")],
+                                   by=AF_BY, by_name=AF_NAME, audit_run={})
+    store.update_autofilled_values(P, column_id=ref["id"], items=[("r2", None, 1)], by=AF_BY,
+                                   by_name=AF_NAME, audit_run={})  # Auto-fill cleared it
+    out = store.set_internal_values_bulk(
+        P, column_id=ref["id"], items=[("r1", "6/S7.236"), ("r2", "2/S2.2"), ("r3", "3/S3.3")],
+        by=AF_BY, by_name=AF_NAME, audit_run={"source": "autofill"}, refill_cleared_by=AF_BY)
+    assert out == {"written": ["r2", "r3"], "skipped_not_empty": ["r1"], "locked": []}
+    assert _vals(store, ref) == {"r2": ("2/S2.2", 3), "r3": ("3/S3.3", 1)}
+
+
+def test_update_autofilled_values_only_autofill_cells(store, clock, live):
+    ref, _files = _af_setup(store)
+    store.set_internal_values_bulk(P, column_id=ref["id"],
+                                   items=[("r1", "1/S1.1"), ("r2", "2/S2.2"), ("r4", "4/S4.4")],
+                                   by=AF_BY, by_name=AF_NAME, audit_run={})
+    _ic_set(store, ref, "r2", "mine", expected=1)  # a person owns r2 now
+    _ic_set(store, ref, "r3", "typed")
+    _lk(store, "r4", col=ref["id"], key=LK_B, name="Bo", session=S_B)
+    live.take()
+    out = store.update_autofilled_values(
+        P, column_id=ref["id"], by=AF_BY, by_name=AF_NAME, audit_run={"run": 7},
+        items=[("r1", "1/S1.1; 9/S9.9", 1), ("r2", "x", 2), ("r3", "y", 1),
+               ("r4", "z", 1), ("r5", "w", 1)])
+    assert out == {"written": ["r1"], "skipped": ["r2", "r3", "r5"], "locked": ["r4"]}
+    assert _vals(store, ref)["r1"] == ("1/S1.1; 9/S9.9", 2)
+    assert _vals(store, ref)["r2"] == ("mine", 2)
+    [a] = _ic_audits(store, "internal_values_autofill_updated")
+    assert (a["detail"]["count"], a["detail"]["items"], a["detail"]["run"]) == (
+        1, ["r1"], {"run": 7})
+    assert _kinds(live.take()) == [("cell", "r1", None)]
+    # a stale version is skipped
+    out = store.update_autofilled_values(P, column_id=ref["id"], by=AF_BY, by_name=AF_NAME,
+                                         audit_run={}, items=[("r1", "q", 1)])
+    assert out["skipped"] == ["r1"]
+    meta = store.internal_cells_meta(P, ref["id"])
+    assert (meta["r1"]["updatedBy"], meta["r1"]["version"]) == (AF_BY, 2)
+    assert meta["r2"]["updatedBy"] == IC_BY
+
+
+def test_update_autofilled_values_many_cells_send_one_columns_event(store, clock, live):
+    from backend import internal_columns as ic
+
+    ref, _files = _af_setup(store)
+    n = ic.AUTOFILL_CELL_EVENTS_MAX + 1
+    ids = [f"r{i:03d}" for i in range(n)]
+    store.set_internal_values_bulk(P, column_id=ref["id"], items=[(i, "1/S1.1") for i in ids],
+                                   by=AF_BY, by_name=AF_NAME, audit_run={})
+    live.take()
+    out = store.update_autofilled_values(P, column_id=ref["id"], by=AF_BY, by_name=AF_NAME,
+                                         audit_run={}, items=[(i, "2/S2.2", 1) for i in ids])
+    assert len(out["written"]) == n
+    assert _kinds(live.take()) == [("columns", "project", None)]
+
+
+def test_internal_cells_meta_of_some_items(store, clock):
+    ref, _files = _af_setup(store)
+    _ic_set(store, ref, "r1", "a")
+    _ic_set(store, ref, "r2", "b")
+    assert set(store.internal_cells_meta(P, ref["id"])) == {"r1", "r2"}
+    assert set(store.internal_cells_meta(P, ref["id"], ["r2", "r9"])) == {"r2"}
+    assert store.internal_cells_meta(P, ref["id"], []) == {}
+
+
+def test_autofill_dismissed(store, clock):
+    ref, files = _af_setup(store)
+    assert store.dismiss_autofill(P, column_id=ref["id"], item_id="r1",
+                                  values=["6/S7.236", "6/S7.236", "1/S1.1"], by=IC_BY) == 2
+    assert store.dismiss_autofill(P, column_id=ref["id"], item_id="r1", values=["1/S1.1"],
+                                  by=IC_BY) == 0
+    store.dismiss_autofill(P, column_id=files["id"], item_id="r2", values=["ref"], by=IC_BY)
+    got = store.autofill_dismissed(P, [ref["id"], files["id"]])
+    assert got == {(ref["id"], "r1"): {"6/S7.236", "1/S1.1"}, (files["id"], "r2"): {"ref"}}
+    assert store.autofill_dismissed(P, [ref["id"]], ["r2"]) == {}
+    with pytest.raises(ValueError, match="bad_dismiss"):
+        store.dismiss_autofill(P, column_id=ref["id"], item_id="r1", values=[""], by=IC_BY)
+
+
+def test_rfi_ids_changed_since(store, clock, rfi_factory):
+    store.create_project(P, "Proj", "acc", "a@nyase.com")
+    a, b = rfi_factory(), rfi_factory()
+    store.upsert_detail_rows(P, [a, b], scope=_all)
+    clock.advance(minutes=5)
+    since = clock()
+    clock.advance(minutes=1)
+    assert store.rfi_ids_changed_since(P, since) == []
+    store.upsert_detail_rows(P, [{**a, "title": "changed"}], scope=_all)
+    assert store.rfi_ids_changed_since(P, since) == [a["id"]]
 
 
 # ---------------------------------------------------------------- review rounds (migration 30)

@@ -116,6 +116,8 @@ const RFI_WORDS_OK = new Set([
   "components/filters/FiltersSheet.jsx",
   "components/conditions/ConditionEditor.jsx",
   "components/internal/InternalFields.jsx",
+  // the Files type and auto-fill rules exist on RFI columns only, and say so
+  "components/columns/InternalColumnDialog.jsx",
   // "What counts as NYA" is one setting for both kinds and names them both
   "lib/nyaParties.js",
   "components/setup/NyaPartiesSection.jsx",

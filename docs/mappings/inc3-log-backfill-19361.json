@@ -1,0 +1,13 @@
+{
+  "sheet": "RFIs",
+  "columns": [
+    {"header": "INFO/NMA/ACD/RFI", "column": "INFO / NMA / ACD / RFI", "clean": "choice", "view": "INC 3"},
+    {"header": "CCD #", "column": "CCD#", "clean": "number", "view": "INC 3"},
+    {"header": "NMA/ACD #", "column": "ACD / NMA #", "clean": "number", "view": "INC 3"},
+    {"header": "Drawing / Spec Impact", "column": "Drawing / Spec Impacted", "clean": "drawing_impact"},
+    {"header": "Addl Notes", "column": "Additional Notes", "clean": "notes"},
+    {"header": "Detail Ref", "column": "Reference detail", "clean": "detail_ref", "skip": ["1509.2", "4739"]},
+    {"header": "SEQ", "column": "Sequence", "clean": "seq", "view": "INC 3"},
+    {"header": "Critical enough to merit R&R request", "column": "Critical enough to merit R&R", "clean": "yes_no", "create": true}
+  ]
+}

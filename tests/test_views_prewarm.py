@@ -582,7 +582,8 @@ def test_startup_prewarm_off_by_env(clock, monkeypatch):
     "views/inc-1/seen", "views/inc-1/seen/undo", "views/refresh", "sync", "conditions/try",
     "conditions/tags/parse", "audit/export",
     # NYA columns and values, the log layout setting (no view input)
-    "views/inc-1/internal-values", "internal-columns/hot", "internal-columns/hot/archive",
+    "views/inc-1/internal-values", "views/inc-1/internal-values/dismiss",
+    "internal-columns/hot", "internal-columns/hot/archive",
     "internal-columns/hot/restore", "log-layouts"])
 def test_no_prewarm_routes(path):
     from backend.runtime import _NO_PREWARM

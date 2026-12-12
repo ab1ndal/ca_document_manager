@@ -1276,6 +1276,32 @@ CREATE INDEX rfi_rounds_marked ON rfi_rounds (project_id, nya_first_seen_at)
 """
 
 
+# Migration 32 (docs/superpowers/specs/2026-12-11-autofill-columns-design.md): auto-filled NYA
+# columns. `internal_columns.autofill` = the column's rule (NULL: none); the Files type joins the
+# type check. DROP / ADD CONSTRAINT takes ACCESS EXCLUSIVE on `internal_columns` for the rest of
+# the transaction anyway (NOT VALID + VALIDATE does not shorten that; the table is small, and
+# lock_timeout bounds the wait). Still expand-compatible: the new CHECK only widens the old one
+# (every stored row passes it) and older builds never write 'files'. `internal_autofill_dismissed` =
+# suggestions a person dismissed per cell (never a view input, never in `internal_stamp`). 31 stays
+# reserved for the AI-filled columns plan. Expand only.
+_MIGRATION_AUTOFILL = """SET LOCAL lock_timeout = '5s';
+ALTER TABLE internal_columns ADD COLUMN autofill jsonb;
+ALTER TABLE internal_columns DROP CONSTRAINT internal_columns_type_check,
+    ADD CONSTRAINT internal_columns_type_check
+        CHECK (type IN ('text','notes','date','choice','yesno','number','person','files'))
+        NOT VALID;
+ALTER TABLE internal_columns VALIDATE CONSTRAINT internal_columns_type_check;
+CREATE TABLE internal_autofill_dismissed (
+    project_id   text NOT NULL,
+    column_id    text NOT NULL,
+    item_id      text NOT NULL,
+    value        text NOT NULL,
+    dismissed_at timestamptz NOT NULL,
+    dismissed_by text NOT NULL,
+    PRIMARY KEY (project_id, column_id, item_id, value)
+);
+"""
+
 # (version, sql). Append only; never edit an applied migration.
 MIGRATIONS: list[tuple[int, str]] = [
     (1, _MIGRATION_1),
@@ -1308,6 +1334,8 @@ MIGRATIONS: list[tuple[int, str]] = [
     (28, _MIGRATION_PROJECT_DELETED),
     # 29: reserved (Excel log import plan)
     (30, _MIGRATION_RFI_ROUNDS),
+    # 31: reserved (AI-filled columns plan)
+    (32, _MIGRATION_AUTOFILL),
 ]
 
 DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",
@@ -1319,7 +1347,8 @@ DATA_TABLES = ("acc_credentials", "acc_identity", "oauth_states", "app_config",
                "submittal_derived", "submittal_crawl", "submittal_lookups",
                "submittal_sync_state", "item_kind_state", "cell_locks", "firm_people",
                "firm_initials", "firm_directory_sync", "directory_people", "directory_initials",
-               "submittal_revisions", "rfi_rounds")
+               "submittal_revisions", "rfi_rounds",
+               "internal_autofill_dismissed")
 
 
 def migrate(pool: ConnectionPool) -> list[int]:

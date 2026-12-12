@@ -3424,6 +3424,22 @@ class ViewService:
                 svc.unlisted_rfis(gen)  # managers' "RFIs in no view" notice, same generation
         return built
 
+    def _suggest(self, out: dict[str, list[dict]], nya_keys: list[str], gen: str,
+                 columns_stamp: str) -> None:
+        """Auto-fill suggestions (`autofill.suggestions`) on the rows' person-written cells of
+        rule columns, from the view's row snapshot (never a view input). A failure leaves the
+        rows without suggestions (logged): the table still loads."""
+        from backend import autofill
+
+        try:
+            snap = self._snapshot(("gen", split_generation(gen)[0]))
+            autofill.suggestions(
+                self.store, self.project_id, [r for b in out.values() for r in b], nya_keys,
+                lambda ids: {i: (snap.versions[i], snap.rows[i]) for i in ids
+                             if i in snap.rows}, columns_stamp=columns_stamp)
+        except Exception:  # noqa: BLE001 - suggestions are extra; the rows still answer
+            log.exception("view rows %s: auto-fill suggestions not computed", self.project_id)
+
     def _view_rows(self, view: dict, user, terms: list[str], fields, *,
                    saved_query: bool = True, t0: float | None = None,
                    project: dict | None = None,
@@ -3473,6 +3489,8 @@ class ViewService:
                 self.store, self.project_id, view, out, nya_keys,
                 preview=None if nya_full else NOTES_PREVIEW)
             overlay_ms = (time.perf_counter() - t_ov) * 1000.0
+            if self.kind == RFI and gen is not None:
+                self._suggest(out, nya_keys, gen, internal["internalColumnsStamp"])
 
         sync = self._sync_warnings(warnings, user, ctx, built.pending)
         base = view.get("base_filter")
