@@ -1,7 +1,7 @@
 {
   "sheet": "RFIs",
   "columns": [
-    {"header": "INFO/NMA/ACD/RFI", "column": "INFO / NMA / ACD / RFI", "clean": "choice", "view": "INC 3"},
+    {"header": "INFO/NMA/ ACD/RFI", "column": "INFO / NMA / ACD / RFI", "clean": "choice", "view": "INC 3"},
     {"header": "CCD #", "column": "CCD#", "clean": "number", "view": "INC 3"},
     {"header": "NMA/ACD #", "column": "ACD / NMA #", "clean": "number", "view": "INC 3"},
     {"header": "Drawing / Spec Impact", "column": "Drawing / Spec Impacted", "clean": "drawing_impact"},
