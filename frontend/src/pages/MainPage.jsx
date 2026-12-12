@@ -14,6 +14,7 @@ import SubmittalDetailPanel from "@/components/SubmittalDetailPanel";
 import SyncStatus from "@/components/SyncStatus";
 import LiveStatus from "@/components/LiveStatus";
 import ProjectSwitcher from "@/components/ProjectSwitcher";
+import UserMenu from "@/components/UserMenu";
 import FindItem from "@/components/FindItem";
 import KindSwitch from "@/components/KindSwitch";
 import GroupSwitch from "@/components/GroupSwitch";
@@ -202,6 +203,8 @@ export default function MainPage({
 
   const v = useView(api, { projectId, onToast: toast, kind });
   const tableApiRef = useRef(null);
+  // the Show row's end, where the table puts its ⓘ (help + row colours) and "Here now"
+  const [tableTools, setTableTools] = useState(null);
   const editsRef = useRef(v.edits);
   useEffect(() => {
     editsRef.current = v.edits;
@@ -1130,7 +1133,7 @@ export default function MainPage({
   const header = (
     <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3 rounded-2xl border border-slate-200 bg-white/80 px-6 py-4 shadow-sm backdrop-blur">
       <div className="flex min-w-0 items-center gap-3">
-        <AppTitle />
+        <AppTitle compact />
         <span className="h-6 w-px shrink-0 bg-slate-200" aria-hidden="true" />
         <ProjectSwitcher
           projects={projects}
@@ -1167,10 +1170,7 @@ export default function MainPage({
             Table columns
           </Button>
         ) : null}
-        {me?.name ? <span className="hidden text-sm text-slate-500 md:inline">{me.name}</span> : null}
-        <Button variant="outline" onClick={onLogout} className="shadow-sm">
-          Sign out
-        </Button>
+        <UserMenu name={me?.name} onLogout={onLogout} />
       </div>
     </header>
   );
@@ -1445,7 +1445,7 @@ export default function MainPage({
                 {catalogMissingText(catalogMissing)}
               </Banner>
             ) : null}
-            <NoticeLine notices={notices} onOpenRfi={openFound} />
+            <NoticeLine notices={notices} onOpenRfi={openFound} dismissKey={projectId} onDismissed={() => resultsHeadingRef.current?.focus()} />
 
             <Card className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
               {/* Thin progress bar: later loads keep the rows visible. */}
@@ -1454,8 +1454,8 @@ export default function MainPage({
               ) : null}
 
               <CardHeader className="flex flex-col gap-2 space-y-0 px-4 pb-2 pt-3">
-                <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <div data-testid="results-title-row" className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                  <div className={`flex flex-wrap items-center gap-x-3 gap-y-1 ${v.loading ? "min-w-0" : "xl:shrink-0"}`}>
                     <h2 ref={resultsHeadingRef} tabIndex={-1} className="text-xl font-semibold leading-none tracking-tight rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600">{shownView}</h2>
                     {data ? (
                       <span className="text-sm text-slate-600">
@@ -1476,7 +1476,16 @@ export default function MainPage({
                     ) : null}
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2 xl:flex-nowrap xl:justify-end">
+                    <div className="flex min-w-0 items-center gap-x-3">
+                      <LiveStatus status={live.status} />
+                      <SyncStatus
+                        sync={data?.sync}
+                        refreshInfo={v.refreshInfo}
+                        onSyncNow={v.syncNow}
+                        canFullSync={allowFullSync}
+                      />
+                    </div>
                     <Button
                       variant="outline"
                       size="sm"
@@ -1507,11 +1516,39 @@ export default function MainPage({
                     ) : null}
                   </div>
                 </div>
-                {/* One row on wide screens: which RFIs, highlights, then sync state on the right. */}
-                <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5">
+                {/* One row on wide screens: which RFIs, the table toggles, highlights, then ⓘ and "Here now". */}
+                <div data-testid="results-show-row" className="flex flex-wrap items-center gap-x-5 gap-y-1.5">
                 {shownGroupCounts ? (
                   <GroupSwitch value={group} counts={shownGroupCounts} onChange={handleGroupChange} />
                 ) : null}
+                {data && (backCount || onlyNewCount || onlyNew) ? (
+                  <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Table filters">
+                    {onlyNewCount || onlyNew ? (
+                      <Button
+                        size="sm"
+                        variant={onlyNew ? "default" : "outline"}
+                        aria-pressed={onlyNew}
+                        onClick={toggleOnlyNew}
+                        title={onlyNew ? `Showing only ${ui.countMany} new or updated for you — click to show all` : `Show only ${ui.countMany} tagged New or Updated for you`}
+                      >
+                        {ONLY_NEW} <span className="tabular-nums">({onlyNewCount})</span>
+                      </Button>
+                    ) : null}
+                    {backCount ? (
+                    <Button
+                      size="sm"
+                      variant={backOnly ? "default" : "outline"}
+                      aria-pressed={backOnly}
+                      onClick={() => setBackOnly((b) => !b)}
+                      title={`Show only ${ui.countMany} back with NYA for a new round`}
+                    >
+                      {backFilterText(backCount)}
+                    </Button>
+                    ) : null}
+                  </div>
+                ) : null}
+                {/* highlights, ⓘ and "Here now" wrap together (never ⓘ alone on a line) */}
+                <div className="flex min-w-0 flex-auto flex-wrap items-center gap-x-5 gap-y-1.5">
                 {activeFlags.length || onOpenHighlights ? (
                   <div className="flex flex-wrap items-center gap-2">
                     {activeFlags.length ? (
@@ -1562,14 +1599,7 @@ export default function MainPage({
                     ) : null}
                   </div>
                 ) : null}
-                <div className="flex min-w-0 flex-wrap items-center gap-x-3 sm:ml-auto">
-                  <LiveStatus status={live.status} />
-                  <SyncStatus
-                    sync={data?.sync}
-                    refreshInfo={v.refreshInfo}
-                    onSyncNow={v.syncNow}
-                    canFullSync={allowFullSync}
-                  />
+                <div ref={setTableTools} className="flex shrink-0 items-center gap-3 whitespace-nowrap text-xs text-slate-600" />
                 </div>
                 </div>
               </CardHeader>
@@ -1626,32 +1656,6 @@ export default function MainPage({
                       </button>
                     </div>
                   ) : null}
-                  {backCount || onlyNewCount || onlyNew ? (
-                    <div className="mx-4 mb-2 flex flex-wrap items-center gap-2" role="group" aria-label="Table filters">
-                      {onlyNewCount || onlyNew ? (
-                        <Button
-                          size="sm"
-                          variant={onlyNew ? "default" : "outline"}
-                          aria-pressed={onlyNew}
-                          onClick={toggleOnlyNew}
-                          title={onlyNew ? `Showing only ${ui.countMany} new or updated for you — click to show all` : `Show only ${ui.countMany} tagged New or Updated for you`}
-                        >
-                          {ONLY_NEW} <span className="tabular-nums">({onlyNewCount})</span>
-                        </Button>
-                      ) : null}
-                      {backCount ? (
-                      <Button
-                        size="sm"
-                        variant={backOnly ? "default" : "outline"}
-                        aria-pressed={backOnly}
-                        onClick={() => setBackOnly((b) => !b)}
-                        title={`Show only ${ui.countMany} back with NYA for a new round`}
-                      >
-                        {backFilterText(backCount)}
-                      </Button>
-                      ) : null}
-                    </div>
-                  ) : null}
                   {showTally ? (
                     <PersonTally
                       api={api}
@@ -1665,6 +1669,7 @@ export default function MainPage({
                       shown={tallyShown}
                       noun={ui.countMany}
                       canChangeOverdueBy={can(project, "edit_settings") && can(project, "manage_members")}
+                      userId={me?.oid}
                     />
                   ) : null}
                   <RFITable
@@ -1684,6 +1689,7 @@ export default function MainPage({
                     locks={live.locks}
                     presence={live.presence}
                     onPresence={presence.setTable}
+                    toolsSlot={tableTools}
                     flash={v.flash}
                     edits={v.edits}
                     canTakeOver={allowSettings}

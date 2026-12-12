@@ -222,6 +222,10 @@ export function filterIds(data, filter) {
 }
 
 export const TEAM_FOOTNOTE = "An RFI with two engineers counts for both.";
+/** The strip's open / closed choice, per user in this browser (lib/uiPrefs; closed by default). */
+export const TALLY_OPEN_PREF = "tally-open";
+/** The toggle that opens the chips: "Engineers" with a Person column, else the status counts. */
+export const tallyToggleText = (hasPerson) => (hasPerson ? "Engineers" : "Status counts");
 export const ANSWERED_WORDS = (n) => `+ ${n} answered, waiting on others`;
 export const COUNT_STATUS_PROMPT = "Count a status column";
 export const TALLY_FAILED = "The counts couldn't be loaded.";

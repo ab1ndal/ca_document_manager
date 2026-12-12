@@ -1,6 +1,7 @@
 import React, { useState } from "react";
-import { RefreshCw } from "lucide-react";
+import { MoreHorizontal, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { describeSyncError } from "@/lib/setup";
 import { describeRefresh, describeSynced } from "@/lib/syncStatus";
@@ -8,8 +9,8 @@ import { useItemKind } from "@/hooks/useItemKind";
 
 /**
  * One-line sync state: last ACC sync (PT), "Checking ACC…" while the background refresh runs,
- * refresh problems (never a blocking error), and Sync now (+ Full sync when `canFullSync`, set
- * apart from Sync now and confirmed first: it re-reads every item and takes a while). `sync` is
+ * refresh problems (never a blocking error), and Sync now (+ Full sync when `canFullSync`, in the
+ * "More sync actions" menu and confirmed first: it re-reads every item and takes a while). `sync` is
  * the view response's own (the page's kind: a submittal page shows the submittal sync).
  */
 export default function SyncStatus({ sync, refreshInfo, onSyncNow, canFullSync = false }) {
@@ -19,6 +20,9 @@ export default function SyncStatus({ sync, refreshInfo, onSyncNow, canFullSync =
   const result = refreshInfo?.result;
   const problem = describeRefresh(result);
   const stale = !!sync?.stale;
+  const synced = describeSynced(sync, result);
+  const lastError = !problem && sync?.lastError ? describeSyncError(sync.lastError) : "";
+  const statusTitle = [synced, problem || lastError].filter(Boolean).join(" · ");
 
   const run = async (mode) => {
     setStarting(true);
@@ -30,12 +34,13 @@ export default function SyncStatus({ sync, refreshInfo, onSyncNow, canFullSync =
   };
 
   return (
-    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600">
+    // one line (the page's title row): the words shorten with an ellipsis, the buttons never
+    <div className="flex min-w-0 items-center gap-x-3 text-xs text-slate-600">
       {/* Only the status text is announced; the buttons stay out of the live region. */}
-      <span role="status" className="flex flex-wrap items-center gap-x-3 gap-y-1">
-        <span className="flex items-center gap-1.5">
-          <span className={`h-2 w-2 rounded-full ${problem || stale ? "bg-amber-400" : "bg-emerald-500"}`} aria-hidden="true" />
-          {describeSynced(sync, result)}
+      <span role="status" className="flex min-w-0 items-center gap-x-3 whitespace-nowrap" title={statusTitle}>
+        <span className="flex min-w-0 items-center gap-1.5">
+          <span className={`h-2 w-2 shrink-0 rounded-full ${problem || stale ? "bg-amber-400" : "bg-emerald-500"}`} aria-hidden="true" />
+          <span className="truncate">{synced}</span>
         </span>
         {refreshInfo?.checking ? (
           <span className="flex items-center gap-1 text-sky-700">
@@ -43,16 +48,25 @@ export default function SyncStatus({ sync, refreshInfo, onSyncNow, canFullSync =
           </span>
         ) : null}
         {!refreshInfo?.checking && sync?.running ? <span className="text-sky-700">Sync running…</span> : null}
-        {problem ? <span className="text-amber-700">{problem}</span> : null}
-        {!problem && sync?.lastError ? <span className="text-amber-700">{describeSyncError(sync.lastError)}</span> : null}
+        {problem ? <span className="min-w-0 truncate text-amber-700">{problem}</span> : null}
+        {lastError ? <span className="min-w-0 truncate text-amber-700">{lastError}</span> : null}
       </span>
-      <Button variant="link" size="sm" className="text-xs text-sky-700" onClick={() => run("incremental")} disabled={starting} title="Check ACC for changes now">
+      <Button variant="link" size="sm" className="h-auto shrink-0 px-0 text-xs text-sky-700" onClick={() => run("incremental")} disabled={starting} title="Check ACC for changes now">
         {starting ? "Starting…" : "Sync now"}
       </Button>
       {canFullSync ? (
-        <Button variant="link" size="sm" className="ml-4 text-xs text-slate-600" onClick={() => setConfirmFull(true)} disabled={starting} title={`Re-read every ${ui.countOne} from ACC (slow)`}>
-          Full sync…
-        </Button>
+        <DropdownMenu modal={false}>
+          <DropdownMenuTrigger asChild>
+            <Button variant="ghost" size="icon" className="h-7 w-7 text-slate-600" disabled={starting} aria-label="More sync actions" title="More sync actions">
+              <MoreHorizontal aria-hidden="true" />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            <DropdownMenuItem onSelect={() => setConfirmFull(true)} title={`Re-read every ${ui.countOne} from ACC (slow)`}>
+              Full sync…
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
       ) : null}
       {canFullSync ? (
         <Dialog open={confirmFull} onOpenChange={setConfirmFull}>

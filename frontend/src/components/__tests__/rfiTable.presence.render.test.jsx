@@ -103,3 +103,27 @@ describe("RFITable presence", () => {
     expect(onPresence).toHaveBeenLastCalledWith({ item: "b", label: "002", column: "title" });
   });
 });
+
+describe("RFITable tools slot (compact layout)", () => {
+  it("puts the ⓘ and 'Here now' into the page's slot, not above the grid", SLOW, async () => {
+    const slot = document.createElement("div");
+    slot.setAttribute("data-testid", "slot");
+    document.body.appendChild(slot);
+    try {
+      const { container } = mount({ presence: presenceOf(entry()), toolsSlot: slot, onOpenRfi: () => {} });
+      await waitFor(() => expect(slot.querySelector('[role="group"][aria-label="Here now"]')).not.toBeNull());
+      expect(slot.querySelector('button[aria-label="How this table works"]')).not.toBeNull();
+      expect(container.querySelector('[role="group"][aria-label="Here now"]')).toBeNull();
+      expect(container.textContent).not.toContain("Row colour");
+    } finally {
+      slot.remove();
+    }
+  });
+
+  it("slot not mounted yet (null): nothing shown, no strip", SLOW, async () => {
+    const { container } = mount({ presence: presenceOf(entry()), toolsSlot: null, onOpenRfi: () => {} });
+    await waitFor(() => expect(container.querySelector(".ag-row")).not.toBeNull());
+    expect(screen.queryByRole("group", { name: "Here now" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "How this table works" })).toBeNull();
+  });
+});

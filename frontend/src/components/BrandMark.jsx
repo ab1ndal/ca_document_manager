@@ -28,12 +28,16 @@ export function MicrosoftMark({ className }) {
   );
 }
 
-/** The app's title in page headers: the NYA logo beside the product name. */
-export function AppTitle() {
+/**
+ * The app's title in page headers: the NYA logo beside the product name. `compact` (the item
+ * table's one-line header): the name is shown from 1440 px wide; narrower, the logo only (the
+ * name stays for screen readers).
+ */
+export function AppTitle({ compact = false }) {
   return (
     <h1 className="flex shrink-0 items-center gap-2.5 text-xl font-semibold tracking-tight">
       <NyaLogo className="h-7" />
-      <span>CA Document Manager</span>
+      <span className={compact ? "sr-only min-[1440px]:not-sr-only" : undefined}>CA Document Manager</span>
     </h1>
   );
 }

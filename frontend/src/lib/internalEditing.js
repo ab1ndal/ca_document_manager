@@ -4,11 +4,11 @@ import { displayInternal, sameInternalValue } from "@/lib/internalColumns";
 import { DEFAULT_KIND, kindUi, numberLabel } from "@/lib/itemKinds";
 import { finishedLine, refusedToast } from "@/lib/cellLocks";
 
-/** The table's help line while NYA cells are editable, in the kind's words. */
+/** The table's help (its ⓘ) while NYA cells are editable, in the kind's words: the click model. */
 export const editHelp = (kind = DEFAULT_KIND) =>
-  `${readHelp(kind)} NYA columns (tinted, with a pencil) are your team's: click a cell (or type, or press Enter) to edit it; Tab saves and moves on. A shortened note opens with a click, Enter or F2 (typing doesn't edit it).`;
-/** The table's help line when nothing in it is editable. */
-export const readHelp = (kind = DEFAULT_KIND) => `Double-click a row (or press Enter) to read the full ${kindUi(kind).countOne}.`;
+  `One click on an NYA cell (tinted, with a pencil) edits it (typing or Enter does too); Tab saves and moves on. Double-click a row (or press Enter on another cell) to open the full ${kindUi(kind).countOne}. A shortened note opens with a click, Enter or F2 (typing doesn't edit it).`;
+/** The table's help (its ⓘ) when nothing in it is editable. */
+export const readHelp = (kind = DEFAULT_KIND) => `Double-click a row (or press Enter) to open the full ${kindUi(kind).countOne}. Tab moves to the next cell.`;
 export const EDIT_HELP = editHelp();
 export const HEADER_TIP_EDIT =
   "Your team's column. Click a cell (or type, or press Enter) to edit it; Tab saves and moves on. A shortened note opens with a click, Enter or F2.";
