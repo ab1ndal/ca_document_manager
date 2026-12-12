@@ -27,7 +27,7 @@ function writeHidden(key, texts) {
  * `dismissKey` (e.g. the project id): adds ✕, which hides these notices for the browser session;
  * a notice that changes (another count, a new one) shows the line again.
  */
-export default function NoticeLine({ notices = [], defaultOpen = false, onOpenRfi, dismissKey = null }) {
+export default function NoticeLine({ notices = [], defaultOpen = false, onOpenRfi, dismissKey = null, onDismissed }) {
   const ui = useItemKind();
   const [open, setOpen] = useState(defaultOpen);
   const listId = useId();
@@ -38,6 +38,7 @@ export default function NoticeLine({ notices = [], defaultOpen = false, onOpenRf
   const dismiss = () => {
     writeHidden(dismissKey, shownTexts);
     setHiddenNow(`${dismissKey}\n${shownTexts}`);
+    onDismissed?.(); // the focused ✕ goes away with the line: the caller moves focus on
   };
   const attention = notices.some((n) => n.attention);
   const Icon = attention ? AlertTriangle : Info;

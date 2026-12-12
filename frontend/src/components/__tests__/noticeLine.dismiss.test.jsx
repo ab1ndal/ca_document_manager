@@ -2,7 +2,7 @@
 // NoticeLine in the compact layout: dismissible for the browser session (per project and the
 // notices shown); a different notice shows again.
 import React from "react";
-import { describe, it, expect, afterEach, beforeEach } from "vitest";
+import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import NoticeLine from "../NoticeLine.jsx";
 
@@ -31,6 +31,13 @@ describe("NoticeLine dismiss", () => {
     cleanup();
     render(<NoticeLine notices={ONE} dismissKey="p2" />);
     expect(screen.getByText(ONE[0].text)).toBeTruthy();
+  });
+
+  it("tells the caller once hidden, so focus can move off the removed ✕", () => {
+    const onDismissed = vi.fn();
+    render(<NoticeLine notices={ONE} dismissKey="p1" onDismissed={onDismissed} />);
+    fireEvent.click(hide());
+    expect(onDismissed).toHaveBeenCalledTimes(1);
   });
 
   it("without a dismissKey there is nothing to hide it with", () => {
