@@ -1055,6 +1055,22 @@ assert ("r.nya_first_seen_at" in _SUB_VIEW_WHERE_REV and "r.view_group" in _SUB_
 # revision rows per item). An item without a revision row has no table row. The statements
 # see separate snapshots (read committed): a row written between them carries a version that
 # differs from the next `item_versions`, so the next build re-reads it.
+# a full-table read (cold snapshot) goes through a server-side cursor, FETCHed this many
+# rows at a time: each FETCH is its own statement under statement_timeout, so a CPU-busy
+# client draining ~34 MB never holds one statement past it; the cursor keeps the snapshot
+# it was declared with, so the rows stay consistent
+FULL_READ_PAGE_ROWS = 500
+
+
+def _fetch_paged(conn, name: str, sql: str, params) -> list:
+    out: list = []
+    with conn.cursor(name=name) as cur:
+        cur.execute(sql, params)
+        while page := cur.fetchmany(FULL_READ_PAGE_ROWS):
+            out.extend(page)
+    return out
+
+
 _SUB_REV_FLAT = ("SELECT x.id, x.row_key, x.revision, x.is_current, x.received_at,"
                  " x.responded_at, x.nya_first_seen_at, x.view_group, x.first_seen_at,"
                  " x.xmin::text FROM submittal_revisions x WHERE x.project_id = %s")
@@ -4999,8 +5015,12 @@ class PostgresStore:
             rev_sql += " AND x.id = ANY(%s)"
             params = (project_id, sorted(sids))
         with self._tx() as conn:
-            rows = conn.execute(sql, params).fetchall()
-            revs = conn.execute(rev_sql, params).fetchall() if rows else []
+            if ids is None:
+                rows = _fetch_paged(conn, "sub_rows_full", sql, params)
+                revs = _fetch_paged(conn, "sub_revs_full", rev_sql, params) if rows else []
+            else:
+                rows = conn.execute(sql, params).fetchall()
+                revs = conn.execute(rev_sql, params).fetchall() if rows else []
         out = {}
         for version, row, in_scope in _sub_rows_rev_flat(rows, revs):
             if want is None or row.row_key in want:
@@ -5096,7 +5116,10 @@ class PostgresStore:
             sql += " AND r.id = ANY(%s)"
             params = (project_id, ids)
         with self._tx() as conn:
-            rows = conn.execute(sql, params).fetchall()
+            if ids is None:
+                rows = _fetch_paged(conn, "rfi_rows_full", sql, params)
+            else:
+                rows = conn.execute(sql, params).fetchall()
         return {r[0]: (r[1], _rfi(r[3:]), bool(r[2])) for r in rows}
 
     def list_rfis(self, project_id) -> list[dict]:
