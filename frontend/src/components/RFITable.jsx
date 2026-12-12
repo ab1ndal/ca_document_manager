@@ -828,6 +828,23 @@ const RFITable = ({
     ]);
     refreshCellKeys(gridApi, [...keys]);
   }, [gridApi, lastChange, locks, flash, edits]);
+  // Auto-fill suggestions ("+N") ride on the row (`_suggest`), not in the cell's value, and the
+  // grid redraws a cell of an updated row only when its value changed: a dismiss (or a reload)
+  // that changes only them would leave the "+N" drawn. Redraw the cells whose suggestions changed.
+  const suggestSeen = useRef(new Map());
+  useEffect(() => {
+    if (!gridApi || gridApi.isDestroyed()) return;
+    const prev = suggestSeen.current;
+    const next = new Map();
+    const keys = [];
+    for (const r of data || []) {
+      const id = String(r?.id);
+      if (r?._suggest) next.set(id, r._suggest);
+      if (prev.get(id) !== r?._suggest) for (const k of changedKeys(prev.get(id), r?._suggest)) keys.push(`${id}|${k}`);
+    }
+    suggestSeen.current = next;
+    refreshCellKeys(gridApi, keys);
+  }, [gridApi, data]);
   // The updated mark: redraw each marked cell when it starts to fade, then let it go.
   useEffect(() => {
     if (!gridApi || gridApi.isDestroyed() || !flash) return undefined;
