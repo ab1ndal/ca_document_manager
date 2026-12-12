@@ -583,6 +583,7 @@ def test_startup_prewarm_off_by_env(clock, monkeypatch):
     "conditions/tags/parse", "audit/export",
     # NYA columns and values, the log layout setting (no view input)
     "views/inc-1/internal-values", "views/inc-1/internal-values/dismiss",
+    "views/inc-1/internal-values/carry-forward", "views/inc-1/internal-values/carry-forward/undo",
     "internal-columns/hot", "internal-columns/hot/archive",
     "internal-columns/hot/restore", "log-layouts"])
 def test_no_prewarm_routes(path):

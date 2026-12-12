@@ -705,6 +705,45 @@ def test_rfi_versions_move_with_row_and_derived_writes(store, clock, rfi_factory
     assert store.rfi_rows_versioned(P, [c["id"]]) == {}
 
 
+def test_full_versioned_reads_page_through_a_cursor(store, clock, rfi_factory, monkeypatch):
+    """A full read (`ids=None`) of `rfi_rows_versioned` / `item_rows_versioned` is FETCHed in
+    pages from a server-side cursor (each page its own statement under statement_timeout)
+    and answers exactly what the one-statement read by ids answers."""
+    if not hasattr(store, "_pool"):
+        pytest.skip("Postgres paging")
+    import psycopg
+
+    from backend import pg_store
+
+    rfis = [rfi_factory(status="open") for _ in range(7)]
+    store.upsert_detail_rows(P, rfis)
+    _sub_store(store)
+    sids = [f"s{i}" for i in range(5)]
+    store.upsert_submittals(P, [_sub(i, number=i, parties=[BALL_NYA], took_part=True,
+                                     group=1, revisions=[_rv(0, cur=False, mark=clock(), group=1),
+                                                         _rv(1, mark=clock(), group=1)])
+                                for i in sids], now=clock())
+    monkeypatch.setattr(pg_store, "FULL_READ_PAGE_ROWS", 2)
+    fetches = []
+    real = psycopg.ServerCursor.fetchmany
+
+    def counting(self, size=0):
+        page = real(self, size)
+        fetches.append(len(page))
+        return page
+
+    monkeypatch.setattr(psycopg.ServerCursor, "fetchmany", counting)
+    full = store.rfi_rows_versioned(P, None)
+    assert fetches == [2, 2, 2, 1, 0]
+    assert full == store.rfi_rows_versioned(P, [r["id"] for r in rfis])
+    assert store.item_rows_versioned(P, "rfi", None) == full
+    fetches.clear()
+    subs = store.item_rows_versioned(P, "submittal", None)
+    assert fetches == [2, 2, 1, 0, 2, 2, 2, 2, 2, 0]  # 5 items, then 10 revision rows
+    assert len(subs) == 10
+    assert subs == store.item_rows_versioned(P, "submittal", list(subs))
+
+
 def test_search_upsert_preserves_detail_fields(store, rfi_factory):
     r = rfi_factory(customAttributes=[fx.increment_attr(3)], draftResponses=[{"id": "d1"}],
                     previousStatus="draft")
