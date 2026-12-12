@@ -775,7 +775,10 @@ def add_internal_routes(app: FastAPI) -> None:
         forget_internal_stamp(ctx.pid)
         if out.get("autofill") and out.get("autofill") != column.get("autofill"):
             from backend import autofill
-            autofill.start_background(store, ctx.pid, col_id)  # fill at once, not next sync
+            # the sync store: the whole-column pass reads every candidate RFI at once, which
+            # the request pool's statement timeout cancels on a big project
+            autofill.start_background(request.app.state.sync_store, ctx.pid,
+                                      col_id)  # fill at once, not next sync
         return json_response(column_json(out))
 
     def _archive(request: Request, col_id: str, body: VersionBody, ctx: ProjectCtx,

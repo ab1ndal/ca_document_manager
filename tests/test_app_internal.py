@@ -1639,14 +1639,15 @@ def test_patch_autofill_rule(env, monkeypatch):
     from backend import autofill
 
     started = []
-    monkeypatch.setattr(autofill, "start_background", lambda *a: started.append(a[1:]))
+    monkeypatch.setattr(autofill, "start_background", lambda *a: started.append(a))
     c = col(env, name="Reference detail", scope="project", viewId=None)
     url = f"{BASE}/internal-columns/{c['id']}"
     r = env.http.patch(url, headers=PM_AUTH, json={"version": 1,
                                                    "autofill": {"rule": "detail_refs"}})
     assert r.status_code == 200, r.text
     assert r.json()["autofill"] == {"rule": "detail_refs", "v": 1}
-    assert len(started) == 1 and started[0][1] == c["id"]  # the pass runs at once
+    assert len(started) == 1 and started[0][2] == c["id"]  # the pass runs at once
+    assert started[0][0] is env.store  # in-memory: one store serves requests and syncs
     r = env.http.patch(url, headers=PM_AUTH, json={"version": 2, "name": "Ref detail"})
     assert len(started) == 1
     assert r.json()["autofill"] == {"rule": "detail_refs", "v": 1}  # absent = unchanged
@@ -1655,6 +1656,22 @@ def test_patch_autofill_rule(env, monkeypatch):
     assert r.status_code == 400 and r.json()["error"] == "autofill_wrong_type"
     r = env.http.patch(url, headers=PM_AUTH, json={"version": 3, "autofill": None})
     assert r.status_code == 200 and r.json()["autofill"] is None
+
+
+def test_patch_autofill_rule_runs_on_the_sync_store(env, monkeypatch):
+    """The whole-column pass reads every candidate RFI in one query: on Postgres the request
+    pool's statement timeout cancels it, so the route hands it the sync store."""
+    from backend import autofill
+
+    started = []
+    monkeypatch.setattr(autofill, "start_background", lambda *a: started.append(a))
+    sync_store = object()
+    env.app.state.sync_store = sync_store
+    c = col(env, name="Reference detail", scope="project", viewId=None)
+    r = env.http.patch(f"{BASE}/internal-columns/{c['id']}", headers=PM_AUTH,
+                       json={"version": 1, "autofill": {"rule": "detail_refs"}})
+    assert r.status_code == 200, r.text
+    assert [a[0] for a in started] == [sync_store]
 
 
 def test_autofill_suggestions_and_dismiss(env, monkeypatch):
