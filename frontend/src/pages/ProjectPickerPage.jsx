@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronRight, Plus, Search } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import UserMenu from "@/components/UserMenu";
 import { AppTitle } from "@/components/BrandMark";
 import AdminEntry from "@/components/AdminEntry";
 import { cn } from "@/lib/utils";
@@ -87,10 +88,7 @@ export default function ProjectPickerPage({ projects, lastProjectId, me, notice,
           <AppTitle />
           <div className="ml-auto flex items-center gap-3">
             <AdminEntry onOpen={onOpenAdmin} isAdmin={!!me?.isAdmin} />
-            {me?.name ? <span className="hidden text-sm text-slate-600 md:inline">{me.name}</span> : null}
-            <Button variant="outline" onClick={onLogout} className="shadow-sm">
-              Sign out
-            </Button>
+            <UserMenu name={me?.name} onLogout={onLogout} />
           </div>
         </header>
 

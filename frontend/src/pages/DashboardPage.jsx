@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Download, RotateCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import UserMenu from "@/components/UserMenu";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import ProjectSwitcher from "@/components/ProjectSwitcher";
 import { AppTitle } from "@/components/BrandMark";
@@ -85,10 +86,7 @@ function DashboardHeader({ me, project, projects, onSelectProject, onShowProject
           <ArrowLeft aria-hidden="true" />
           {BACK_TO_LOG}
         </Button>
-        {me?.name ? <span className="hidden text-sm text-slate-500 md:inline">{me.name}</span> : null}
-        <Button variant="outline" onClick={onLogout} className="shadow-sm">
-          Sign out
-        </Button>
+        <UserMenu name={me?.name} onLogout={onLogout} />
       </div>
     </header>
   );

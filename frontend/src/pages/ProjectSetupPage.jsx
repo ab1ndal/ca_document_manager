@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import UserMenu from "@/components/UserMenu";
 import ProjectSwitcher from "@/components/ProjectSwitcher";
 import { AppTitle } from "@/components/BrandMark";
 import Toaster from "@/components/Toaster";
@@ -403,10 +404,7 @@ export default function ProjectSetupPage({
               <ArrowLeft aria-hidden="true" />
               {BACK_TO_LOG}
             </Button>
-            {me?.name ? <span className="hidden text-sm text-slate-500 md:inline">{me.name}</span> : null}
-            <Button variant="outline" onClick={onLogout} className="shadow-sm">
-              Sign out
-            </Button>
+            <UserMenu name={me?.name} onLogout={onLogout} />
           </div>
         </header>
 

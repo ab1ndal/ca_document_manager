@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { ArrowLeft } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import UserMenu from "@/components/UserMenu";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { AppTitle } from "@/components/BrandMark";
 import Toaster from "@/components/Toaster";
@@ -80,8 +81,7 @@ export default function AdminPage({ api, me, onBack, backLabel = "Back", onLogou
             </Button>
           </div>
           <div className="ml-auto flex items-center gap-3">
-            {me?.name ? <span className="hidden text-sm text-slate-600 md:inline">{me.name}</span> : null}
-            <Button variant="outline" onClick={onLogout} className="shadow-sm">Sign out</Button>
+            <UserMenu name={me?.name} onLogout={onLogout} />
           </div>
         </header>
 
