@@ -2,7 +2,7 @@
 // link that downloads through the attachment file route (the server resolves the opaque ref against
 // the RFI's own folder); the editor is a checklist of the RFI's ACC files read now plus the cell's.
 import React, { useEffect, useState } from "react";
-import { fetchRfiFile, listRfiFiles, saveBlob } from "@/lib/attachments";
+import { fetchRfiFile, fileErrorText, listRfiFiles, saveBlob } from "@/lib/attachments";
 import { FILES_SHOWN, filesChecklist, toggleFile } from "@/lib/autofill";
 
 const LINK =
@@ -19,8 +19,9 @@ export function FilesCell({ value, data, context }) {
     e.stopPropagation();
     try {
       saveBlob(await fetchRfiFile(context?.api, { rfiId: rfiOf(data), ref: f.ref }), f.name);
-    } catch {
-      context?.onToast?.(`${f.name} could not be downloaded: it may be no longer in ACC.`, "error");
+    } catch (err) {
+      // the app's download words: disconnected, gone, busy, too large, timed out
+      context?.onToast?.(fileErrorText(err, f.name), "error");
     }
   };
   const extra = files.length - FILES_SHOWN;
