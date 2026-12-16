@@ -206,6 +206,13 @@ az account set --subscription "$SUB"
   - Networking: allow the web app's outbound IPs
     (`az webapp show -g "$RG" -n "$APP" --query possibleOutboundIpAddresses -o tsv`) or
     "Allow public access from any Azure service", per the server's current firewall policy.
+    This app uses only its own `cadoc-out-*` rules. Leave `allow-all-entra-only`
+    (0.0.0.0-255.255.255.255) alone even though the portal warns about it: the server is shared,
+    and CodeSearch relies on it: its GitHub-hosted runners (no fixed addresses) and its
+    developers connect through it by design (CodeSearch `docs/DECISIONS.md`, 2026-10-16). The
+    rule is safe enough because password login is disabled (Entra tokens only). Deleting it on
+    2026-12-14 broke CodeSearch's deploys until it was restored on 2026-12-15. Removing it is
+    CodeSearch's decision, not this app's.
   - Connected to the `postgres` database:
     ```sql
     SELECT * FROM pgaadauth_create_principal('cadocmgr-api', false, false);  -- = $APP
