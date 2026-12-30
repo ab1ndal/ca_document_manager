@@ -8,6 +8,14 @@ Deploy branch: `main` (PR -> merge = deploy).
 
 Legend: `[x]` done · `[~]` in progress · `[ ]` not started · **(you)** needs the user
 
+## RESUME HERE (2026-12-30) - ACC sheet download: blocked, investigating
+
+Autodesk refuses every Sheets call from our app; other APIs work. Cause not proven. Read
+`docs/research/2026-12-30-acc-sheet-download.md` first (results, next steps, traps before building).
+
+- [ ] **(you)** Carry over the private folder `acc-sheets-private` (IDs, drafted messages, test scripts).
+- [ ] **(you)** Send the Autodesk support question; check for an NYA ACC hub or start a trial.
+
 ## RESUME HERE (2026-12-10 evening) - 2.13.0 merged; moving to another machine
 
 **Live:** 2.13.0 once PR "rounds safety + answers switch" is merged (check `/api/health`, tag `v2.13.0`). 2.13.0 = reopened RFIs whose current round only the sync saw stay "With NYA now" until the activity log confirms the round (count for everyone), earlier-round panel blanks current people, setup switch "Count answers by any NYA person as NYA's answer". Plan `docs/superpowers/plans/2026-12-10-rounds-safety-nya-answers.md`. After deploy: spot-check UCSF's "N reopened RFIs are kept in With NYA now" notice falls to ~0 after the next syncs.
